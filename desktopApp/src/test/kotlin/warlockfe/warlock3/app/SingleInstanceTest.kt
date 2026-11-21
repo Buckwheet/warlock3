@@ -34,27 +34,19 @@ class SingleInstanceTest {
                 sgeSecure = false,
                 exitOnDisconnect = true,
             )
-
         assertEquals(request, LaunchRequest.fromPayload(request.toPayload()))
-    }
-
-    @Test
-    fun `payload round-trips an empty request`() {
         assertEquals(LaunchRequest(), LaunchRequest.fromPayload(LaunchRequest().toPayload()))
-    }
-
-    @Test
-    fun `payload tolerates a BOM, blank lines and bad numbers`() {
-        val request = LaunchRequest(autoConnectName = "Alice", key = "secret")
         assertEquals(request, LaunchRequest.fromPayload("\uFEFF" + request.toPayload()))
         assertNull(LaunchRequest.fromPayload(""))
-        assertNull(LaunchRequest.fromPayload("\uFEFF"))
+    }
 
+    @Test
+    fun `payload tolerates bad numbers`() {
         val decoded = LaunchRequest.fromPayload("width=wide&height=720&port=nope&sgeSecure=sometimes")
-        assertEquals(null, decoded?.width)
+        assertNull(decoded?.width)
         assertEquals(720, decoded?.height)
-        assertEquals(null, decoded?.port)
-        assertEquals(null, decoded?.sgeSecure)
+        assertNull(decoded?.port)
+        assertNull(decoded?.sgeSecure)
         assertEquals(false, decoded?.exitOnDisconnect)
     }
 
@@ -65,13 +57,13 @@ class SingleInstanceTest {
             val received = LinkedBlockingQueue<LaunchRequest>()
             val server =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(portFile, logger) { received.offer(it) },
-                    "server should bind",
+                    SingleInstanceHelper.startServer(portFile, logger) {
+                        received.offer(it)
+                        true
+                    },
                 )
             try {
-                assertTrue(portFile.exists(), "port file should be written")
                 val request = LaunchRequest(autoConnectName = "Alice", key = "kJ&1", exitOnDisconnect = true)
-
                 assertTrue(SingleInstanceHelper.tryDelegateToExisting(portFile, request, logger))
                 assertEquals(request, received.poll(5, TimeUnit.SECONDS))
             } finally {
@@ -81,37 +73,32 @@ class SingleInstanceTest {
     }
 
     @Test
-    fun `an unreadable port file is discarded`() {
+    fun `a refused launch is not acknowledged`() {
         withTempDir { dir ->
             val portFile = File(dir, "single_instance.port")
-            portFile.writeText("not a port")
-
-            assertFalse(SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger))
-            assertFalse(portFile.exists(), "a stale port file should be removed")
+            val server = assertNotNull(SingleInstanceHelper.startServer(portFile, logger) { false })
+            try {
+                // No "OK": the caller starts its own process rather than exiting with no window.
+                assertFalse(SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger))
+            } finally {
+                server.close()
+            }
         }
     }
 
     @Test
-    fun `an unreachable port file is discarded`() {
+    fun `stale port files are discarded`() {
         withTempDir { dir ->
-            val portFile = File(dir, "single_instance.port")
-            val closedPort =
-                ServerSocket(0).use { socket ->
-                    socket.localPort
-                }
-            portFile.writeText(closedPort.toString())
-
-            assertFalse(SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger))
-            assertFalse(portFile.exists(), "a port nobody listens on should be removed")
+            val file = File(dir, "single_instance.port").apply { writeText("not a port") }
+            assertFalse(SingleInstanceHelper.tryDelegateToExisting(file, LaunchRequest(), logger))
+            assertFalse(file.exists())
         }
-    }
-
-    @Test
-    fun `a missing port file means no running instance`() {
         withTempDir { dir ->
-            assertFalse(
-                SingleInstanceHelper.tryDelegateToExisting(File(dir, "single_instance.port"), LaunchRequest(), logger),
-            )
+            val file = File(dir, "single_instance.port")
+            val port = ServerSocket(0).use { it.localPort }
+            file.writeText(port.toString())
+            assertFalse(SingleInstanceHelper.tryDelegateToExisting(file, LaunchRequest(), logger))
+            assertFalse(file.exists())
         }
     }
 

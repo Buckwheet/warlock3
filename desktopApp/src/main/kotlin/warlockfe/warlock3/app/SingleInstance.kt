@@ -10,7 +10,7 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import kotlin.concurrent.thread
 
-/** The command line of a later Warlock launch, forwarded to the process that already owns the windows. */
+/** A later Warlock launch, forwarded to the process that already owns the windows. */
 data class LaunchRequest(
     val autoConnectName: String? = null,
     val width: Int? = null,
@@ -26,13 +26,11 @@ data class LaunchRequest(
     val sgeSecure: Boolean? = null,
     val exitOnDisconnect: Boolean = false,
 ) {
-    /** True when this launch names something to log in to, rather than just opening a window. */
     val hasLoginTarget: Boolean
         get() = autoConnectName != null || salFile != null || (host != null && port != null && key != null)
 
-    /** Encode the set fields as URL-encoded `key=value` pairs for the loopback handshake. */
-    fun toPayload(): String =
-        listOf(
+    private fun values(): Map<String, String?> =
+        mapOf(
             "autoConnectName" to autoConnectName,
             "width" to width?.toString(),
             "height" to height?.toString(),
@@ -46,14 +44,20 @@ data class LaunchRequest(
             "sgePort" to sgePort?.toString(),
             "sgeSecure" to sgeSecure?.toString(),
             "exitOnDisconnect" to exitOnDisconnect.toString(),
-        ).mapNotNull { (name, value) -> value?.let { "$name=${URLEncoder.encode(it, Charsets.UTF_8)}" } }
-            .joinToString("&")
+        )
+
+    fun toPayload(): String =
+        values()
+            .mapNotNull { (name, value) ->
+                value?.let {
+                    "$name=${URLEncoder.encode(it, Charsets.UTF_8)}"
+                }
+            }.joinToString("&")
 
     companion object {
-        /** Decode a payload written by [toPayload]; null for a blank line, and bad numbers read as absent. */
+        /** Null for a blank line; bad numbers read as absent. */
         fun fromPayload(line: String): LaunchRequest? {
-            val payload = line.removePrefix("\uFEFF").trim()
-            if (payload.isEmpty()) return null
+            val payload = line.removePrefix("\uFEFF").trim().takeIf { it.isNotEmpty() } ?: return null
             val values =
                 payload
                     .split('&')
@@ -63,19 +67,19 @@ data class LaunchRequest(
                         decode(part.substring(0, at)) to decode(part.substring(at + 1))
                     }.toMap()
             return LaunchRequest(
-                autoConnectName = values["autoConnectName"],
-                width = values["width"]?.toIntOrNull(),
-                height = values["height"]?.toIntOrNull(),
-                positionX = values["positionX"]?.toIntOrNull(),
-                positionY = values["positionY"]?.toIntOrNull(),
-                host = values["host"],
-                port = values["port"]?.toIntOrNull(),
-                key = values["key"],
-                salFile = values["salFile"],
-                sgeHost = values["sgeHost"],
-                sgePort = values["sgePort"]?.toIntOrNull(),
-                sgeSecure = values["sgeSecure"]?.toBooleanStrictOrNull(),
-                exitOnDisconnect = values["exitOnDisconnect"]?.toBooleanStrictOrNull() ?: false,
+                values["autoConnectName"],
+                values["width"]?.toIntOrNull(),
+                values["height"]?.toIntOrNull(),
+                values["positionX"]?.toIntOrNull(),
+                values["positionY"]?.toIntOrNull(),
+                values["host"],
+                values["port"]?.toIntOrNull(),
+                values["key"],
+                values["salFile"],
+                values["sgeHost"],
+                values["sgePort"]?.toIntOrNull(),
+                values["sgeSecure"]?.toBooleanStrictOrNull(),
+                values["exitOnDisconnect"]?.toBooleanStrictOrNull() ?: false,
             )
         }
 
@@ -83,63 +87,40 @@ data class LaunchRequest(
             try {
                 URLDecoder.decode(value, Charsets.UTF_8)
             } catch (_: IllegalArgumentException) {
-                // A hand-edited or truncated port file is not a reason to fail the launch.
                 value
             }
     }
 }
 
-/**
- * Loopback protocol between Warlock processes: the primary listens on an ephemeral port recorded
- * in `single_instance.port`, and every later launch hands it a [LaunchRequest].
- */
+/** Loopback protocol: the primary listens on an ephemeral port recorded in `single_instance.port`. */
 object SingleInstanceHelper {
     private const val HOST = "127.0.0.1"
-    private const val CONNECT_TIMEOUT_MS = 2000
-    private const val READ_TIMEOUT_MS = 3000
-    private const val LISTENER_THREAD_NAME = "Warlock-SingleInstance-Listener"
 
-    /**
-     * Hand [request] to the process listening on the port in [portFile], returning true only once it
-     * has acknowledged it (so the caller can exit knowing the window is coming). A stale or
-     * unreadable [portFile] is deleted so the caller can become the primary.
-     */
+    /** True only once the running instance acknowledged the launch; a stale port file is deleted. */
     fun tryDelegateToExisting(
         portFile: File,
         request: LaunchRequest,
         logger: Logger,
     ): Boolean {
         if (!portFile.isFile) return false
-        val port =
-            try {
-                portFile.readText().trim().toIntOrNull()
-            } catch (e: Exception) {
-                logger.w(e) { "Could not read the single-instance port file ${portFile.absolutePath}" }
-                null
-            }
+        val port = runCatching { portFile.readText().trim().toIntOrNull() }.getOrElse { null }
         if (port == null) {
             portFile.delete()
             return false
         }
-        return try {
+        return runCatching {
             Socket().use { socket ->
-                socket.connect(InetSocketAddress(HOST, port), CONNECT_TIMEOUT_MS)
-                socket.soTimeout = READ_TIMEOUT_MS
-                socket.getOutputStream().bufferedWriter(Charsets.UTF_8).apply {
-                    write(request.toPayload())
-                    write("\n")
-                    flush()
-                }
-                val reply = socket.getInputStream().bufferedReader(Charsets.UTF_8).readLine()
-                if (reply == "OK") {
-                    true
-                } else {
-                    logger.w { "Warlock on port $port did not acknowledge the launch (reply: $reply)" }
-                    false
-                }
+                socket.connect(InetSocketAddress(HOST, port), 2000)
+                socket.soTimeout = 3000
+                socket
+                    .getOutputStream()
+                    .bufferedWriter(Charsets.UTF_8)
+                    .apply { write(request.toPayload() + "\n") }
+                    .flush()
+                socket.getInputStream().bufferedReader(Charsets.UTF_8).readLine() == "OK"
             }
-        } catch (e: Exception) {
-            logger.d(e) { "No Warlock instance listening on port $port; becoming the primary" }
+        }.getOrElse {
+            logger.d(it) { "No Warlock on port $port; becoming the primary" }
             portFile.delete()
             false
         }
@@ -150,69 +131,49 @@ object SingleInstanceHelper {
         portFile: File,
         serverSocket: ServerSocket,
     ) {
-        if (runCatching { portFile.readText().trim() }.getOrNull() == serverSocket.localPort.toString()) {
-            portFile.delete()
-        }
+        if (runCatching { portFile.readText().trim() }.getOrNull() == serverSocket.localPort.toString()) portFile.delete()
     }
 
-    /**
-     * Listen for launches forwarded by later Warlock processes; [onLaunchReceived] runs on the
-     * listener thread and must not block. Returns the bound socket, or null if it could not start
-     * (in which case launches simply start their own process, as they did before).
-     */
+    /** [onLaunchReceived] returns whether the launch was accepted; only an accepted one gets "OK". */
     fun startServer(
         portFile: File,
         logger: Logger,
-        onLaunchReceived: (LaunchRequest) -> Unit,
+        onLaunchReceived: (LaunchRequest) -> Boolean,
     ): ServerSocket? {
-        val serverSocket =
-            try {
+        val server =
+            runCatching {
                 ServerSocket(0, 50, InetAddress.getByName(HOST))
-            } catch (e: Exception) {
-                logger.e(e) { "Could not start the single-instance listener" }
-                return null
-            }
-        try {
+            }.onFailure { logger.e(it) { "Could not start the single-instance listener" } }.getOrNull()
+                ?: return null
+        runCatching {
             portFile.parentFile?.mkdirs()
-            portFile.writeText(serverSocket.localPort.toString())
-        } catch (e: Exception) {
-            logger.e(e) { "Could not write the single-instance port file ${portFile.absolutePath}" }
-            serverSocket.close()
+            portFile.writeText(server.localPort.toString())
+        }.onFailure {
+            logger.e(it) { "Could not write ${portFile.absolutePath}" }
+            server.close()
             return null
         }
-        Runtime.getRuntime().addShutdownHook(
-            Thread {
-                serverSocket.close()
-                removePortFile(portFile, serverSocket)
-            },
-        )
-        thread(isDaemon = true, name = LISTENER_THREAD_NAME) {
-            while (!serverSocket.isClosed) {
-                val client =
-                    try {
-                        serverSocket.accept()
-                    } catch (e: Exception) {
-                        logger.d(e) { "Single-instance listener stopped" }
-                        break
-                    }
-                client.use {
-                    try {
-                        it.soTimeout = READ_TIMEOUT_MS
-                        val line = it.getInputStream().bufferedReader(Charsets.UTF_8).readLine() ?: return@use
+        Runtime.getRuntime().addShutdownHook(Thread { server.close().also { removePortFile(portFile, server) } })
+        thread(isDaemon = true, name = "Warlock-SingleInstance-Listener") {
+            while (true) {
+                val client = runCatching { server.accept() }.getOrElse { break }
+                client.use { socket ->
+                    runCatching {
+                        socket.soTimeout = 3000
+                        val line = socket.getInputStream().bufferedReader(Charsets.UTF_8).readLine() ?: return@use
                         val request = LaunchRequest.fromPayload(line) ?: return@use
-                        // Before the acknowledgement: once "OK" is sent, the other process exits
-                        // and will not retry, so the window must already be on its way.
-                        onLaunchReceived(request)
-                        it.getOutputStream().bufferedWriter(Charsets.UTF_8).apply {
-                            write("OK\n")
-                            flush()
+                        // Before the acknowledgement: the sender exits on "OK" and will not retry.
+                        if (onLaunchReceived(request)) {
+                            socket
+                                .getOutputStream()
+                                .bufferedWriter(Charsets.UTF_8)
+                                .apply { write("OK\n") }
+                                .flush()
                         }
-                    } catch (e: Exception) {
-                        logger.w(e) { "Failed to handle a single-instance launch request" }
-                    }
+                    }.onFailure { logger.w(it) { "Failed to handle a single-instance launch" } }
                 }
             }
         }
-        return serverSocket
+        return server
     }
 }

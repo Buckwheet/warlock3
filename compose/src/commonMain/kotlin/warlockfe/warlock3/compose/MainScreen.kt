@@ -94,7 +94,8 @@ fun MainScreen(
                                 dashboardViewModelFactory.create(gameState, sgeSettings)
                             }
                         dashboardContent(viewModel) {
-                            scope.launch { gameState.setScreen(GameScreen.NewGameState) }
+                            // A forwarded launch is logging this window in; its wizard would race it.
+                            if (!gameState.loginInProgress) scope.launch { gameState.setScreen(GameScreen.NewGameState) }
                         }
                     }
                     entry<WizardKey> {
