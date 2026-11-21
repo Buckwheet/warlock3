@@ -29,7 +29,6 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboard
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowPosition
@@ -228,14 +227,8 @@ private class WarlockCommand : CliktCommand() {
         val simuCert = runBlocking { Res.readBytes("files/simu.pem") }
 
         val clientSettings = appContainer.clientSettings
-        val initialWidth = width ?: runBlocking { clientSettings.getWidth() }?.takeIf { it >= 240 } ?: 640
-        val initialHeight = height ?: runBlocking { clientSettings.getHeight() }?.takeIf { it >= 240 } ?: 480
-        val position =
-            if (positionX != null && positionY != null) {
-                WindowPosition(positionX?.dp ?: Dp.Unspecified, positionY?.dp ?: Dp.Unspecified)
-            } else {
-                WindowPosition.PlatformDefault
-            }
+        val initialWidth = runBlocking { clientSettings.getWidth() }?.takeIf { it >= 240 } ?: 640
+        val initialHeight = runBlocking { clientSettings.getHeight() }?.takeIf { it >= 240 } ?: 480
 
         val sgeSettings =
             SgeSettings(
@@ -248,14 +241,18 @@ private class WarlockCommand : CliktCommand() {
         val games =
             mutableStateListOf<GameState>().apply {
                 addAll(createInitialGameStates(appContainer, credentials, sgeSettings, logger))
+                forEach {
+                    // Startup overrides belong to the windows this process creates, not forwarded ones.
+                    it.initialBounds = WindowBounds(width, height, positionX, positionY)
+                    it.exitOnDisconnect = exitOnDisconnect
+                }
             }
 
         val updater = buildUpdater(clientSettings)
         val updateSupported = updater.isUpdateSupported()
 
-        // Forwarded launches are acknowledged only once their window is registered. Expiry and
-        // registration settle under one lock, so a sender that gave up can never be followed by
-        // a window (and a login) from its queued request.
+        // Forwarded launches are acknowledged only once their window is registered; expiry and
+        // registration settle under one lock, so a sender that gave up never gets a window.
         val admissionLock = Any()
         val admission = LaunchAdmission(admissionLock)
         val singleInstance = if (ownsEndpoint) SingleInstanceHelper.startServer(portFile, logger, admission::admit) else null
@@ -401,12 +398,8 @@ private class WarlockCommand : CliktCommand() {
                         if (!admission.accept(pending) { games.add(state) }) continue
                         loginJobs[state] =
                             launch(Dispatchers.IO) {
-                                try {
-                                    connectDelegatedGameState(appContainer, request, sgeSettings, state, logger)
-                                } finally {
-                                    state.loginInProgress = false
-                                }
-                            }
+                                connectDelegatedGameState(appContainer, request, sgeSettings, state, logger)
+                            }.also { job -> job.invokeOnCompletion { state.loginInProgress = false } }
                     }
                 }
 
@@ -418,7 +411,7 @@ private class WarlockCommand : CliktCommand() {
                                 WindowState(
                                     width = (bounds?.width ?: initialWidth).dp,
                                     height = (bounds?.height ?: initialHeight).dp,
-                                    position = bounds.positionOr(position),
+                                    position = bounds.positionOr(WindowPosition.PlatformDefault),
                                 )
                             }
                         // Where this window's game screen publishes its dock state.
@@ -457,7 +450,7 @@ private class WarlockCommand : CliktCommand() {
                                 }
                             }
                         }
-                        if (exitOnDisconnect || gameState.exitOnDisconnect) {
+                        if (gameState.exitOnDisconnect) {
                             // Close the window as soon as its connection drops (e.g. an input file
                             // replayed to EOF) instead of showing the reconnect banner.
                             val disconnectedFlow = connectedScreen?.viewModel?.disconnected ?: flowOf(false)
@@ -510,14 +503,12 @@ private class WarlockCommand : CliktCommand() {
                                         appContainer.characterSettingsRepository
                                             .getMainWindowBounds(characterId)
                                             ?: return@LaunchedEffect
-                                    // Explicit overrides (command line or forwarded) win field by field.
-                                    val sizeOverridden =
-                                        width != null || height != null || bounds?.width != null || bounds?.height != null
+                                    // Explicit per-window overrides (command line or forwarded) win field by field.
+                                    val sizeOverridden = bounds?.width != null || bounds?.height != null
                                     if (!sizeOverridden && saved.width >= 240 && saved.height >= 240) {
                                         windowState.size = DpSize(saved.width.dp, saved.height.dp)
                                     }
-                                    val positionOverridden =
-                                        positionX != null || positionY != null || bounds?.positionX != null || bounds?.positionY != null
+                                    val positionOverridden = bounds?.positionX != null || bounds?.positionY != null
                                     if (!positionOverridden) windowState.position = WindowPosition(saved.x.dp, saved.y.dp)
                                 }
                                 LaunchedEffect(windowState) {

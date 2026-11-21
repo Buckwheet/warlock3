@@ -83,17 +83,14 @@ data class LaunchRequest(
 /** A forwarded launch awaiting the window consumer's decision; its sender may time out first. */
 class PendingLaunch internal constructor(
     val request: LaunchRequest,
+    internal val cutoffMillis: Long,
 ) {
     internal var claimed = false
     internal var accepted = false
     internal val decision = CompletableDeferred<Boolean>()
 }
 
-/**
- * Couples a forwarded launch's acknowledgement with its window registration: the sender waits for
- * the consumer to add the window, and if it gives up first the queued request must not open one.
- * Both settle [PendingLaunch] under [lock], so expiry and registration are one decision.
- */
+/** Couples a launch's "OK" with its window registration: both settle under [lock], so an expired request never opens one. */
 class LaunchAdmission(
     private val lock: Any = Any(),
     val timeoutMillis: Long = SingleInstanceHelper.DEFAULT_TIMEOUT_MILLIS,
@@ -111,7 +108,7 @@ class LaunchAdmission(
         budgetMillis: Long = timeoutMillis,
     ): Boolean {
         if (budgetMillis <= 0) return false
-        val launch = PendingLaunch(request)
+        val launch = PendingLaunch(request, System.currentTimeMillis() + budgetMillis)
         synchronized(lock) {
             if (!accepting) return false
             pending.add(launch)
@@ -137,7 +134,7 @@ class LaunchAdmission(
                     false
                 }
 
-                !accepting -> {
+                !accepting || System.currentTimeMillis() > launch.cutoffMillis -> {
                     refuse(launch)
                 }
 
@@ -188,9 +185,9 @@ object SingleInstanceHelper {
         processLock.lock()
         try {
             portFile.parentFile?.mkdirs()
-            FileChannel
+            return FileChannel
                 .open(lockFile.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
-                .use { channel -> channel.lock().use { return block() } }
+                .use { channel -> channel.lock().use { block() } }
         } finally {
             processLock.unlock()
         }
@@ -198,10 +195,7 @@ object SingleInstanceHelper {
 
     private fun readPort(portFile: File): Int? = runCatching { portFile.readText().trim().toInt() }.getOrNull()
 
-    /**
-     * True only once the running instance acknowledged the launch; an endpoint that does not is
-     * deleted. [onProbeFailedBeforeCleanup] runs between the failed probe and the cleanup.
-     */
+    /** True only once the running instance acknowledged the launch; [onProbeFailedBeforeCleanup] runs before cleanup. */
     fun tryDelegateToExisting(
         portFile: File,
         request: LaunchRequest,
@@ -218,8 +212,8 @@ object SingleInstanceHelper {
             runCatching {
                 Socket().use { socket ->
                     socket.connect(InetSocketAddress(HOST, port), remainingMillis(deadline))
-                    socket.getOutputStream().bufferedWriter(Charsets.UTF_8).apply {
-                        write(request.toPayload() + "&_deadline=$deadline\n")
+                    socket.getOutputStream().bufferedWriter(Charsets.UTF_8).run {
+                        write("_deadline=$deadline\n${request.toPayload()}\n")
                         flush()
                     }
                     socket.soTimeout = remainingMillis(deadline)
@@ -293,10 +287,8 @@ class SingleInstanceListener internal constructor(
         synchronized(stateLock) {
             this.listener = listener
             shutdownHook =
-                runCatching {
-                    Runtime.getRuntime().addShutdownHook(hook)
-                    hook
-                }.onFailure { logger.w(it) { "Could not register the single-instance shutdown hook" } }
+                runCatching { Runtime.getRuntime().addShutdownHook(hook).let { hook } }
+                    .onFailure { logger.w(it) { "Could not register the single-instance shutdown hook" } }
                     .getOrNull()
         }
         listener.start()
@@ -350,15 +342,14 @@ class SingleInstanceListener internal constructor(
             socket.use {
                 runCatching {
                     socket.soTimeout = SingleInstanceHelper.DEFAULT_TIMEOUT_MILLIS.toInt()
-                    val line = socket.getInputStream().bufferedReader(Charsets.UTF_8).readLine() ?: return@use
-                    val request = LaunchRequest.fromPayload(line) ?: return@use
-                    val deadline = line.substringAfter("_deadline=", "").substringBefore('&').toLongOrNull()
-                    val now = System.currentTimeMillis()
-                    val deadlineMillis = deadline ?: now + SingleInstanceHelper.DEFAULT_TIMEOUT_MILLIS
+                    val reader = socket.getInputStream().bufferedReader(Charsets.UTF_8)
+                    // The deadline is its own line, so the payload read below is bounded by it too.
+                    val deadline = reader.readLine()?.removePrefix("_deadline=")?.toLongOrNull() ?: return@use
                     val budgetMillis =
-                        (deadlineMillis - now - 400L).coerceAtMost(SingleInstanceHelper.DEFAULT_TIMEOUT_MILLIS)
+                        (deadline - System.currentTimeMillis() - 400L).coerceAtMost(SingleInstanceHelper.DEFAULT_TIMEOUT_MILLIS)
                     if (budgetMillis <= 0) return@use
                     socket.soTimeout = budgetMillis.toInt()
+                    val request = LaunchRequest.fromPayload(reader.readLine() ?: return@use) ?: return@use
                     // Before the acknowledgement: the sender exits on "OK" and will not retry.
                     if (!onLaunchReceived(request, budgetMillis)) return@use
                     socket.getOutputStream().bufferedWriter(Charsets.UTF_8).apply {

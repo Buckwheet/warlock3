@@ -320,6 +320,45 @@ class SingleInstanceTest {
         }
     }
 
+    @Test
+    fun `an expired launch is not registered after its cutoff`() {
+        val admission = LaunchAdmission(timeoutMillis = 10_000)
+        val registered = mutableListOf<LaunchRequest>()
+        // Its caller's deadline has passed, but the timeout path has not settled it yet.
+        val expired = PendingLaunch(LaunchRequest(autoConnectName = "Alice"), System.currentTimeMillis() - 1)
+
+        assertFalse(admission.accept(expired) { registered.add(expired.request) })
+        assertTrue(registered.isEmpty())
+        assertEquals(false, runBlocking { expired.decision.await() })
+    }
+
+    @Test
+    fun `the listener cuts a stalled payload read at the caller's deadline`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            val server = assertNotNull(SingleInstanceHelper.startServer(portFile, logger) { _, _ -> true })
+            try {
+                Socket().use { client ->
+                    client.connect(InetSocketAddress("127.0.0.1", server.localPort), 2_000)
+                    client.soTimeout = 5_000
+                    val deadline = System.currentTimeMillis() + 700
+                    // The deadline arrives, the payload never does: the listener must not sit on its
+                    // own 2-second default while the caller's process has already given up.
+                    client.getOutputStream().bufferedWriter(Charsets.UTF_8).run {
+                        write("_deadline=$deadline\n")
+                        flush()
+                    }
+                    val started = System.nanoTime()
+                    assertNull(client.getInputStream().bufferedReader(Charsets.UTF_8).readLine())
+                    val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                    assertTrue(elapsed < 1_500, "listener waited ${elapsed}ms")
+                }
+            } finally {
+                server.close()
+            }
+        }
+    }
+
     private fun withTempDir(block: (File) -> Unit) {
         val dir = Files.createTempDirectory("warlock-single-instance").toFile()
         try {
