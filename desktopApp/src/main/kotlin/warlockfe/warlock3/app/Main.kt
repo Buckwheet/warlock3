@@ -199,8 +199,7 @@ private class WarlockCommand : CliktCommand() {
         FileKit.init("warlock")
 
         // A later launch opens a window here; scripted modes and --single-instance=false stay independent.
-        // Delegation comes before parsing .sal credentials: a secondary must be able to forward a path
-        // it cannot read itself, and the primary reports the failure with its windows still open.
+        // Delegation precedes .sal parsing: a secondary may forward a path it cannot read itself.
         val ownsEndpoint = singleInstance && !stdin && inputFiles.isEmpty()
         val portFile = File(appDirs.getUserConfigDir(), "single_instance.port")
         if (ownsEndpoint && SingleInstanceHelper.tryDelegateToExisting(portFile, launchRequest(), logger)) {
@@ -424,7 +423,6 @@ private class WarlockCommand : CliktCommand() {
                     )
                 }
 
-                // A delegated failure is logged, not fatal: this process owns the user's other windows.
                 LaunchedEffect(Unit) {
                     for (request in incomingRequests) {
                         val state =
@@ -538,8 +536,7 @@ private class WarlockCommand : CliktCommand() {
                                         appContainer.characterSettingsRepository
                                             .getMainWindowBounds(characterId)
                                             ?: return@LaunchedEffect
-                                    // Explicit overrides (command line or forwarded) win field by field,
-                                    // and a forwarded position must survive without a forwarded size.
+                                    // Explicit overrides (command line or forwarded) win field by field.
                                     val explicitSize =
                                         width != null || height != null ||
                                             bounds?.width != null || bounds?.height != null
@@ -607,7 +604,7 @@ private class WarlockCommand : CliktCommand() {
         // Only the process that published the endpoint may remove it; a successor may own it by now.
         if (serverSocket != null) {
             serverSocket.close()
-            SingleInstanceHelper.removePortFile(portFile, serverSocket)
+            SingleInstanceHelper.removePortFile(portFile, serverSocket.localPort, logger)
         }
     }
 
@@ -631,6 +628,12 @@ private class WarlockCommand : CliktCommand() {
         }
         if (loginOptions.size > 1) {
             println("More than one login method was specified. Please only use one of the following methods: $loginOptions")
+            exitProcess(-1)
+        }
+        // Fail before delegation: forwarded as-is, partial credentials look like "no login target"
+        // and the primary could auto-connect the last character instead.
+        if (listOf(host, port, key).count { it != null } in 1..2) {
+            println("If one of \"host\", \"port\", or \"key\" is specified, the other must be as well.")
             exitProcess(-1)
         }
     }
@@ -738,9 +741,6 @@ private class WarlockCommand : CliktCommand() {
         } else if (port != null && host != null && key != null) {
             logger.d { "Connecting to $host:$port with $key" }
             SimuGameCredentials(host = host!!, port = port!!, key = key!!)
-        } else if (port != null || host != null || key != null) {
-            println("If one of \"host\", \"port\", or \"key\" is specified, the other must be as well.")
-            exitProcess(-1)
         } else {
             null
         }
@@ -896,7 +896,7 @@ private class WarlockCommand : CliktCommand() {
             }
         }
 
-    /** Log [gameState] in to a named connection; the SGE client is always closed. */
+    /** Log [gameState] in to a named connection. */
     private suspend fun autoConnectGameState(
         appContainer: AppContainer,
         sgeSettings: SgeSettings,
@@ -913,8 +913,7 @@ private class WarlockCommand : CliktCommand() {
             return
         }
         val sgeClient = appContainer.sgeClientFactory.create()
-        // Close the login server before acting on its result: a failure may exit the process, and a
-        // success dials the game server, neither of which should still hold this connection.
+        // Close the login server before acting on its result: neither branch should hold it.
         val result =
             try {
                 sgeClient.autoConnect(sgeSettings, connection)
@@ -946,15 +945,13 @@ private class WarlockCommand : CliktCommand() {
         gameState: GameState,
         logger: Logger,
     ) {
-        val log: (String) -> Unit = { logger.e { it } }
         val credentials =
-            if (request.salFile != null) {
-                runCatching { parseSalCredentials(File(request.salFile).readText()) }
-                    .getOrElse {
-                        log("Failed to read ${request.salFile}: ${it.message}")
-                        return
-                    }
-            } else if (request.host != null && request.port != null && request.key != null) {
+            request.salFile?.let { path ->
+                runCatching { parseSalCredentials(File(path).readText()) }.getOrElse {
+                    logger.e { "Failed to read $path: ${it.message}" }
+                    return
+                }
+            } ?: if (request.host != null && request.port != null && request.key != null) {
                 SimuGameCredentials(request.host, request.port, request.key)
             } else {
                 null
@@ -963,19 +960,12 @@ private class WarlockCommand : CliktCommand() {
             if (credentials != null) {
                 appContainer.connectToGameUseCase(credentials, ConnectionProxySettings(false, null, null, null), gameState)
             } else if (request.autoConnectName != null) {
-                // The forwarding launch may have named its own login server; otherwise use ours.
                 autoConnectGameState(
                     appContainer,
-                    SgeSettings(
-                        host = request.sgeHost ?: sgeSettings.host,
-                        port = request.sgePort ?: sgeSettings.port,
-                        certificate = sgeSettings.certificate,
-                        secure = request.sgeSecure ?: sgeSettings.secure,
-                    ),
+                    request.sgeSettings(sgeSettings),
                     gameState,
                     request.autoConnectName,
-                    log,
-                )
+                ) { logger.e { it } }
             }
         } catch (e: CancellationException) {
             throw e
@@ -983,6 +973,9 @@ private class WarlockCommand : CliktCommand() {
             logger.e(e) { "Failed to open the forwarded window" }
         }
     }
+
+    private fun LaunchRequest.sgeSettings(defaults: SgeSettings): SgeSettings =
+        SgeSettings(sgeHost ?: defaults.host, sgePort ?: defaults.port, defaults.certificate, sgeSecure ?: defaults.secure)
 
     private fun buildUpdater(clientSettings: ClientSettingRepository): ChannelUpdater {
         val resolvedVersion = version ?: "0.0.0"

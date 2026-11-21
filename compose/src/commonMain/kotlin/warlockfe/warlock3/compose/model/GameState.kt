@@ -7,7 +7,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 
-/** Bounds requested for a window launched by another Warlock process. */
 data class WindowBounds(
     val width: Int? = null,
     val height: Int? = null,

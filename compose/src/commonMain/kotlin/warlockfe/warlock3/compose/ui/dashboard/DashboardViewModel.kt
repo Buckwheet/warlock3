@@ -158,7 +158,6 @@ class DashboardViewModel(
     }
 
     fun connect(connection: StoredConnection) {
-        // A forwarded launch is logging this window in; a manual login would attach a second client.
         if (gameState.loginInProgress) return
         // A telnet MUD is dialed directly: no login server, no password of ours.
         if (connection.protocol == ConnectionProtocol.TELNET) {
@@ -430,7 +429,6 @@ class DashboardViewModel(
         connection: StoredConnection,
         password: String,
     ) {
-        // A forwarded launch is logging this window in; a manual login would attach a second client.
         if (gameState.loginInProgress) return
         if (mudMobileConnecting) return
         mudMobileConnecting = true

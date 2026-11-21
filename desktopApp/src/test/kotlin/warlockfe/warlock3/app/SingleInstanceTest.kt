@@ -2,10 +2,12 @@ package warlockfe.warlock3.app
 
 import co.touchlab.kermit.Logger
 import java.io.File
+import java.net.InetAddress
 import java.net.ServerSocket
 import java.nio.file.Files
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -80,8 +82,32 @@ class SingleInstanceTest {
             try {
                 // No "OK": the caller starts its own process rather than exiting with no window.
                 assertFalse(SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger))
+                // The refused endpoint is dead to this launch, so it must not stay published.
+                assertFalse(portFile.exists())
             } finally {
                 server.close()
+            }
+        }
+    }
+
+    @Test
+    fun `an endpoint that answers wrongly is discarded`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            // Something else holds the port and replies, but not as an accepting Warlock would.
+            ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { other ->
+                portFile.writeText(other.localPort.toString())
+                thread(isDaemon = true) {
+                    other.accept().use { socket ->
+                        socket.getInputStream().bufferedReader(Charsets.UTF_8).readLine()
+                        socket.getOutputStream().bufferedWriter(Charsets.UTF_8).apply {
+                            write("NOPE\n")
+                            flush()
+                        }
+                    }
+                }
+                assertFalse(SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger))
+                assertFalse(portFile.exists())
             }
         }
     }
