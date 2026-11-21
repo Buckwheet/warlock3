@@ -7,9 +7,24 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 
+/** Bounds requested for a window launched by another Warlock process. */
+data class WindowBounds(
+    val width: Int? = null,
+    val height: Int? = null,
+    val positionX: Int? = null,
+    val positionY: Int? = null,
+)
+
 class GameState {
     var screen by mutableStateOf<GameScreen>(GameScreen.Dashboard)
         private set
+
+    // Bounds a forwarded launch asked for, honoured the first time this window is composed. Null
+    // for windows built in this process, which use the saved/command-line size instead.
+    var initialBounds: WindowBounds? = null
+
+    // Close this window when its connection drops, as `--exit-on-disconnect` does for the first one.
+    var exitOnDisconnect: Boolean = false
 
     // Guards the once-per-window "auto-connect last connection on startup" attempt. Set true once the
     // attempt has been consumed (or pre-set true for windows that should never auto-connect, e.g. a

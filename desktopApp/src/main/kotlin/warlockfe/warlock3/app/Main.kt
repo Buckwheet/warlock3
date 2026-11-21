@@ -68,6 +68,7 @@ import dev.nucleusframework.updater.provider.GitHubProvider
 import io.github.vinceglb.filekit.FileKit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -104,6 +105,7 @@ import warlockfe.warlock3.compose.generated.resources.Res
 import warlockfe.warlock3.compose.generated.resources.app_icon
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
+import warlockfe.warlock3.compose.model.WindowBounds
 import warlockfe.warlock3.compose.observeSkin
 import warlockfe.warlock3.compose.openPrefsDatabase
 import warlockfe.warlock3.compose.util.LocalSkin
@@ -126,6 +128,7 @@ import warlockfe.warlock3.core.util.DesktopSoundPlayer
 import warlockfe.warlock3.core.util.WarlockDirs
 import warlockfe.warlock3.wrayth.network.NetworkSocket
 import java.io.File
+import kotlin.coroutines.coroutineContext
 import kotlin.system.exitProcess
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
@@ -167,6 +170,10 @@ private class WarlockCommand : CliktCommand() {
         "--exit-on-disconnect",
         help = "Exit the client when the game connection disconnects",
     ).flag()
+    val singleInstance: Boolean by option(
+        "--single-instance",
+        help = "Run in single-instance multi-window mode",
+    ).boolean().default(true)
 
     @OptIn(FlowPreview::class, ExperimentalFoundationApi::class)
     override fun run() {
@@ -182,6 +189,17 @@ private class WarlockCommand : CliktCommand() {
         FileKit.init("warlock")
 
         val credentials = parseCredentials(logger)
+
+        // A second launch normally opens one more window in the process already running rather
+        // than paying for another JVM (and another copy of the database) per character. Modes that
+        // are not interactive windows (`--stdin`, `--input`) always run on their own.
+        val portFile = File(appDirs.getUserConfigDir(), "single_instance.port")
+        if (singleInstance && !stdin && inputFiles.isEmpty()) {
+            if (SingleInstanceHelper.tryDelegateToExisting(portFile, launchRequest(), logger)) {
+                logger.i { "Forwarded this launch to the running Warlock instance" }
+                exitProcess(0)
+            }
+        }
 
         // Settings that are on disk but unreadable stop the launch here rather than further in.
         // Every store treats missing data as "nothing saved yet", so starting anyway would mean
@@ -229,9 +247,20 @@ private class WarlockCommand : CliktCommand() {
         val updater = buildUpdater(clientSettings)
         val updateSupported = updater.isUpdateSupported()
 
+        // Launches forwarded by later Warlock processes queue here; the composition below opens a
+        // window for each. The listener stops, and the port file goes with it, once this process
+        // stops owning the windows.
+        val incomingRequests = Channel<LaunchRequest>(Channel.UNLIMITED)
+        val serverSocket =
+            if (singleInstance) {
+                SingleInstanceHelper.startServer(portFile, logger) { request ->
+                    incomingRequests.trySend(request)
+                }
+            } else {
+                null
+            }
+
         // Tao windows: the native event loop owns the main thread and there is no AWT in the process.
-        // Multiple Warlock processes are allowed, as before, rather than forwarding a second
-        // launch to the first.
         nucleusApplication(enableSingleInstance = false) {
             val themeSetting by appContainer.clientSettings.observeTheme().collectAsState(ThemeSetting.AUTO)
             val darkMode =
@@ -354,14 +383,46 @@ private class WarlockCommand : CliktCommand() {
                     )
                 }
 
+                // One window per launch forwarded from another process. Connecting happens off the
+                // main thread, and a failure is only logged: this process owns the user's other
+                // windows, so exiting (as a first launch does) would close them too.
+                LaunchedEffect(Unit) {
+                    for (request in incomingRequests) {
+                        val gameState =
+                            GameState().apply {
+                                initialBounds =
+                                    WindowBounds(
+                                        width = request.width,
+                                        height = request.height,
+                                        positionX = request.positionX,
+                                        positionY = request.positionY,
+                                    )
+                                exitOnDisconnect = request.exitOnDisconnect
+                            }
+                        games.add(gameState)
+                        launch(Dispatchers.IO) {
+                            connectDelegatedGameState(appContainer, request, sgeSettings, gameState, logger)
+                        }
+                    }
+                }
+
                 games.forEach { gameState ->
                     key(gameState) {
+                        // Bounds a forwarded launch asked for win over the saved/command-line size.
+                        val initialBounds = gameState.initialBounds
+                        val boundsX = initialBounds?.positionX
+                        val boundsY = initialBounds?.positionY
                         val windowState =
                             remember {
                                 WindowState(
-                                    width = initialWidth.dp,
-                                    height = initialHeight.dp,
-                                    position = position,
+                                    width = (initialBounds?.width ?: initialWidth).dp,
+                                    height = (initialBounds?.height ?: initialHeight).dp,
+                                    position =
+                                        if (boundsX != null && boundsY != null) {
+                                            WindowPosition(boundsX.dp, boundsY.dp)
+                                        } else {
+                                            position
+                                        },
                                 )
                             }
                         // Where this window's game screen publishes its dock state.
@@ -398,7 +459,7 @@ private class WarlockCommand : CliktCommand() {
                                 }
                             }
                         }
-                        if (exitOnDisconnect) {
+                        if (exitOnDisconnect || gameState.exitOnDisconnect) {
                             // Close the window as soon as its connection drops (e.g. an input file
                             // replayed to EOF) instead of showing the reconnect banner.
                             val disconnectedFlow = connectedScreen?.viewModel?.disconnected ?: flowOf(false)
@@ -446,9 +507,14 @@ private class WarlockCommand : CliktCommand() {
                                     sgeSettings = sgeSettings,
                                 )
                                 LaunchedEffect(windowState, connectedCharacter?.id) {
-                                    // A window size passed on the command line should win, so don't clobber it
-                                    // with the saved per-character size when a character connects.
-                                    if (width != null || height != null) return@LaunchedEffect
+                                    // A window size passed on the command line (or by the launch that was
+                                    // forwarded here) should win, so don't clobber it with the saved
+                                    // per-character size when a character connects.
+                                    if (width != null || height != null ||
+                                        gameState.initialBounds?.width != null || gameState.initialBounds?.height != null
+                                    ) {
+                                        return@LaunchedEffect
+                                    }
                                     val characterId = connectedCharacter?.id ?: return@LaunchedEffect
                                     val bounds =
                                         appContainer.characterSettingsRepository
@@ -509,6 +575,10 @@ private class WarlockCommand : CliktCommand() {
                 }
             }
         }
+
+        // Reached when the last window closes (or the application otherwise stops).
+        serverSocket?.close()
+        portFile.delete()
     }
 
     /** Fail fast if more than one mutually-exclusive login method was supplied on the command line. */
@@ -644,6 +714,25 @@ private class WarlockCommand : CliktCommand() {
         } else {
             null
         }
+
+    /** This command line as it is forwarded to a running instance. */
+    private fun launchRequest(): LaunchRequest =
+        LaunchRequest(
+            autoConnectName = autoConnectName,
+            width = width,
+            height = height,
+            positionX = positionX,
+            positionY = positionY,
+            host = host,
+            port = port,
+            key = key,
+            // Absolute, so the primary process opens the same file regardless of its working directory.
+            salFile = salFile?.let { File(it).absolutePath },
+            sgeHost = sgeHost,
+            sgePort = sgePort,
+            sgeSecure = sgeSecure,
+            exitOnDisconnect = exitOnDisconnect,
+        )
 
     private fun buildAppContainer(
         logger: Logger,
@@ -811,6 +900,146 @@ private class WarlockCommand : CliktCommand() {
                 }
             }
         }
+
+    /**
+     * Connect the window opened for a launch forwarded by another Warlock process.
+     *
+     * A first launch reports a bad login by exiting; here that would close the user's other
+     * windows, so every failure stops at the log (and the window stays on the dashboard).
+     */
+    private suspend fun connectDelegatedGameState(
+        appContainer: AppContainer,
+        request: LaunchRequest,
+        sgeSettings: SgeSettings,
+        gameState: GameState,
+        logger: Logger,
+    ) {
+        try {
+            val host = request.host
+            val port = request.port
+            val key = request.key
+            val salFile = request.salFile
+            when {
+                salFile != null -> {
+                    val file = File(salFile)
+                    if (!file.exists()) {
+                        logger.e { "SAL file does not exist: $salFile" }
+                        return
+                    }
+                    val credentials = parseSalCredentials(file.readText())
+                    connectDelegatedSocket(appContainer, credentials.key, gameState, logger) {
+                        NetworkSocket(Dispatchers.IO).also { socket ->
+                            socket.connect(credentials.host, credentials.port)
+                        }
+                    }
+                }
+
+                host != null && port != null && key != null -> {
+                    connectDelegatedSocket(appContainer, key, gameState, logger) {
+                        NetworkSocket(Dispatchers.IO).also { socket ->
+                            socket.connect(host, port)
+                        }
+                    }
+                }
+
+                request.autoConnectName != null -> {
+                    connectDelegatedAutoConnect(appContainer, request, sgeSettings, gameState, logger)
+                }
+
+                // No login target in the forwarded launch: leave the window on the dashboard.
+                else -> {
+                    Unit
+                }
+            }
+        } catch (e: Exception) {
+            coroutineContext.ensureActive()
+            logger.e(e) { "Failed to open the window forwarded from another Warlock process" }
+        }
+    }
+
+    /** Build a delegated window connected to a freshly created socket, without exiting on failure. */
+    private suspend fun connectDelegatedSocket(
+        appContainer: AppContainer,
+        key: String,
+        gameState: GameState,
+        logger: Logger,
+        createSocket: suspend () -> WarlockSocket,
+    ) {
+        // Connecting on purpose; don't also auto-connect the last connection.
+        gameState.autoConnectAttempted = true
+        val windowRegistry = appContainer.windowRegistryFactory.create()
+        try {
+            val socket = createSocket()
+            val client =
+                appContainer.warlockClientFactory.createClient(
+                    windowRegistry = windowRegistry,
+                    socket = socket,
+                )
+            appContainer.gameViewModelFactory.connect(client, key, windowRegistry, gameState = gameState)
+        } catch (e: Exception) {
+            coroutineContext.ensureActive()
+            logger.e(e) { "Failed to connect the window forwarded from another Warlock process" }
+        }
+    }
+
+    /** Auto-connect a delegated window to the named connection via SGE (or telnet), without exiting on failure. */
+    private suspend fun connectDelegatedAutoConnect(
+        appContainer: AppContainer,
+        request: LaunchRequest,
+        sgeSettings: SgeSettings,
+        gameState: GameState,
+        logger: Logger,
+    ) {
+        val name = request.autoConnectName ?: return
+        // Connecting to a named connection; skip last-connection auto-connect.
+        gameState.autoConnectAttempted = true
+        val connection = appContainer.connectionRepository.getByName(name)
+        if (connection == null) {
+            logger.e { "Invalid connection name: $name" }
+            return
+        }
+        // A telnet MUD needs no login server: dial it and open the game screen.
+        if (connection.protocol == ConnectionProtocol.TELNET) {
+            val result = appContainer.connectToTelnetUseCase(connection, gameState)
+            if (result is TelnetConnectResult.Failure) {
+                logger.e { result.message }
+            }
+            return
+        }
+        // The forwarding launch may have named its own login server; otherwise use this process's.
+        val delegatedSettings =
+            SgeSettings(
+                host = request.sgeHost ?: sgeSettings.host,
+                port = request.sgePort ?: sgeSettings.port,
+                certificate = sgeSettings.certificate,
+                secure = request.sgeSecure ?: sgeSettings.secure,
+            )
+        val sgeClient = appContainer.sgeClientFactory.create()
+        val result =
+            try {
+                sgeClient.autoConnect(delegatedSettings, connection)
+            } finally {
+                sgeClient.close()
+            }
+        when (result) {
+            is AutoConnectResult.Failure -> {
+                logger.e { result.reason }
+            }
+
+            is AutoConnectResult.Success -> {
+                try {
+                    appContainer.connectToGameUseCase(
+                        credentials = result.credentials,
+                        proxySettings = connection.proxySettings,
+                        gameState = gameState,
+                    )
+                } catch (e: Exception) {
+                    coroutineContext.ensureActive()
+                    logger.e(e) { "Error connecting forwarded window to server: ${e.message}" }
+                }
+            }
+        }
+    }
 
     private fun buildUpdater(clientSettings: ClientSettingRepository): ChannelUpdater {
         val resolvedVersion = version ?: "0.0.0"
