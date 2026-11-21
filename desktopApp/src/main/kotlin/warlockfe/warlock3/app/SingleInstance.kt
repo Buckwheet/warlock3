@@ -10,8 +10,8 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.channels.FileChannel
 import java.nio.file.StandardOpenOption
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
-import kotlin.concurrent.thread
 
 /** A later Warlock launch, forwarded to the process that already owns the windows. */
 data class LaunchRequest(
@@ -84,31 +84,32 @@ data class LaunchRequest(
 object SingleInstanceHelper {
     private const val HOST = "127.0.0.1"
 
-    // Serializes our own threads. The sibling file lock serializes across processes.
-    private val processLock = ReentrantLock()
+    // One lock per canonical port-file path in this process; the sibling file lock serializes
+    // across processes. Keying by path keeps a wait on one port file from blocking another.
+    private val processLocks = ConcurrentHashMap<String, ReentrantLock>()
 
     /**
-     * Run [block] under both the in-process and cross-process file locks: publication and deletion
-     * must stay atomic, or a delegate can delete the endpoint a successor just published.
+     * Run [block] under both the in-process path lock and the cross-process file lock: publication
+     * and deletion must stay atomic, or a delegate can delete the endpoint a successor just published.
      */
     private fun <T> withPortFileLock(
         portFile: File,
         block: () -> T,
     ): T {
+        // Lock a sibling, never portFile itself: opening a second channel on the same file in
+        // this process would throw OverlappingFileLockException, and truncating portFile under
+        // the lock would race the read that decides whether it may be deleted.
+        val lockFile = File("${portFile.path}.lock")
+        val processLock =
+            processLocks.computeIfAbsent(
+                runCatching { lockFile.canonicalPath }.getOrDefault(lockFile.absolutePath),
+            ) { ReentrantLock() }
         processLock.lock()
         try {
             portFile.parentFile?.mkdirs()
-            // Lock a sibling, never portFile itself: opening a second channel on the same file in
-            // this process would throw OverlappingFileLockException, and truncating portFile under
-            // the lock would race the read that decides whether it may be deleted.
             FileChannel
-                .open(
-                    File("${portFile.path}.lock").toPath(),
-                    StandardOpenOption.CREATE,
-                    StandardOpenOption.WRITE,
-                ).use { channel ->
-                    channel.lock().use { return block() }
-                }
+                .open(lockFile.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
+                .use { channel -> channel.lock().use { return block() } }
         } finally {
             processLock.unlock()
         }
@@ -174,7 +175,7 @@ object SingleInstanceHelper {
         portFile: File,
         logger: Logger,
         onLaunchReceived: (LaunchRequest) -> Boolean,
-    ): ServerSocket? {
+    ): SingleInstanceListener? {
         val server =
             runCatching { ServerSocket(0, 50, InetAddress.getByName(HOST)) }
                 .onFailure { logger.e(it) { "Could not start the single-instance listener" } }
@@ -185,10 +186,78 @@ object SingleInstanceHelper {
                 server.close()
                 return null
             }
-        Runtime.getRuntime().addShutdownHook(Thread { server.close().also { removePortFile(portFile, server.localPort, logger) } })
-        thread(isDaemon = true, name = "Warlock-SingleInstance-Listener") {
-            while (true) {
-                val client = runCatching { server.accept() }.getOrElse { break }
+        return SingleInstanceListener(server, portFile, logger).start(onLaunchReceived)
+    }
+}
+
+/**
+ * The endpoint [SingleInstanceHelper.startServer] published. [close] retires it the way JVM shutdown
+ * would: it hangs up any client being served, stops the listener, removes the port file, and drops
+ * the shutdown hook, so an explicit close leaves nothing for shutdown to do.
+ */
+class SingleInstanceListener internal constructor(
+    private val server: ServerSocket,
+    private val portFile: File,
+    private val logger: Logger,
+) : AutoCloseable {
+    val localPort: Int = server.localPort
+
+    private val stateLock = Any()
+    private var activeClient: Socket? = null
+    private var shutdownHook: Thread? = null
+    private var listener: Thread? = null
+
+    @Volatile private var closed = false
+
+    internal fun start(onLaunchReceived: (LaunchRequest) -> Boolean): SingleInstanceListener {
+        val listener = Thread({ listen(onLaunchReceived) }, "Warlock-SingleInstance-Listener").apply { isDaemon = true }
+        val hook = Thread({ close() }, "Warlock-SingleInstance-Shutdown")
+        synchronized(stateLock) {
+            this.listener = listener
+            shutdownHook =
+                runCatching {
+                    Runtime.getRuntime().addShutdownHook(hook)
+                    hook
+                }.onFailure { logger.w(it) { "Could not register the single-instance shutdown hook" } }
+                    .getOrNull()
+        }
+        listener.start()
+        return this
+    }
+
+    override fun close() {
+        val hook: Thread?
+        val listener: Thread?
+        synchronized(stateLock) {
+            if (closed) return
+            closed = true
+            // Reach a client blocked in readLine now instead of letting its socket timeout expire,
+            // and close the listener first so no successor connection is accepted after this.
+            activeClient?.let { runCatching { it.close() } }
+            activeClient = null
+            runCatching { server.close() }
+            hook = shutdownHook
+            shutdownHook = null
+            listener = this.listener
+        }
+        // During JVM shutdown this hook is already running and cannot be removed; either way it is
+        // ours no longer, so an explicit close must not leave it to publish or lock anything later.
+        hook?.let { runCatching { Runtime.getRuntime().removeShutdownHook(it) } }
+        listener?.takeIf { it !== Thread.currentThread() }?.join()
+        SingleInstanceHelper.removePortFile(portFile, localPort, logger)
+    }
+
+    private fun listen(onLaunchReceived: (LaunchRequest) -> Boolean) {
+        while (true) {
+            val client = runCatching { server.accept() }.getOrElse { break }
+            synchronized(stateLock) {
+                if (closed) {
+                    runCatching { client.close() }
+                    return
+                }
+                activeClient = client
+            }
+            try {
                 client.use { socket ->
                     runCatching {
                         socket.soTimeout = 3000
@@ -205,10 +274,13 @@ object SingleInstanceHelper {
                                 flush()
                             }
                         }
-                    }.onFailure { logger.w(it) { "Failed to handle a single-instance launch" } }
+                    }.onFailure { if (!closed) logger.w(it) { "Failed to handle a single-instance launch" } }
+                }
+            } finally {
+                synchronized(stateLock) {
+                    if (activeClient === client) activeClient = null
                 }
             }
         }
-        return server
     }
 }

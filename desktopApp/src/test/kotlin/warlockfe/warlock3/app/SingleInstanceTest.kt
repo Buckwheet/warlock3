@@ -3,7 +3,9 @@ package warlockfe.warlock3.app
 import co.touchlab.kermit.Logger
 import java.io.File
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.nio.file.Files
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -71,6 +73,38 @@ class SingleInstanceTest {
             } finally {
                 server.close()
             }
+        }
+    }
+
+    @Test
+    fun `closing the endpoint hangs up its client and stops the listener`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            val server = assertNotNull(SingleInstanceHelper.startServer(portFile, logger) { true })
+            try {
+                Socket().use { client ->
+                    client.connect(InetSocketAddress("127.0.0.1", server.localPort), 2000)
+                    client.soTimeout = 10_000
+                    // A client that never sends a line leaves the listener blocked in readLine.
+                    Thread.sleep(500)
+                    val closeStarted = System.nanoTime()
+                    server.close()
+                    // close() returns only after the listener stopped, which needs the client hung
+                    // up; waiting for the client's own read timeout would take the full 3 seconds.
+                    val closeMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closeStarted)
+                    assertTrue(closeMillis < 2_000, "close took ${closeMillis}ms")
+                    val readStarted = System.nanoTime()
+                    val read = runCatching { client.getInputStream().read() }
+                    assertTrue(read.isFailure || read.getOrNull() == -1)
+                    assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - readStarted) < 2_000)
+                }
+            } finally {
+                server.close()
+            }
+            // Closing retires the published endpoint too, not just the sockets, and is idempotent.
+            assertFalse(portFile.exists())
+            server.close()
+            assertFalse(portFile.exists())
         }
     }
 

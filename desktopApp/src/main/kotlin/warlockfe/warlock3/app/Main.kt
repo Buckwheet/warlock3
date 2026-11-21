@@ -269,7 +269,7 @@ private class WarlockCommand : CliktCommand() {
                 incomingRequests.trySend(request)
                 true
             }
-        val serverSocket = if (ownsEndpoint) SingleInstanceHelper.startServer(portFile, logger, ::admitLaunch) else null
+        val singleInstance = if (ownsEndpoint) SingleInstanceHelper.startServer(portFile, logger, ::admitLaunch) else null
 
         // Tao windows: the native event loop owns the main thread and there is no AWT in the process.
         nucleusApplication(enableSingleInstance = false) {
@@ -601,11 +601,10 @@ private class WarlockCommand : CliktCommand() {
             }
         }
 
-        // Only the process that published the endpoint may remove it; a successor may own it by now.
-        if (serverSocket != null) {
-            serverSocket.close()
-            SingleInstanceHelper.removePortFile(portFile, serverSocket.localPort, logger)
-        }
+        // One shutdown path for the endpoint: it hangs up the client being served, waits for the
+        // listener to stop, removes the port file, and unregisters the shutdown hook. Only the
+        // process that published it may do this; a successor may own the file by now.
+        singleInstance?.close()
     }
 
     /** Fail fast if more than one mutually-exclusive login method was supplied on the command line. */
@@ -959,6 +958,7 @@ private class WarlockCommand : CliktCommand() {
         try {
             if (credentials != null) {
                 appContainer.connectToGameUseCase(credentials, ConnectionProxySettings(false, null, null, null), gameState)
+                logForwardedError(gameState, logger)
             } else if (request.autoConnectName != null) {
                 autoConnectGameState(
                     appContainer,
@@ -966,11 +966,25 @@ private class WarlockCommand : CliktCommand() {
                     gameState,
                     request.autoConnectName,
                 ) { logger.e { it } }
+                logForwardedError(gameState, logger)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             logger.e(e) { "Failed to open the forwarded window" }
+        }
+    }
+
+    /**
+     * A refused connection becomes an error screen instead of throwing, so the release log would
+     * otherwise never name it. The window stays open; only the primary keeps running after this.
+     */
+    private fun logForwardedError(
+        gameState: GameState,
+        logger: Logger,
+    ) {
+        (gameState.screen as? GameScreen.ErrorState)?.let {
+            logger.e { "Forwarded window could not connect: ${it.message}" }
         }
     }
 
