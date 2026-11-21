@@ -26,11 +26,10 @@ data class LaunchRequest(
     val sgeSecure: Boolean? = null,
     val exitOnDisconnect: Boolean = false,
 ) {
-    val hasLoginTarget: Boolean
-        get() = autoConnectName != null || salFile != null || (host != null && port != null && key != null)
+    val hasLoginTarget: Boolean get() = autoConnectName != null || salFile != null || (host != null && port != null && key != null)
 
-    private fun values(): Map<String, String?> =
-        mapOf(
+    fun toPayload(): String =
+        listOf(
             "autoConnectName" to autoConnectName,
             "width" to width?.toString(),
             "height" to height?.toString(),
@@ -44,15 +43,8 @@ data class LaunchRequest(
             "sgePort" to sgePort?.toString(),
             "sgeSecure" to sgeSecure?.toString(),
             "exitOnDisconnect" to exitOnDisconnect.toString(),
-        )
-
-    fun toPayload(): String =
-        values()
-            .mapNotNull { (name, value) ->
-                value?.let {
-                    "$name=${URLEncoder.encode(it, Charsets.UTF_8)}"
-                }
-            }.joinToString("&")
+        ).mapNotNull { (name, value) -> value?.let { "$name=${URLEncoder.encode(it, Charsets.UTF_8)}" } }
+            .joinToString("&")
 
     companion object {
         /** Null for a blank line; bad numbers read as absent. */
@@ -63,8 +55,7 @@ data class LaunchRequest(
                     .split('&')
                     .mapNotNull { part ->
                         val at = part.indexOf('=')
-                        if (at <= 0) return@mapNotNull null
-                        decode(part.substring(0, at)) to decode(part.substring(at + 1))
+                        if (at <= 0) null else decode(part.take(at)) to decode(part.substring(at + 1))
                     }.toMap()
             return LaunchRequest(
                 values["autoConnectName"],
@@ -83,12 +74,7 @@ data class LaunchRequest(
             )
         }
 
-        private fun decode(value: String): String =
-            try {
-                URLDecoder.decode(value, Charsets.UTF_8)
-            } catch (_: IllegalArgumentException) {
-                value
-            }
+        private fun decode(value: String) = runCatching { URLDecoder.decode(value, Charsets.UTF_8) }.getOrDefault(value)
     }
 }
 
@@ -96,14 +82,13 @@ data class LaunchRequest(
 object SingleInstanceHelper {
     private const val HOST = "127.0.0.1"
 
-    /** True only once the running instance acknowledged the launch; a stale port file is deleted. */
+    /** True only once the running instance acknowledged the launch; an unreachable endpoint is deleted. */
     fun tryDelegateToExisting(
         portFile: File,
         request: LaunchRequest,
         logger: Logger,
     ): Boolean {
-        if (!portFile.isFile) return false
-        val port = runCatching { portFile.readText().trim().toIntOrNull() }.getOrElse { null }
+        val port = runCatching { portFile.readText().trim().toInt() }.getOrNull()
         if (port == null) {
             portFile.delete()
             return false
@@ -112,11 +97,9 @@ object SingleInstanceHelper {
             Socket().use { socket ->
                 socket.connect(InetSocketAddress(HOST, port), 2000)
                 socket.soTimeout = 3000
-                socket
-                    .getOutputStream()
-                    .bufferedWriter(Charsets.UTF_8)
-                    .apply { write(request.toPayload() + "\n") }
-                    .flush()
+                val out = socket.getOutputStream().bufferedWriter(Charsets.UTF_8)
+                out.write(request.toPayload() + "\n")
+                out.flush()
                 socket.getInputStream().bufferedReader(Charsets.UTF_8).readLine() == "OK"
             }
         }.getOrElse {
@@ -141,15 +124,14 @@ object SingleInstanceHelper {
         onLaunchReceived: (LaunchRequest) -> Boolean,
     ): ServerSocket? {
         val server =
-            runCatching {
-                ServerSocket(0, 50, InetAddress.getByName(HOST))
-            }.onFailure { logger.e(it) { "Could not start the single-instance listener" } }.getOrNull()
-                ?: return null
-        runCatching {
+            runCatching { ServerSocket(0, 50, InetAddress.getByName(HOST)) }
+                .onFailure { logger.e(it) { "Could not start the single-instance listener" } }
+                .getOrNull() ?: return null
+        try {
             portFile.parentFile?.mkdirs()
             portFile.writeText(server.localPort.toString())
-        }.onFailure {
-            logger.e(it) { "Could not write ${portFile.absolutePath}" }
+        } catch (e: Exception) {
+            logger.e(e) { "Could not write ${portFile.absolutePath}" }
             server.close()
             return null
         }
@@ -164,11 +146,9 @@ object SingleInstanceHelper {
                         val request = LaunchRequest.fromPayload(line) ?: return@use
                         // Before the acknowledgement: the sender exits on "OK" and will not retry.
                         if (onLaunchReceived(request)) {
-                            socket
-                                .getOutputStream()
-                                .bufferedWriter(Charsets.UTF_8)
-                                .apply { write("OK\n") }
-                                .flush()
+                            val out = socket.getOutputStream().bufferedWriter(Charsets.UTF_8)
+                            out.write("OK\n")
+                            out.flush()
                         }
                     }.onFailure { logger.w(it) { "Failed to handle a single-instance launch" } }
                 }

@@ -19,7 +19,6 @@ class GameState {
     var screen by mutableStateOf<GameScreen>(GameScreen.Dashboard)
         private set
 
-    // Bounds a forwarded launch asked for; they win over the saved/command-line size.
     var initialBounds: WindowBounds? = null
 
     // Close this window when its connection drops, as `--exit-on-disconnect` does for the first one.
