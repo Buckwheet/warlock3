@@ -82,6 +82,8 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.io.IOException
 import kotlinx.io.files.SystemFileSystem
@@ -289,6 +291,75 @@ private class WarlockCommand : CliktCommand() {
                 var showUpdateDialog by remember { mutableStateOf(false) }
                 var availableUpdate: UpdateInfo? by remember { mutableStateOf(null) }
                 val scope = rememberCoroutineScope()
+                // Window closes run one at a time: two simultaneous closes must not each miss the
+                // "last window" check and leave the process with no window for an accepted launch.
+                val closeMutex = remember { Mutex() }
+                val loginJobs = remember { mutableMapOf<GameState, Job>() }
+                // Windows whose close was deferred because an acknowledged launch had no window yet.
+                val deferredCloses = remember { mutableListOf<GameState>() }
+                // States whose client is already torn down; a deferred close may be attempted twice.
+                val cleanedUp = remember { mutableSetOf<GameState>() }
+
+                // Close one window. Admission and final removal are decided under [admissionLock], and
+                // the removal waits are rechecked, so an acknowledged launch always finds a window.
+                suspend fun closeWindow(state: GameState) {
+                    closeMutex.withLock {
+                        // Already closed by an earlier request; nothing left to do.
+                        if (games.none { it === state }) return@withLock
+                        val mayClose =
+                            synchronized(admissionLock) {
+                                when {
+                                    games.count { it !== state } > 0 -> {
+                                        true
+                                    }
+
+                                    pendingLaunches > 0 -> {
+                                        // The acknowledged launch is about to add a window: keep this
+                                        // one for now and finish this close once that window exists.
+                                        if (deferredCloses.none { it === state }) deferredCloses.add(state)
+                                        false
+                                    }
+
+                                    else -> {
+                                        // Stop admission before cleanup; nothing can be accepted
+                                        // while the process is about to lose its last window.
+                                        acceptingLaunches = false
+                                        true
+                                    }
+                                }
+                            }
+                        if (!mayClose) return@withLock
+
+                        if (cleanedUp.add(state)) {
+                            // Join a login still in flight first, so it cannot hand a client to a
+                            // window that is already gone. Only then is the screen final.
+                            loginJobs.remove(state)?.cancelAndJoin()
+                            val screen = state.screen
+                            if (screen is GameScreen.ConnectedGameState) {
+                                try {
+                                    screen.viewModel.close()
+                                } catch (_: Throwable) {
+                                    // Ignore failures
+                                }
+                            }
+                        }
+                        val exit =
+                            synchronized(admissionLock) {
+                                // Recheck after the wait: an accepted launch may still be waiting for
+                                // its window, in which case this one must stay until it arrives.
+                                if (games.count { it !== state } == 0 && pendingLaunches > 0) {
+                                    if (deferredCloses.none { it === state }) deferredCloses.add(state)
+                                    false
+                                } else {
+                                    games.remove(state)
+                                    deferredCloses.removeAll { it === state }
+                                    cleanedUp.remove(state)
+                                    games.isEmpty().also { if (it) acceptingLaunches = false }
+                                }
+                            }
+                        if (exit) exitApplication()
+                    }
+                }
 
                 suspend fun checkUpdate() {
                     when (val result = updater.checkForUpdates()) {
@@ -395,11 +466,8 @@ private class WarlockCommand : CliktCommand() {
                 }
 
                 // A delegated failure is logged, not fatal: this process owns the user's other windows.
-                val loginJobs = remember { mutableMapOf<GameState, Job>() }
                 LaunchedEffect(Unit) {
                     for (request in incomingRequests) {
-                        // Taken and given a window without suspending, so a close cannot slip between.
-                        synchronized(admissionLock) { pendingLaunches-- }
                         val state =
                             GameState().apply {
                                 initialBounds = WindowBounds(request.width, request.height, request.positionX, request.positionY)
@@ -408,7 +476,17 @@ private class WarlockCommand : CliktCommand() {
                                 autoConnectAttempted = request.hasLoginTarget
                                 loginInProgress = request.hasLoginTarget
                             }
-                        games.add(state)
+                        // Give the launch its window before the pending count drops, in one critical
+                        // section: a concurrent last-window close must never see zero windows with
+                        // this acknowledged launch still counted as pending.
+                        val closes =
+                            synchronized(admissionLock) {
+                                games.add(state)
+                                pendingLaunches--
+                                deferredCloses.toList().also { deferredCloses.clear() }
+                            }
+                        // The accepted launch has a window now, so closes deferred for it can finish.
+                        closes.forEach { deferred -> scope.launch { closeWindow(deferred) } }
                         loginJobs[state] =
                             launch(Dispatchers.IO) {
                                 try {
@@ -458,37 +536,7 @@ private class WarlockCommand : CliktCommand() {
 
                         // Close just this window; tear the whole app down only once the last one is gone.
                         fun closeGame() {
-                            scope.launch {
-                                // An accepted launch is about to add a window: keep this one so the
-                                // composition never reaches zero windows with that window pending.
-                                if (games.size <= 1) {
-                                    val mayTakeLastWindow =
-                                        synchronized(admissionLock) {
-                                            if (pendingLaunches > 0) {
-                                                false
-                                            } else {
-                                                acceptingLaunches = false
-                                                true
-                                            }
-                                        }
-                                    if (!mayTakeLastWindow) return@launch
-                                }
-                                // Join a login still in flight first, so it cannot hand a client to
-                                // a window that is already gone. Only then is the screen final.
-                                loginJobs.remove(gameState)?.cancelAndJoin()
-                                val screen = gameState.screen
-                                if (screen is GameScreen.ConnectedGameState) {
-                                    try {
-                                        screen.viewModel.close()
-                                    } catch (_: Throwable) {
-                                        // Ignore failures
-                                    }
-                                }
-                                games.remove(gameState)
-                                if (games.isEmpty()) {
-                                    exitApplication()
-                                }
-                            }
+                            scope.launch { closeWindow(gameState) }
                         }
                         if (exitOnDisconnect || gameState.exitOnDisconnect) {
                             // Close the window as soon as its connection drops (e.g. an input file
@@ -538,19 +586,27 @@ private class WarlockCommand : CliktCommand() {
                                     sgeSettings = sgeSettings,
                                 )
                                 LaunchedEffect(windowState, connectedCharacter?.id) {
-                                    // An explicit size (command line or forwarded) wins over the saved one.
-                                    if (width != null || height != null ||
-                                        gameState.initialBounds?.width != null || gameState.initialBounds?.height != null
-                                    ) {
-                                        return@LaunchedEffect
-                                    }
                                     val characterId = connectedCharacter?.id ?: return@LaunchedEffect
                                     val bounds =
                                         appContainer.characterSettingsRepository
                                             .getMainWindowBounds(characterId)
                                             ?: return@LaunchedEffect
-                                    if (bounds.width >= 240 && bounds.height >= 240) {
+                                    // Explicit overrides (command line or forwarded) win field by field,
+                                    // and a forwarded position must survive without a forwarded size.
+                                    val explicitWidth =
+                                        width != null || gameState.initialBounds?.width != null
+                                    val explicitHeight =
+                                        height != null || gameState.initialBounds?.height != null
+                                    if (!explicitWidth && !explicitHeight &&
+                                        bounds.width >= 240 && bounds.height >= 240
+                                    ) {
                                         windowState.size = DpSize(bounds.width.dp, bounds.height.dp)
+                                    }
+                                    val explicitPosition =
+                                        positionX != null || positionY != null ||
+                                            gameState.initialBounds?.positionX != null ||
+                                            gameState.initialBounds?.positionY != null
+                                    if (!explicitPosition) {
                                         windowState.position = WindowPosition(bounds.x.dp, bounds.y.dp)
                                     }
                                 }
@@ -892,41 +948,55 @@ private class WarlockCommand : CliktCommand() {
         gameState.apply {
             // Connecting to a named connection from the CLI; skip last-connection auto-connect.
             autoConnectAttempted = true
-            runBlocking {
-                val connection = appContainer.connectionRepository.getByName(name)
-                if (connection == null) {
-                    onError("Invalid connection name: $name")
-                    return@runBlocking
-                }
-                // A telnet MUD needs no login server: dial it and open the game screen.
-                if (connection.protocol == ConnectionProtocol.TELNET) {
-                    val result = appContainer.connectToTelnetUseCase(connection, this@apply)
-                    if (result is TelnetConnectResult.Failure) onError(result.message)
-                    return@runBlocking
-                }
-                val sgeClient = appContainer.sgeClientFactory.create()
-                val result = sgeClient.autoConnect(sgeSettings, connection)
-                sgeClient.close()
-                when (result) {
-                    is AutoConnectResult.Failure -> {
-                        onError(result.reason)
-                    }
+            // Blocking only at this startup call site: there is no event loop here yet. The shared
+            // path stays suspend so a forwarded window's login remains cancellable.
+            runBlocking { autoConnectGameState(appContainer, sgeSettings, this@apply, name, onError) }
+        }
 
-                    is AutoConnectResult.Success -> {
-                        try {
-                            appContainer.connectToGameUseCase(
-                                credentials = result.credentials,
-                                proxySettings = connection.proxySettings,
-                                gameState = this@apply,
-                            )
-                        } catch (e: Exception) {
-                            ensureActive()
-                            onError("Error connecting to server: ${e.message}")
-                        }
+    /** Log [gameState] in to a named connection; the SGE client is always closed. */
+    private suspend fun autoConnectGameState(
+        appContainer: AppContainer,
+        sgeSettings: SgeSettings,
+        gameState: GameState,
+        name: String,
+        onError: (String) -> Unit,
+    ) {
+        val connection = appContainer.connectionRepository.getByName(name)
+        if (connection == null) {
+            onError("Invalid connection name: $name")
+            return
+        }
+        // A telnet MUD needs no login server: dial it and open the game screen.
+        if (connection.protocol == ConnectionProtocol.TELNET) {
+            val result = appContainer.connectToTelnetUseCase(connection, gameState)
+            if (result is TelnetConnectResult.Failure) onError(result.message)
+            return
+        }
+        val sgeClient = appContainer.sgeClientFactory.create()
+        try {
+            when (val result = sgeClient.autoConnect(sgeSettings, connection)) {
+                is AutoConnectResult.Failure -> {
+                    onError(result.reason)
+                }
+
+                is AutoConnectResult.Success -> {
+                    try {
+                        appContainer.connectToGameUseCase(
+                            credentials = result.credentials,
+                            proxySettings = connection.proxySettings,
+                            gameState = gameState,
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        onError("Error connecting to server: ${e.message}")
                     }
                 }
             }
+        } finally {
+            sgeClient.close()
         }
+    }
 
     private fun exitWithError(message: String): Nothing {
         println(message)
@@ -972,7 +1042,7 @@ private class WarlockCommand : CliktCommand() {
                             certificate = sgeSettings.certificate,
                             secure = request.sgeSecure ?: sgeSettings.secure,
                         )
-                    createAutoConnectGameState(
+                    autoConnectGameState(
                         appContainer = appContainer,
                         sgeSettings = settings,
                         gameState = gameState,
