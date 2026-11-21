@@ -102,6 +102,45 @@ class SingleInstanceTest {
         }
     }
 
+    @Test
+    fun `a failed probe does not delete a successor endpoint`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            val received = LinkedBlockingQueue<LaunchRequest>()
+            val successor =
+                assertNotNull(
+                    SingleInstanceHelper.startServer(portFile, logger) {
+                        received.offer(it)
+                        true
+                    },
+                )
+            try {
+                val successorPort = successor.localPort
+                // Any port this live socket holds cannot also be the dead one picked below.
+                val deadPort = ServerSocket(0).use { it.localPort }
+                portFile.writeText(deadPort.toString())
+
+                var publishedDuringCleanup = false
+                val delegated =
+                    SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger) {
+                        // A successor publishes its endpoint between the failed probe and cleanup.
+                        publishedDuringCleanup = true
+                        portFile.writeText(successorPort.toString())
+                    }
+
+                assertFalse(delegated)
+                assertTrue(publishedDuringCleanup)
+                // The failed probe must not delete the endpoint that replaced it, and it stays reachable.
+                assertEquals(successorPort.toString(), portFile.readText().trim())
+                val request = LaunchRequest(autoConnectName = "Alice")
+                assertTrue(SingleInstanceHelper.tryDelegateToExisting(portFile, request, logger))
+                assertEquals(request, received.poll(5, TimeUnit.SECONDS))
+            } finally {
+                successor.close()
+            }
+        }
+    }
+
     private fun withTempDir(block: (File) -> Unit) {
         val dir = Files.createTempDirectory("warlock-single-instance").toFile()
         try {

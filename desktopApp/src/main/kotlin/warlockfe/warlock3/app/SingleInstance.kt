@@ -8,6 +8,10 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.nio.channels.FileChannel
+import java.nio.file.StandardOpenOption
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.thread
 
 /** A later Warlock launch, forwarded to the process that already owns the windows. */
@@ -82,17 +86,73 @@ data class LaunchRequest(
 object SingleInstanceHelper {
     private const val HOST = "127.0.0.1"
 
-    /** True only once the running instance acknowledged the launch; an unreachable endpoint is deleted. */
+    // One lock per port-file path in this process. The sibling lock file serializes across
+    // processes; this lock keeps two of our own threads from overlapping our own file lock.
+    private val pathLocks = ConcurrentHashMap<String, ReentrantLock>()
+
+    /**
+     * Run [block] holding both the in-process path lock and the cross-process file lock.
+     *
+     * Publication and conditional deletion have to be atomic with respect to each other across
+     * processes, otherwise a delegate can read an old port, fail to connect, and then delete the
+     * endpoint a successor published in the meantime.
+     */
+    private fun <T> withPortFileLock(
+        portFile: File,
+        block: () -> T,
+    ): T {
+        val lock = pathLocks.computeIfAbsent(portFile.absolutePath) { ReentrantLock() }
+        lock.lock()
+        try {
+            portFile.parentFile?.mkdirs()
+            // Lock a sibling, never portFile itself: opening a second channel on the same file in
+            // this process would throw OverlappingFileLockException, and truncating portFile under
+            // the lock would race the read that decides whether it may be deleted.
+            FileChannel
+                .open(
+                    File("${portFile.path}.lock").toPath(),
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.WRITE,
+                ).use { channel ->
+                    val fileLock = channel.lock()
+                    try {
+                        return block()
+                    } finally {
+                        fileLock.release()
+                    }
+                }
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    private fun readPort(portFile: File): Int? = runCatching { portFile.readText().trim().toInt() }.getOrNull()
+
+    /**
+     * True only once the running instance acknowledged the launch; an unreachable endpoint is deleted.
+     *
+     * [onProbeFailedBeforeCleanup] runs between the failed probe and the cleanup. It exists so a test
+     * can replace the endpoint at exactly the moment a successor would publish its own.
+     */
     fun tryDelegateToExisting(
         portFile: File,
         request: LaunchRequest,
         logger: Logger,
+        onProbeFailedBeforeCleanup: () -> Unit = {},
     ): Boolean {
-        val port = runCatching { portFile.readText().trim().toInt() }.getOrNull()
-        if (port == null) {
-            portFile.delete()
-            return false
-        }
+        val port =
+            runCatching {
+                withPortFileLock(portFile) {
+                    val current = readPort(portFile)
+                    // Unreadable or unparseable: no live endpoint, and the file is ours to discard.
+                    if (current == null) portFile.delete()
+                    current
+                }
+            }.getOrElse {
+                logger.d(it) { "Could not read ${portFile.absolutePath}; becoming the primary" }
+                null
+            }
+        if (port == null) return false
         return runCatching {
             Socket().use { socket ->
                 socket.connect(InetSocketAddress(HOST, port), 2000)
@@ -104,7 +164,14 @@ object SingleInstanceHelper {
             }
         }.getOrElse {
             logger.d(it) { "No Warlock on port $port; becoming the primary" }
-            portFile.delete()
+            onProbeFailedBeforeCleanup()
+            // The file may name a successor by now: delete only the endpoint that failed to answer.
+            runCatching {
+                withPortFileLock(portFile) {
+                    val current = readPort(portFile)
+                    if (current == null || current == port) portFile.delete()
+                }
+            }.onFailure { logger.w(it) { "Could not clean up ${portFile.absolutePath}" } }
             false
         }
     }
@@ -114,7 +181,11 @@ object SingleInstanceHelper {
         portFile: File,
         serverSocket: ServerSocket,
     ) {
-        if (runCatching { portFile.readText().trim() }.getOrNull() == serverSocket.localPort.toString()) portFile.delete()
+        runCatching {
+            withPortFileLock(portFile) {
+                if (readPort(portFile) == serverSocket.localPort) portFile.delete()
+            }
+        }
     }
 
     /** [onLaunchReceived] returns whether the launch was accepted; only an accepted one gets "OK". */
@@ -128,8 +199,7 @@ object SingleInstanceHelper {
                 .onFailure { logger.e(it) { "Could not start the single-instance listener" } }
                 .getOrNull() ?: return null
         try {
-            portFile.parentFile?.mkdirs()
-            portFile.writeText(server.localPort.toString())
+            withPortFileLock(portFile) { portFile.writeText(server.localPort.toString()) }
         } catch (e: Exception) {
             logger.e(e) { "Could not write ${portFile.absolutePath}" }
             server.close()

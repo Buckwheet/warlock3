@@ -198,15 +198,17 @@ private class WarlockCommand : CliktCommand() {
 
         FileKit.init("warlock")
 
-        val credentials = parseCredentials(logger)
-
         // A later launch opens a window here; scripted modes and --single-instance=false stay independent.
+        // Delegation comes before parsing .sal credentials: a secondary must be able to forward a path
+        // it cannot read itself, and the primary reports the failure with its windows still open.
         val ownsEndpoint = singleInstance && !stdin && inputFiles.isEmpty()
         val portFile = File(appDirs.getUserConfigDir(), "single_instance.port")
         if (ownsEndpoint && SingleInstanceHelper.tryDelegateToExisting(portFile, launchRequest(), logger)) {
             logger.i { "Forwarded this launch to the running Warlock instance" }
             exitProcess(0)
         }
+
+        val credentials = parseCredentials(logger)
 
         // Settings that are on disk but unreadable stop the launch here rather than further in.
         // Every store treats missing data as "nothing saved yet", so starting anyway would mean
@@ -911,24 +913,28 @@ private class WarlockCommand : CliktCommand() {
             return
         }
         val sgeClient = appContainer.sgeClientFactory.create()
-        try {
-            when (val result = sgeClient.autoConnect(sgeSettings, connection)) {
-                is AutoConnectResult.Failure -> {
-                    onError(result.reason)
-                }
+        // Close the login server before acting on its result: a failure may exit the process, and a
+        // success dials the game server, neither of which should still hold this connection.
+        val result =
+            try {
+                sgeClient.autoConnect(sgeSettings, connection)
+            } finally {
+                sgeClient.close()
+            }
+        when (result) {
+            is AutoConnectResult.Failure -> {
+                onError(result.reason)
+            }
 
-                is AutoConnectResult.Success -> {
-                    try {
-                        appContainer.connectToGameUseCase(result.credentials, connection.proxySettings, gameState)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        onError("Error connecting to server: ${e.message}")
-                    }
+            is AutoConnectResult.Success -> {
+                try {
+                    appContainer.connectToGameUseCase(result.credentials, connection.proxySettings, gameState)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    onError("Error connecting to server: ${e.message}")
                 }
             }
-        } finally {
-            sgeClient.close()
         }
     }
 
