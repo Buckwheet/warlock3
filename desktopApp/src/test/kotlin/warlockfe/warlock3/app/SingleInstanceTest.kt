@@ -1,6 +1,9 @@
 package warlockfe.warlock3.app
 
 import co.touchlab.kermit.Logger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -176,23 +179,22 @@ class SingleInstanceTest {
                 )
             try {
                 val successorPort = successor.localPort
-                // The endpoint being probed refuses, but publishes a successor before it answers.
-                ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { fake ->
-                    portFile.writeText(fake.localPort.toString())
-                    thread(isDaemon = true) {
-                        fake.accept().use { socket ->
-                            socket.getInputStream().bufferedReader(Charsets.UTF_8).readLine()
-                            portFile.writeText(successorPort.toString())
-                            socket.getOutputStream().bufferedWriter(Charsets.UTF_8).apply {
-                                write("NOPE\n")
-                                flush()
-                            }
-                        }
+                // Any port this live socket holds cannot also be the dead one picked below.
+                val deadPort = ServerSocket(0).use { it.localPort }
+                portFile.writeText(deadPort.toString())
+
+                var publishedDuringCleanup = false
+                val delegated =
+                    SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger) {
+                        // A successor publishes its endpoint between the failed probe and cleanup.
+                        publishedDuringCleanup = true
+                        portFile.writeText(successorPort.toString())
                     }
-                    assertFalse(SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger))
-                    // The failed probe must not delete the endpoint that replaced it.
-                    assertEquals(successorPort.toString(), portFile.readText().trim())
-                }
+
+                assertFalse(delegated)
+                assertTrue(publishedDuringCleanup)
+                // The failed probe must not delete the endpoint that replaced it, and it stays reachable.
+                assertEquals(successorPort.toString(), portFile.readText().trim())
                 val request = LaunchRequest(autoConnectName = "Alice")
                 assertTrue(SingleInstanceHelper.tryDelegateToExisting(portFile, request, logger))
                 assertEquals(request, received.poll(5, TimeUnit.SECONDS))
@@ -200,6 +202,50 @@ class SingleInstanceTest {
                 successor.close()
             }
         }
+    }
+
+    @Test
+    fun `a launch that timed out is not registered when the consumer resumes`() {
+        val admission = LaunchAdmission(timeoutMillis = 100)
+        val registered = mutableListOf<LaunchRequest>()
+
+        assertFalse(admission.admit(LaunchRequest(autoConnectName = "Alice")))
+
+        // Compose resumes the consumer only after the sender gave up; the queued request must not
+        // open a window (and start a login) while that sender starts its own process.
+        val pending = runBlocking { withTimeout(2_000) { admission.requests.receive() } }
+        assertFalse(admission.accept(pending) { registered.add(pending.request) })
+        assertTrue(registered.isEmpty())
+    }
+
+    @Test
+    fun `an accepted launch is acknowledged after its window is registered`() {
+        val admission = LaunchAdmission(timeoutMillis = 10_000)
+        val result = CompletableDeferred<Boolean>()
+        val sender = thread(isDaemon = true) { result.complete(admission.admit(LaunchRequest())) }
+
+        val pending = runBlocking { withTimeout(2_000) { admission.requests.receive() } }
+        assertTrue(admission.accept(pending) {})
+        sender.join(2_000)
+        assertFalse(sender.isAlive)
+        assertEquals(true, runBlocking { result.await() })
+    }
+
+    @Test
+    fun `refusing pending launches releases a waiting sender`() {
+        val admission = LaunchAdmission(timeoutMillis = 10_000)
+        val result = CompletableDeferred<Boolean>()
+        val sender = thread(isDaemon = true) { result.complete(admission.admit(LaunchRequest())) }
+
+        // The request is queued, so the sender is waiting for the consumer's decision.
+        runBlocking { withTimeout(2_000) { admission.requests.receive() } }
+        val started = System.nanoTime()
+        admission.refuseAll()
+
+        sender.join(2_000)
+        assertFalse(sender.isAlive)
+        assertEquals(false, runBlocking { result.await() })
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) < 2_000)
     }
 
     private fun withTempDir(block: (File) -> Unit) {

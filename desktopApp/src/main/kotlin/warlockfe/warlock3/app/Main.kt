@@ -67,12 +67,10 @@ import dev.nucleusframework.updater.UpdateResult
 import dev.nucleusframework.updater.provider.GitHubProvider
 import io.github.vinceglb.filekit.FileKit
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -86,7 +84,6 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.IOException
 import kotlinx.io.files.SystemFileSystem
 import org.jetbrains.compose.resources.painterResource
@@ -256,19 +253,12 @@ private class WarlockCommand : CliktCommand() {
         val updater = buildUpdater(clientSettings)
         val updateSupported = updater.isUpdateSupported()
 
-        // Forwarded launches are acknowledged only once their window is registered.
-        val incomingRequests = Channel<Pair<LaunchRequest, CompletableDeferred<Boolean>>>(Channel.UNLIMITED)
+        // Forwarded launches are acknowledged only once their window is registered. Expiry and
+        // registration settle under one lock, so a sender that gave up can never be followed by
+        // a window (and a login) from its queued request.
         val admissionLock = Any()
-        var acceptingLaunches = true
-
-        fun admitLaunch(request: LaunchRequest): Boolean {
-            val admitted = CompletableDeferred<Boolean>()
-            synchronized(admissionLock) {
-                if (acceptingLaunches) incomingRequests.trySend(request to admitted) else return false
-            }
-            return runBlocking { withTimeoutOrNull(2000) { admitted.await() } ?: false }
-        }
-        val singleInstance = if (ownsEndpoint) SingleInstanceHelper.startServer(portFile, logger, ::admitLaunch) else null
+        val admission = LaunchAdmission(admissionLock)
+        val singleInstance = if (ownsEndpoint) SingleInstanceHelper.startServer(portFile, logger, admission::admit) else null
 
         // Tao windows: the native event loop owns the main thread and there is no AWT in the process.
         nucleusApplication(enableSingleInstance = false) {
@@ -396,7 +386,8 @@ private class WarlockCommand : CliktCommand() {
                 }
 
                 LaunchedEffect(Unit) {
-                    for ((request, admitted) in incomingRequests) {
+                    for (pending in admission.requests) {
+                        val request = pending.request
                         val state =
                             GameState().apply {
                                 initialBounds = WindowBounds(request.width, request.height, request.positionX, request.positionY)
@@ -405,13 +396,9 @@ private class WarlockCommand : CliktCommand() {
                                 autoConnectAttempted = request.hasLoginTarget
                                 loginInProgress = request.hasLoginTarget
                             }
-                        val accepted =
-                            synchronized(admissionLock) {
-                                if (acceptingLaunches) games.add(state)
-                                acceptingLaunches
-                            }
-                        admitted.complete(accepted)
-                        if (!accepted) continue
+                        // The request expired (or launches stopped) while this consumer was suspended:
+                        // its sender already started its own process, so no window or login here.
+                        if (!admission.accept(pending) { games.add(state) }) continue
                         loginJobs[state] =
                             launch(Dispatchers.IO) {
                                 try {
@@ -464,7 +451,7 @@ private class WarlockCommand : CliktCommand() {
                                     val exit =
                                         synchronized(admissionLock) {
                                             games.remove(gameState)
-                                            games.isEmpty().also { if (it) acceptingLaunches = false }
+                                            games.isEmpty().also { if (it) admission.refuseAll() }
                                         }
                                     if (exit) exitApplication()
                                 }
@@ -582,10 +569,11 @@ private class WarlockCommand : CliktCommand() {
                     }
                 }
                 // Compose disposal is the teardown Nucleus runs before exiting; the JVM hook is the
-                // fallback. Refuse launches first, before the request consumer is gone.
+                // fallback. Refuse launches first: the listener may be blocked in admit waiting for
+                // this consumer, and close() joins it on this thread.
                 DisposableEffect(Unit) {
                     onDispose {
-                        synchronized(admissionLock) { acceptingLaunches = false }
+                        admission.refuseAll()
                         singleInstance?.close()
                     }
                 }

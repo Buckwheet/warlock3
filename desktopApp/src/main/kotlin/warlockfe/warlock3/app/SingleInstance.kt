@@ -1,6 +1,11 @@
 package warlockfe.warlock3.app
 
 import co.touchlab.kermit.Logger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -75,6 +80,94 @@ data class LaunchRequest(
     }
 }
 
+/** A forwarded launch awaiting the window consumer's decision; its sender may time out first. */
+class PendingLaunch internal constructor(
+    val request: LaunchRequest,
+) {
+    internal var claimed = false
+    internal var accepted = false
+    internal val decision = CompletableDeferred<Boolean>()
+}
+
+/**
+ * Couples a forwarded launch's acknowledgement with its window registration.
+ *
+ * The sender waits for the consumer to add the window; if it gives up first, the queued request
+ * must not open a window (and start a login) while the sender starts its own process. Both settle
+ * [PendingLaunch] under [lock], so expiry and registration are one decision: the first one wins.
+ */
+class LaunchAdmission(
+    private val lock: Any = Any(),
+    private val timeoutMillis: Long = 2000,
+) {
+    private var accepting = true
+    private val pending = mutableSetOf<PendingLaunch>()
+    private val incoming = Channel<PendingLaunch>(Channel.UNLIMITED)
+
+    /** Forwarded launches in arrival order; an expired one arrives claimed and must be skipped. */
+    val requests: ReceiveChannel<PendingLaunch> = incoming
+
+    /** True only once the consumer registered the window; false when refused or timed out. */
+    fun admit(request: LaunchRequest): Boolean {
+        val launch = PendingLaunch(request)
+        synchronized(lock) {
+            if (!accepting) return false
+            pending.add(launch)
+            incoming.trySend(launch)
+        }
+        return runBlocking { withTimeoutOrNull(timeoutMillis) { launch.decision.await() } }
+            ?: synchronized(lock) {
+                // The consumer may have won the race just as the timeout fired; honour its decision.
+                pending.remove(launch)
+                if (launch.claimed) launch.accepted else refuse(launch)
+            }
+    }
+
+    /** Register the window and settle the sender, or report false once this launch has expired. */
+    fun accept(
+        launch: PendingLaunch,
+        register: () -> Unit,
+    ): Boolean =
+        synchronized(lock) {
+            when {
+                launch.claimed -> {
+                    pending.remove(launch)
+                    false
+                }
+
+                !accepting -> {
+                    pending.remove(launch)
+                    refuse(launch)
+                }
+
+                else -> {
+                    register()
+                    pending.remove(launch)
+                    launch.claimed = true
+                    launch.accepted = true
+                    launch.decision.complete(true)
+                    true
+                }
+            }
+        }
+
+    /** Refuse everything waiting, so a listener blocked in [admit] can be joined. */
+    fun refuseAll() {
+        synchronized(lock) {
+            accepting = false
+            pending.forEach { if (!it.claimed) refuse(it) }
+            pending.clear()
+        }
+    }
+
+    private fun refuse(launch: PendingLaunch): Boolean {
+        launch.claimed = true
+        launch.accepted = false
+        launch.decision.complete(false)
+        return false
+    }
+}
+
 /** Loopback protocol: the primary listens on an ephemeral port recorded in `single_instance.port`. */
 object SingleInstanceHelper {
     private const val HOST = "127.0.0.1"
@@ -104,11 +197,16 @@ object SingleInstanceHelper {
 
     private fun readPort(portFile: File): Int? = runCatching { portFile.readText().trim().toInt() }.getOrNull()
 
-    /** True only once the running instance acknowledged the launch; an endpoint that does not is deleted. */
+    /**
+     * True only once the running instance acknowledged the launch; an endpoint that does not is
+     * deleted. [onProbeFailedBeforeCleanup] runs between the failed probe and the cleanup, so a
+     * test can replace the endpoint exactly when a successor would publish its own.
+     */
     fun tryDelegateToExisting(
         portFile: File,
         request: LaunchRequest,
         logger: Logger,
+        onProbeFailedBeforeCleanup: () -> Unit = {},
     ): Boolean {
         val port =
             runCatching { withPortFileLock(portFile) { readPort(portFile).also { if (it == null) portFile.delete() } } }
@@ -129,6 +227,7 @@ object SingleInstanceHelper {
                 .getOrDefault(false)
         if (acknowledged) return true
         // EOF or anything but "OK" is a stale or departing endpoint: delete it like a dead one.
+        onProbeFailedBeforeCleanup()
         removePortFile(portFile, port, logger)
         return false
     }
