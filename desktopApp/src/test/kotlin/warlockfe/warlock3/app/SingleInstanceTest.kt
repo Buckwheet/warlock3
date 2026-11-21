@@ -176,22 +176,23 @@ class SingleInstanceTest {
                 )
             try {
                 val successorPort = successor.localPort
-                // Any port this live socket holds cannot also be the dead one picked below.
-                val deadPort = ServerSocket(0).use { it.localPort }
-                portFile.writeText(deadPort.toString())
-
-                var publishedDuringCleanup = false
-                val delegated =
-                    SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger) {
-                        // A successor publishes its endpoint between the failed probe and cleanup.
-                        publishedDuringCleanup = true
-                        portFile.writeText(successorPort.toString())
+                // The endpoint being probed refuses, but publishes a successor before it answers.
+                ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { fake ->
+                    portFile.writeText(fake.localPort.toString())
+                    thread(isDaemon = true) {
+                        fake.accept().use { socket ->
+                            socket.getInputStream().bufferedReader(Charsets.UTF_8).readLine()
+                            portFile.writeText(successorPort.toString())
+                            socket.getOutputStream().bufferedWriter(Charsets.UTF_8).apply {
+                                write("NOPE\n")
+                                flush()
+                            }
+                        }
                     }
-
-                assertFalse(delegated)
-                assertTrue(publishedDuringCleanup)
-                // The failed probe must not delete the endpoint that replaced it, and it stays reachable.
-                assertEquals(successorPort.toString(), portFile.readText().trim())
+                    assertFalse(SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger))
+                    // The failed probe must not delete the endpoint that replaced it.
+                    assertEquals(successorPort.toString(), portFile.readText().trim())
+                }
                 val request = LaunchRequest(autoConnectName = "Alice")
                 assertTrue(SingleInstanceHelper.tryDelegateToExisting(portFile, request, logger))
                 assertEquals(request, received.poll(5, TimeUnit.SECONDS))

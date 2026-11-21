@@ -46,19 +46,14 @@ data class LaunchRequest(
             "sgePort" to sgePort?.toString(),
             "sgeSecure" to sgeSecure?.toString(),
             "exitOnDisconnect" to exitOnDisconnect.toString(),
-        ).mapNotNull { (name, value) -> value?.let { "$name=${URLEncoder.encode(it, Charsets.UTF_8)}" } }
-            .joinToString("&")
+        ).mapNotNull { (name, value) -> value?.let { "$name=${URLEncoder.encode(it, Charsets.UTF_8)}" } }.joinToString("&")
 
     companion object {
         fun fromPayload(line: String): LaunchRequest? {
-            val payload = line.removePrefix("\uFEFF").trim().takeIf { it.isNotEmpty() } ?: return null
             val values =
-                payload
-                    .split('&')
-                    .mapNotNull { part ->
-                        val at = part.indexOf('=')
-                        if (at <= 0) null else decode(part.take(at)) to decode(part.substring(at + 1))
-                    }.toMap()
+                line.removePrefix("\uFEFF").trim().takeIf { it.isNotEmpty() }?.split('&')?.associate { part ->
+                    decode(part.substringBefore('=')) to decode(part.substringAfter('=', ""))
+                } ?: return null
             return LaunchRequest(
                 autoConnectName = values["autoConnectName"],
                 width = values["width"]?.toIntOrNull(),
@@ -84,26 +79,18 @@ data class LaunchRequest(
 object SingleInstanceHelper {
     private const val HOST = "127.0.0.1"
 
-    // One lock per canonical port-file path in this process; the sibling file lock serializes
-    // across processes. Keying by path keeps a wait on one port file from blocking another.
+    // One lock per canonical path, so waiting on one port file does not block operations on another.
     private val processLocks = ConcurrentHashMap<String, ReentrantLock>()
 
-    /**
-     * Run [block] under both the in-process path lock and the cross-process file lock: publication
-     * and deletion must stay atomic, or a delegate can delete the endpoint a successor just published.
-     */
+    /** Publication and deletion run under both locks, so a successor's endpoint is never deleted. */
     private fun <T> withPortFileLock(
         portFile: File,
         block: () -> T,
     ): T {
-        // Lock a sibling, never portFile itself: opening a second channel on the same file in
-        // this process would throw OverlappingFileLockException, and truncating portFile under
-        // the lock would race the read that decides whether it may be deleted.
+        // Lock a sibling: a second channel on portFile throws OverlappingFileLockException.
         val lockFile = File("${portFile.path}.lock")
-        val processLock =
-            processLocks.computeIfAbsent(
-                runCatching { lockFile.canonicalPath }.getOrDefault(lockFile.absolutePath),
-            ) { ReentrantLock() }
+        val key = runCatching { lockFile.canonicalPath }.getOrDefault(lockFile.absolutePath)
+        val processLock = processLocks.computeIfAbsent(key) { ReentrantLock() }
         processLock.lock()
         try {
             portFile.parentFile?.mkdirs()
@@ -117,24 +104,15 @@ object SingleInstanceHelper {
 
     private fun readPort(portFile: File): Int? = runCatching { portFile.readText().trim().toInt() }.getOrNull()
 
-    /**
-     * True only once the running instance acknowledged the launch; an endpoint that does not is
-     * deleted. [onProbeFailedBeforeCleanup] runs between the failed probe and the cleanup, so a
-     * test can replace the endpoint exactly when a successor would publish its own.
-     */
+    /** True only once the running instance acknowledged the launch; an endpoint that does not is deleted. */
     fun tryDelegateToExisting(
         portFile: File,
         request: LaunchRequest,
         logger: Logger,
-        onProbeFailedBeforeCleanup: () -> Unit = {},
     ): Boolean {
         val port =
-            runCatching {
-                withPortFileLock(portFile) {
-                    // Unreadable or unparseable: no live endpoint, and the file is ours to discard.
-                    readPort(portFile).also { if (it == null) portFile.delete() }
-                }
-            }.onFailure { logger.d(it) { "Could not read ${portFile.absolutePath}; becoming the primary" } }
+            runCatching { withPortFileLock(portFile) { readPort(portFile).also { if (it == null) portFile.delete() } } }
+                .onFailure { logger.d(it) { "Could not read ${portFile.absolutePath}; becoming the primary" } }
                 .getOrNull() ?: return false
         val acknowledged =
             runCatching {
@@ -150,8 +128,7 @@ object SingleInstanceHelper {
             }.onFailure { logger.d(it) { "No Warlock on port $port; becoming the primary" } }
                 .getOrDefault(false)
         if (acknowledged) return true
-        // EOF or anything but "OK" means a stale or departing endpoint: delete it like a dead one.
-        onProbeFailedBeforeCleanup()
+        // EOF or anything but "OK" is a stale or departing endpoint: delete it like a dead one.
         removePortFile(portFile, port, logger)
         return false
     }
@@ -180,21 +157,19 @@ object SingleInstanceHelper {
             runCatching { ServerSocket(0, 50, InetAddress.getByName(HOST)) }
                 .onFailure { logger.e(it) { "Could not start the single-instance listener" } }
                 .getOrNull() ?: return null
-        runCatching { withPortFileLock(portFile) { portFile.writeText(server.localPort.toString()) } }
-            .onFailure {
-                logger.e(it) { "Could not write ${portFile.absolutePath}" }
-                server.close()
-                return null
-            }
+        val written =
+            runCatching { withPortFileLock(portFile) { portFile.writeText(server.localPort.toString()) } }
+                .onFailure { logger.e(it) { "Could not write ${portFile.absolutePath}" } }
+                .isSuccess
+        if (!written) {
+            server.close()
+            return null
+        }
         return SingleInstanceListener(server, portFile, logger).start(onLaunchReceived)
     }
 }
 
-/**
- * The endpoint [SingleInstanceHelper.startServer] published. [close] retires it the way JVM shutdown
- * would: it hangs up any client being served, stops the listener, removes the port file, and drops
- * the shutdown hook, so an explicit close leaves nothing for shutdown to do.
- */
+/** The published endpoint; [close] retires it exactly as the JVM shutdown hook would. */
 class SingleInstanceListener internal constructor(
     private val server: ServerSocket,
     private val portFile: File,
@@ -231,8 +206,7 @@ class SingleInstanceListener internal constructor(
         synchronized(stateLock) {
             if (closed) return
             closed = true
-            // Reach a client blocked in readLine now instead of letting its socket timeout expire,
-            // and close the listener first so no successor connection is accepted after this.
+            // Reach a client blocked in readLine now; close the listener so no successor is accepted.
             activeClient?.let { runCatching { it.close() } }
             activeClient = null
             runCatching { server.close() }
@@ -240,8 +214,8 @@ class SingleInstanceListener internal constructor(
             shutdownHook = null
             listener = this.listener
         }
-        // During JVM shutdown this hook is already running and cannot be removed; either way it is
-        // ours no longer, so an explicit close must not leave it to publish or lock anything later.
+        // During JVM shutdown this hook is already running and cannot be removed; either way an
+        // explicit close must not leave it registered to publish or lock anything later.
         hook?.let { runCatching { Runtime.getRuntime().removeShutdownHook(it) } }
         listener?.takeIf { it !== Thread.currentThread() }?.join()
         SingleInstanceHelper.removePortFile(portFile, localPort, logger)
@@ -261,25 +235,18 @@ class SingleInstanceListener internal constructor(
                 client.use { socket ->
                     runCatching {
                         socket.soTimeout = 3000
-                        val request =
-                            socket
-                                .getInputStream()
-                                .bufferedReader(Charsets.UTF_8)
-                                .readLine()
-                                ?.let(LaunchRequest::fromPayload) ?: return@use
+                        val line = socket.getInputStream().bufferedReader(Charsets.UTF_8).readLine()
+                        val request = line?.let(LaunchRequest::fromPayload) ?: return@use
                         // Before the acknowledgement: the sender exits on "OK" and will not retry.
-                        if (onLaunchReceived(request)) {
-                            socket.getOutputStream().bufferedWriter(Charsets.UTF_8).apply {
-                                write("OK\n")
-                                flush()
-                            }
+                        if (!onLaunchReceived(request)) return@use
+                        socket.getOutputStream().bufferedWriter(Charsets.UTF_8).apply {
+                            write("OK\n")
+                            flush()
                         }
                     }.onFailure { if (!closed) logger.w(it) { "Failed to handle a single-instance launch" } }
                 }
             } finally {
-                synchronized(stateLock) {
-                    if (activeClient === client) activeClient = null
-                }
+                synchronized(stateLock) { if (activeClient === client) activeClient = null }
             }
         }
     }
