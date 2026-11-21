@@ -90,15 +90,13 @@ class PendingLaunch internal constructor(
 }
 
 /**
- * Couples a forwarded launch's acknowledgement with its window registration.
- *
- * The sender waits for the consumer to add the window; if it gives up first, the queued request
- * must not open a window (and start a login) while the sender starts its own process. Both settle
- * [PendingLaunch] under [lock], so expiry and registration are one decision: the first one wins.
+ * Couples a forwarded launch's acknowledgement with its window registration: the sender waits for
+ * the consumer to add the window, and if it gives up first the queued request must not open one.
+ * Both settle [PendingLaunch] under [lock], so expiry and registration are one decision.
  */
 class LaunchAdmission(
     private val lock: Any = Any(),
-    private val timeoutMillis: Long = 2000,
+    val timeoutMillis: Long = SingleInstanceHelper.DEFAULT_TIMEOUT_MILLIS,
 ) {
     private var accepting = true
     private val pending = mutableSetOf<PendingLaunch>()
@@ -108,14 +106,18 @@ class LaunchAdmission(
     val requests: ReceiveChannel<PendingLaunch> = incoming
 
     /** True only once the consumer registered the window; false when refused or timed out. */
-    fun admit(request: LaunchRequest): Boolean {
+    fun admit(
+        request: LaunchRequest,
+        budgetMillis: Long = timeoutMillis,
+    ): Boolean {
+        if (budgetMillis <= 0) return false
         val launch = PendingLaunch(request)
         synchronized(lock) {
             if (!accepting) return false
             pending.add(launch)
             incoming.trySend(launch)
         }
-        return runBlocking { withTimeoutOrNull(timeoutMillis) { launch.decision.await() } }
+        return runBlocking { withTimeoutOrNull(budgetMillis) { launch.decision.await() } }
             ?: synchronized(lock) {
                 // The consumer may have won the race just as the timeout fired; honour its decision.
                 pending.remove(launch)
@@ -129,20 +131,18 @@ class LaunchAdmission(
         register: () -> Unit,
     ): Boolean =
         synchronized(lock) {
+            pending.remove(launch)
             when {
                 launch.claimed -> {
-                    pending.remove(launch)
                     false
                 }
 
                 !accepting -> {
-                    pending.remove(launch)
                     refuse(launch)
                 }
 
                 else -> {
                     register()
-                    pending.remove(launch)
                     launch.claimed = true
                     launch.accepted = true
                     launch.decision.complete(true)
@@ -171,6 +171,7 @@ class LaunchAdmission(
 /** Loopback protocol: the primary listens on an ephemeral port recorded in `single_instance.port`. */
 object SingleInstanceHelper {
     private const val HOST = "127.0.0.1"
+    internal const val DEFAULT_TIMEOUT_MILLIS = 2000L
 
     // One lock per canonical path, so waiting on one port file does not block operations on another.
     private val processLocks = ConcurrentHashMap<String, ReentrantLock>()
@@ -199,15 +200,16 @@ object SingleInstanceHelper {
 
     /**
      * True only once the running instance acknowledged the launch; an endpoint that does not is
-     * deleted. [onProbeFailedBeforeCleanup] runs between the failed probe and the cleanup, so a
-     * test can replace the endpoint exactly when a successor would publish its own.
+     * deleted. [onProbeFailedBeforeCleanup] runs between the failed probe and the cleanup.
      */
     fun tryDelegateToExisting(
         portFile: File,
         request: LaunchRequest,
         logger: Logger,
+        replyTimeoutMillis: Long = 3000,
         onProbeFailedBeforeCleanup: () -> Unit = {},
     ): Boolean {
+        val deadline = System.currentTimeMillis() + replyTimeoutMillis
         val port =
             runCatching { withPortFileLock(portFile) { readPort(portFile).also { if (it == null) portFile.delete() } } }
                 .onFailure { logger.d(it) { "Could not read ${portFile.absolutePath}; becoming the primary" } }
@@ -215,12 +217,12 @@ object SingleInstanceHelper {
         val acknowledged =
             runCatching {
                 Socket().use { socket ->
-                    socket.connect(InetSocketAddress(HOST, port), 2000)
-                    socket.soTimeout = 3000
+                    socket.connect(InetSocketAddress(HOST, port), remainingMillis(deadline))
                     socket.getOutputStream().bufferedWriter(Charsets.UTF_8).apply {
-                        write(request.toPayload() + "\n")
+                        write(request.toPayload() + "&_deadline=$deadline\n")
                         flush()
                     }
+                    socket.soTimeout = remainingMillis(deadline)
                     socket.getInputStream().bufferedReader(Charsets.UTF_8).readLine() == "OK"
                 }
             }.onFailure { logger.d(it) { "No Warlock on port $port; becoming the primary" } }
@@ -231,6 +233,8 @@ object SingleInstanceHelper {
         removePortFile(portFile, port, logger)
         return false
     }
+
+    private fun remainingMillis(deadline: Long): Int = (deadline - System.currentTimeMillis()).coerceIn(1, Int.MAX_VALUE.toLong()).toInt()
 
     /** Remove [portFile] only while it still names [port]: a successor may own it by now. */
     fun removePortFile(
@@ -250,7 +254,7 @@ object SingleInstanceHelper {
     fun startServer(
         portFile: File,
         logger: Logger,
-        onLaunchReceived: (LaunchRequest) -> Boolean,
+        onLaunchReceived: (LaunchRequest, Long) -> Boolean,
     ): SingleInstanceListener? {
         val server =
             runCatching { ServerSocket(0, 50, InetAddress.getByName(HOST)) }
@@ -277,13 +281,13 @@ class SingleInstanceListener internal constructor(
     val localPort: Int = server.localPort
 
     private val stateLock = Any()
-    private var activeClient: Socket? = null
+    private val clients = mutableMapOf<Socket, Thread>()
     private var shutdownHook: Thread? = null
     private var listener: Thread? = null
 
     @Volatile private var closed = false
 
-    internal fun start(onLaunchReceived: (LaunchRequest) -> Boolean): SingleInstanceListener {
+    internal fun start(onLaunchReceived: (LaunchRequest, Long) -> Boolean): SingleInstanceListener {
         val listener = Thread({ listen(onLaunchReceived) }, "Warlock-SingleInstance-Listener").apply { isDaemon = true }
         val hook = Thread({ close() }, "Warlock-SingleInstance-Shutdown")
         synchronized(stateLock) {
@@ -302,51 +306,69 @@ class SingleInstanceListener internal constructor(
     override fun close() {
         val hook: Thread?
         val listener: Thread?
+        val clients: List<Pair<Socket, Thread>>
         synchronized(stateLock) {
             if (closed) return
             closed = true
-            // Reach a client blocked in readLine now; close the listener so no successor is accepted.
-            activeClient?.let { runCatching { it.close() } }
-            activeClient = null
+            clients = this.clients.toList().also { this.clients.clear() }
             runCatching { server.close() }
-            hook = shutdownHook
-            shutdownHook = null
+            hook = shutdownHook.also { shutdownHook = null }
             listener = this.listener
+        }
+        val current = Thread.currentThread()
+        clients.forEach { (socket, worker) ->
+            runCatching { socket.close() }
+            if (worker !== current) runCatching { worker.join() }
         }
         // During JVM shutdown this hook is already running and cannot be removed; either way an
         // explicit close must not leave it registered to publish or lock anything later.
         hook?.let { runCatching { Runtime.getRuntime().removeShutdownHook(it) } }
-        listener?.takeIf { it !== Thread.currentThread() }?.join()
+        listener?.takeIf { it !== current }?.join()
         SingleInstanceHelper.removePortFile(portFile, localPort, logger)
     }
 
-    private fun listen(onLaunchReceived: (LaunchRequest) -> Boolean) {
+    private fun listen(onLaunchReceived: (LaunchRequest, Long) -> Boolean) {
         while (true) {
             val client = runCatching { server.accept() }.getOrElse { break }
+            val worker = Thread({ handle(client, onLaunchReceived) }, "Warlock-SingleInstance-Client").apply { isDaemon = true }
             synchronized(stateLock) {
                 if (closed) {
                     runCatching { client.close() }
                     return
                 }
-                activeClient = client
+                clients[client] = worker
+                worker.start()
             }
-            try {
-                client.use { socket ->
-                    runCatching {
-                        socket.soTimeout = 3000
-                        val line = socket.getInputStream().bufferedReader(Charsets.UTF_8).readLine()
-                        val request = line?.let(LaunchRequest::fromPayload) ?: return@use
-                        // Before the acknowledgement: the sender exits on "OK" and will not retry.
-                        if (!onLaunchReceived(request)) return@use
-                        socket.getOutputStream().bufferedWriter(Charsets.UTF_8).apply {
-                            write("OK\n")
-                            flush()
-                        }
-                    }.onFailure { if (!closed) logger.w(it) { "Failed to handle a single-instance launch" } }
-                }
-            } finally {
-                synchronized(stateLock) { if (activeClient === client) activeClient = null }
+        }
+    }
+
+    private fun handle(
+        socket: Socket,
+        onLaunchReceived: (LaunchRequest, Long) -> Boolean,
+    ) {
+        try {
+            socket.use {
+                runCatching {
+                    socket.soTimeout = SingleInstanceHelper.DEFAULT_TIMEOUT_MILLIS.toInt()
+                    val line = socket.getInputStream().bufferedReader(Charsets.UTF_8).readLine() ?: return@use
+                    val request = LaunchRequest.fromPayload(line) ?: return@use
+                    val deadline = line.substringAfter("_deadline=", "").substringBefore('&').toLongOrNull()
+                    val now = System.currentTimeMillis()
+                    val deadlineMillis = deadline ?: now + SingleInstanceHelper.DEFAULT_TIMEOUT_MILLIS
+                    val budgetMillis =
+                        (deadlineMillis - now - 400L).coerceAtMost(SingleInstanceHelper.DEFAULT_TIMEOUT_MILLIS)
+                    if (budgetMillis <= 0) return@use
+                    socket.soTimeout = budgetMillis.toInt()
+                    // Before the acknowledgement: the sender exits on "OK" and will not retry.
+                    if (!onLaunchReceived(request, budgetMillis)) return@use
+                    socket.getOutputStream().bufferedWriter(Charsets.UTF_8).apply {
+                        write("OK\n")
+                        flush()
+                    }
+                }.onFailure { if (!closed) logger.w(it) { "Failed to handle a single-instance launch" } }
             }
+        } finally {
+            synchronized(stateLock) { clients.remove(socket) }
         }
     }
 }

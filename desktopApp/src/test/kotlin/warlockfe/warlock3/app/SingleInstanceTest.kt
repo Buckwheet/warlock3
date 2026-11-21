@@ -64,8 +64,8 @@ class SingleInstanceTest {
             val received = LinkedBlockingQueue<LaunchRequest>()
             val server =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(portFile, logger) {
-                        received.offer(it)
+                    SingleInstanceHelper.startServer(portFile, logger) { request, _ ->
+                        received.offer(request)
                         true
                     },
                 )
@@ -83,7 +83,7 @@ class SingleInstanceTest {
     fun `closing the endpoint hangs up its client and stops the listener`() {
         withTempDir { dir ->
             val portFile = File(dir, "single_instance.port")
-            val server = assertNotNull(SingleInstanceHelper.startServer(portFile, logger) { true })
+            val server = assertNotNull(SingleInstanceHelper.startServer(portFile, logger) { _, _ -> true })
             try {
                 Socket().use { client ->
                     client.connect(InetSocketAddress("127.0.0.1", server.localPort), 2000)
@@ -115,7 +115,7 @@ class SingleInstanceTest {
     fun `a refused launch is not acknowledged`() {
         withTempDir { dir ->
             val portFile = File(dir, "single_instance.port")
-            val server = assertNotNull(SingleInstanceHelper.startServer(portFile, logger) { false })
+            val server = assertNotNull(SingleInstanceHelper.startServer(portFile, logger) { _, _ -> false })
             try {
                 // No "OK": the caller starts its own process rather than exiting with no window.
                 assertFalse(SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger))
@@ -172,8 +172,8 @@ class SingleInstanceTest {
             val received = LinkedBlockingQueue<LaunchRequest>()
             val successor =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(portFile, logger) {
-                        received.offer(it)
+                    SingleInstanceHelper.startServer(portFile, logger) { request, _ ->
+                        received.offer(request)
                         true
                     },
                 )
@@ -246,6 +246,78 @@ class SingleInstanceTest {
         assertFalse(sender.isAlive)
         assertEquals(false, runBlocking { result.await() })
         assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) < 2_000)
+    }
+
+    @Test
+    fun `a blocked client does not hold up the launches behind it`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            val received = LinkedBlockingQueue<LaunchRequest>()
+            val server =
+                assertNotNull(
+                    SingleInstanceHelper.startServer(portFile, logger) { request, _ ->
+                        received.offer(request)
+                        true
+                    },
+                )
+            try {
+                Socket().use { blocked ->
+                    blocked.connect(InetSocketAddress("127.0.0.1", server.localPort), 2_000)
+                    blocked.soTimeout = 10_000
+                    // This client never sends a line, so its handler is stuck in readLine.
+                    Thread.sleep(300)
+                    val started = System.nanoTime()
+                    val request = LaunchRequest(autoConnectName = "Alice")
+                    assertTrue(
+                        SingleInstanceHelper.tryDelegateToExisting(portFile, request, logger, replyTimeoutMillis = 2_000),
+                    )
+                    assertEquals(request, received.poll(2, TimeUnit.SECONDS))
+                    val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                    assertTrue(elapsed < 1_500, "delegation took ${elapsed}ms")
+                }
+            } finally {
+                server.close()
+            }
+        }
+    }
+
+    @Test
+    fun `a launch that expires behind a blocked client is neither acknowledged nor registered`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            val admission = LaunchAdmission(timeoutMillis = 10_000)
+            val registered = mutableListOf<LaunchRequest>()
+            val server =
+                assertNotNull(
+                    SingleInstanceHelper.startServer(portFile, logger) { request, budget ->
+                        admission.admit(request, budget)
+                    },
+                )
+            try {
+                Socket().use { blocked ->
+                    blocked.connect(InetSocketAddress("127.0.0.1", server.localPort), 2_000)
+                    blocked.soTimeout = 10_000
+                    Thread.sleep(300)
+                    // No consumer answers, so the request expires inside the caller's own deadline.
+                    assertFalse(
+                        SingleInstanceHelper.tryDelegateToExisting(
+                            portFile,
+                            LaunchRequest(autoConnectName = "Alice"),
+                            logger,
+                            replyTimeoutMillis = 2_000,
+                        ),
+                    )
+                    // The caller starts its own process and retires the endpoint.
+                    assertFalse(portFile.exists())
+                    // Its timeout claimed the queued request, so it cannot register a window later.
+                    val pending = runBlocking { withTimeout(2_000) { admission.requests.receive() } }
+                    assertFalse(admission.accept(pending) { registered.add(pending.request) })
+                    assertTrue(registered.isEmpty())
+                }
+            } finally {
+                server.close()
+            }
+        }
     }
 
     private fun withTempDir(block: (File) -> Unit) {
