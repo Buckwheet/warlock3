@@ -10,10 +10,7 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import kotlin.concurrent.thread
 
-/**
- * The command line of a second Warlock launch, forwarded to the process that already owns the
- * windows so it can open one more instead of starting another JVM.
- */
+/** The command line of a later Warlock launch, forwarded to the process that already owns the windows. */
 data class LaunchRequest(
     val autoConnectName: String? = null,
     val width: Int? = null,
@@ -29,29 +26,31 @@ data class LaunchRequest(
     val sgeSecure: Boolean? = null,
     val exitOnDisconnect: Boolean = false,
 ) {
-    /** Encode for the loopback handshake: one URL-encoded `key=value` pair per set field. */
+    /** True when this launch names something to log in to, rather than just opening a window. */
+    val hasLoginTarget: Boolean
+        get() = autoConnectName != null || salFile != null || (host != null && port != null && key != null)
+
+    /** Encode the set fields as URL-encoded `key=value` pairs for the loopback handshake. */
     fun toPayload(): String =
-        buildList {
-            autoConnectName?.let { add("autoConnectName" to it) }
-            width?.let { add("width" to it.toString()) }
-            height?.let { add("height" to it.toString()) }
-            positionX?.let { add("positionX" to it.toString()) }
-            positionY?.let { add("positionY" to it.toString()) }
-            host?.let { add("host" to it) }
-            port?.let { add("port" to it.toString()) }
-            key?.let { add("key" to it) }
-            salFile?.let { add("salFile" to it) }
-            sgeHost?.let { add("sgeHost" to it) }
-            sgePort?.let { add("sgePort" to it.toString()) }
-            sgeSecure?.let { add("sgeSecure" to it.toString()) }
-            add("exitOnDisconnect" to exitOnDisconnect.toString())
-        }.joinToString("&") { (name, value) -> "$name=${encode(value)}" }
+        listOf(
+            "autoConnectName" to autoConnectName,
+            "width" to width?.toString(),
+            "height" to height?.toString(),
+            "positionX" to positionX?.toString(),
+            "positionY" to positionY?.toString(),
+            "host" to host,
+            "port" to port?.toString(),
+            "key" to key,
+            "salFile" to salFile,
+            "sgeHost" to sgeHost,
+            "sgePort" to sgePort?.toString(),
+            "sgeSecure" to sgeSecure?.toString(),
+            "exitOnDisconnect" to exitOnDisconnect.toString(),
+        ).mapNotNull { (name, value) -> value?.let { "$name=${URLEncoder.encode(it, Charsets.UTF_8)}" } }
+            .joinToString("&")
 
     companion object {
-        /**
-         * Decode a payload written by [toPayload]. Returns null for a blank line, and treats an
-         * unparseable number as absent rather than failing the whole handshake.
-         */
+        /** Decode a payload written by [toPayload]; null for a blank line, and bad numbers read as absent. */
         fun fromPayload(line: String): LaunchRequest? {
             val payload = line.removePrefix("\uFEFF").trim()
             if (payload.isEmpty()) return null
@@ -59,9 +58,9 @@ data class LaunchRequest(
                 payload
                     .split('&')
                     .mapNotNull { part ->
-                        val separator = part.indexOf('=')
-                        if (separator <= 0) return@mapNotNull null
-                        decode(part.substring(0, separator)) to decode(part.substring(separator + 1))
+                        val at = part.indexOf('=')
+                        if (at <= 0) return@mapNotNull null
+                        decode(part.substring(0, at)) to decode(part.substring(at + 1))
                     }.toMap()
             return LaunchRequest(
                 autoConnectName = values["autoConnectName"],
@@ -80,14 +79,11 @@ data class LaunchRequest(
             )
         }
 
-        private fun encode(value: String): String = URLEncoder.encode(value, Charsets.UTF_8)
-
         private fun decode(value: String): String =
             try {
                 URLDecoder.decode(value, Charsets.UTF_8)
             } catch (_: IllegalArgumentException) {
-                // A hand-edited or truncated port file is not a reason to fail the launch; the
-                // affected field stays unusable and the rest still decodes.
+                // A hand-edited or truncated port file is not a reason to fail the launch.
                 value
             }
     }
@@ -104,9 +100,9 @@ object SingleInstanceHelper {
     private const val LISTENER_THREAD_NAME = "Warlock-SingleInstance-Listener"
 
     /**
-     * Hand [request] to the process listening on the port in [portFile]. Returns true only once that
-     * process has acknowledged the request, so the caller can exit knowing the window is coming.
-     * A stale or unreadable [portFile] is deleted so the caller can become the primary.
+     * Hand [request] to the process listening on the port in [portFile], returning true only once it
+     * has acknowledged it (so the caller can exit knowing the window is coming). A stale or
+     * unreadable [portFile] is deleted so the caller can become the primary.
      */
     fun tryDelegateToExisting(
         portFile: File,
@@ -149,8 +145,18 @@ object SingleInstanceHelper {
         }
     }
 
+    /** Remove [portFile] only if it still names [serverSocket]'s port: a successor may own it by now. */
+    fun removePortFile(
+        portFile: File,
+        serverSocket: ServerSocket,
+    ) {
+        if (runCatching { portFile.readText().trim() }.getOrNull() == serverSocket.localPort.toString()) {
+            portFile.delete()
+        }
+    }
+
     /**
-     * Listen for launches forwarded by later Warlock processes. [onLaunchReceived] runs on the
+     * Listen for launches forwarded by later Warlock processes; [onLaunchReceived] runs on the
      * listener thread and must not block. Returns the bound socket, or null if it could not start
      * (in which case launches simply start their own process, as they did before).
      */
@@ -177,7 +183,7 @@ object SingleInstanceHelper {
         Runtime.getRuntime().addShutdownHook(
             Thread {
                 serverSocket.close()
-                portFile.delete()
+                removePortFile(portFile, serverSocket)
             },
         )
         thread(isDaemon = true, name = LISTENER_THREAD_NAME) {
@@ -186,7 +192,6 @@ object SingleInstanceHelper {
                     try {
                         serverSocket.accept()
                     } catch (e: Exception) {
-                        // Closed (at shutdown) or broken; either way there is nothing left to accept.
                         logger.d(e) { "Single-instance listener stopped" }
                         break
                     }
@@ -195,8 +200,8 @@ object SingleInstanceHelper {
                         it.soTimeout = READ_TIMEOUT_MS
                         val line = it.getInputStream().bufferedReader(Charsets.UTF_8).readLine() ?: return@use
                         val request = LaunchRequest.fromPayload(line) ?: return@use
-                        // Before the acknowledgement: once "OK" is sent, the other process exits and
-                        // will not retry, so the window must already be on its way.
+                        // Before the acknowledgement: once "OK" is sent, the other process exits
+                        // and will not retry, so the window must already be on its way.
                         onLaunchReceived(request)
                         it.getOutputStream().bufferedWriter(Charsets.UTF_8).apply {
                             write("OK\n")
