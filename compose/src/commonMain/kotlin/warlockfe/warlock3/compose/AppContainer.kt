@@ -568,6 +568,10 @@ class AppContainer(
         val engineJob = client?.engine?.coroutineContext?.get(Job)
         selector?.close()
         selectorJob.complete()
+        // HttpClient.close() only completes its job, so in-flight requests keep running until they
+        // finish on their own. Cancel them, so the engine retires its connections and selector
+        // before the joins below time out on work that is still in flight.
+        client?.coroutineContext?.get(Job)?.cancel(CancellationException("App shutting down"))
         client?.close()
         withTimeoutOrNull(2.seconds) {
             (listOfNotNull(selectorJob, engineJob) + engineJob?.parent?.children.orEmpty() + cioDispatcher.activeJobs)

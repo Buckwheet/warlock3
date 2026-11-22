@@ -10,11 +10,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -25,7 +27,9 @@ import warlockfe.warlock3.telnet.network.TelnetSocket
 import java.net.ServerSocket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
@@ -78,6 +82,16 @@ class TelnetSocketSelectorOwnershipTests {
                         withTimeout(timeout) { socket.connect(host, port, tls = false) }
                         recorder.await(SelectInterest.READ)
                         val transport = recorder.parkedOn(SelectInterest.READ)
+                        // Both pumps' completion callbacks are what SocketBase uses to close the
+                        // channel, so signal them before triggering EOF: a late callback would
+                        // otherwise be able to close the transport after close() arms the flag and
+                        // let a broken finalizer pass.
+                        val pumps = recorder.pumps()
+                        assertEquals(2, pumps.size)
+                        val pumpsFinished =
+                            pumps.map { job ->
+                                CompletableDeferred<Unit>().also { done -> job.invokeOnCompletion { done.complete(Unit) } }
+                            }
                         peer = withTimeout(timeout) { server.accept() }
                         // The read pump finishes at EOF.
                         peer.close()
@@ -86,9 +100,10 @@ class TelnetSocketSelectorOwnershipTests {
                         withTimeout(timeout) {
                             while (runCatching { socket.write(byteArrayOf(1)) }.isSuccess) delay(10)
                         }
-                        // Both jobs' completion callbacks have now seen the flag unset; only the
+                        // Both completion callbacks have now run with the flag unset, and only the
                         // finalizer can still close the descriptor.
-                        delay(100)
+                        pumpsFinished.forEach { withTimeout(timeout) { it.await() } }
+                        assertTrue(transport.channel.isOpen)
                         socket.close()
                         withTimeout(timeout) {
                             while (transport.channel.isOpen) delay(10)
@@ -240,11 +255,15 @@ private class RecordingSelectorManager(
     private val events = Channel<SelectInterest>(Channel.UNLIMITED)
     private val activeWaits = ConcurrentHashMap<SelectInterest, SelectWait>()
     private val lastSelectable = ConcurrentHashMap<SelectInterest, Selectable>()
+    private val pumpJobs = AtomicReference<List<Job>>(emptyList())
 
     suspend fun await(interest: SelectInterest) = withTimeout(timeout) { events.receiveAsFlow().first { it == interest } }
 
     /** The selectable whose latest [interest] request went to the shared selector. */
     fun parkedOn(interest: SelectInterest): Selectable = checkNotNull(lastSelectable[interest]) { "no $interest select was made" }
+
+    /** Both I/O pump jobs of the consumer socket, captured on the first select while they run. */
+    fun pumps(): List<Job> = pumpJobs.get()
 
     /**
      * The request for [interest] that has been outstanding for a while and has not completed, which
@@ -268,6 +287,18 @@ private class RecordingSelectorManager(
         val wait = SelectWait(selectable)
         activeWaits[interest] = wait
         lastSelectable[interest] = selectable
+        // I/O pump jobs are siblings under the socket's own context, and the first READ or WRITE
+        // request sees both while they are still running. Other interests (the connect handshake)
+        // come from a different scope.
+        if (interest == SelectInterest.READ || interest == SelectInterest.WRITE) {
+            val pumps =
+                currentCoroutineContext()[Job]
+                    ?.parent
+                    ?.children
+                    ?.toList()
+                    .orEmpty()
+            if (pumps.isNotEmpty()) pumpJobs.compareAndSet(emptyList(), pumps)
+        }
         events.trySend(interest)
         var thrown: Throwable? = null
         try {
