@@ -244,30 +244,16 @@ private class WarlockCommand : CliktCommand() {
         val initialWidth = runBlocking { clientSettings.getWidth() }?.takeIf { it >= 240 } ?: 640
         val initialHeight = runBlocking { clientSettings.getHeight() }?.takeIf { it >= 240 } ?: 480
 
-        val standardSgeDefaults =
-            SgeSettings(
-                host = "eaccess.play.net",
-                port = 7910,
-                certificate = simuCert,
-                secure = true,
-            )
-        // The primary's flags apply to this process's own windows, never to launches forwarded here:
-        // a later launch that omits them must get the same defaults it would as a fresh process.
-        val primarySgeSettings =
-            SgeSettings(
-                host = sgeHost ?: standardSgeDefaults.host,
-                port = sgePort ?: standardSgeDefaults.port,
-                certificate = standardSgeDefaults.certificate,
-                secure = sgeSecure ?: standardSgeDefaults.secure,
-            )
+        val standardSgeDefaults = SgeSettings("eaccess.play.net", 7910, simuCert, secure = true)
+        val sgeLaunchSettings = SgeLaunchSettings(standardSgeDefaults, sgeHost, sgePort, sgeSecure)
 
         val games =
             mutableStateListOf<GameState>().apply {
-                addAll(createInitialGameStates(appContainer, credentials, primarySgeSettings, logger))
+                addAll(createInitialGameStates(appContainer, credentials, sgeLaunchSettings.primary, logger))
                 forEach {
                     it.initialBounds = WindowBounds(width, height, positionX, positionY)
                     it.exitOnDisconnect = exitOnDisconnect
-                    it.sgeSettings = primarySgeSettings
+                    it.sgeSettings = sgeLaunchSettings.primary
                 }
             }
 
@@ -402,15 +388,7 @@ private class WarlockCommand : CliktCommand() {
                 LaunchedEffect(Unit) {
                     for (pending in admission.requests) {
                         val request = pending.request
-                        val state =
-                            GameState().apply {
-                                initialBounds = WindowBounds(request.width, request.height, request.positionX, request.positionY)
-                                exitOnDisconnect = request.exitOnDisconnect
-                                sgeSettings = request.sgeSettings(standardSgeDefaults)
-                                // Before composition: no auto-connect or manual login may race this.
-                                autoConnectAttempted = request.hasLoginTarget
-                                loginInProgress = request.hasLoginTarget
-                            }
+                        val state = sgeLaunchSettings.forwardedGameState(request)
                         if (!admission.accept(pending) { games.add(state) }) continue
                         loginJobs[state] =
                             launch(Dispatchers.IO) {
@@ -971,6 +949,26 @@ private class WarlockCommand : CliktCommand() {
             },
         )
     }
+}
+
+/** CLI SGE flags apply to the primary's windows only; forwarded launches get fresh-process defaults. */
+internal class SgeLaunchSettings(
+    val standard: SgeSettings,
+    host: String?,
+    port: Int?,
+    secure: Boolean?,
+) {
+    val primary = SgeSettings(host ?: standard.host, port ?: standard.port, standard.certificate, secure ?: standard.secure)
+
+    fun forwardedGameState(request: LaunchRequest) =
+        GameState().apply {
+            initialBounds = WindowBounds(request.width, request.height, request.positionX, request.positionY)
+            exitOnDisconnect = request.exitOnDisconnect
+            sgeSettings = request.sgeSettings(standard)
+            // Before composition: no auto-connect or manual login may race this.
+            autoConnectAttempted = request.hasLoginTarget
+            loginInProgress = request.hasLoginTarget
+        }
 }
 
 /** A launch position whose omitted axis comes from [native], the platform's own placement; never

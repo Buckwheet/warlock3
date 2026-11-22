@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -109,18 +110,19 @@ class SingleInstanceTest {
         val standard = SgeSettings("eaccess.play.net", 7910, certificate, secure = true)
         // The primary may have started with overrides of its own; a forwarded launch that omits the
         // flags must still default to TLS exactly as it would in a fresh process.
-        val primaryOverrides = LaunchRequest(sgeHost = "sge.example.com", sgePort = 6555, sgeSecure = false)
-        val primarySettings = primaryOverrides.sgeSettings(standard)
+        val sgeLaunch = SgeLaunchSettings(standard, host = "sge.example.com", port = 6555, secure = false)
+        assertEquals("sge.example.com", sgeLaunch.primary.host)
+        assertEquals(6555, sgeLaunch.primary.port)
+        assertFalse(sgeLaunch.primary.secure)
         val forwarded = LaunchRequest(autoConnectName = "Alice")
-        val resolved = forwarded.sgeSettings(standard)
+        val resolved = assertNotNull(sgeLaunch.forwardedGameState(forwarded).sgeSettings)
         assertEquals(standard.host, resolved.host)
         assertEquals(standard.port, resolved.port)
         assertTrue(resolved.secure)
         assertTrue(resolved.certificate === certificate)
         // The leak this guards: resolving against the primary's overrides would turn a launch plaintext.
-        assertFalse(forwarded.sgeSettings(primarySettings).secure)
         // An explicitly forwarded flag still wins over the defaults.
-        assertFalse(LaunchRequest(sgeSecure = false).sgeSettings(standard).secure)
+        assertFalse(assertNotNull(sgeLaunch.forwardedGameState(LaunchRequest(sgeSecure = false)).sgeSettings).secure)
     }
 
     @Test
@@ -1206,26 +1208,40 @@ class SingleInstanceTest {
                         }
                     }
                 }
+                var worker: Thread? = null
                 try {
+                    // Delegation must give up within its 300ms launch + 500ms confirmation budget.
+                    // Running it off-thread keeps a deadline regression from hanging the test instead.
+                    val outcome = AtomicReference<SingleInstanceListener?>()
+                    val completed = CountDownLatch(1)
                     val started = System.nanoTime()
-                    val endpoint =
-                        SingleInstanceHelper.acquireOrDelegate(
-                            portFile,
-                            logger,
-                            LaunchRequest(autoConnectName = "Alice"),
-                            replyTimeoutMillis = 300,
-                            confirmTimeoutMillis = 500,
-                        ) { _, _, _ -> true }
-                    val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
-                    assertNull(endpoint)
+                    worker =
+                        thread(isDaemon = true) {
+                            outcome.set(
+                                SingleInstanceHelper.acquireOrDelegate(
+                                    portFile,
+                                    logger,
+                                    LaunchRequest(autoConnectName = "Alice"),
+                                    replyTimeoutMillis = 300,
+                                    confirmTimeoutMillis = 500,
+                                ) { _, _, _ -> true },
+                            )
+                            completed.countDown()
+                        }
+                    val elapsed = { TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) }
+                    assertTrue(completed.await(2, TimeUnit.SECONDS), "delegation took over ${elapsed()}ms")
+                    assertNull(outcome.get())
                     assertTrue(launchRead.await(5, TimeUnit.SECONDS))
                     assertTrue(queries.get() >= 1, "confirmation never queried the silent peer")
-                    assertTrue(elapsed < 5_000, "delegation took ${elapsed}ms")
+                    assertTrue(elapsed() < 2_000, "delegation took ${elapsed()}ms")
                     // Unknown after submission: the launch may already own a window, so keep the
                     // endpoint and never replay it locally.
                     assertEquals(published, portFile.readText())
                 } finally {
                     release.countDown()
+                    // A regressed deadline must not outlive the test: closing the peer ends its poll.
+                    primary.close()
+                    worker?.join(5_000)
                 }
             }
         }

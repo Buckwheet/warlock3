@@ -304,8 +304,7 @@ object SingleInstanceHelper {
                 ?: return Delegation.Absent
         val id = UUID.randomUUID().toString()
         val deadline = System.currentTimeMillis() + replyTimeoutMillis
-        // Confirmations are retried within their own bound; a live peer that never answers must not
-        // keep the caller polling forever after its request was delivered.
+        // Confirmations are retried within their own bound; a silent peer must not keep the caller polling forever.
         val confirmDeadline = deadline + confirmTimeoutMillis
         var reply = exchange(port, token, "_deadline=$deadline&id=$id\n${request.toPayload()}", deadline)
         // Once submitted, only a refusal proves no window was registered; a lost endpoint is unknown.
