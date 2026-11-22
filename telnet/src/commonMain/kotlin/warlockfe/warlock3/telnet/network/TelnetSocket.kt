@@ -22,9 +22,14 @@ import kotlin.time.Duration
  */
 class TelnetSocket(
     ioDispatcher: CoroutineDispatcher,
+    selectorManager: SelectorManager? = null,
 ) {
     private val logger = Logger.withTag("TelnetSocket")
-    private val selector = SelectorManager(ioDispatcher)
+
+    // Only a selector this socket had to create is this socket's to close; a shared one lives as
+    // long as the container that owns it.
+    private val ownsSelector = selectorManager == null
+    private val selector = selectorManager ?: SelectorManager(ioDispatcher)
 
     // Owns the IO the platform socket may run in the background (the iOS implementation drives
     // Network.framework from coroutines parented here), so closing the socket cancels it.
@@ -98,7 +103,7 @@ class TelnetSocket(
         closed = true
         connection?.close?.invoke()
         scope.cancel()
-        selector.close()
+        if (ownsSelector) selector.close()
     }
 
     private fun channel(): TLSSocketConnection = checkNotNull(connection) { "Socket not connected" }

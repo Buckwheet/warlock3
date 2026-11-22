@@ -580,7 +580,14 @@ private class WarlockCommand : CliktCommand() {
                         )
                     }
                 }
-                DisposableEffect(Unit) { onDispose { endpoint?.close() } }
+                // Releases the container's shared selector and HTTP client when the application
+                // composition goes away, i.e. on exit.
+                DisposableEffect(Unit) {
+                    onDispose {
+                        endpoint?.close()
+                        appContainer.close()
+                    }
+                }
             }
         }
     }

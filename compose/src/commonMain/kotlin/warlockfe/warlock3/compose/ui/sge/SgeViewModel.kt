@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import co.touchlab.kermit.Logger
+import io.ktor.network.selector.SelectorManager
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
@@ -42,6 +43,7 @@ class SgeViewModel(
     private val gameViewModelFactory: GameViewModelFactory,
     private val windowRegistryFactory: WindowRegistryFactory,
     private val ioDispatcher: CoroutineDispatcher,
+    private val selectorManager: SelectorManager,
 ) : ViewModel() {
     private val logger = Logger.withTag("SgeViewModel")
 
@@ -152,7 +154,7 @@ class SgeViewModel(
         withContext(ioDispatcher) {
             try {
                 val streamRegistry = windowRegistryFactory.create()
-                val socket = NetworkSocket(ioDispatcher)
+                val socket = NetworkSocket(ioDispatcher, selectorManager)
                 socket.connect(credentials.host, credentials.port)
                 val sfClient =
                     warlockClientFactory.createClient(

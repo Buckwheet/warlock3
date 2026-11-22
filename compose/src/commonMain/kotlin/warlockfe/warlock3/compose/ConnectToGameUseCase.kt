@@ -1,6 +1,7 @@
 package warlockfe.warlock3.compose
 
 import co.touchlab.kermit.Logger
+import io.ktor.network.selector.SelectorManager
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -28,6 +29,7 @@ class ConnectToGameUseCase(
     private val gameViewModelFactory: GameViewModelFactory,
     private val dirs: WarlockDirs,
     private val ioDispatcher: CoroutineDispatcher,
+    private val selectorManager: SelectorManager,
 ) {
     private val logger = Logger.withTag("ConnectToGameUseCase")
 
@@ -63,7 +65,7 @@ class ConnectToGameUseCase(
             while (true) {
                 // Each attempt's socket and registry are ours to close until they are handed off to
                 // the game view model factory, so a failed attempt leaves nothing behind when we retry.
-                val socket = NetworkSocket(ioDispatcher)
+                val socket = NetworkSocket(ioDispatcher, selectorManager)
                 var streamRegistry: WindowRegistry? = null
                 var handedOff = false
                 try {

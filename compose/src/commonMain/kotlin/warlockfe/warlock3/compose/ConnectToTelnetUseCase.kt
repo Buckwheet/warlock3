@@ -1,6 +1,7 @@
 package warlockfe.warlock3.compose
 
 import co.touchlab.kermit.Logger
+import io.ktor.network.selector.SelectorManager
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -32,6 +33,7 @@ class ConnectToTelnetUseCase(
     private val telnetClientFactory: TelnetClientFactory,
     private val gameViewModelFactory: GameViewModelFactory,
     private val ioDispatcher: CoroutineDispatcher,
+    private val selectorManager: SelectorManager,
 ) {
     private val logger = Logger.withTag("ConnectToTelnetUseCase")
 
@@ -49,7 +51,7 @@ class ConnectToTelnetUseCase(
             var createdClient: WarlockClient? = null
             var createdRegistry: WindowRegistry? = null
             var handedOff = false
-            val socket = TelnetSocket(ioDispatcher)
+            val socket = TelnetSocket(ioDispatcher, selectorManager)
             try {
                 socket.connect(address.host, address.port, address.tls)
                 val windowRegistry = windowRegistryFactory.create().also { createdRegistry = it }

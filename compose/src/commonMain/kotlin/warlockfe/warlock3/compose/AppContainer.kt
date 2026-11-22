@@ -9,6 +9,7 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.websocket.WebSockets
+import io.ktor.network.selector.SelectorManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -113,6 +114,13 @@ class AppContainer(
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     val externalScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+
+    /**
+     * One NIO selector for every SGE and telnet connection. Each [SelectorManager] is a thread plus
+     * native file descriptors, so creating one per login/connect leaked both; the sockets are
+     * handed this one instead, and [close] is the only place that closes it.
+     */
+    val selectorManager: SelectorManager by lazy { SelectorManager(ioDispatcher) }
 
     // The loaded skin and current dark-mode are pushed here by the platform entry points; the
     // skin's "presets" section (resolved for the mode) becomes the default text styles.
@@ -343,7 +351,7 @@ class AppContainer(
 
     val sgeClientFactory: SgeClientFactory =
         object : SgeClientFactory {
-            override fun create(): SgeClient = SgeClientImpl(ioDispatcher)
+            override fun create(): SgeClient = SgeClientImpl(ioDispatcher, selectorManager)
         }
 
     val warlockClientFactory: WarlockClientFactory =
@@ -495,6 +503,7 @@ class AppContainer(
             telnetClientFactory = telnetClientFactory,
             gameViewModelFactory = gameViewModelFactory,
             ioDispatcher = ioDispatcher,
+            selectorManager = selectorManager,
         )
     }
 
@@ -508,6 +517,7 @@ class AppContainer(
             gameViewModelFactory = gameViewModelFactory,
             windowRegistryFactory = windowRegistryFactory,
             ioDispatcher = ioDispatcher,
+            selectorManager = selectorManager,
         )
     }
 
@@ -519,6 +529,7 @@ class AppContainer(
             gameViewModelFactory = gameViewModelFactory,
             dirs = warlockDirs,
             ioDispatcher = ioDispatcher,
+            selectorManager = selectorManager,
         )
     }
 
@@ -536,6 +547,16 @@ class AppContainer(
             characterConfigStore = characterConfigStore,
             clientConfigStore = clientConfigStore,
         )
+    }
+
+    /**
+     * Releases what only this container owns. The SGE and telnet clients are handed [selectorManager]
+     * rather than making their own, so closing it here is what actually stops the NIO thread and
+     * releases its descriptors when the app exits.
+     */
+    fun close() {
+        selectorManager.close()
+        mudMobileHttpClient.close()
     }
 }
 

@@ -17,9 +17,14 @@ import warlockfe.warlock3.core.util.encodeWindows1252
 
 class NetworkSocket(
     dispatcher: CoroutineDispatcher,
+    selectorManager: SelectorManager? = null,
 ) : WarlockSocket {
     private val logger = Logger.withTag("NetworkSocket")
-    private val selector = SelectorManager(dispatcher)
+
+    // Only a selector this socket had to create is this socket's to close; a shared one lives as
+    // long as the container that owns it.
+    private val ownsSelector = selectorManager == null
+    private val selector = selectorManager ?: SelectorManager(dispatcher)
     private var socket: Socket? = null
     private var closed = false
     private lateinit var sendChannel: ByteWriteChannel
@@ -70,6 +75,6 @@ class NetworkSocket(
         logger.d { "Closing connection" }
         closed = true
         socket?.close()
-        selector.close()
+        if (ownsSelector) selector.close()
     }
 }

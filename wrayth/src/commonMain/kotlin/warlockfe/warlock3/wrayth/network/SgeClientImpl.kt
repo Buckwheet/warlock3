@@ -42,9 +42,14 @@ private const val PASSWORD_HASH_LENGTH = 32
 
 class SgeClientImpl(
     private val ioDispatcher: CoroutineDispatcher,
+    selectorManager: SelectorManager? = null,
 ) : SgeClient {
     private val logger = Logger.withTag("SgeClient")
-    val selectorManager: SelectorManager = SelectorManager()
+
+    // A selector is a thread plus a set of native FDs, not something to create per login: callers
+    // that have one to share pass it in, and only a client that had to make its own closes it.
+    private val ownsSelectorManager = selectorManager == null
+    val selectorManager: SelectorManager = selectorManager ?: SelectorManager(ioDispatcher)
     private var closeConnection: (() -> Unit)? = null
     private lateinit var receiveChannel: ByteReadChannel
     private lateinit var sendChannel: ByteWriteChannel
@@ -340,6 +345,7 @@ class SgeClientImpl(
         closeConnection?.invoke()
         closeConnection = null
         scope.cancel()
+        if (ownsSelectorManager) selectorManager.close()
     }
 
     override suspend fun autoConnect(

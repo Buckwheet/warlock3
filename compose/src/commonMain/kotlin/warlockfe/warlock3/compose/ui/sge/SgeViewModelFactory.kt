@@ -1,5 +1,6 @@
 package warlockfe.warlock3.compose.ui.sge
 
+import io.ktor.network.selector.SelectorManager
 import kotlinx.coroutines.CoroutineDispatcher
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.game.GameViewModelFactory
@@ -20,6 +21,7 @@ class SgeViewModelFactory(
     private val gameViewModelFactory: GameViewModelFactory,
     private val windowRegistryFactory: WindowRegistryFactory,
     private val ioDispatcher: CoroutineDispatcher,
+    private val selectorManager: SelectorManager,
 ) {
     fun create(
         gameState: GameState,
@@ -36,5 +38,6 @@ class SgeViewModelFactory(
             gameViewModelFactory = gameViewModelFactory,
             windowRegistryFactory = windowRegistryFactory,
             ioDispatcher = ioDispatcher,
+            selectorManager = selectorManager,
         )
 }
