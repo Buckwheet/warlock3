@@ -19,9 +19,7 @@ import warlockfe.warlock3.wrayth.util.WraythDialogWindow
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
-import kotlin.test.assertNotSame
 import kotlin.test.assertNull
-import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class WraythProtocolHandlerTests {
@@ -36,18 +34,6 @@ class WraythProtocolHandlerTests {
     @Test
     fun anEmptyLineIsAnEolWithNothingToPrint() {
         assertEquals(listOf(WraythEolEvent(ignoreWhenBlank = false)), parse(""))
-    }
-
-    @Test
-    fun plainTextAndEmptyLinesNeverReachTheParser() {
-        val handler = WraythProtocolHandler()
-        val untouched = handler.parserTokenStream
-        assertEquals(listOf(WraythDataReceivedEvent("plain"), WraythEolEvent(false)), handler.parseLine("plain"))
-        assertSame(untouched, handler.parserTokenStream)
-        assertEquals(listOf(WraythEolEvent(false)), handler.parseLine(""))
-        assertSame(untouched, handler.parserTokenStream)
-        handler.parseLine("<b>x</b>") // control: markup must replace the token stream
-        assertNotSame(untouched, handler.parserTokenStream)
     }
 
     @Test

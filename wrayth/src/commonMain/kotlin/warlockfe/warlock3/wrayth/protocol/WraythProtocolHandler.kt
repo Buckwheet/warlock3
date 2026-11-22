@@ -1,11 +1,6 @@
 package warlockfe.warlock3.wrayth.protocol
 
 import co.touchlab.kermit.Logger
-import org.antlr.v4.kotlinruntime.CharStreams
-import org.antlr.v4.kotlinruntime.CommonTokenStream
-import org.antlr.v4.kotlinruntime.TokenStream
-import warlockfe.warlock3.wrayth.parsers.generated.WraythLexer
-import warlockfe.warlock3.wrayth.parsers.generated.WraythParser
 import warlockfe.warlock3.wrayth.protocol.elements.AHandler
 import warlockfe.warlock3.wrayth.protocol.elements.AppHandler
 import warlockfe.warlock3.wrayth.protocol.elements.BHandler
@@ -247,14 +242,6 @@ class WraythProtocolHandler {
             "upDownEditBox" to UpDownEditBoxHandler(),
         )
 
-    // Reused across [parseLine] calls (see the note there). Error listeners are removed so malformed
-    // game lines don't spam stderr - parseLine catches parse failures and emits a WraythParseErrorEvent.
-    private val lexer = WraythLexer(CharStreams.fromString("")).apply { removeErrorListeners() }
-    private val parser = WraythParser(CommonTokenStream(lexer)).apply { removeErrorListeners() }
-
-    // Read-only test hook: fast-path lines must not replace the reused parser's token stream.
-    internal val parserTokenStream: TokenStream get() = parser.tokenStream
-
     fun parseLine(line: String): List<WraythEvent> {
         return try {
             // Ignore lines with Wizard commands
@@ -264,23 +251,15 @@ class WraythProtocolHandler {
             if (line.isEmpty()) {
                 return listOf(WraythEolEvent(ignoreWhenBlank = false))
             }
-            // Without '<' or '&' there is no markup to parse: skip the CharStream/token
-            // stream/parse tree entirely and emit what the parser would have produced. It still
-            // reads a trailing supplementary code point as EOF, so drop that first (as before).
-            if (line.indexOf('<') < 0 && line.indexOf('&') < 0) {
-                val text = withoutTrailingSupplementary(line)
+            // ANTLR 1.0.14 read a line's final supplementary code point (or lone high surrogate) as
+            // EOF, so the parser dropped it; keep dropping it now that the scanner does the parsing.
+            val text = withoutTrailingSupplementary(line)
+            // Without '<' or '&' there is no markup to parse: emit what the scanner would have.
+            if (text.indexOf('<') < 0 && text.indexOf('&') < 0) {
                 if (text.isEmpty()) return listOf(WraythEolEvent(false))
                 return listOf(WraythDataReceivedEvent(text), WraythEolEvent(false))
             }
-            // Reuse the lexer/parser (and their ATN simulators / DFA cache) across lines, resetting
-            // them per call, to avoid per-line allocation. Safe because parseLine is only ever called
-            // sequentially on a single connection's read loop.
-            lexer.inputStream = CharStreams.fromString(line)
-            lexer.reset()
-            parser.tokenStream = CommonTokenStream(lexer)
-            parser.reset()
-            val contents = WraythNodeVisitor.visitDocument(parser.document())
-            handleContent(contents)
+            handleContent(WraythMarkupScanner.scan(text))
         } catch (e: Exception) {
             logger.e(e) { "Error parsing line" }
             listOf(WraythParseErrorEvent(line))
