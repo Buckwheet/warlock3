@@ -13,6 +13,7 @@ import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -65,7 +66,7 @@ class SingleInstanceTest {
             val received = LinkedBlockingQueue<LaunchRequest>()
             val server =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(portFile, logger) { request, _ ->
+                    SingleInstanceHelper.startServer(portFile, logger) { request, _, _ ->
                         received.offer(request)
                         true
                     },
@@ -84,7 +85,7 @@ class SingleInstanceTest {
     fun `closing the endpoint hangs up its client and stops the listener`() {
         withTempDir { dir ->
             val portFile = File(dir, "single_instance.port")
-            val server = assertNotNull(SingleInstanceHelper.startServer(portFile, logger) { _, _ -> true })
+            val server = assertNotNull(SingleInstanceHelper.startServer(portFile, logger) { _, _, _ -> true })
             try {
                 Socket().use { client ->
                     client.connect(InetSocketAddress("127.0.0.1", server.localPort), 2000)
@@ -116,7 +117,7 @@ class SingleInstanceTest {
     fun `a refused launch is not acknowledged`() {
         withTempDir { dir ->
             val portFile = File(dir, "single_instance.port")
-            val server = assertNotNull(SingleInstanceHelper.startServer(portFile, logger) { _, _ -> false })
+            val server = assertNotNull(SingleInstanceHelper.startServer(portFile, logger) { _, _, _ -> false })
             try {
                 // No "OK": the caller starts its own process rather than exiting with no window.
                 assertFalse(SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger))
@@ -173,7 +174,7 @@ class SingleInstanceTest {
             val received = LinkedBlockingQueue<LaunchRequest>()
             val successor =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(portFile, logger) { request, _ ->
+                    SingleInstanceHelper.startServer(portFile, logger) { request, _, _ ->
                         received.offer(request)
                         true
                     },
@@ -256,7 +257,7 @@ class SingleInstanceTest {
             val received = LinkedBlockingQueue<LaunchRequest>()
             val server =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(portFile, logger) { request, _ ->
+                    SingleInstanceHelper.startServer(portFile, logger) { request, _, _ ->
                         received.offer(request)
                         true
                     },
@@ -290,8 +291,8 @@ class SingleInstanceTest {
             val registered = mutableListOf<LaunchRequest>()
             val server =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(portFile, logger) { request, budget ->
-                        admission.admit(request, budget)
+                    SingleInstanceHelper.startServer(portFile, logger) { request, budget, id ->
+                        admission.admit(request, budget, id)
                     },
                 )
             try {
@@ -337,7 +338,7 @@ class SingleInstanceTest {
     fun `the listener cuts a stalled payload read at the caller's deadline`() {
         withTempDir { dir ->
             val portFile = File(dir, "single_instance.port")
-            val server = assertNotNull(SingleInstanceHelper.startServer(portFile, logger) { _, _ -> true })
+            val server = assertNotNull(SingleInstanceHelper.startServer(portFile, logger) { _, _, _ -> true })
             try {
                 Socket().use { client ->
                     client.connect(InetSocketAddress("127.0.0.1", server.localPort), 2_000)
@@ -361,36 +362,138 @@ class SingleInstanceTest {
     }
 
     @Test
-    fun `a payload that arrives after its deadline is not admitted`() {
+    fun `a payload that completes after its deadline is never admitted`() {
         withTempDir { dir ->
             val portFile = File(dir, "single_instance.port")
             val admission = LaunchAdmission(timeoutMillis = 10_000)
+            val callbackRan = CountDownLatch(1)
             val server =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(portFile, logger) { request, budget ->
-                        admission.admit(request, budget)
+                    SingleInstanceHelper.startServer(portFile, logger) { request, budget, id ->
+                        callbackRan.countDown()
+                        admission.admit(request, budget, id)
                     },
                 )
             try {
                 Socket().use { client ->
                     client.connect(InetSocketAddress("127.0.0.1", server.localPort), 2_000)
                     client.soTimeout = 5_000
-                    val deadline = System.currentTimeMillis() + 1_400
-                    client.getOutputStream().bufferedWriter(Charsets.UTF_8).run {
-                        write("_deadline=$deadline\n")
-                        flush()
+                    val output = client.getOutputStream()
+                    val deadline = System.currentTimeMillis() + 1_200
+                    output.write("_deadline=$deadline\n".toByteArray(Charsets.UTF_8))
+                    output.flush()
+                    // Trickle the payload: every chunk resets the listener's read timeout, so it
+                    // never sees a stalled read, yet the line only completes after the cutoff.
+                    val payload = "${LaunchRequest(autoConnectName = "Alice").toPayload()}\n"
+                    payload.chunked(8).forEach { chunk ->
+                        Thread.sleep(250)
+                        output.write(chunk.toByteArray(Charsets.UTF_8))
+                        output.flush()
                     }
-                    // The payload is complete but slower than the caller's own cutoff.
-                    Thread.sleep(1_200)
-                    client.getOutputStream().bufferedWriter(Charsets.UTF_8).run {
-                        write("${LaunchRequest(autoConnectName = "Alice").toPayload()}\n")
-                        flush()
-                    }
+                    // The completed line was too late to act on, so the listener answers nothing.
                     assertNull(client.getInputStream().bufferedReader(Charsets.UTF_8).readLine())
                 }
                 // No window may open once the caller has fallen back to its own process.
+                assertEquals(1L, callbackRan.count)
                 assertNull(admission.requests.tryReceive().getOrNull())
             } finally {
+                server.close()
+            }
+        }
+    }
+
+    @Test
+    fun `a reply held past the caller's deadline is resolved as delegated`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            val admission = LaunchAdmission(timeoutMillis = 10_000)
+            val registered = CountDownLatch(1)
+            val replyHeld = CountDownLatch(1)
+            val heldOnce = AtomicBoolean(false)
+            val server =
+                assertNotNull(
+                    SingleInstanceHelper.startServer(portFile, logger) { request, budget, id ->
+                        val accepted = admission.admit(request, budget, id)
+                        // Delay only the first reply past the caller's deadline; the confirmation
+                        // that follows must be answered from the admission already made.
+                        if (accepted && heldOnce.compareAndSet(false, true)) {
+                            registered.countDown()
+                            replyHeld.await(5, TimeUnit.SECONDS)
+                        }
+                        accepted
+                    },
+                )
+            try {
+                thread(isDaemon = true) {
+                    val pending = runBlocking { withTimeout(5_000) { admission.requests.receive() } }
+                    admission.accept(pending) {}
+                }
+                // The window is registered, but the "OK" misses the caller's own cutoff. Falling
+                // back would start a second process for a launch that is already on screen.
+                assertTrue(
+                    SingleInstanceHelper.tryDelegateToExisting(
+                        portFile,
+                        LaunchRequest(autoConnectName = "Alice"),
+                        logger,
+                        replyTimeoutMillis = 500,
+                    ),
+                )
+                assertTrue(registered.await(5, TimeUnit.SECONDS))
+                // The confirmation reused the launch id, so it queued no second window.
+                assertNull(admission.requests.tryReceive().getOrNull())
+            } finally {
+                replyHeld.countDown()
+                server.close()
+            }
+        }
+    }
+
+    @Test
+    fun `concurrent teardown callers both wait for an accepted reply`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            val admission = LaunchAdmission(timeoutMillis = 10_000)
+            val registered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val server =
+                assertNotNull(
+                    SingleInstanceHelper.startServer(portFile, logger) { request, budget, id ->
+                        val accepted = admission.admit(request, budget, id)
+                        registered.countDown()
+                        release.await(5, TimeUnit.SECONDS)
+                        accepted
+                    },
+                )
+            try {
+                val delegated = CompletableDeferred<Boolean>()
+                thread(isDaemon = true) {
+                    delegated.complete(
+                        SingleInstanceHelper.tryDelegateToExisting(
+                            portFile,
+                            LaunchRequest(autoConnectName = "Alice"),
+                            logger,
+                        ),
+                    )
+                }
+                val pending = runBlocking { withTimeout(5_000) { admission.requests.receive() } }
+                assertTrue(admission.accept(pending) {})
+                assertTrue(registered.await(5, TimeUnit.SECONDS))
+                // Both teardown callers arrive while the accepted reply is still unwritten.
+                val first = thread(isDaemon = true) { server.close() }
+                val second = thread(isDaemon = true) { server.close() }
+                Thread.sleep(300)
+                // The first drains the reply; the second must not report teardown done before it.
+                assertTrue(first.isAlive)
+                assertTrue(second.isAlive)
+                release.countDown()
+                first.join(5_000)
+                second.join(5_000)
+                assertFalse(first.isAlive)
+                assertFalse(second.isAlive)
+                // The reply was flushed: the caller did not fall back and start a second process.
+                assertEquals(true, runBlocking { delegated.await() })
+            } finally {
+                release.countDown()
                 server.close()
             }
         }
@@ -405,9 +508,9 @@ class SingleInstanceTest {
             val release = CountDownLatch(1)
             val server =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(portFile, logger) { request, budget ->
+                    SingleInstanceHelper.startServer(portFile, logger) { request, budget, id ->
                         // Hold the worker between its window registration and its "OK" write.
-                        val accepted = admission.admit(request, budget)
+                        val accepted = admission.admit(request, budget, id)
                         registered.countDown()
                         release.await(5, TimeUnit.SECONDS)
                         accepted
