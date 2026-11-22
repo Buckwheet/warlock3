@@ -66,11 +66,10 @@ private class LineScanner(
     }
 
     // EntityRef : '&' Name ';' | CharRef : '&#' DIGIT+ ';' | '&#x' HEXDIGIT+ ';'. Returns the end of
-    // a valid reference, or the negated index to resume at after a failed one: recovery consumes the
-    // furthest partial match plus a code point (`&#X27;` loses `&#X`, `&😀x` loses `&😀`).
+    // a valid reference, or the negated index to resume at after a failed one: lexer recovery drops
+    // the failed match and one more code point (`&#X27;` loses `&#X`, `&bad#12;x` loses `&bad#`).
     private fun referenceEnd(start: Int): Int {
         var i = start + 1
-        var furthest = i
         if (i < line.length && line[i] == '#') {
             val hex = i + 1 < line.length && line[i + 1] == 'x'
             i += if (hex) 2 else 1
@@ -81,23 +80,10 @@ private class LineScanner(
             i++
             while (i < line.length && isNameChar(line[i])) i++
             if (i < line.length && line[i] == ';') return i + 1
-            furthest = i
-            if (i < line.length && line[i] == '#') {
-                var digits = i + 1
-                while (digits < line.length && line[digits] in '0'..'9') digits++
-                furthest = maxOf(furthest, digits)
-                var hex = i + 1
-                if (hex < line.length && line[hex] == 'x') {
-                    hex++
-                    while (hex < line.length && isHexDigit(line[hex])) hex++
-                    furthest = maxOf(furthest, hex)
-                }
-            }
         }
-        furthest = maxOf(furthest, i)
-        if (furthest >= line.length) return -furthest
-        val pair = line[furthest].isHighSurrogate() && furthest + 1 < line.length && line[furthest + 1].isLowSurrogate()
-        return -(furthest + if (pair) 2 else 1)
+        if (i >= line.length) return -i
+        val pair = line[i].isHighSurrogate() && i + 1 < line.length && line[i + 1].isLowSurrogate()
+        return -(i + if (pair) 2 else 1)
     }
 
     // Lexes OPEN ... CLOSE, OPEN SLASH Name CLOSE, or OPEN Name ... SLASH_CLOSE; null runs off the line.
@@ -130,12 +116,17 @@ private class LineScanner(
         while (true) {
             i = skipTagRemovable(i)
             if (i >= line.length) return -1
-            when (line[i]) {
-                '>' -> return i
-                '"', '\'' -> stringEnd(i).let { i = if (it < 0) i + 1 else it + 1 }
-                '=', '/' -> i++
-                else -> return i
+            val c = line[i]
+            if (c == '>') return i
+            if (c == '=' || c == '/') {
+                i++
+                continue
             }
+            if (c != '"' && c != '\'') return i
+            // An unfinished STRING swallows the rest of the line, leaving no name.
+            val close = stringEnd(i)
+            if (close < 0) return -1
+            i = close + 1
         }
     }
 

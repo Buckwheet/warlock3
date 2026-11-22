@@ -290,20 +290,27 @@ class WraythProtocolHandler {
             unknownTagEvents.clear()
         }
 
-        // The old visitor recorded a tag when it reached it, so a later listener failure keeps those
-        // sightings; a scanner failure throws outside these calls and still records none.
-        fun callListener(block: () -> WraythEvent?): WraythEvent? =
-            try {
+        // The old pipeline accepted a whole line before running a listener, so a scan failure wins:
+        // hold the first listener exception, finish scanning, then keep the earlier sightings and
+        // rethrow it. The rest of the line is not visited, as the old visitor's caller stopped there.
+        var listenerFailure: Exception? = null
+
+        fun callListener(block: () -> WraythEvent?): WraythEvent? {
+            if (listenerFailure != null) return null
+            return try {
                 block()
             } catch (e: Exception) {
-                reportUnknownTags()
-                throw e
+                listenerFailure = e
+                null
             }
+        }
 
         fun close(tag: OpenTag): WraythEvent? =
             callListener { elementListeners[tag.name]?.endElement(tag.element.attributes, tag.chars.toString()) }
 
         WraythMarkupScanner.scan(line) { content ->
+            // The scan still has to finish to reject the line before any failure is reported.
+            if (listenerFailure != null) return@scan
             when (content) {
                 is StartElement -> {
                     lineHasTags = true
@@ -380,6 +387,7 @@ class WraythProtocolHandler {
         }
         // The old parser visited a line only after accepting it, so these count as seen only now.
         reportUnknownTags()
+        listenerFailure?.let { throw it }
         // Close remaining open tags - rule #5
         while (tagStack.isNotEmpty()) {
             close(tagStack.removeFirst())?.let { events.add(it) }

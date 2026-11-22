@@ -72,6 +72,8 @@ class WraythProtocolHandlerTests {
         // A lone '&' is neither TEXT nor a reference: text before it survives, the rest is lost.
         assertEquals(listOf(eol), parse("&"))
         assertEquals(listOf(WraythDataReceivedEvent("A "), eol), parse("A & B"))
+        // A failed named reference loses only its own match; a numeric-looking tail is still text.
+        assertEquals(listOf(WraythDataReceivedEvent("12;x"), eol), parse("&bad#12;x"))
         assertEquals(
             listOf(WraythDataReceivedEvent("A "), WraythDataReceivedEvent("&"), WraythDataReceivedEvent(" B"), eol),
             parse("A &amp; B"),
@@ -158,6 +160,8 @@ class WraythProtocolHandlerTests {
         // tag, but " outside" never becomes text.
         assertEquals(listOf(WraythEolEvent(true)), parse("</d \"unterminated"))
         assertEquals(link + WraythEolEvent(true), parse("<d>look</d \"unterminated> outside"))
+        // A quote before the name swallows the line the same way, leaving the close nameless.
+        assertEquals(listOf(WraythParseErrorEvent("</\"d> outside")), parse("</\"d> outside"))
     }
 
     @Test
@@ -176,6 +180,14 @@ class WraythProtocolHandlerTests {
         assertEquals(
             listOf(WraythUnhandledTagEvent(tag = "newTag", firstSighting = false), WraythEolEvent(true)),
             listenerThrew.parseLine("<newTag/>"),
+        )
+        // When a listener and the scan both fail, the scan's failure wins, as it did when the old
+        // pipeline rejected the line before visiting it.
+        val bothFailed = WraythProtocolHandler()
+        assertEquals(listOf(WraythParseErrorEvent("<newTag/><cli/></")), bothFailed.parseLine("<newTag/><cli/></"))
+        assertEquals(
+            listOf(WraythUnhandledTagEvent(tag = "newTag", firstSighting = true), WraythEolEvent(true)),
+            bothFailed.parseLine("<newTag/>"),
         )
     }
 
