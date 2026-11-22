@@ -228,8 +228,6 @@ class WraythClient(
 
     private val logMutex = Mutex()
     private val logBuffer = ArrayDeque<suspend () -> Unit>()
-
-    // Set once close() has retired the session's logging, under [logMutex].
     private var logClosed = false
     private var logName: String? = null
 
@@ -469,11 +467,10 @@ class WraythClient(
                     val characterId = "${event.game}:${event.character}".lowercase()
                     _characterId.value = characterId
                     logMutex.withLock {
-                        if (!logClosed) {
-                            logName = "${event.game}_${event.character}"
-                            logBuffer.forEach { it() }
-                            logBuffer.clear()
-                        }
+                        if (logClosed) return@withLock
+                        logName = "${event.game}_${event.character}"
+                        logBuffer.forEach { it() }
+                        logBuffer.clear()
                     }
                     if (characterRepository.getCharacter(characterId) == null) {
                         characterRepository.saveCharacter(
@@ -1270,8 +1267,7 @@ class WraythClient(
 
     override fun close() {
         scope.cancel()
-        // Off [scope], which was just cancelled: retiring the character's logger has to finish
-        // even though the session it belonged to is over.
+        // Off [scope], which was just cancelled: the logger is retired even after the session ends.
         CoroutineScope(ioDispatcher).launch {
             logMutex.withLock {
                 logClosed = true
@@ -1292,8 +1288,6 @@ class WraythClient(
 
     private suspend fun logSimple(message: () -> String) = logBuffered { name -> fileLogging.logSimple(name, message) }
 
-    // Until <app> names the character, lines wait in a bounded buffer. Each closure resolves the
-    // name when it runs, and a line logged after close() is dropped rather than reopening a logger.
     private suspend fun logBuffered(write: suspend (String) -> Unit) {
         logMutex.withLock {
             if (logClosed) return
