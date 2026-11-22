@@ -115,6 +115,7 @@ import warlockfe.warlock3.compose.observeSkin
 import warlockfe.warlock3.compose.openPrefsDatabase
 import warlockfe.warlock3.compose.util.LocalSkin
 import warlockfe.warlock3.compose.util.SentryCrashReporter
+import warlockfe.warlock3.compose.util.configureWarlockImageLoader
 import warlockfe.warlock3.compose.util.rememberSafeClipboard
 import warlockfe.warlock3.core.client.JavaProxy
 import warlockfe.warlock3.core.client.WarlockSocket
@@ -231,6 +232,8 @@ private class WarlockCommand : CliktCommand() {
         }
         if (refused) logger.i { "The running Warlock instance refused this launch; continuing without it" }
         cleanups += { endpoint?.close() }
+        // Bound the process-wide Coil cache before the first image is loaded.
+        configureWarlockImageLoader()
         val credentials = parseCredentials(logger)
 
         // Settings that are on disk but unreadable stop the launch here rather than further in.

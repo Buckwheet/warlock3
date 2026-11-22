@@ -7,6 +7,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.window.ComposeUIViewController
 import co.touchlab.kermit.Logger
 import warlockfe.warlock3.compose.util.LocalSkin
+import warlockfe.warlock3.compose.util.configureWarlockImageLoader
 
 @Suppress("ktlint:standard:function-naming")
 fun MainViewController() =
@@ -17,6 +18,7 @@ fun MainViewController() =
         val logger = remember { Logger.withTag("WarlockiOS") }
 
         remember {
+            configureWarlockImageLoader()
             appContainer.observeSkin(logger)
             true
         }

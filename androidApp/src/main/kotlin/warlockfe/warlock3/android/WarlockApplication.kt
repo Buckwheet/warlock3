@@ -12,6 +12,7 @@ import warlockfe.warlock3.compose.crash.CrashReporting
 import warlockfe.warlock3.compose.observeSkin
 import warlockfe.warlock3.compose.openPrefsDatabase
 import warlockfe.warlock3.compose.util.SentryCrashReporter
+import warlockfe.warlock3.compose.util.configureWarlockImageLoader
 import warlockfe.warlock3.core.client.JavaProxy
 import warlockfe.warlock3.core.client.WarlockProxy
 import warlockfe.warlock3.core.prefs.PrefsDatabase
@@ -25,6 +26,9 @@ class WarlockApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+
+        // Bound the process-wide Coil cache before the first image is loaded.
+        configureWarlockImageLoader()
 
         // Before anything else, so a crash during startup still gets reported -- but only if the
         // user has already said they want that; on a first launch nothing is sent until they answer
