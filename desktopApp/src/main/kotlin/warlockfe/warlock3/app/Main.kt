@@ -181,11 +181,12 @@ private class WarlockCommand : CliktCommand() {
      * ends. Startup itself can ask to stop (a fatal `--connection`, an unreadable settings file),
      * and the desktop loop returns when the last window closes; both leave through this finally, so
      * the container's selector and HTTP client do not depend on the composition ever having been
-     * created. A process exit waits for that cleanup rather than racing it.
+     * created. The process exit is ours, after that cleanup: Nucleus is told not to exit on its own,
+     * because `System.exit` there would skip the finally rather than wait for it.
      */
     override fun run() {
         val cleanups = mutableListOf<() -> Unit>()
-        var exitStatus: Int? = null
+        var exitStatus = 0
         try {
             runApplication(cleanups)
         } catch (e: StartupExit) {
@@ -193,7 +194,7 @@ private class WarlockCommand : CliktCommand() {
         } finally {
             cleanups.forEach { cleanup -> runCatching { cleanup() } }
         }
-        exitStatus?.let { exitProcess(it) }
+        exitProcess(exitStatus)
     }
 
     @OptIn(FlowPreview::class, ExperimentalFoundationApi::class)
@@ -285,7 +286,9 @@ private class WarlockCommand : CliktCommand() {
         val updateSupported = updater.isUpdateSupported()
 
         // Tao windows: the native event loop owns the main thread and there is no AWT in the process.
-        nucleusApplication(enableSingleInstance = false) {
+        // Nucleus must return to run() rather than calling System.exit itself, so the cleanup
+        // boundary there closes the selector and HTTP client before the process ends.
+        nucleusApplication(enableSingleInstance = false, exitProcessOnExit = false) {
             val themeSetting by appContainer.clientSettings.observeTheme().collectAsState(ThemeSetting.AUTO)
             val darkMode =
                 when (themeSetting) {
@@ -653,7 +656,7 @@ private class WarlockCommand : CliktCommand() {
     ): Nothing {
         logger.e { problem.message }
         System.err.println(problem.message)
-        nucleusApplication(enableSingleInstance = false) {
+        nucleusApplication(enableSingleInstance = false, exitProcessOnExit = false) {
             WarlockDesktopTheme(isDark = isSystemInDarkTheme()) {
                 // A top-level window rather than the WarlockAlertDialog used everywhere else: that
                 // one is a dialog, owned by an application window, and here there is no such window.

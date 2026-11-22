@@ -3,10 +3,13 @@ import io.ktor.network.selector.Selectable
 import io.ktor.network.selector.SelectorManager
 import io.ktor.network.sockets.InetSocketAddress
 import io.ktor.network.sockets.aSocket
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -114,12 +117,20 @@ class SelectorOwnershipTests {
             }
         }
 
-    private suspend fun assertUsable(selector: SelectorManager) {
+    private suspend fun assertUsable(selector: RecordingSelectorManager) {
         val server = aSocket(selector).tcp().bind("127.0.0.1", 0)
         try {
             val port = (server.localAddress as InetSocketAddress).port
-            val socket = withTimeout(5.seconds) { aSocket(selector).tcp().connect("127.0.0.1", port) }
-            socket.close()
+            coroutineScope {
+                // Accept is the operation that has to go through the selector. A loopback connect
+                // can complete synchronously without ever consulting it, so a connect alone would
+                // pass even with a closed selector; waiting for ACCEPT interest and then making one
+                // is what proves the selector still handles I/O.
+                val accepted = async { withTimeout(5.seconds) { server.accept().close() } }
+                withTimeout(5.seconds) { selector.acceptAwaited.await() }
+                aSocket(selector).tcp().connect("127.0.0.1", port).close()
+                accepted.await()
+            }
         } finally {
             server.close()
         }
@@ -136,6 +147,9 @@ private class RecordingSelectorManager(
 ) : SelectorManager by delegate {
     private val selectCalls = AtomicInteger()
 
+    /** Completed the first time an `accept()` waits on this selector. */
+    val acceptAwaited = CompletableDeferred<Unit>()
+
     val selects: Int get() = selectCalls.get()
 
     override suspend fun select(
@@ -143,6 +157,7 @@ private class RecordingSelectorManager(
         interest: SelectInterest,
     ) {
         selectCalls.incrementAndGet()
+        if (interest == SelectInterest.ACCEPT) acceptAwaited.complete(Unit)
         delegate.select(selectable, interest)
     }
 
