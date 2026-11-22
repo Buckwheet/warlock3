@@ -176,25 +176,17 @@ private class WarlockCommand : CliktCommand() {
     ).flag()
     val singleInstance: Boolean by option("--single-instance", help = "Run in single-instance multi-window mode").boolean().default(true)
 
-    /**
-     * Runs the application and guarantees that whatever the launch acquired is released, however it
-     * ends. Startup itself can ask to stop (a fatal `--connection`, an unreadable settings file),
-     * and the desktop loop returns when the last window closes; both leave through this finally, so
-     * the container's selector and HTTP client do not depend on the composition ever having been
-     * created. The process exit is ours, after that cleanup: Nucleus is told not to exit on its own,
-     * because `System.exit` there would skip the finally rather than wait for it.
-     */
     override fun run() {
         val cleanups = mutableListOf<() -> Unit>()
-        var exitStatus = 0
+        var status = 0
         try {
             runApplication(cleanups)
         } catch (e: StartupExit) {
-            exitStatus = e.status
+            status = e.status
         } finally {
-            cleanups.forEach { cleanup -> runCatching { cleanup() } }
+            cleanups.forEach { runCatching { it() } }
         }
-        exitProcess(exitStatus)
+        exitProcess(status)
     }
 
     @OptIn(FlowPreview::class, ExperimentalFoundationApi::class)
@@ -238,7 +230,6 @@ private class WarlockCommand : CliktCommand() {
             exitProcess(0)
         }
         if (refused) logger.i { "The running Warlock instance refused this launch; continuing without it" }
-        // The listener exists from here on: whatever ends the launch from now, it is released.
         cleanups += { endpoint?.close() }
         val credentials = parseCredentials(logger)
 
@@ -260,8 +251,6 @@ private class WarlockCommand : CliktCommand() {
             } catch (e: SettingsUnreadableException) {
                 reportUnreadableSettingsAndExit(e.problem, logger)
             }
-        // From here on the container owns the shared selector and HTTP client; the finally in
-        // run() is what closes them, whether startup or the desktop loop ends the launch.
         cleanups += { runBlocking { appContainer.close() } }
         val simuCert = runBlocking { Res.readBytes("files/simu.pem") }
 
@@ -286,8 +275,6 @@ private class WarlockCommand : CliktCommand() {
         val updateSupported = updater.isUpdateSupported()
 
         // Tao windows: the native event loop owns the main thread and there is no AWT in the process.
-        // Nucleus must return to run() rather than calling System.exit itself, so the cleanup
-        // boundary there closes the selector and HTTP client before the process ends.
         nucleusApplication(enableSingleInstance = false, exitProcessOnExit = false) {
             val themeSetting by appContainer.clientSettings.observeTheme().collectAsState(ThemeSetting.AUTO)
             val darkMode =
@@ -607,8 +594,6 @@ private class WarlockCommand : CliktCommand() {
                         )
                     }
                 }
-                // The container's shared selector and HTTP client are released by the cleanup
-                // boundary in run(), which covers startup and the desktop loop alike.
             }
         }
     }

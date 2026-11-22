@@ -122,15 +122,7 @@ class AppContainer(
 ) {
     val externalScope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
-    /**
-     * One NIO selector for every SGE and telnet connection. Each [SelectorManager] is a thread plus
-     * native file descriptors, so creating one per login/connect leaked both; the sockets are
-     * handed this one instead, and [close] is the only place that closes it. Only a selector that
-     * something asked for is built, so closing a container that never connected touches nothing.
-     * Ktor's JVM selector exposes no job of its own, so the actor runs under [selectorJob]: closing
-     * the selector drains it, and completing that job is what lets [close] await the teardown
-     * instead of exiting with the NIO thread still winding down.
-     */
+    // One selector for every SGE and telnet connection; the job lets close() await its actor.
     private val selectorJob = SupervisorJob()
     private val lazySelectorManager = lazy { SelectorManager(selectorJob + ioDispatcher) }
 
@@ -407,36 +399,28 @@ class AppContainer(
         )
     }
 
-    /**
-     * CIO's dispatcher, kept so close can wait for the teardown Ktor runs on coroutines of its own:
-     * closing the engine only completes its requests job, while a separate coroutine then closes
-     * the engine's selector and the selector's actor finishes at its own pace. Every job dispatched
-     * through this wrapper is recorded until it completes, which is what lets [close] await both.
-     */
     private val cioDispatcher = JobTrackingDispatcher(ioDispatcher)
 
-    private val lazyMudMobileHttpClient =
-        lazy {
-            HttpClient(CIO) {
-                engine {
-                    dispatcher = cioDispatcher
-                }
-                // The REST API rides this client, and so does the game stream: MUD Mobile's router
-                // speaks WebSocket, which is the one transport every platform we target can open.
-                install(WebSockets)
-                install(HttpTimeout) {
-                    // The bound on the API calls, so a service that is down or mid-maintenance fails
-                    // with something to show the user instead of sitting there. CIO defaults to the
-                    // same 15s, but only the plugin's is a number: the engine's goes unreported, which
-                    // is what left "request_timeout=unknown ms" in the log of a real outage. It does not
-                    // touch the game stream either way - both the plugin and the engine exempt WebSocket
-                    // requests, which is what lets the router hold a connection through its cold boot.
-                    requestTimeoutMillis = 15_000
-                }
-            }
-        }
+    private val lazyMudMobileHttpClient = lazy(::newMudMobileHttpClient)
 
     val mudMobileHttpClient: HttpClient get() = lazyMudMobileHttpClient.value
+
+    private fun newMudMobileHttpClient(): HttpClient =
+        HttpClient(CIO) {
+            engine { dispatcher = cioDispatcher }
+            // The REST API rides this client, and so does the game stream: MUD Mobile's router
+            // speaks WebSocket, which is the one transport every platform we target can open.
+            install(WebSockets)
+            install(HttpTimeout) {
+                // The bound on the API calls, so a service that is down or mid-maintenance fails
+                // with something to show the user instead of sitting there. CIO defaults to the
+                // same 15s, but only the plugin's is a number: the engine's goes unreported, which
+                // is what left "request_timeout=unknown ms" in the log of a real outage. It does not
+                // touch the game stream either way - both the plugin and the engine exempt WebSocket
+                // requests, which is what lets the router hold a connection through its cold boot.
+                requestTimeoutMillis = 15_000
+            }
+        }
 
     val mudMobileApi by lazy { MudMobileApi(mudMobileHttpClient) }
 
@@ -577,50 +561,22 @@ class AppContainer(
         )
     }
 
-    /**
-     * Releases what only this container owns. The SGE and telnet clients are handed [selectorManager]
-     * rather than making their own, so closing it here is what actually stops the NIO thread and
-     * releases its descriptors when the app exits. Only resources something built are touched, and
-     * every close is followed by a join: Ktor finishes the selector's and CIO's teardown on
-     * coroutines of its own, so returning from here without waiting would let a process exit cut
-     * them off. The closes are issued before any join, and the joins share one deadline, so a
-     * selector that is slow to stop cannot keep the HTTP client from closing at all.
-     */
     @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun close() {
-        val closeSelector = lazySelectorManager.isInitialized()
-        val closeHttpClient = lazyMudMobileHttpClient.isInitialized()
-        if (closeSelector) {
-            selectorManager.close()
-            selectorJob.complete()
+        val selector = lazySelectorManager.takeIf { it.isInitialized() }?.value
+        val client = lazyMudMobileHttpClient.takeIf { it.isInitialized() }?.value
+        val engineJob = client?.engine?.coroutineContext?.get(Job)
+        selector?.close()
+        selectorJob.complete()
+        client?.close()
+        withTimeoutOrNull(2.seconds) {
+            (listOfNotNull(selectorJob, engineJob) + engineJob?.parent?.children.orEmpty() + cioDispatcher.activeJobs)
+                .filterNot { it.isCompleted }
+                .forEach { it.join() }
         }
-        // The engine's requests job is only the first half: a separate coroutine joins it, then
-        // closes the engine's selector, whose actor then finishes on the dispatcher. The client job
-        // and its parent's children cover that cleanup coroutine; the dispatcher covers the actor.
-        val engineJob = if (closeHttpClient) mudMobileHttpClient.engine.coroutineContext[Job] else null
-        if (closeHttpClient) mudMobileHttpClient.close()
-        withTimeoutOrNull(closeTimeout) {
-            buildList {
-                if (closeSelector) add(selectorJob)
-                if (engineJob != null) {
-                    add(engineJob)
-                    engineJob.parent?.children?.forEach { add(it) }
-                    addAll(cioDispatcher.activeJobs)
-                }
-            }.filterNot { it.isCompleted }.forEach { it.join() }
-        }
-    }
-
-    private companion object {
-        /** A wedged connection must not hang the exit; both closes are best-effort past this. */
-        val closeTimeout = 2.seconds
     }
 }
 
-/**
- * A dispatcher that remembers which coroutines it runs, so their owner can wait for them to finish.
- * Only a job's first dispatch is recorded: later resumptions of the same coroutine are not new work.
- */
 private class JobTrackingDispatcher(
     private val delegate: CoroutineDispatcher,
 ) : CoroutineDispatcher() {

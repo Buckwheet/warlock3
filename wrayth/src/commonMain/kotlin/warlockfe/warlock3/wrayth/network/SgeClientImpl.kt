@@ -46,8 +46,8 @@ class SgeClientImpl(
 ) : SgeClient {
     private val logger = Logger.withTag("SgeClient")
 
-    // A selector is a thread plus a set of native FDs, not something to create per login: callers
-    // that have one to share pass it in, and only a client that had to make its own closes it.
+    // A selector is a thread plus native FDs, not something to make per login: only a client that
+    // had to create its own closes it.
     private val ownsSelectorManager = selectorManager == null
     val selectorManager: SelectorManager = selectorManager ?: SelectorManager(ioDispatcher)
     private var closeConnection: (() -> Unit)? = null

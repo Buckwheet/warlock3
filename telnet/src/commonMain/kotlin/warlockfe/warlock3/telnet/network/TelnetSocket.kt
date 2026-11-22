@@ -26,8 +26,7 @@ class TelnetSocket(
 ) {
     private val logger = Logger.withTag("TelnetSocket")
 
-    // Only a selector this socket had to create is this socket's to close; a shared one lives as
-    // long as the container that owns it.
+    // Only a selector this socket had to create is its to close; a shared one outlives it.
     private val ownsSelector = selectorManager == null
     private val selector = selectorManager ?: SelectorManager(ioDispatcher)
 

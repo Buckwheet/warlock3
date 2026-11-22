@@ -2,12 +2,16 @@ import io.ktor.network.selector.SelectInterest
 import io.ktor.network.selector.Selectable
 import io.ktor.network.selector.SelectorManager
 import io.ktor.network.sockets.InetSocketAddress
+import io.ktor.network.sockets.Socket
 import io.ktor.network.sockets.aSocket
 import io.ktor.network.sockets.openWriteChannel
 import io.ktor.utils.io.writeByteArray
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -21,54 +25,70 @@ private val timeout = 5.seconds
 /** Closing one telnet connection must not take the shared selector down with it. */
 class TelnetSocketSelectorOwnershipTests {
     @Test
-    fun socketUsesInjectedSelectorAndLeavesItOpen() =
+    fun socketUsesSharedSelectorAndLeavesItOpen(): Unit =
         runBlocking {
-            RecordingSelectorManager().use { shared ->
-                // Bound on the selector under test: the socket's READ completes the reply, and the
-                // accept after close shows the selector is still running.
+            SelectorManager(Dispatchers.IO).use { shared ->
                 aSocket(shared).tcp().bind("127.0.0.1", 0).use { server ->
                     val host = "127.0.0.1"
                     val port = (server.localAddress as InetSocketAddress).port
-                    coroutineScope {
-                        launch {
-                            repeat(2) { n ->
-                                server.accept().use { socket ->
-                                    if (n > 0) return@use
-                                    withTimeout(timeout) { shared.awaitRead() }
-                                    // One byte, because a read may return less than was sent.
-                                    socket.openWriteChannel(autoFlush = true).writeByteArray(byteArrayOf('a'.code.toByte()))
-                                }
-                            }
-                        }
-                        val socket = TelnetSocket(Dispatchers.IO, shared)
-                        try {
-                            withTimeout(timeout) { socket.connect(host, port, tls = false) }
-                            val buffer = ByteArray(1)
-                            assertTrue(withTimeout(timeout) { socket.read(buffer) } == 1)
-                            assertTrue(buffer.decodeToString() == "a")
-                        } finally {
-                            socket.close()
-                        }
-                        withTimeout(timeout) { aSocket(shared).tcp().connect(host, port) }.close()
+                    val recorder = RecordingSelectorManager(shared)
+                    launch { replyAfterRead(recorder, { server.accept() }, byteArrayOf('a'.code.toByte())) }
+                    val socket = TelnetSocket(Dispatchers.IO, recorder)
+                    try {
+                        withTimeout(timeout) { socket.connect(host, port, tls = false) }
+                        // One byte, because a read may return less than was sent.
+                        val buffer = ByteArray(1)
+                        assertTrue(withTimeout(timeout) { socket.read(buffer) } == 1)
+                        assertTrue(buffer.decodeToString() == "a")
+                    } finally {
+                        socket.close()
                     }
+                    probeAccept(shared, host) { aSocket(shared).tcp().connect(host, it).close() }
                 }
             }
         }
 }
 
-/** A real selector that reports the next READ wait, so the socket must have registered interest. */
-private class RecordingSelectorManager(
-    private val delegate: SelectorManager = SelectorManager(Dispatchers.IO),
-) : SelectorManager by delegate {
-    private val read = CompletableDeferred<Unit>()
+/** Answers only once [recorder] waits for READ, so the socket's interest reached the shared selector. */
+private suspend fun replyAfterRead(
+    recorder: RecordingSelectorManager,
+    accept: suspend () -> Socket,
+    reply: ByteArray,
+) {
+    accept().use {
+        recorder.await(SelectInterest.READ)
+        it.openWriteChannel(autoFlush = true).writeByteArray(reply)
+    }
+}
 
-    suspend fun awaitRead() = read.await()
+/** Connects only once a fresh accept parks on [shared], so a dead selector cannot pass unnoticed. */
+private suspend fun CoroutineScope.probeAccept(
+    shared: SelectorManager,
+    host: String,
+    connect: suspend (Int) -> Unit,
+) {
+    val probe = RecordingSelectorManager(shared)
+    aSocket(probe).tcp().bind(host, 0).use { server ->
+        val accepted = async { server.accept() }
+        probe.await(SelectInterest.ACCEPT)
+        connect((server.localAddress as InetSocketAddress).port)
+        accepted.await().close()
+    }
+}
+
+/** A real selector that reports the interests asked of it; one instance per consumer or probe. */
+private class RecordingSelectorManager(
+    private val delegate: SelectorManager,
+) : SelectorManager by delegate {
+    private val events = Channel<SelectInterest>(Channel.UNLIMITED)
+
+    suspend fun await(interest: SelectInterest) = withTimeout(timeout) { events.receiveAsFlow().first { it == interest } }
 
     override suspend fun select(
         selectable: Selectable,
         interest: SelectInterest,
     ) {
-        if (interest == SelectInterest.READ) read.complete(Unit)
+        events.trySend(interest)
         delegate.select(selectable, interest)
     }
 }
