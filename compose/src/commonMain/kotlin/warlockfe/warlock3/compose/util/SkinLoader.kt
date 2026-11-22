@@ -36,7 +36,7 @@ object SkinLoader {
                 ?: entries.entries.firstOrNull { it.key.endsWith(".json", ignoreCase = true) }?.value
                 ?: throw IllegalArgumentException("Zip skin does not contain a .json file")
         val skin = json.decodeFromString<Map<String, SkinObject>>(skinJson.decodeToString())
-        return skin.mapValues { (_, skinObject) -> skinObject.resolveFiles(entries) }
+        return skin.mapValues { (_, skinObject) -> skinObject.resolveFiles(entries).predecode() }
     }
 }
 
@@ -44,7 +44,7 @@ private fun SkinObject.resolveFiles(entries: Map<String, ByteArray>): SkinObject
     copy(
         image = image?.resolveFile(entries),
         children = children.mapValues { (_, child) -> child.resolveFiles(entries) },
-    ).predecode()
+    )
 
 private fun SkinImage.resolveFile(entries: Map<String, ByteArray>): SkinImage {
     val reference = file

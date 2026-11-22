@@ -43,20 +43,32 @@ data class SkinImage(
     // image, for skin entries that reference a built-in asset instead of carrying their own bytes.
     val name: String? = null,
 ) {
-    // Decoded [data] bytes, computed once so repeated renders and image loaders see one instance.
+    // Decoded [data] bytes, computed once so repeated renders and image loaders see one instance,
+    // plus whether decoding was attempted so malformed data is not decoded again on every call.
     @Transient
     private var cachedBytes: ByteArray? = null
+
+    @Transient
+    private var resolved: Boolean = false
 
     /** The decoded image bytes, or null when there are none. Repeated calls return the same array. */
     fun decodedBytes(): ByteArray? {
         cachedBytes?.let { return it }
-        val decoded = data?.let { runCatching { Base64.decode(it) }.getOrNull() } ?: return null
-        cachedBytes = decoded
-        return decoded
+        if (resolved) return null
+        cachedBytes = data?.let { tryDecode(it) }
+        resolved = true
+        return cachedBytes
     }
 
     internal fun withResolvedBytes(bytes: ByteArray): SkinImage = copy(data = Base64.encode(bytes)).also { it.cachedBytes = bytes }
 }
+
+private fun tryDecode(value: String): ByteArray? =
+    try {
+        Base64.decode(value)
+    } catch (_: IllegalArgumentException) {
+        null
+    }
 
 /** Decodes every image in this object and its children up front. */
 internal fun SkinObject.predecode(): SkinObject {

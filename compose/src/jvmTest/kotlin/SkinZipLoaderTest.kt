@@ -1,3 +1,4 @@
+import warlockfe.warlock3.compose.model.SkinImage
 import warlockfe.warlock3.compose.util.SkinLoader
 import java.io.ByteArrayOutputStream
 import java.util.zip.CRC32
@@ -158,36 +159,55 @@ class SkinZipLoaderTest {
         assertEquals(Base64.encode(imageBytes), childImage?.data)
     }
 
+    // A 1x1 PNG, so the decoded bytes are a real image rather than an arbitrary byte string.
+    private val pngBytes =
+        Base64.decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+        )
+
+    private fun SkinImage.field(name: String) =
+        SkinImage::class.java
+            .getDeclaredField(name)
+            .apply { isAccessible = true }
+            .get(this)
+
     @Test
-    fun decoded_bytes_are_cached_for_json_skin() {
-        val imageBytes = byteArrayOf(1, 2, 3)
+    fun decoded_bytes_are_precomputed_for_json_skin() {
         val skinJson =
-            """{ "injury1": { "image": { "type": "image/png", "data": "${Base64.encode(imageBytes)}" } } }"""
+            """{ "injury1": { "image": { "type": "image/png", "data": "${Base64.encode(pngBytes)}" } } }"""
 
-        val skin = SkinLoader.parse(skinJson.toByteArray())
+        val image = SkinLoader.parse(skinJson.toByteArray())["injury1"]?.image
 
-        val image = skin["injury1"]?.image
-        assertContentEquals(imageBytes, image?.decodedBytes())
+        assertContentEquals(pngBytes, image?.field("cachedBytes") as ByteArray?)
+        assertSame(image?.field("cachedBytes"), image?.decodedBytes())
         assertSame(image?.decodedBytes(), image?.decodedBytes())
     }
 
     @Test
-    fun decoded_bytes_are_cached_for_zip_skin() {
-        val imageBytes = byteArrayOf(4, 5, 6)
-        val skinJson = """{ "injury1": { "image": { "file": "injury1.png" } } }"""
-        val zip =
-            zipOf(
-                mapOf(
-                    "skin.json" to skinJson.toByteArray(),
-                    "injury1.png" to imageBytes,
-                ),
-            )
+    fun decoded_bytes_are_precomputed_for_nested_inline_zip_image() {
+        val skinJson =
+            """{ "compass": { "children": { "n": { "image": { "data": "${Base64.encode(pngBytes)}" } } } } }"""
+        val zip = zipOf(mapOf("skin.json" to skinJson.toByteArray()))
+
+        val compass = SkinLoader.parse(zip)["compass"]
+        val image = compass?.children?.get("n")?.image
+
+        assertContentEquals(pngBytes, image?.field("cachedBytes") as ByteArray?)
+        assertSame(image?.field("cachedBytes"), image?.decodedBytes())
+    }
+
+    @Test
+    fun file_references_to_the_same_entry_share_the_precomputed_array() {
+        val skinJson = """{ "a": { "image": { "file": "dot.png" } }, "b": { "image": { "file": "dot.png" } } }"""
+        val zip = zipOf(mapOf("skin.json" to skinJson.toByteArray(), "dot.png" to pngBytes))
 
         val skin = SkinLoader.parse(zip)
+        val a = skin["a"]?.image
+        val b = skin["b"]?.image
 
-        val image = skin["injury1"]?.image
-        assertContentEquals(imageBytes, image?.decodedBytes())
-        assertSame(image?.decodedBytes(), image?.decodedBytes())
+        assertSame(a?.field("cachedBytes"), b?.field("cachedBytes"))
+        assertContentEquals(pngBytes, a?.decodedBytes())
+        assertSame(a?.decodedBytes(), b?.decodedBytes())
     }
 
     @Test
@@ -203,6 +223,9 @@ class SkinZipLoaderTest {
         val skin = SkinLoader.parse(zip)
 
         assertEquals("already-here", skin["injury1"]?.image?.data)
+        // Malformed inline data yields no bytes, and the failure is cached rather than retried.
+        assertEquals(true, skin["injury1"]?.image?.field("resolved"))
+        assertNull(skin["injury1"]?.image?.decodedBytes())
     }
 
     @Test
