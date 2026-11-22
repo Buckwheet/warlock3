@@ -7,6 +7,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import warlockfe.warlock3.compose.model.WindowBounds
+import warlockfe.warlock3.core.sge.SgeSettings
 import java.io.File
 import java.io.InputStream
 import java.net.InetAddress
@@ -100,6 +101,26 @@ class SingleInstanceTest {
         assertNull(decoded?.sgeSecure)
         assertEquals(false, decoded?.exitOnDisconnect)
         assertNull(LaunchRequest.fromPayload("only|two"))
+    }
+
+    @Test
+    fun `a forwarded launch resolves omitted SGE options against the standard defaults`() {
+        val certificate = byteArrayOf(1, 2, 3)
+        val standard = SgeSettings("eaccess.play.net", 7910, certificate, secure = true)
+        // The primary may have started with overrides of its own; a forwarded launch that omits the
+        // flags must still default to TLS exactly as it would in a fresh process.
+        val primaryOverrides = LaunchRequest(sgeHost = "sge.example.com", sgePort = 6555, sgeSecure = false)
+        val primarySettings = primaryOverrides.sgeSettings(standard)
+        val forwarded = LaunchRequest(autoConnectName = "Alice")
+        val resolved = forwarded.sgeSettings(standard)
+        assertEquals(standard.host, resolved.host)
+        assertEquals(standard.port, resolved.port)
+        assertTrue(resolved.secure)
+        assertTrue(resolved.certificate === certificate)
+        // The leak this guards: resolving against the primary's overrides would turn a launch plaintext.
+        assertFalse(forwarded.sgeSettings(primarySettings).secure)
+        // An explicitly forwarded flag still wins over the defaults.
+        assertFalse(LaunchRequest(sgeSecure = false).sgeSettings(standard).secure)
     }
 
     @Test
@@ -1144,6 +1165,68 @@ class SingleInstanceTest {
             } finally {
                 launchReplyHeld.countDown()
                 server.close()
+            }
+        }
+    }
+
+    @Test
+    fun `a peer that never answers confirmation ends unknown without reopening the launch locally`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { primary ->
+                val token = "primary"
+                val published = "${primary.localPort}:$token"
+                portFile.writeText(published)
+                val launchRead = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                val queries = AtomicInteger()
+                thread(isDaemon = true) {
+                    while (true) {
+                        val client = runCatching { primary.accept() }.getOrNull() ?: break
+                        thread(isDaemon = true) {
+                            client.use {
+                                runCatching {
+                                    val input = it.getInputStream().bufferedReader(Charsets.UTF_8)
+                                    val output = it.getOutputStream()
+                                    if (input.readLine() != "_hello=$token") return@use
+                                    output.write("WARLOCK:$token\n".toByteArray(Charsets.UTF_8))
+                                    output.flush()
+                                    val line = input.readLine() ?: return@use
+                                    if (line.startsWith("_query=")) {
+                                        queries.incrementAndGet()
+                                    } else {
+                                        // The full launch arrives and is never answered.
+                                        if (input.readLine() == null) return@use
+                                        launchRead.countDown()
+                                    }
+                                    // Reachable and silent: neither the launch nor its confirmations reply.
+                                    release.await(5, TimeUnit.SECONDS)
+                                }
+                            }
+                        }
+                    }
+                }
+                try {
+                    val started = System.nanoTime()
+                    val endpoint =
+                        SingleInstanceHelper.acquireOrDelegate(
+                            portFile,
+                            logger,
+                            LaunchRequest(autoConnectName = "Alice"),
+                            replyTimeoutMillis = 300,
+                            confirmTimeoutMillis = 500,
+                        ) { _, _, _ -> true }
+                    val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                    assertNull(endpoint)
+                    assertTrue(launchRead.await(5, TimeUnit.SECONDS))
+                    assertTrue(queries.get() >= 1, "confirmation never queried the silent peer")
+                    assertTrue(elapsed < 5_000, "delegation took ${elapsed}ms")
+                    // Unknown after submission: the launch may already own a window, so keep the
+                    // endpoint and never replay it locally.
+                    assertEquals(published, portFile.readText())
+                } finally {
+                    release.countDown()
+                }
             }
         }
     }

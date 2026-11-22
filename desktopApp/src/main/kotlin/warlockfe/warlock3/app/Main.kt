@@ -244,21 +244,30 @@ private class WarlockCommand : CliktCommand() {
         val initialWidth = runBlocking { clientSettings.getWidth() }?.takeIf { it >= 240 } ?: 640
         val initialHeight = runBlocking { clientSettings.getHeight() }?.takeIf { it >= 240 } ?: 480
 
-        val defaultSgeSettings =
+        val standardSgeDefaults =
             SgeSettings(
-                host = sgeHost ?: "eaccess.play.net",
-                port = sgePort ?: 7910,
+                host = "eaccess.play.net",
+                port = 7910,
                 certificate = simuCert,
-                secure = sgeSecure ?: true,
+                secure = true,
+            )
+        // The primary's flags apply to this process's own windows, never to launches forwarded here:
+        // a later launch that omits them must get the same defaults it would as a fresh process.
+        val primarySgeSettings =
+            SgeSettings(
+                host = sgeHost ?: standardSgeDefaults.host,
+                port = sgePort ?: standardSgeDefaults.port,
+                certificate = standardSgeDefaults.certificate,
+                secure = sgeSecure ?: standardSgeDefaults.secure,
             )
 
         val games =
             mutableStateListOf<GameState>().apply {
-                addAll(createInitialGameStates(appContainer, credentials, defaultSgeSettings, logger))
+                addAll(createInitialGameStates(appContainer, credentials, primarySgeSettings, logger))
                 forEach {
                     it.initialBounds = WindowBounds(width, height, positionX, positionY)
                     it.exitOnDisconnect = exitOnDisconnect
-                    it.sgeSettings = defaultSgeSettings
+                    it.sgeSettings = primarySgeSettings
                 }
             }
 
@@ -397,7 +406,7 @@ private class WarlockCommand : CliktCommand() {
                             GameState().apply {
                                 initialBounds = WindowBounds(request.width, request.height, request.positionX, request.positionY)
                                 exitOnDisconnect = request.exitOnDisconnect
-                                sgeSettings = request.sgeSettings(defaultSgeSettings)
+                                sgeSettings = request.sgeSettings(standardSgeDefaults)
                                 // Before composition: no auto-connect or manual login may race this.
                                 autoConnectAttempted = request.hasLoginTarget
                                 loginInProgress = request.hasLoginTarget
@@ -406,7 +415,7 @@ private class WarlockCommand : CliktCommand() {
                         loginJobs[state] =
                             launch(Dispatchers.IO) {
                                 try {
-                                    launchGame(appContainer, request, state, state.sgeSettings ?: defaultSgeSettings, logger)
+                                    launchGame(appContainer, request, state, state.sgeSettings ?: standardSgeDefaults, logger)
                                         ?.let { logger.e { "Forwarded window failed: ${it.message}" } }
                                 } catch (e: CancellationException) {
                                     throw e
@@ -513,7 +522,7 @@ private class WarlockCommand : CliktCommand() {
                                         games.add(GameState().apply { autoConnectAttempted = true })
                                     },
                                     showUpdateDialog = { showUpdateDialog = true },
-                                    sgeSettings = gameState.sgeSettings ?: defaultSgeSettings,
+                                    sgeSettings = gameState.sgeSettings ?: standardSgeDefaults,
                                 )
                                 LaunchedEffect(windowState, bounds) {
                                     if ((bounds?.positionX == null) == (bounds?.positionY == null)) return@LaunchedEffect

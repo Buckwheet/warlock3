@@ -215,6 +215,7 @@ object SingleInstanceHelper {
     private const val HOST = "127.0.0.1"
     internal const val DEFAULT_TIMEOUT_MILLIS = 5000L
     private const val QUERY_TIMEOUT_MILLIS = 500
+    internal const val QUERY_TOTAL_TIMEOUT_MILLIS = 2000L
     private val processLocks = ConcurrentHashMap<String, ReentrantLock>()
 
     private fun <T> File.withPortFileLock(block: () -> T): T {
@@ -295,6 +296,7 @@ object SingleInstanceHelper {
         request: LaunchRequest,
         logger: Logger,
         replyTimeoutMillis: Long,
+        confirmTimeoutMillis: Long,
         onProbeFailedBeforeCleanup: () -> Unit,
     ): Delegation {
         val (port, token) =
@@ -302,6 +304,9 @@ object SingleInstanceHelper {
                 ?: return Delegation.Absent
         val id = UUID.randomUUID().toString()
         val deadline = System.currentTimeMillis() + replyTimeoutMillis
+        // Confirmations are retried within their own bound; a live peer that never answers must not
+        // keep the caller polling forever after its request was delivered.
+        val confirmDeadline = deadline + confirmTimeoutMillis
         var reply = exchange(port, token, "_deadline=$deadline&id=$id\n${request.toPayload()}", deadline)
         // Once submitted, only a refusal proves no window was registered; a lost endpoint is unknown.
         val submitted = reply == Reply.Ambiguous || reply == Reply.Pending
@@ -311,9 +316,12 @@ object SingleInstanceHelper {
             if (reply == Reply.Stale || reply == Reply.Unreachable) {
                 return if (submitted) Delegation.Unknown else break
             }
-            Thread.sleep(50)
-            reply =
-                exchange(port, token, "_query=$id&deadline=$deadline", System.currentTimeMillis() + QUERY_TIMEOUT_MILLIS, confirming = true)
+            val remaining = confirmDeadline - System.currentTimeMillis()
+            // The launch is committed once submitted: expiry is unknown, not a reason to fall back.
+            if (remaining <= 0) return Delegation.Unknown
+            Thread.sleep(minOf(50L, remaining))
+            val attemptDeadline = minOf(System.currentTimeMillis() + QUERY_TIMEOUT_MILLIS, confirmDeadline)
+            reply = exchange(port, token, "_query=$id&deadline=$deadline", attemptDeadline, confirming = true)
         }
         onProbeFailedBeforeCleanup()
         removePortFile(portFile, port, token, logger)
@@ -325,13 +333,14 @@ object SingleInstanceHelper {
         logger: Logger,
         request: LaunchRequest,
         replyTimeoutMillis: Long = DEFAULT_TIMEOUT_MILLIS,
+        confirmTimeoutMillis: Long = QUERY_TOTAL_TIMEOUT_MILLIS,
         onBeginShutdown: () -> Unit = {},
         onQuery: (String) -> Boolean? = { false },
         onRefused: () -> Unit = {},
         onLaunchReceived: (LaunchRequest, Long, String?) -> Boolean,
     ): SingleInstanceListener? {
         while (true) {
-            when (delegateToExisting(portFile, request, logger, replyTimeoutMillis) {}) {
+            when (delegateToExisting(portFile, request, logger, replyTimeoutMillis, confirmTimeoutMillis) {}) {
                 Delegation.Delegated, Delegation.Unknown -> return null
                 Delegation.Refused -> return null.also { onRefused() }
                 Delegation.Absent -> Unit
@@ -359,9 +368,10 @@ object SingleInstanceHelper {
         request: LaunchRequest,
         logger: Logger,
         replyTimeoutMillis: Long = DEFAULT_TIMEOUT_MILLIS,
+        confirmTimeoutMillis: Long = QUERY_TOTAL_TIMEOUT_MILLIS,
         onProbeFailedBeforeCleanup: () -> Unit = {},
     ): Boolean =
-        delegateToExisting(portFile, request, logger, replyTimeoutMillis, onProbeFailedBeforeCleanup)
+        delegateToExisting(portFile, request, logger, replyTimeoutMillis, confirmTimeoutMillis, onProbeFailedBeforeCleanup)
             // An unknown outcome may already be a registered window; never replay it locally.
             .let { it != Delegation.Refused && it != Delegation.Absent }
 
