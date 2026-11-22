@@ -308,7 +308,7 @@ class WraythProtocolHandler {
         fun close(tag: OpenTag): WraythEvent? =
             callListener { elementListeners[tag.name]?.endElement(tag.element.attributes, tag.chars.toString()) }
 
-        WraythMarkupScanner.scan(line) { content ->
+        WraythMarkupScanner(line) scan@{ content ->
             // The scan still has to finish to reject the line before any failure is reported.
             if (listenerFailure != null) return@scan
             when (content) {
@@ -384,7 +384,7 @@ class WraythProtocolHandler {
                     }
                 }
             }
-        }
+        }.scan()
         // The old parser visited a line only after accepting it, so these count as seen only now.
         reportUnknownTags()
         listenerFailure?.let { throw it }

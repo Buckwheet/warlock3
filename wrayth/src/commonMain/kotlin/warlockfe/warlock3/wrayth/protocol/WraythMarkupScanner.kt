@@ -2,17 +2,8 @@ package warlockfe.warlock3.wrayth.protocol
 
 import warlockfe.warlock3.wrayth.util.unescapeXml
 
-// Single-pass replacement for the WraythLexer + WraythParser + WraythNodeVisitor pipeline on one
-// line, keeping its quirks (inner quotes in values, skipped comments, malformed tags yielding no
-// element). The handler tests pin the behavior.
-internal object WraythMarkupScanner {
-    fun scan(
-        line: String,
-        emit: (Content) -> Unit,
-    ) = LineScanner(line, emit).scan()
-}
-
-private class LineScanner(
+// Single-pass replacement for the WraythLexer + WraythParser + WraythNodeVisitor pipeline, quirks included.
+internal class WraythMarkupScanner(
     private val line: String,
     private val emit: (Content) -> Unit,
 ) {
@@ -47,11 +38,14 @@ private class LineScanner(
                 }
             } else {
                 var end = index
-                while (end < line.length && line[end] != '<' && line[end] != '&') end++
-                if (afterText) break
-                emit(CharData(line.substring(index, end)))
-                afterText = true
-                index = end
+                while (end < line.length && line[end] != '<' && line[end] != '&' && !outOfRange(end)) end++
+                if (end == index) index++
+                if (end > index) {
+                    if (afterText) break
+                    emit(CharData(line.substring(index, end)))
+                    afterText = true
+                    index = end
+                }
             }
         }
     }
@@ -60,9 +54,8 @@ private class LineScanner(
     private fun commentEnd(start: Int): Int {
         if (commentSearchExhausted || !line.startsWith("<!--", start)) return -1
         val end = line.indexOf("-->", start + 4)
-        if (end >= 0) return end + 3
-        commentSearchExhausted = true
-        return -1
+        if (end < 0) commentSearchExhausted = true
+        return if (end < 0) -1 else end + 3
     }
 
     // EntityRef : '&' Name ';' | CharRef : '&#' DIGIT+ ';' | '&#x' HEXDIGIT+ ';'. Returns the end of
@@ -208,8 +201,7 @@ private class LineScanner(
         var i = quoteStart + 1
         while (i < line.length && line[i] != quote) i++
         if (i >= line.length) return -1
-        var end = i
-        i++
+        var end = i++
         while (i < line.length) {
             var next = i
             while (next < line.length && line[next] != quote && line[next] != '=' && line[next] != '>') next++
@@ -226,6 +218,11 @@ private class LineScanner(
         while (i < line.length && !isNameStart(line[i]) && line[i] !in ">/=\"'") i++
         return i
     }
+
+    // A lead surrogate plus a non-low char can exceed U+10FFFF; no token matches it, so recovery drops it.
+    private fun outOfRange(i: Int) =
+        line[i].isHighSurrogate() && i + 1 < line.length && !line[i + 1].isLowSurrogate() &&
+            (line[i].code shl 10) + line[i + 1].code - 56613888 > 0x10FFFF
 
     private fun isNameStart(c: Char) = c in 'a'..'z' || c in 'A'..'Z' || c == '_'
 

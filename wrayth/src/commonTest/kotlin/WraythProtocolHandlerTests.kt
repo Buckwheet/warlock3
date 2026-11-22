@@ -199,6 +199,7 @@ class WraythProtocolHandlerTests {
         assertEquals(listOf(WraythDataReceivedEvent("x"), WraythEolEvent(false)), parse("&\uD83D\uDE00x"))
         // A lone high surrogate is not a code point: only the surrogate is lost, not the text after it.
         assertEquals(listOf(WraythDataReceivedEvent("x"), WraythEolEvent(false)), parse("&\uD800x"))
+        assertEquals(listOf(WraythDataReceivedEvent("\uE000x"), WraythEolEvent(false)), parse("&bad#\uDBFF\uE000x"))
     }
 
     @Test
