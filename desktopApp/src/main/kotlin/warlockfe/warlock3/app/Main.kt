@@ -245,7 +245,6 @@ private class WarlockCommand : CliktCommand() {
         val updater = buildUpdater(clientSettings)
         val updateSupported = updater.isUpdateSupported()
 
-        // Forwarded launches are acknowledged only once their window is registered.
         val admissionLock = Any()
         val admission = LaunchAdmission(admissionLock)
         val singleInstance =
@@ -704,7 +703,6 @@ private class WarlockCommand : CliktCommand() {
             null
         }
 
-    /** This command line as forwarded to a running instance (absolute so the .sal opening is stable). */
     private fun launchRequest(): LaunchRequest =
         LaunchRequest(
             autoConnectName = autoConnectName,
@@ -715,10 +713,10 @@ private class WarlockCommand : CliktCommand() {
             host = host,
             port = port,
             key = key,
-            salFile = salFile?.let { File(it).absolutePath },
             sgeHost = sgeHost,
             sgePort = sgePort,
             sgeSecure = sgeSecure,
+            salFile = salFile?.let { File(it).absolutePath },
             exitOnDisconnect = exitOnDisconnect,
         )
 

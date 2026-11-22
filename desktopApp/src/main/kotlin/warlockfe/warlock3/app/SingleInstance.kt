@@ -189,13 +189,12 @@ object SingleInstanceHelper {
         }
     }
 
-    private fun readPort(portFile: File): Int? = runCatching { portFile.readText().trim().toInt() }.getOrNull()
+    private fun readPort(portFile: File): Int? = runCatching { portFile.readText().trim().toInt() }.getOrNull()?.takeIf { it in 1..65535 }
 
     private fun remainingMillis(deadline: Long): Int = (deadline - System.currentTimeMillis()).coerceIn(1, Int.MAX_VALUE.toLong()).toInt()
 
     private enum class Reply { Ok, No, Pending, Ambiguous, Unreachable }
 
-    /** One exchange; [request] may span lines. */
     private fun exchange(
         port: Int,
         request: String,
@@ -221,23 +220,21 @@ object SingleInstanceHelper {
         }
     }
 
-    /** Read-only: a missed query reply never falls back by itself, only a definitive answer does. */
     private fun confirmLaunch(
         port: Int,
         id: String,
+        cutoffMillis: Long,
     ): Boolean {
-        // By this deadline any admitted launch is settled, so a still-undecided id has no window.
-        val deadline = System.currentTimeMillis() + DEFAULT_TIMEOUT_MILLIS
-        while (System.currentTimeMillis() < deadline) {
-            val reply = exchange(port, "_query=$id", QUERY_TIMEOUT_MILLIS)
-            if (reply == Reply.Ok) return true
-            if (reply == Reply.No || reply == Reply.Unreachable) return false
-            Thread.sleep(50)
+        // Past the cutoff the primary rejects the id; until then a timeout is not a refusal.
+        while (true) {
+            when (exchange(port, "_query=$id&deadline=$cutoffMillis", QUERY_TIMEOUT_MILLIS)) {
+                Reply.Ok -> return true
+                Reply.No, Reply.Unreachable -> return false
+                else -> Thread.sleep(50)
+            }
         }
-        return false
     }
 
-    /** True only once the running instance confirmed the launch; [onProbeFailedBeforeCleanup] runs before cleanup. */
     fun tryDelegateToExisting(
         portFile: File,
         request: LaunchRequest,
@@ -251,16 +248,14 @@ object SingleInstanceHelper {
                 .onFailure { logger.d(it) { "Could not read ${portFile.absolutePath}; becoming the primary" } }
                 .getOrNull() ?: return false
         val id = UUID.randomUUID().toString()
-        // A missed reply is not a refusal: confirm from the primary's own admission.
         val reply = exchange(port, "_deadline=$deadline&id=$id\n${request.toPayload()}", remainingMillis(deadline))
-        val delegated = reply == Reply.Ok || (reply == Reply.Ambiguous && confirmLaunch(port, id))
+        val delegated = reply == Reply.Ok || (reply == Reply.Ambiguous && confirmLaunch(port, id, deadline))
         if (delegated) return true
         onProbeFailedBeforeCleanup()
         removePortFile(portFile, port, logger)
         return false
     }
 
-    /** Remove [portFile] only while it still names [port]: a successor may own it by now. */
     fun removePortFile(
         portFile: File,
         port: Int,
@@ -395,14 +390,16 @@ class SingleInstanceListener internal constructor(
                     // Read-only: answers from the admission already made, never queues a launch.
                     if (first.startsWith("_query=")) {
                         if (!claim(socket)) return@use
-                        val status = onQuery(first.removePrefix("_query=").trim())
+                        val parts = first.removePrefix("_query=").split('&')
+                        val status = onQuery(parts.first().trim())
+                        val cutoff = parts.getOrNull(1)?.removePrefix("deadline=")?.toLongOrNull()
+                        // An id this instance no longer admits gets a definitive "NO": polling until
+                        // the cutoff is what keeps a live primary from being mistaken for a dead one.
                         val answer =
-                            if (status == null) {
-                                "PENDING"
-                            } else if (status) {
-                                "OK"
-                            } else {
-                                "NO"
+                            when {
+                                status != null -> if (status) "OK" else "NO"
+                                cutoff == null || System.currentTimeMillis() > cutoff -> "NO"
+                                else -> "PENDING"
                             }
                         reply(socket, answer)
                         return@use

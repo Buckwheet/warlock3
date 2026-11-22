@@ -20,7 +20,6 @@ class GameState {
 
     var initialBounds: WindowBounds? = null
 
-    // Per-window forms of `--exit-on-disconnect` and of a login still in flight (manual login waits).
     var exitOnDisconnect: Boolean = false
     var loginInProgress by mutableStateOf(false)
 

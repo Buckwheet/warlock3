@@ -159,6 +159,12 @@ class SingleInstanceTest {
             assertFalse(file.exists())
         }
         withTempDir { dir ->
+            // A port no socket can ever bind still takes the locked cleanup path, not a crash.
+            val file = File(dir, "single_instance.port").apply { writeText("65536") }
+            assertFalse(SingleInstanceHelper.tryDelegateToExisting(file, LaunchRequest(), logger))
+            assertFalse(file.exists())
+        }
+        withTempDir { dir ->
             val file = File(dir, "single_instance.port")
             val port = ServerSocket(0).use { it.localPort }
             file.writeText(port.toString())
@@ -500,8 +506,9 @@ class SingleInstanceTest {
                 }
                 assertTrue(registered.await(5, TimeUnit.SECONDS))
                 assertTrue(querySeen.await(5, TimeUnit.SECONDS))
-                // Both the launch's "OK" and the first confirmation reply missed their deadlines.
-                Thread.sleep(700)
+                // Both the launch's "OK" and the confirmation replies miss their deadlines for longer
+                // than confirmLaunch's old 2-second cutoff; the primary is alive and holds the window.
+                Thread.sleep(SingleInstanceHelper.DEFAULT_TIMEOUT_MILLIS + 1_000)
                 queryHeld.countDown()
                 // The read-only query answers from admission: never a second process for this window.
                 assertEquals(true, runBlocking { withTimeout(10_000) { delegated.await() } })
@@ -521,9 +528,14 @@ class SingleInstanceTest {
             val admission = LaunchAdmission(timeoutMillis = 10_000)
             val payloadRead = CountDownLatch(1)
             val proceed = CountDownLatch(1)
+            val shutdownBegan = CountDownLatch(1)
             val server =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(portFile, logger) { request, budget, id ->
+                    SingleInstanceHelper.startServer(
+                        portFile,
+                        logger,
+                        onBeginShutdown = { shutdownBegan.countDown() },
+                    ) { request, budget, id ->
                         admission.admit(request, budget, id)
                     },
                 )
@@ -543,7 +555,8 @@ class SingleInstanceTest {
                     assertTrue(payloadRead.await(5, TimeUnit.SECONDS))
                     // Teardown arrives exactly between the payload read and the admission handoff.
                     val closer = thread(isDaemon = true) { server.close() }
-                    Thread.sleep(300)
+                    // Observe the claim itself rather than guessing that shutdown has reached it.
+                    assertTrue(shutdownBegan.await(5, TimeUnit.SECONDS))
                     proceed.countDown()
                     closer.join(5_000)
                     assertFalse(closer.isAlive)
