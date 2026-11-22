@@ -212,6 +212,7 @@ class SingleInstanceTest {
     fun `a reused port that closes without a Warlock token is retired promptly`() {
         withTempDir { dir ->
             val portFile = File(dir, "single_instance.port")
+            val hello = LinkedBlockingQueue<String>()
             // Something else now owns the port and hangs up at once: with no ownership proof the
             // endpoint is stale, not a live primary that might still accept the launch.
             ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { other ->
@@ -219,12 +220,24 @@ class SingleInstanceTest {
                 thread(isDaemon = true) {
                     while (true) {
                         val socket = runCatching { other.accept() }.getOrNull() ?: break
-                        socket.close()
+                        socket.use {
+                            it.soTimeout = 2_000
+                            runCatching { it.getInputStream().bufferedReader(Charsets.UTF_8).readLine() }
+                                .getOrNull()
+                                ?.let { line -> hello.offer(line) }
+                        }
                     }
                 }
+                val delegated = CompletableDeferred<Boolean>()
                 val started = System.nanoTime()
-                // An unverified handshake must not fall into confirmation polling forever.
-                assertFalse(SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger))
+                thread(isDaemon = true) {
+                    delegated.complete(SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger))
+                }
+                // The probe must reach the socket and prove ownership before deciding: rejecting the
+                // endpoint without opening it would prove nothing about the handshake.
+                assertEquals("_hello=gone", hello.poll(2, TimeUnit.SECONDS))
+                // Bounded so a regression that polls forever fails here instead of hanging the test.
+                assertFalse(runBlocking { withTimeout(2_000) { delegated.await() } })
                 val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
                 assertTrue(elapsed < 2_000, "delegation took ${elapsed}ms")
                 assertFalse(portFile.exists())
@@ -439,7 +452,9 @@ class SingleInstanceTest {
                         flush()
                     }
                     val started = System.nanoTime()
-                    assertNull(client.getInputStream().bufferedReader(Charsets.UTF_8).readLine())
+                    // The missing frame stops the read at the cutoff: a definite refusal, not a wait
+                    // for the listener's own timeout or a silent close the sender cannot interpret.
+                    assertEquals("NO", client.getInputStream().bufferedReader(Charsets.UTF_8).readLine())
                     val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
                     assertTrue(elapsed < 1_500, "listener waited ${elapsed}ms")
                 }
@@ -473,23 +488,123 @@ class SingleInstanceTest {
                     val deadline = System.currentTimeMillis() + 600
                     output.write("_deadline=$deadline\n".toByteArray(Charsets.UTF_8))
                     output.flush()
-                    // Trickle the payload: every chunk resets the listener's read timeout, so it
-                    // never sees a stalled read, yet the line only completes after the cutoff.
+                    // Trickle the payload: every chunk resets the listener's read timeout, so only an
+                    // absolute cutoff ends the read before the line completes.
                     val payload = "${LaunchRequest(autoConnectName = "Alice").toPayload()}\n"
-                    payload.chunked(8).forEach { chunk ->
-                        Thread.sleep(250)
-                        output.write(chunk.toByteArray(Charsets.UTF_8))
-                        output.flush()
-                    }
+                    val finishedTrickling = AtomicBoolean(false)
+                    val trickler =
+                        thread(isDaemon = true) {
+                            payload.chunked(4).forEach { chunk ->
+                                Thread.sleep(200)
+                                runCatching {
+                                    output.write(chunk.toByteArray(Charsets.UTF_8))
+                                    output.flush()
+                                }
+                            }
+                            finishedTrickling.set(true)
+                        }
+                    val started = System.nanoTime()
                     // The completed line was too late to act on: an explicit refusal, not a silent close
                     // the sender would have to treat as unknown.
                     assertEquals("NO", client.getInputStream().bufferedReader(Charsets.UTF_8).readLine())
+                    val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                    assertTrue(elapsed < 1_500, "the listener waited ${elapsed}ms")
+                    // Proof the read stopped at the cutoff rather than consuming the whole late line.
+                    assertFalse(finishedTrickling.get(), "the listener read the whole late payload")
+                    trickler.join(5_000)
                 }
                 // No window may open once the caller has fallen back to its own process.
                 assertEquals(1L, callbackRan.count)
                 assertNull(admission.requests.tryReceive().getOrNull())
             } finally {
                 server.close()
+            }
+        }
+    }
+
+    @Test
+    fun `an unterminated payload is never admitted`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            val admission = LaunchAdmission(timeoutMillis = 10_000)
+            val callbackRan = CountDownLatch(1)
+            val server =
+                assertNotNull(
+                    SingleInstanceHelper.acquireOrDelegate(portFile, logger, LaunchRequest()) { request, budget, id ->
+                        callbackRan.countDown()
+                        admission.admit(request, budget, id)
+                    },
+                )
+            try {
+                Socket().use { client ->
+                    client.connect(InetSocketAddress("127.0.0.1", server.localPort), 2_000)
+                    client.soTimeout = 5_000
+                    client.greet(server.token)
+                    client.getOutputStream().run {
+                        write("_deadline=${System.currentTimeMillis() + 9_000}\n".toByteArray(Charsets.UTF_8))
+                        write(LaunchRequest(autoConnectName = "Alice").toPayload().toByteArray(Charsets.UTF_8))
+                        flush()
+                    }
+                    // EOF must not frame a payload: only newline-terminated lines reach admission.
+                    client.shutdownOutput()
+                    assertEquals("NO", client.getInputStream().bufferedReader(Charsets.UTF_8).readLine())
+                }
+                assertEquals(1L, callbackRan.count)
+                assertNull(admission.requests.tryReceive().getOrNull())
+            } finally {
+                server.close()
+            }
+        }
+    }
+
+    @Test
+    fun `an unrecognized reply after a delivered launch is unknown, not a stale endpoint`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            // A primary that receives the launch but answers with an unknown frame: that cannot prove
+            // the window was not registered, so it must confirm instead of retiring the endpoint.
+            ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { primary ->
+                val token = "primary"
+                portFile.writeText("${primary.localPort}:$token")
+                val launches = AtomicInteger()
+                val queries = AtomicInteger()
+                thread(isDaemon = true) {
+                    while (true) {
+                        val client = runCatching { primary.accept() }.getOrNull() ?: break
+                        thread(isDaemon = true) {
+                            client.use {
+                                runCatching {
+                                    val input = it.getInputStream().bufferedReader(Charsets.UTF_8)
+                                    val output = it.getOutputStream()
+                                    if (input.readLine() != "_hello=$token") return@use
+                                    output.write("WARLOCK:$token\n".toByteArray(Charsets.UTF_8))
+                                    output.flush()
+                                    val line = input.readLine() ?: return@use
+                                    if (line.startsWith("_query=")) {
+                                        queries.incrementAndGet()
+                                        output.write("OK\n".toByteArray(Charsets.UTF_8))
+                                    } else {
+                                        launches.incrementAndGet()
+                                        output.write("HUH\n".toByteArray(Charsets.UTF_8))
+                                    }
+                                    output.flush()
+                                }
+                            }
+                        }
+                    }
+                }
+                assertTrue(
+                    SingleInstanceHelper.tryDelegateToExisting(
+                        portFile,
+                        LaunchRequest(autoConnectName = "Alice"),
+                        logger,
+                        replyTimeoutMillis = 300,
+                    ),
+                )
+                // One delivery, one confirmation, and no duplicate launch or deleted endpoint.
+                assertEquals(1, launches.get())
+                assertEquals(1, queries.get())
+                assertTrue(portFile.exists())
             }
         }
     }
