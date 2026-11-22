@@ -6,10 +6,10 @@ import io.ktor.network.sockets.Socket
 import io.ktor.network.sockets.aSocket
 import io.ktor.network.sockets.openWriteChannel
 import io.ktor.utils.io.writeByteArray
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
@@ -32,13 +32,19 @@ class SelectorOwnershipTests {
     fun ownedSelectorIsClosedByClose(): Unit =
         runBlocking {
             val client = SgeClientImpl(Dispatchers.IO)
-            // Binding ignores the selector; accepting consults it.
-            val server = aSocket(client.selectorManager).tcp().bind("127.0.0.1", 0)
             try {
-                client.close()
-                assertIs<ClosedSelectorException>(runCatching { withTimeout(timeout) { server.accept() } }.exceptionOrNull())
+                // Binding ignores the selector; accepting consults it.
+                aSocket(client.selectorManager).tcp().bind("127.0.0.1", 0).use { server ->
+                    client.close()
+                    val accept = runCatching { withTimeout(timeout) { server.accept() } }
+                    accept.getOrNull()?.close()
+                    assertIs<ClosedSelectorException>(accept.exceptionOrNull())
+                }
             } finally {
-                server.close()
+                // The regression under test is that client.close() closed this selector; close it
+                // here too so a bind failure or failed assertion cannot leak the selector thread.
+                client.close()
+                client.selectorManager.close()
             }
         }
 
@@ -88,17 +94,23 @@ private suspend fun replyAfterRead(
 }
 
 /** Connects only once a fresh accept parks on [shared], so a dead selector cannot pass unnoticed. */
-private suspend fun CoroutineScope.probeAccept(
+private suspend fun probeAccept(
     shared: SelectorManager,
     host: String,
     connect: suspend (Int) -> Unit,
 ) {
     val probe = RecordingSelectorManager(shared)
-    aSocket(probe).tcp().bind(host, 0).use { server ->
-        val accepted = async { server.accept() }
-        probe.await(SelectInterest.ACCEPT)
-        connect((server.localAddress as InetSocketAddress).port)
-        accepted.await().close()
+    // One deadline owns the readiness wait and the accept, so a selector that stops servicing
+    // readiness fails the test rather than leaving a suspended accept to hang the suite.
+    withTimeout(timeout) {
+        coroutineScope {
+            aSocket(probe).tcp().bind(host, 0).use { server ->
+                val accepted = async { server.accept() }
+                probe.await(SelectInterest.ACCEPT)
+                connect((server.localAddress as InetSocketAddress).port)
+                accepted.await().close()
+            }
+        }
     }
 }
 
