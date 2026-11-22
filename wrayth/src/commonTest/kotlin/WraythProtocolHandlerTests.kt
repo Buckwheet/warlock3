@@ -8,6 +8,9 @@ import warlockfe.warlock3.wrayth.protocol.WraythDialogDataEvent
 import warlockfe.warlock3.wrayth.protocol.WraythDialogObjectEvent
 import warlockfe.warlock3.wrayth.protocol.WraythDialogWindowEvent
 import warlockfe.warlock3.wrayth.protocol.WraythDynaStreamEvent
+import warlockfe.warlock3.wrayth.protocol.WraythEolEvent
+import warlockfe.warlock3.wrayth.protocol.WraythEvent
+import warlockfe.warlock3.wrayth.protocol.WraythNavEvent
 import warlockfe.warlock3.wrayth.protocol.WraythOpenUrlEvent
 import warlockfe.warlock3.wrayth.protocol.WraythProtocolHandler
 import warlockfe.warlock3.wrayth.protocol.WraythUnhandledTagEvent
@@ -19,6 +22,89 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class WraythProtocolHandlerTests {
+    private fun parse(line: String): List<WraythEvent> = WraythProtocolHandler().parseLine(line)
+
+    @Test
+    fun plainTextLineProducesTheDataThenEolEvents() {
+        // No '<' and no '&': the fast path skips the parser and emits what it used to.
+        assertEquals(
+            listOf(WraythDataReceivedEvent("You see a kobold."), WraythEolEvent(ignoreWhenBlank = false)),
+            parse("You see a kobold."),
+        )
+    }
+
+    @Test
+    fun anEmptyLineIsAnEolWithNothingToPrint() {
+        assertEquals(listOf(WraythEolEvent(ignoreWhenBlank = false)), parse(""))
+    }
+
+    // The tests below pin current ANTLR behaviour on malformed and quirky input so the parser
+    // replacement can be checked against it.
+
+    @Test
+    fun anXmlCommentIsSkippedButStopsTheTextAroundIt() {
+        val eol = WraythEolEvent(ignoreWhenBlank = false)
+        assertEquals(listOf(eol), parse("<!-- comment -->"))
+        // COMMENT is a skipped token, so the parser ends there and never sees the text after it.
+        assertEquals(listOf(WraythDataReceivedEvent("before"), eol), parse("before<!-- comment -->after"))
+    }
+
+    @Test
+    fun anAmpersandThatStartsNoEntityDropsTheRestOfTheLine() {
+        val eol = WraythEolEvent(ignoreWhenBlank = false)
+        assertEquals(listOf(WraythDataReceivedEvent("&"), eol), parse("&amp;"))
+        assertEquals(listOf(WraythDataReceivedEvent("'"), eol), parse("&#39;"))
+        assertEquals(listOf(WraythDataReceivedEvent("'"), eol), parse("&#x27;"))
+        // A lone '&' is neither TEXT nor a reference: text before it survives, the rest is lost.
+        assertEquals(listOf(eol), parse("&"))
+        assertEquals(listOf(WraythDataReceivedEvent("A "), eol), parse("A & B"))
+        assertEquals(
+            listOf(WraythDataReceivedEvent("A "), WraythDataReceivedEvent("&"), WraythDataReceivedEvent(" B"), eol),
+            parse("A &amp; B"),
+        )
+    }
+
+    @Test
+    fun aValuelessAttributeTakesItsNameAsItsValue() {
+        // A bare attribute becomes `name = "name"`; <nav rm/> is where that value is observable.
+        assertEquals(WraythNavEvent(roomId = "rm"), parse("<nav rm/>").filterIsInstance<WraythNavEvent>().single())
+    }
+
+    @Test
+    fun anInnerQuotedStringDoesNotEndTheAttribute() {
+        // The lexer's STRING rule is deliberately not XML: it reads past inner quotes and only
+        // stops before '>' or '='.
+        val expected = WraythActionEvent(text = "hi", command = "say - [\"Kertigen's Honor\"]")
+        assertEquals(
+            expected,
+            parse("<d cmd=\"say - [\"Kertigen's Honor\"]\">hi</d>").filterIsInstance<WraythActionEvent>().single(),
+        )
+        assertEquals(
+            expected,
+            parse("<d cmd='say - [\"Kertigen's Honor\"]'>hi</d>").filterIsInstance<WraythActionEvent>().single(),
+        )
+    }
+
+    @Test
+    fun malformedTagsAreDroppedWithoutLosingTextBeforeThem() {
+        val eol = WraythEolEvent(ignoreWhenBlank = false)
+        // An unterminated attribute leaves neither a STRING nor a closing '>': the fragment is lost.
+        assertEquals(listOf(eol), parse("<tag attr=\"unterminated"))
+        // A lone '<' opens the tag mode and then ends: same empty result.
+        assertEquals(listOf(eol), parse("<"))
+        // Text before a stray '<' survives; the fragment after it does not.
+        assertEquals(listOf(WraythDataReceivedEvent("stray "), eol), parse("stray <"))
+        // An unclosed start tag still delivers its name and text.
+        assertEquals(
+            listOf(
+                WraythUnhandledTagEvent(tag = "tag", firstSighting = true),
+                WraythDataReceivedEvent("unterminated"),
+                WraythEolEvent(ignoreWhenBlank = true),
+            ),
+            parse("<tag>unterminated"),
+        )
+    }
+
     @Test
     fun commandLinkProducesActionEvent() {
         val events = WraythProtocolHandler().parseLine("<d cmd=\"go north\">north</d>")

@@ -257,6 +257,18 @@ class WraythProtocolHandler {
             if (line.startsWith('\u001C')) {
                 return emptyList()
             }
+            if (line.isEmpty()) {
+                return listOf(WraythEolEvent(ignoreWhenBlank = false))
+            }
+            // Without '<' or '&' there is no markup and no entity reference to parse. Skip the
+            // CharStream/token-stream/parse-tree/AST allocation entirely and emit the same two
+            // events the parser would produce for a line of plain text.
+            if (line.indexOf('<') < 0 && line.indexOf('&') < 0) {
+                return listOf(
+                    WraythDataReceivedEvent(line),
+                    WraythEolEvent(ignoreWhenBlank = false),
+                )
+            }
             // Reuse the lexer/parser (and their ATN simulators / DFA cache) across lines, resetting
             // them per call, to avoid per-line allocation. Safe because parseLine is only ever called
             // sequentially on a single connection's read loop.
