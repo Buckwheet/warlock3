@@ -4,11 +4,13 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.core.prefs.SettingsProblems
@@ -17,14 +19,18 @@ import warlockfe.warlock3.core.prefs.dao.ClientSettingDao
 import warlockfe.warlock3.core.prefs.models.ClientSettingEntity
 import warlockfe.warlock3.core.util.FileLogger
 import warlockfe.warlock3.core.util.LogType
+import warlockfe.warlock3.core.util.PlatformBufferedWriter
 import warlockfe.warlock3.core.util.WarlockDirs
+import java.io.BufferedWriter
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import kotlin.coroutines.CoroutineContext
 import kotlin.io.path.deleteRecursively
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
@@ -99,27 +105,68 @@ class LoggingRepositoryTest {
     fun closingLoggersClosesTheirWritersAndKeepsTheSharedDispatcherRunning() {
         val opened = mutableListOf<FileLogger>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        val repository =
-            LoggingRepository(newClientSettings(), scope) { path ->
-                FileLogger.getLogger(path)?.also { opened += it }
+        try {
+            val repository =
+                LoggingRepository(newClientSettings(), scope) { path ->
+                    FileLogger.getLogger(path)?.also { opened += it }
+                }
+            runBlocking {
+                repository.logSimple("tholan") { "stunned" }
+                repository.logSimple("other") { "other line" }
+                repository.closeLogger("tholan")
+                assertWriterClosed(opened[0], "closeLogger must close the writer it drops")
+                // A closed logger drops the line instead of sending it on to the (closed) writer.
+                opened[0].write("dropped", false, LogType.SIMPLE)
+                repository.logSimple("tholan") { "recovered" }
+                assertTrue(opened.size == 3, "closeLogger must open a fresh logger, not reuse the closed one")
+                repository.close()
+                assertWriterClosed(opened[1], "close() must close every logger it drops")
+                assertWriterClosed(opened[2], "close() must close every logger it drops")
+                opened.forEach { it.write("dropped", false, LogType.SIMPLE) }
+                repository.logSimple("tholan") { "after close" }
+                repository.logSimple("other") { "another" }
+                assertTrue(opened.size == 5, "each closed logger must be replaced, not reused")
+                val tholan = awaitLoggedLines("tholan", 3).map { it.substringAfter("] ") }
+                assertTrue(tholan == listOf("stunned", "recovered", "after close"), "got $tholan")
+                val other = awaitLoggedLines("other", 2).map { it.substringAfter("] ") }
+                assertTrue(other == listOf("other line", "another"), "got $other")
             }
-        runBlocking {
-            repository.logSimple("tholan") { "stunned" }
-            repository.logSimple("other") { "other line" }
-            repository.closeLogger("tholan")
-            opened[0].write("dropped", false, LogType.SIMPLE)
-            repository.logSimple("tholan") { "recovered" }
-            repository.close()
-            opened.forEach { it.write("dropped", false, LogType.SIMPLE) }
-            repository.logSimple("tholan") { "after close" }
-            repository.logSimple("other") { "another" }
-            assertTrue(opened.size == 5, "each closed logger must be replaced, not reused")
-            val tholan = awaitLoggedLines("tholan", 3).map { it.substringAfter("] ") }
-            assertTrue(tholan == listOf("stunned", "recovered", "after close"), "got $tholan")
-            val other = awaitLoggedLines("other", 2).map { it.substringAfter("] ") }
-            assertTrue(other == listOf("other line", "another"), "got $other")
+        } finally {
+            // Stop the settings observer before the directory goes away, then release every logger
+            // the repository opened -- including the replacements and any this test failed before
+            // the repository closed. FileLogger.close() is idempotent, so already-closed ones are
+            // harmless here.
+            scope.cancel()
+            runBlocking {
+                withContext(NonCancellable) {
+                    opened.forEach { logger -> runCatching { logger.close() } }
+                }
+            }
         }
-        scope.cancel()
+    }
+
+    /**
+     * A [FileLogger] whose channel is closed drops every further write before it reaches the writer,
+     * so file contents cannot tell a released writer from one that is still open. Read the writer
+     * through the two fields that hold it and prove it rejects writes, which is exactly what
+     * `BufferedWriter.close()` makes it do. The replacements opened afterwards are proven by the
+     * lines they manage to write.
+     */
+    private fun assertWriterClosed(
+        logger: FileLogger,
+        message: String,
+    ) {
+        val loggerWriter =
+            FileLogger::class.java
+                .getDeclaredField("writer")
+                .apply { isAccessible = true }
+        val platformWriter = loggerWriter.get(logger) as PlatformBufferedWriter
+        val jvmWriter =
+            PlatformBufferedWriter::class.java
+                .getDeclaredField("writer")
+                .apply { isAccessible = true }
+                .get(platformWriter) as BufferedWriter
+        assertFailsWith<IOException>(message) { jvmWriter.write("closed") }
     }
 
     private fun newClientSettings(): ClientSettingRepository =
