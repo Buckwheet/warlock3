@@ -412,10 +412,14 @@ class SingleInstanceTest {
             val heldOnce = AtomicBoolean(false)
             val server =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(portFile, logger) { request, budget, id ->
+                    SingleInstanceHelper.startServer(
+                        portFile,
+                        logger,
+                        onQuery = admission::statusOf,
+                    ) { request, budget, id ->
                         val accepted = admission.admit(request, budget, id)
-                        // Delay only the first reply past the caller's deadline; the confirmation
-                        // that follows must be answered from the admission already made.
+                        // Delay only the first reply past the caller's deadline; the read-only
+                        // confirmation that follows must be answered from the admission already made.
                         if (accepted && heldOnce.compareAndSet(false, true)) {
                             registered.countDown()
                             replyHeld.await(5, TimeUnit.SECONDS)
@@ -443,6 +447,111 @@ class SingleInstanceTest {
                 assertNull(admission.requests.tryReceive().getOrNull())
             } finally {
                 replyHeld.countDown()
+                server.close()
+            }
+        }
+    }
+
+    @Test
+    fun `a launch and its first confirmation reply both held past their deadlines still delegate`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            val admission = LaunchAdmission(timeoutMillis = 10_000)
+            val registered = CountDownLatch(1)
+            val launchReplyHeld = CountDownLatch(1)
+            val querySeen = CountDownLatch(1)
+            val queryHeld = CountDownLatch(1)
+            val server =
+                assertNotNull(
+                    SingleInstanceHelper.startServer(
+                        portFile,
+                        logger,
+                        onQuery = { id ->
+                            // Hold every confirmation past its own deadline: the primary is alive and
+                            // has registered the window, so the caller must keep asking, not fall back.
+                            querySeen.countDown()
+                            queryHeld.await(5, TimeUnit.SECONDS)
+                            admission.statusOf(id)
+                        },
+                    ) { request, budget, id ->
+                        val accepted = admission.admit(request, budget, id)
+                        if (accepted) {
+                            registered.countDown()
+                            launchReplyHeld.await(5, TimeUnit.SECONDS)
+                        }
+                        accepted
+                    },
+                )
+            try {
+                thread(isDaemon = true) {
+                    val pending = runBlocking { withTimeout(5_000) { admission.requests.receive() } }
+                    admission.accept(pending) {}
+                }
+                val delegated = CompletableDeferred<Boolean>()
+                thread(isDaemon = true) {
+                    delegated.complete(
+                        SingleInstanceHelper.tryDelegateToExisting(
+                            portFile,
+                            LaunchRequest(autoConnectName = "Alice"),
+                            logger,
+                            replyTimeoutMillis = 500,
+                        ),
+                    )
+                }
+                assertTrue(registered.await(5, TimeUnit.SECONDS))
+                assertTrue(querySeen.await(5, TimeUnit.SECONDS))
+                // Both the launch's "OK" and the first confirmation reply missed their deadlines.
+                Thread.sleep(700)
+                queryHeld.countDown()
+                // The read-only query answers from admission: never a second process for this window.
+                assertEquals(true, runBlocking { withTimeout(10_000) { delegated.await() } })
+                assertNull(admission.requests.tryReceive().getOrNull())
+            } finally {
+                launchReplyHeld.countDown()
+                queryHeld.countDown()
+                server.close()
+            }
+        }
+    }
+
+    @Test
+    fun `teardown claims a socket at the read to admission handoff`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            val admission = LaunchAdmission(timeoutMillis = 10_000)
+            val payloadRead = CountDownLatch(1)
+            val proceed = CountDownLatch(1)
+            val server =
+                assertNotNull(
+                    SingleInstanceHelper.startServer(portFile, logger) { request, budget, id ->
+                        admission.admit(request, budget, id)
+                    },
+                )
+            server.afterPayloadRead = {
+                payloadRead.countDown()
+                proceed.await(5, TimeUnit.SECONDS)
+            }
+            try {
+                Socket().use { client ->
+                    client.connect(InetSocketAddress("127.0.0.1", server.localPort), 2_000)
+                    client.soTimeout = 5_000
+                    client.getOutputStream().bufferedWriter(Charsets.UTF_8).run {
+                        val deadline = System.currentTimeMillis() + 4_000
+                        write("_deadline=$deadline\n${LaunchRequest(autoConnectName = "Alice").toPayload()}\n")
+                        flush()
+                    }
+                    assertTrue(payloadRead.await(5, TimeUnit.SECONDS))
+                    // Teardown arrives exactly between the payload read and the admission handoff.
+                    val closer = thread(isDaemon = true) { server.close() }
+                    Thread.sleep(300)
+                    proceed.countDown()
+                    closer.join(5_000)
+                    assertFalse(closer.isAlive)
+                }
+                // The worker lost that race, so no window may be registered during teardown.
+                assertNull(admission.requests.tryReceive().getOrNull())
+            } finally {
+                proceed.countDown()
                 server.close()
             }
         }

@@ -142,11 +142,8 @@ private val version = NucleusApp.version?.takeIf { it.isNotBlank() }
 // release behind it.
 private val isDev = version?.startsWith("0.0.0") ?: true
 
-private fun WindowBounds?.positionOr(default: WindowPosition): WindowPosition {
-    val x = this?.positionX
-    val y = this?.positionY
-    return if (x != null && y != null) WindowPosition(x.dp, y.dp) else default
-}
+private fun WindowBounds?.positionOr(default: WindowPosition) =
+    this?.let { b -> b.positionX?.let { x -> b.positionY?.let { y -> WindowPosition(x.dp, y.dp) } } } ?: default
 
 private class WarlockCommand : CliktCommand() {
     val port: Int? by option("-p", "--port", help = "Port to connect to").int()
@@ -162,7 +159,6 @@ private class WarlockCommand : CliktCommand() {
     val autoConnectName: String? by option("-c", "--connection", help = "Auto-connect to the named connection")
     val salFile: String? by argument("SAL_FILE", help = "Path to a .sal launch file to connect with").optional()
 
-    // Omitted SGE options stay null so the running instance applies its own settings.
     val sgeHost: String? by option("--sge-host", help = "Credentials/SGE host")
     val sgePort: Int? by option("--sge-port", help = "Credentials/SGE port").int()
     val sgeSecure: Boolean? by option("--sge-secure", help = "Credentials/SGE uses encryption").boolean()
@@ -241,7 +237,6 @@ private class WarlockCommand : CliktCommand() {
             mutableStateListOf<GameState>().apply {
                 addAll(createInitialGameStates(appContainer, credentials, sgeSettings, logger))
                 forEach {
-                    // Startup overrides belong to the windows this process creates, not forwarded ones.
                     it.initialBounds = WindowBounds(width, height, positionX, positionY)
                     it.exitOnDisconnect = exitOnDisconnect
                 }
@@ -250,12 +245,21 @@ private class WarlockCommand : CliktCommand() {
         val updater = buildUpdater(clientSettings)
         val updateSupported = updater.isUpdateSupported()
 
-        // Forwarded launches are acknowledged only once their window is registered; expiry and
-        // registration settle under one lock, so a sender that gave up never gets a window.
+        // Forwarded launches are acknowledged only once their window is registered.
         val admissionLock = Any()
         val admission = LaunchAdmission(admissionLock)
         val singleInstance =
-            if (ownsEndpoint) SingleInstanceHelper.startServer(portFile, logger, admission::refuseAll, admission::admit) else null
+            if (ownsEndpoint) {
+                SingleInstanceHelper.startServer(
+                    portFile,
+                    logger,
+                    admission::refuseAll,
+                    admission::statusOf,
+                    admission::admit,
+                )
+            } else {
+                null
+            }
 
         // Tao windows: the native event loop owns the main thread and there is no AWT in the process.
         nucleusApplication(enableSingleInstance = false) {
@@ -393,8 +397,7 @@ private class WarlockCommand : CliktCommand() {
                                 autoConnectAttempted = request.hasLoginTarget
                                 loginInProgress = request.hasLoginTarget
                             }
-                        // The request expired (or launches stopped) while this consumer was suspended:
-                        // its sender already started its own process, so no window or login here.
+                        // Its sender already started its own process, so no window or login here.
                         if (!admission.accept(pending) { games.add(state) }) continue
                         loginJobs[state] =
                             launch(Dispatchers.IO) {
@@ -559,8 +562,7 @@ private class WarlockCommand : CliktCommand() {
                         )
                     }
                 }
-                // Compose disposal is the teardown Nucleus runs before exiting; the JVM hook is the
-                // fallback. close() refuses launches first, then joins any worker blocked on one.
+                // Compose disposal is the teardown Nucleus runs before exiting; the JVM hook is the fallback.
                 DisposableEffect(Unit) { onDispose { singleInstance?.close() } }
             }
         }
@@ -835,7 +837,6 @@ private class WarlockCommand : CliktCommand() {
             }
         }
 
-    /** Connect [gameState] straight to [credentials]; a refused connection is logged, never fatal. */
     private suspend fun connectDirectGameState(
         appContainer: AppContainer,
         credentials: SimuGameCredentials,
@@ -858,7 +859,6 @@ private class WarlockCommand : CliktCommand() {
         sgeSettings: SgeSettings,
     ): GameState =
         GameState().apply {
-            // Skip the last-connection auto-connect; blocking is fine here, before any event loop.
             autoConnectAttempted = true
             runBlocking {
                 autoConnectGameState(appContainer, sgeSettings, this@apply, autoConnectName!!)?.let {
@@ -868,7 +868,6 @@ private class WarlockCommand : CliktCommand() {
             }
         }
 
-    /** Log [gameState] in to a named connection; returns why it failed, or null when it connected. */
     private suspend fun autoConnectGameState(
         appContainer: AppContainer,
         sgeSettings: SgeSettings,
@@ -881,7 +880,6 @@ private class WarlockCommand : CliktCommand() {
             return (appContainer.connectToTelnetUseCase(connection, gameState) as? TelnetConnectResult.Failure)?.message
         }
         val sgeClient = appContainer.sgeClientFactory.create()
-        // Close the login server before acting on its result: neither branch should hold it.
         val result =
             try {
                 sgeClient.autoConnect(sgeSettings, connection)
@@ -900,7 +898,6 @@ private class WarlockCommand : CliktCommand() {
         }
     }
 
-    /** Connect a window forwarded by another process; failures are logged, never fatal. */
     private suspend fun connectDelegatedGameState(
         appContainer: AppContainer,
         request: LaunchRequest,
