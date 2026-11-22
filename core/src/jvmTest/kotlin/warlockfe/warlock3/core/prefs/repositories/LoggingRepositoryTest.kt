@@ -4,13 +4,11 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.core.prefs.SettingsProblems
@@ -20,7 +18,6 @@ import warlockfe.warlock3.core.prefs.models.ClientSettingEntity
 import warlockfe.warlock3.core.util.FileLogger
 import warlockfe.warlock3.core.util.PlatformBufferedWriter
 import warlockfe.warlock3.core.util.WarlockDirs
-import java.io.BufferedWriter
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -99,7 +96,6 @@ class LoggingRepositoryTest {
         }
     }
 
-    /** Both close paths must close the writers they drop and leave the shared dispatcher running. */
     @Test
     fun closingLoggersClosesTheirWritersAndKeepsTheSharedDispatcherRunning() {
         val opened = mutableListOf<FileLogger>()
@@ -118,8 +114,7 @@ class LoggingRepositoryTest {
                 repository.logSimple("tholan") { "recovered" }
                 assertTrue(opened.size == 3, "closeLogger only closed tholan")
                 repository.close()
-                assertWriterClosed(opened[1])
-                assertWriterClosed(opened[2])
+                listOf(opened[1], opened[2]).forEach(::assertWriterClosed)
                 repository.logSimple("tholan") { "after close" }
                 repository.logSimple("other") { "another line" }
                 assertTrue(opened.size == 5, "closed loggers are replaced")
@@ -129,15 +124,15 @@ class LoggingRepositoryTest {
             }
         } finally {
             scope.cancel()
-            runBlocking { withContext(NonCancellable) { opened.forEach { runCatching { it.close() } } } }
+            runBlocking { opened.forEach { runCatching { it.close() } } }
         }
     }
 
     private fun assertWriterClosed(logger: FileLogger) {
-        val writer = FileLogger::class.java.getDeclaredField("writer").apply { isAccessible = true }
-        val platformWriter = writer.get(logger) as PlatformBufferedWriter
-        val jvmWriter = PlatformBufferedWriter::class.java.getDeclaredField("writer").apply { isAccessible = true }
-        assertFailsWith<IOException> { (jvmWriter.get(platformWriter) as BufferedWriter).write("closed") }
+        val field = FileLogger::class.java.getDeclaredField("writer")
+        field.isAccessible = true
+        val writer = field.get(logger) as PlatformBufferedWriter
+        assertFailsWith<IOException> { writer.writer!!.write("closed") }
     }
 
     private fun newClientSettings(): ClientSettingRepository =
@@ -169,7 +164,6 @@ class LoggingRepositoryTest {
             val line =
                 File(logDir, name)
                     .listFiles()
-                    ?.sortedBy { it.name }
                     ?.joinToString("\n") { it.readText() }
                     ?.trim()
             if (!line.isNullOrEmpty()) return line
