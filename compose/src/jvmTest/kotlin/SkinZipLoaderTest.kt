@@ -206,8 +206,10 @@ class SkinZipLoaderTest {
         val b = skin["b"]?.image
 
         assertSame(a?.field("cachedBytes"), b?.field("cachedBytes"))
-        assertContentEquals(pngBytes, a?.decodedBytes())
-        assertSame(a?.decodedBytes(), b?.decodedBytes())
+        val firstA = a?.decodedBytes()
+        assertContentEquals(pngBytes, firstA)
+        assertSame(firstA, a?.decodedBytes())
+        assertSame(firstA, b?.decodedBytes())
     }
 
     @Test
