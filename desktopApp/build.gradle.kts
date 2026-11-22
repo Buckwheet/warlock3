@@ -90,6 +90,19 @@ nucleus.application {
     // SQLite calls a restricted method
     jvmArgs += "--enable-native-access=ALL-UNNAMED"
 
+    // Local `:desktopApp:run` only (releases ship the native image below). Bound the heap so a long
+    // session cannot grow without limit, keep G1 for its pause behaviour on the UI thread, and return
+    // freed heap to the OS between peaks instead of holding the high-water mark.
+    jvmArgs +=
+        listOf(
+            "-Xms48m",
+            "-Xmx256m",
+            "-XX:+UseG1GC",
+            "-XX:MinHeapFreeRatio=15",
+            "-XX:MaxHeapFreeRatio=30",
+            "-XX:+UseStringDeduplication",
+        )
+
     // Opt-in GC + safepoint logging for diagnosing stream-render stalls:
     //   ./gradlew :desktopApp:run -PgcLog
     // Writes per-pid logs (so multiple connections/processes don't collide) under the build dir with
@@ -110,6 +123,9 @@ nucleus.application {
         isEnabled = true
         javaLanguageVersion = 25
         imageName = "warlock"
+        // Same bound as the JVM target. Set as an absolute size through maxHeapSize so it applies on
+        // any distribution; the GC stays whatever the toolchain defaults to (Serial in Community).
+        maxHeapSize = "256m"
         // The game protocol is decoded as windows-1252, which native-image leaves out by default.
         allCharsets = true
         nativeImageConfigBaseDir.set(layout.projectDirectory.dir("src/main/resources/META-INF/native-image/warlock"))
