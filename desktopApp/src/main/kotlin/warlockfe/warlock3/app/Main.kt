@@ -262,7 +262,7 @@ private class WarlockCommand : CliktCommand() {
             }
         // From here on the container owns the shared selector and HTTP client; the finally in
         // run() is what closes them, whether startup or the desktop loop ends the launch.
-        cleanups += { appContainer.close() }
+        cleanups += { runBlocking { appContainer.close() } }
         val simuCert = runBlocking { Res.readBytes("files/simu.pem") }
 
         val clientSettings = appContainer.clientSettings

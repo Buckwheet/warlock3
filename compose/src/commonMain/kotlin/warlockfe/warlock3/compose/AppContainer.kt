@@ -15,6 +15,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -24,6 +25,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.FileSystem
 import kotlinx.io.files.Path
 import warlockfe.warlock3.compose.crash.CrashReporting
@@ -94,6 +96,7 @@ import warlockfe.warlock3.wrayth.network.SgeClientImpl
 import warlockfe.warlock3.wrayth.network.WraythClient
 import warlockfe.warlock3.wrayth.settings.WraythImporter
 import warlockfe.warlock3.wrayth.util.CommandListStore
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * The app-wide dependency graph, shared by every platform. The two genuinely platform-specific
@@ -118,9 +121,12 @@ class AppContainer(
     /**
      * One NIO selector for every SGE and telnet connection. Each [SelectorManager] is a thread plus
      * native file descriptors, so creating one per login/connect leaked both; the sockets are
-     * handed this one instead, and [close] is the only place that closes it.
+     * handed this one instead, and [close] is the only place that closes it. Only a selector that
+     * something asked for is built, so closing a container that never connected touches nothing.
      */
-    val selectorManager: SelectorManager by lazy { SelectorManager(ioDispatcher) }
+    private val lazySelectorManager = lazy { SelectorManager(ioDispatcher) }
+
+    val selectorManager: SelectorManager get() = lazySelectorManager.value
 
     // The loaded skin and current dark-mode are pushed here by the platform entry points; the
     // skin's "presets" section (resolved for the mode) becomes the default text styles.
@@ -393,22 +399,25 @@ class AppContainer(
         )
     }
 
-    val mudMobileHttpClient: HttpClient by lazy {
-        HttpClient(CIO) {
-            // The REST API rides this client, and so does the game stream: MUD Mobile's router
-            // speaks WebSocket, which is the one transport every platform we target can open.
-            install(WebSockets)
-            install(HttpTimeout) {
-                // The bound on the API calls, so a service that is down or mid-maintenance fails
-                // with something to show the user instead of sitting there. CIO defaults to the
-                // same 15s, but only the plugin's is a number: the engine's goes unreported, which
-                // is what left "request_timeout=unknown ms" in the log of a real outage. It does not
-                // touch the game stream either way - both the plugin and the engine exempt WebSocket
-                // requests, which is what lets the router hold a connection through its cold boot.
-                requestTimeoutMillis = 15_000
+    private val lazyMudMobileHttpClient =
+        lazy {
+            HttpClient(CIO) {
+                // The REST API rides this client, and so does the game stream: MUD Mobile's router
+                // speaks WebSocket, which is the one transport every platform we target can open.
+                install(WebSockets)
+                install(HttpTimeout) {
+                    // The bound on the API calls, so a service that is down or mid-maintenance fails
+                    // with something to show the user instead of sitting there. CIO defaults to the
+                    // same 15s, but only the plugin's is a number: the engine's goes unreported, which
+                    // is what left "request_timeout=unknown ms" in the log of a real outage. It does not
+                    // touch the game stream either way - both the plugin and the engine exempt WebSocket
+                    // requests, which is what lets the router hold a connection through its cold boot.
+                    requestTimeoutMillis = 15_000
+                }
             }
         }
-    }
+
+    val mudMobileHttpClient: HttpClient get() = lazyMudMobileHttpClient.value
 
     val mudMobileApi by lazy { MudMobileApi(mudMobileHttpClient) }
 
@@ -552,11 +561,24 @@ class AppContainer(
     /**
      * Releases what only this container owns. The SGE and telnet clients are handed [selectorManager]
      * rather than making their own, so closing it here is what actually stops the NIO thread and
-     * releases its descriptors when the app exits.
+     * releases its descriptors when the app exits. Only resources something built are touched, and
+     * each close is followed by a join: Ktor finishes the selector's and CIO's teardown on their
+     * coroutines, so returning from here without waiting would let a process exit cut them off.
      */
-    fun close() {
-        selectorManager.close()
-        mudMobileHttpClient.close()
+    suspend fun close() {
+        if (lazySelectorManager.isInitialized()) {
+            selectorManager.close()
+            withTimeoutOrNull(closeTimeout) { selectorManager.coroutineContext[Job]?.join() }
+        }
+        if (lazyMudMobileHttpClient.isInitialized()) {
+            mudMobileHttpClient.close()
+            withTimeoutOrNull(closeTimeout) { mudMobileHttpClient.coroutineContext[Job]?.join() }
+        }
+    }
+
+    private companion object {
+        /** A wedged connection must not hang the exit; both closes are best-effort past this. */
+        val closeTimeout = 2.seconds
     }
 }
 
