@@ -1,6 +1,7 @@
 package warlockfe.warlock3.compose.ui.window
 
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import co.touchlab.kermit.Logger
 import kotlinx.collections.immutable.PersistentList
@@ -243,8 +244,6 @@ class ComposeTextStream(
         text: StyledString,
         serialNumber: Long,
     ) {
-        // getComponents() only reports top-level variable leaves, so a line without one has no
-        // components to index; skip building the persistent set in that (overwhelmingly common) case.
         if (text.substrings.none { it is StyledStringVariable }) return
         text.getComponents().forEach { name ->
             val locations = componentLocations.getOrPut(name) { ArrayDeque() }
@@ -728,6 +727,18 @@ private val streamLineLogger = Logger.withTag("toStreamLine")
 // consuming a significant fraction of a frame. Set to Duration.ZERO to log every line.
 private val SLOW_LINE_THRESHOLD = 500.microseconds
 
+// Reuses the highlighted content when there is no entire-line style, avoiding a needless copy.
+internal fun renderLineText(
+    content: AnnotatedString,
+    spanStyle: SpanStyle?,
+): AnnotatedString =
+    spanStyle?.let {
+        buildAnnotatedString {
+            pushStyle(it)
+            append(content)
+        }
+    } ?: content
+
 fun StyledString.toStreamLine(
     streamName: String,
     showTimestamp: Boolean,
@@ -796,27 +807,11 @@ fun StyledString.toStreamLine(
         val tHighlighted = TimeSource.Monotonic.markNow()
         val highlightedLineStyles = highlightedResult?.entireLineStyles ?: emptyList()
         val componentLineStyles = getEntireLineStyles(variables = components, styleMap = presets)
-        val lineStyle =
-            if (highlightedLineStyles.isEmpty() && componentLineStyles.isEmpty()) {
-                // The common case: nothing to merge and nothing to push onto the text.
-                null
-            } else {
-                flattenStyles(highlightedLineStyles + componentLineStyles)
-            }
+        val hasEntireLineStyles = highlightedLineStyles.isNotEmpty() || componentLineStyles.isNotEmpty()
+        val lineStyle = if (hasEntireLineStyles) flattenStyles(highlightedLineStyles + componentLineStyles) else null
         val line =
             StreamTextLine(
-                text =
-                    highlightedResult?.let {
-                        if (lineStyle == null) {
-                            it.text
-                        } else {
-                            buildAnnotatedString {
-                                pushStyle(lineStyle.toSpanStyle(monoFont))
-                                append(it.text)
-                                pop()
-                            }
-                        }
-                    },
+                text = highlightedResult?.let { renderLineText(it.text, lineStyle?.toSpanStyle(monoFont)) },
                 entireLineStyle = lineStyle,
                 serialNumber = serialNumber,
                 showWhenClosed = showWhenClosed,

@@ -23,6 +23,7 @@ import warlockfe.warlock3.compose.ui.window.StreamTextLine
 import warlockfe.warlock3.compose.ui.window.StreamWorkQueue
 import warlockfe.warlock3.compose.ui.window.effectiveMaxLines
 import warlockfe.warlock3.compose.ui.window.initialBufferCapacity
+import warlockfe.warlock3.compose.ui.window.renderLineText
 import warlockfe.warlock3.compose.ui.window.toStreamLine
 import warlockfe.warlock3.compose.util.HighlightIndex
 import warlockfe.warlock3.compose.util.getEntireLineStyles
@@ -42,6 +43,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
@@ -885,7 +887,7 @@ class ComposeTextStreamTest {
     fun entireLineStylesMatchOnlyEntireLineStyles() {
         val components = mapOf("hp" to StyledString(persistentListOf("100".leaf("hp"))))
         val plain = mapOf("hp" to StyleLayer(underline = true))
-        assertEquals(emptyList(), lineWithComponent("hp: ", "hp").getEntireLineStyles(components, plain))
+        assertSame(emptyList<StyleDefinition>(), lineWithComponent("hp: ", "hp").getEntireLineStyles(components, plain))
 
         val presets =
             mapOf(
@@ -911,7 +913,10 @@ class ComposeTextStreamTest {
                 .renderLine(presets = mapOf("roomName" to StyleLayer(weight = 700)))
         assertNull(plain.entireLineStyle)
         assertEquals("a room", plain.text?.text)
-        assertTrue(plain.text!!.spanStyles.isNotEmpty(), "the leaf's span must survive the render")
+        val span = plain.text!!.spanStyles.single()
+        assertEquals(0 to "a room".length, span.start to span.end)
+        assertEquals(700, span.item.fontWeight?.weight)
+        assertSame(plain.text, renderLineText(plain.text, null))
 
         val components = mapOf("hp" to StyledString(persistentListOf("100".leaf("hp"))))
         val line =
