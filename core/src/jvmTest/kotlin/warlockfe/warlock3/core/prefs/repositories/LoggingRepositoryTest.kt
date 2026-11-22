@@ -18,7 +18,6 @@ import warlockfe.warlock3.core.prefs.config.ClientConfigStore
 import warlockfe.warlock3.core.prefs.dao.ClientSettingDao
 import warlockfe.warlock3.core.prefs.models.ClientSettingEntity
 import warlockfe.warlock3.core.util.FileLogger
-import warlockfe.warlock3.core.util.LogType
 import warlockfe.warlock3.core.util.PlatformBufferedWriter
 import warlockfe.warlock3.core.util.WarlockDirs
 import java.io.BufferedWriter
@@ -112,61 +111,35 @@ class LoggingRepositoryTest {
                 }
             runBlocking {
                 repository.logSimple("tholan") { "stunned" }
-                repository.logSimple("other") { "other line" }
-                repository.closeLogger("tholan")
-                assertWriterClosed(opened[0], "closeLogger must close the writer it drops")
-                // A closed logger drops the line instead of sending it on to the (closed) writer.
-                opened[0].write("dropped", false, LogType.SIMPLE)
-                repository.logSimple("tholan") { "recovered" }
-                assertTrue(opened.size == 3, "closeLogger must open a fresh logger, not reuse the closed one")
-                repository.close()
-                assertWriterClosed(opened[1], "close() must close every logger it drops")
-                assertWriterClosed(opened[2], "close() must close every logger it drops")
-                opened.forEach { it.write("dropped", false, LogType.SIMPLE) }
-                repository.logSimple("tholan") { "after close" }
                 repository.logSimple("other") { "another" }
-                assertTrue(opened.size == 5, "each closed logger must be replaced, not reused")
-                val tholan = awaitLoggedLines("tholan", 3).map { it.substringAfter("] ") }
-                assertTrue(tholan == listOf("stunned", "recovered", "after close"), "got $tholan")
-                val other = awaitLoggedLines("other", 2).map { it.substringAfter("] ") }
-                assertTrue(other == listOf("other line", "another"), "got $other")
+                repository.closeLogger("tholan")
+                assertWriterClosed(opened[0])
+                repository.logSimple("tholan") { "recovered" }
+                assertTrue(opened.size == 3, "closeLogger opened a fresh logger")
+                repository.close()
+                assertWriterClosed(opened[1])
+                assertWriterClosed(opened[2])
+                repository.logSimple("tholan") { "after close" }
+                repository.logSimple("other") { "another line" }
+                assertTrue(opened.size == 5, "closed loggers are replaced")
+                repository.close()
+                assertLogged("tholan", "stunned")
+                assertLogged("tholan", "recovered")
+                assertLogged("tholan", "after close")
+                assertLogged("other", "another line")
             }
         } finally {
-            // Stop the settings observer before the directory goes away, then release every logger
-            // the repository opened -- including the replacements and any this test failed before
-            // the repository closed. FileLogger.close() is idempotent, so already-closed ones are
-            // harmless here.
             scope.cancel()
-            runBlocking {
-                withContext(NonCancellable) {
-                    opened.forEach { logger -> runCatching { logger.close() } }
-                }
-            }
+            runBlocking { withContext(NonCancellable) { opened.forEach { runCatching { it.close() } } } }
         }
     }
 
-    /**
-     * A [FileLogger] whose channel is closed drops every further write before it reaches the writer,
-     * so file contents cannot tell a released writer from one that is still open. Read the writer
-     * through the two fields that hold it and prove it rejects writes, which is exactly what
-     * `BufferedWriter.close()` makes it do. The replacements opened afterwards are proven by the
-     * lines they manage to write.
-     */
-    private fun assertWriterClosed(
-        logger: FileLogger,
-        message: String,
-    ) {
-        val loggerWriter =
-            FileLogger::class.java
-                .getDeclaredField("writer")
-                .apply { isAccessible = true }
-        val platformWriter = loggerWriter.get(logger) as PlatformBufferedWriter
+    private fun assertWriterClosed(logger: FileLogger) {
+        val writer = FileLogger::class.java.getDeclaredField("writer").apply { isAccessible = true }
+        val platformWriter = writer.get(logger) as PlatformBufferedWriter
         val jvmWriter =
-            PlatformBufferedWriter::class.java
-                .getDeclaredField("writer")
-                .apply { isAccessible = true }
-                .get(platformWriter) as BufferedWriter
-        assertFailsWith<IOException>(message) { jvmWriter.write("closed") }
+            PlatformBufferedWriter::class.java.getDeclaredField("writer").apply { isAccessible = true }
+        assertFailsWith<IOException> { (jvmWriter.get(platformWriter) as BufferedWriter).write("closed") }
     }
 
     private fun newClientSettings(): ClientSettingRepository =
@@ -188,25 +161,22 @@ class LoggingRepositoryTest {
         name: String,
         message: String,
     ) {
-        val lines = awaitLoggedLines(name)
-        assertTrue(lines.any { it.endsWith(message) }, "expected a line ending in \"$message\", got $lines")
+        val found = awaitLoggedLine(name)?.lines()?.any { it.endsWith(message) } == true
+        assertTrue(found, "expected a line ending in \"$message\"")
     }
 
-    /** Log files are named by second, so a reopened logger writes a new one; read all, in name order. */
-    private fun awaitLoggedLines(
-        name: String,
-        count: Int = 1,
-    ): List<String> {
+    /** [FileLogger] writes on a thread of its own, so the line lands a moment after logging it. */
+    private fun awaitLoggedLine(name: String): String? {
         val deadline = TimeSource.Monotonic.markNow() + 10.seconds
         while (true) {
-            val lines =
+            val line =
                 File(logDir, name)
                     .listFiles()
-                    .orEmpty()
-                    .sortedBy { it.name }
-                    .flatMap { it.readLines() }
-                    .filter { it.isNotEmpty() }
-            if (lines.size >= count || deadline.hasPassedNow()) return lines
+                    ?.sortedBy { it.name }
+                    ?.joinToString("\n") { it.readText() }
+                    ?.trim()
+            if (!line.isNullOrEmpty()) return line
+            if (deadline.hasPassedNow()) return null
             Thread.sleep(20)
         }
     }

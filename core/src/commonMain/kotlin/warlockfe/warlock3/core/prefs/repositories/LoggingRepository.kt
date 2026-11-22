@@ -62,10 +62,7 @@ class LoggingRepository(
         }
     }
 
-    /**
-     * Closes and forgets the logger for [name], under the same lock as [getLogger]; the drain and
-     * writer close finish even if the caller is cancelled once it has taken the logger.
-     */
+    /** Closes and forgets the logger for [name]; the writer close finishes even if the caller is cancelled. */
     suspend fun closeLogger(name: String) {
         mutex.withLock {
             withContext(NonCancellable) {
