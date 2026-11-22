@@ -1,11 +1,11 @@
 package warlockfe.warlock3.compose.components
 
 import androidx.compose.ui.text.ExperimentalTextApi
-import androidx.compose.ui.text.font.FontFamily
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.jetbrains.skia.FontMgr
 import org.jetbrains.skia.FontStyle
+import warlockfe.warlock3.compose.util.createFontFamily
 
 @OptIn(ExperimentalTextApi::class)
 internal actual suspend fun loadSystemFonts(monospaceOnly: Boolean): List<FontFamilyInfo> =
@@ -26,7 +26,7 @@ internal actual suspend fun loadSystemFonts(monospaceOnly: Boolean): List<FontFa
             .map { familyName ->
                 FontFamilyInfo(
                     familyName = familyName,
-                    fontFamily = FontFamily(familyName),
+                    fontFamily = createFontFamily(familyName),
                 )
             }
     }
