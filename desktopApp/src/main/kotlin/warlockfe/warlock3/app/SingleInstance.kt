@@ -202,6 +202,7 @@ object SingleInstanceHelper {
         port: Int,
         request: String,
         timeoutMillis: Int,
+        unknownAsAmbiguous: Boolean = false,
     ): Reply =
         Socket().use { socket ->
             try {
@@ -225,8 +226,10 @@ object SingleInstanceHelper {
 
                     "PENDING" -> Reply.Pending
 
-                    // A complete line that is not our protocol is a definitive "not the primary".
-                    else -> Reply.No
+                    // A complete line that is not our protocol proves "not the primary" on the
+                    // initial probe, but a confirmation query may precede the primary's decision:
+                    // there, an unknown frame says nothing about whether the window was registered.
+                    else -> if (unknownAsAmbiguous) Reply.Ambiguous else Reply.No
                 }
             } catch (e: ConnectException) {
                 Reply.Unreachable
@@ -249,7 +252,7 @@ object SingleInstanceHelper {
         // Only an explicit decision or a refused connection ends confirmation: EOF, a truncated reply or
         // a timeout may be a live primary still working on the launch, and falling back would duplicate it.
         while (true) {
-            when (exchange(port, "_query=$id&deadline=$deadline", QUERY_TIMEOUT_MILLIS)) {
+            when (exchange(port, "_query=$id&deadline=$deadline", QUERY_TIMEOUT_MILLIS, unknownAsAmbiguous = true)) {
                 Reply.Ok -> return true
                 Reply.No, Reply.Unreachable -> return false
                 Reply.Pending, Reply.Ambiguous -> Thread.sleep(50)

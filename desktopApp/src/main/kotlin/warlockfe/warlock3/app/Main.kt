@@ -29,6 +29,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowPosition
@@ -417,9 +418,17 @@ private class WarlockCommand : CliktCommand() {
                                 WindowState(
                                     width = (bounds?.width ?: initialWidth).dp,
                                     height = (bounds?.height ?: initialHeight).dp,
+                                    // Either supplied axis places the window; the other is left to the
+                                    // platform rather than dropping both coordinates.
                                     position =
-                                        bounds?.positionX?.let { x -> bounds.positionY?.let { y -> WindowPosition(x.dp, y.dp) } }
-                                            ?: WindowPosition.PlatformDefault,
+                                        if (bounds?.positionX != null || bounds?.positionY != null) {
+                                            WindowPosition(
+                                                x = bounds.positionX?.dp ?: Dp.Unspecified,
+                                                y = bounds.positionY?.dp ?: Dp.Unspecified,
+                                            )
+                                        } else {
+                                            WindowPosition.PlatformDefault
+                                        },
                                 )
                             }
                         // Where this window's game screen publishes its dock state.
@@ -507,15 +516,20 @@ private class WarlockCommand : CliktCommand() {
                                     val characterId = connectedCharacter?.id ?: return@LaunchedEffect
                                     val repository = appContainer.characterSettingsRepository
                                     val saved = repository.getMainWindowBounds(characterId) ?: return@LaunchedEffect
-                                    // Explicit per-window overrides (command line or forwarded) win field by field.
-                                    if (bounds?.width == null && bounds?.height == null && saved.width >= 240 && saved.height >= 240) {
-                                        windowState.size = DpSize(saved.width.dp, saved.height.dp)
-                                    }
-                                    if (bounds?.positionX == null &&
-                                        bounds?.positionY == null
-                                    ) {
-                                        windowState.position = WindowPosition(saved.x.dp, saved.y.dp)
-                                    }
+                                    // Explicit per-window overrides (command line or forwarded) win
+                                    // field by field, so a partial override leaves the saved remainder.
+                                    val savedWidth = saved.width.takeIf { it >= 240 }?.dp
+                                    val savedHeight = saved.height.takeIf { it >= 240 }?.dp
+                                    windowState.size =
+                                        DpSize(
+                                            width = bounds?.width?.dp ?: savedWidth ?: windowState.size.width,
+                                            height = bounds?.height?.dp ?: savedHeight ?: windowState.size.height,
+                                        )
+                                    windowState.position =
+                                        WindowPosition(
+                                            x = bounds?.positionX?.dp ?: saved.x.dp,
+                                            y = bounds?.positionY?.dp ?: saved.y.dp,
+                                        )
                                 }
                                 LaunchedEffect(windowState) {
                                     snapshotFlow { windowState.size }
@@ -798,7 +812,7 @@ private class WarlockCommand : CliktCommand() {
                     GameState().apply {
                         autoConnectAttempted = true
                         val request = LaunchRequest(host = credentials.host, port = credentials.port, key = credentials.key)
-                        runBlocking { launchGame(appContainer, request, this@apply, sgeSettings, logger)?.let { logger.e { it } } }
+                        runBlocking { launchGame(appContainer, request, this@apply, sgeSettings, logger)?.let { logger.e { it.message } } }
                     },
                 )
             }
@@ -839,14 +853,34 @@ private class WarlockCommand : CliktCommand() {
             }
         }
 
-    /** Connect [gameState] from a launch request, returning a failure message instead of exiting. */
+    /**
+     * Why a launch failed before a game screen exists, or after one was created.
+     *
+     * The distinction matters at startup: a lookup, .sal, telnet or SGE failure has no window to
+     * show it in, so the process prints it and exits. A game-server failure has already been put
+     * on the game screen by [warlockfe.warlock3.compose.ConnectToGameUseCase], so exiting would
+     * take that error screen down with it.
+     */
+    private sealed interface LaunchFailure {
+        val message: String
+
+        data class Fatal(
+            override val message: String,
+        ) : LaunchFailure
+
+        data class GameServer(
+            override val message: String,
+        ) : LaunchFailure
+    }
+
+    /** Connect [gameState] from a launch request, returning a failure instead of exiting. */
     private suspend fun launchGame(
         appContainer: AppContainer,
         request: LaunchRequest,
         gameState: GameState,
         sgeSettings: SgeSettings,
         logger: Logger,
-    ): String? {
+    ): LaunchFailure? {
         val credentials =
             request.salFile?.let { path ->
                 runCatching { parseSalCredentials(File(path).readText()) }
@@ -860,10 +894,11 @@ private class WarlockCommand : CliktCommand() {
             return connectGame(appContainer, credentials, ConnectionProxySettings(false, null, null, null), gameState, logger)
         }
         val name = request.autoConnectName ?: return null
-        val connection = appContainer.connectionRepository.getByName(name) ?: return "Invalid connection name: $name"
+        val connection = appContainer.connectionRepository.getByName(name) ?: return LaunchFailure.Fatal("Invalid connection name: $name")
         // A telnet MUD needs no login server: dial it and open the game screen.
         if (connection.protocol == ConnectionProtocol.TELNET) {
-            return (appContainer.connectToTelnetUseCase(connection, gameState) as? TelnetConnectResult.Failure)?.message
+            return (appContainer.connectToTelnetUseCase(connection, gameState) as? TelnetConnectResult.Failure)
+                ?.let { LaunchFailure.Fatal(it.message) }
         }
         val sge =
             SgeSettings(
@@ -880,7 +915,7 @@ private class WarlockCommand : CliktCommand() {
                 sgeClient.close()
             }
         return if (result is AutoConnectResult.Failure) {
-            result.reason
+            LaunchFailure.Fatal(result.reason)
         } else {
             connectGame(appContainer, (result as AutoConnectResult.Success).credentials, connection.proxySettings, gameState, logger)
         }
@@ -892,15 +927,16 @@ private class WarlockCommand : CliktCommand() {
         proxySettings: ConnectionProxySettings,
         gameState: GameState,
         logger: Logger,
-    ): String? =
+    ): LaunchFailure? =
         try {
             appContainer.connectToGameUseCase(credentials, proxySettings, gameState)
-            (gameState.screen as? GameScreen.ErrorState)?.message
+            // The use case reports a refused game connection by putting it on the screen.
+            (gameState.screen as? GameScreen.ErrorState)?.let { LaunchFailure.GameServer(it.message) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             logger.e(e) { "Failed to connect to Warlock" }
-            "Error connecting to server: ${e.message}"
+            LaunchFailure.Fatal("Error connecting to server: ${e.message}")
         }
 
     /** Build a [GameState] auto-connected to the named CLI connection via SGE. */
@@ -912,9 +948,27 @@ private class WarlockCommand : CliktCommand() {
         GameState().apply {
             autoConnectAttempted = true
             runBlocking {
-                launchGame(appContainer, LaunchRequest(autoConnectName = autoConnectName), this@apply, sgeSettings, logger)?.let {
-                    println(it)
-                    exitProcess(-1)
+                when (
+                    val failure =
+                        launchGame(
+                            appContainer,
+                            LaunchRequest(autoConnectName = autoConnectName),
+                            this@apply,
+                            sgeSettings,
+                            logger,
+                        )
+                ) {
+                    null -> {}
+
+                    is LaunchFailure.Fatal -> {
+                        println(failure.message)
+                        exitProcess(-1)
+                    }
+
+                    // The game screen already shows it; keep the app up so it can be read.
+                    is LaunchFailure.GameServer -> {
+                        logger.e { failure.message }
+                    }
                 }
             }
         }
@@ -927,7 +981,7 @@ private class WarlockCommand : CliktCommand() {
         logger: Logger,
     ) {
         try {
-            launchGame(appContainer, request, gameState, sgeSettings, logger)?.let { logger.e { "Forwarded window failed: $it" } }
+            launchGame(appContainer, request, gameState, sgeSettings, logger)?.let { logger.e { "Forwarded window failed: ${it.message}" } }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

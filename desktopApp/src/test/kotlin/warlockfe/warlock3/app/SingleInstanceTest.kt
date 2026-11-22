@@ -895,6 +895,40 @@ class SingleInstanceTest {
     }
 
     @Test
+    fun `an unrecognized confirmation reply is ambiguous and a later OK still delegates`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            // A primary that closes the launch socket without replying (ambiguous), then answers the
+            // first confirmation with an unknown complete frame before confirming the second.
+            ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { primary ->
+                portFile.writeText(primary.localPort.toString())
+                val queries = AtomicInteger()
+                thread(isDaemon = true) {
+                    while (true) {
+                        val client = runCatching { primary.accept() }.getOrNull() ?: break
+                        thread(isDaemon = true) {
+                            client.use {
+                                val line = it.getInputStream().bufferedReader(Charsets.UTF_8).readLine() ?: return@use
+                                if (!line.startsWith("_query=")) return@use
+                                val reply = if (queries.incrementAndGet() == 1) "NOPE\n" else "OK\n"
+                                it.getOutputStream().write(reply.toByteArray(Charsets.UTF_8))
+                                it.getOutputStream().flush()
+                            }
+                        }
+                    }
+                }
+                val request = LaunchRequest(autoConnectName = "Alice")
+                assertTrue(
+                    SingleInstanceHelper.tryDelegateToExisting(portFile, request, logger, replyTimeoutMillis = 200),
+                )
+                // "NOPE" could not prove the window was missing, so confirmation asked again
+                // instead of deleting the live endpoint and starting a duplicate instance.
+                assertEquals(2, queries.get())
+            }
+        }
+    }
+
+    @Test
     fun `expiry is observed before the decision so a window registered meanwhile still confirms`() {
         withTempDir { dir ->
             val portFile = File(dir, "single_instance.port")
