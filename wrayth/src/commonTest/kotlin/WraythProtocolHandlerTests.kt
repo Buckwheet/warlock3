@@ -168,6 +168,10 @@ class WraythProtocolHandlerTests {
         assertEquals(skipped, parse("<d cmd=\"a\"\uDBFF\uE000>hi</d>"))
         // An unquoted value is an error node with no content, but the text after it still arrives.
         assertEquals(listOf(WraythDataReceivedEvent("hi"), WraythEolEvent(true)), parse("<d cmd=\"x\uDBFF\uE000>hi</d>"))
+        // A failed STRING emits no token: the parser sees SLASH then CLOSE and inserts the name.
+        assertEquals(listOf(WraythDataReceivedEvent("tail"), WraythEolEvent(true)), parse("</\"\uDBFF\uE000>tail"))
+        // Recognition resumes in the value position, where the next quoted run supplies the value.
+        assertEquals(listOf(WraythNavEvent(roomId = "42"), WraythEolEvent(true)), parse("<nav rm=\"x\uDBFF\uE000'42'/>"))
         // `.*?` cannot match that code point either, so the comment never forms and the opener lexes as a tag.
         val nav = listOf(WraythNavEvent(roomId = "rm"), WraythDataReceivedEvent("-->tail"), WraythEolEvent(true))
         assertEquals(nav, parse("<!--\uDBFF\uE000nav rm/>-->tail"))
