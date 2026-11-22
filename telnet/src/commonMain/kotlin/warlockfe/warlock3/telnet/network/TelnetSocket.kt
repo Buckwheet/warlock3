@@ -14,6 +14,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import warlockfe.warlock3.wrayth.util.TLSSocketConnection
 import warlockfe.warlock3.wrayth.util.openPlainSocket
 import warlockfe.warlock3.wrayth.util.openTLSSocket
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.time.Duration
 
 /**
@@ -21,6 +23,7 @@ import kotlin.time.Duration
  * are both byte-level affairs, so unlike the Wrayth socket nothing is decoded here; the client
  * runs the bytes through the telnet decoder and then the text decoder itself.
  */
+@OptIn(ExperimentalAtomicApi::class)
 class TelnetSocket(
     ioDispatcher: CoroutineDispatcher,
     selectorManager: SelectorManager? = null,
@@ -35,10 +38,10 @@ class TelnetSocket(
     // Network.framework from coroutines parented here), so closing the socket cancels it.
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private var connection: TLSSocketConnection? = null
-    private var closed = false
+    private val closed = AtomicBoolean(false)
 
     val isClosed: Boolean
-        get() = closed
+        get() = closed.load()
 
     suspend fun connect(
         host: String,
@@ -98,15 +101,16 @@ class TelnetSocket(
     }
 
     fun close() {
-        if (closed) return
+        // A concurrent close (EOF racing a window close) must not cancel channels another caller
+        // already cancelled. The connection stays set so in-flight reads and writes see the
+        // channel cancellation instead of channel()'s "Socket not connected".
+        if (!closed.compareAndSet(false, true)) return
         logger.d { "Closing connection" }
-        closed = true
         // Closing the connection alone waits for the writer to flush; a peer that stopped reading
         // parks it on WRITE forever. Cancel this connection's channels and scope so that wait ends,
         // while leaving the shared selector alive for other connections.
         val cause = CancellationException("Socket closed")
         val conn = connection
-        connection = null
         conn?.close?.invoke()
         conn?.writeChannel?.cancel(cause)
         conn?.readChannel?.cancel(cause)

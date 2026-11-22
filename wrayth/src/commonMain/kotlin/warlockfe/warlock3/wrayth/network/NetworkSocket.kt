@@ -16,7 +16,10 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Job
 import warlockfe.warlock3.core.client.WarlockSocket
 import warlockfe.warlock3.core.util.encodeWindows1252
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
+@OptIn(ExperimentalAtomicApi::class)
 class NetworkSocket(
     dispatcher: CoroutineDispatcher,
     selectorManager: SelectorManager? = null,
@@ -27,13 +30,13 @@ class NetworkSocket(
     private val ownsSelector = selectorManager == null
     private val selector = selectorManager ?: SelectorManager(dispatcher)
     private var socket: Socket? = null
-    private var closed = false
+    private val closed = AtomicBoolean(false)
     private lateinit var sendChannel: ByteWriteChannel
     private lateinit var receiveChannel: ByteReadChannel
     private val buffer = ByteArray(4096)
 
     override val isClosed: Boolean
-        get() = closed || socket?.isClosed == true
+        get() = closed.load() || socket?.isClosed == true
 
     override suspend fun connect(
         host: String,
@@ -73,9 +76,10 @@ class NetworkSocket(
     }
 
     override fun close() {
-        if (closed) return
+        // A remote disconnect and a window close can race; only the first may arm the flag and
+        // capture the pumps, or the second would cancel the finalizer the first launched.
+        if (!closed.compareAndSet(false, true)) return
         logger.d { "Closing connection" }
-        closed = true
         // SocketBase.close() returns at once: it arms the close flag and launches Ktor's finalizer
         // on the socket's own context. The finalizer waits for the I/O pumps before closing the TCP
         // channel, so a writer parked on WRITE would keep it waiting forever. Capture the pumps that

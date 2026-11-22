@@ -255,15 +255,23 @@ private class RecordingSelectorManager(
     private val events = Channel<SelectInterest>(Channel.UNLIMITED)
     private val activeWaits = ConcurrentHashMap<SelectInterest, SelectWait>()
     private val lastSelectable = ConcurrentHashMap<SelectInterest, Selectable>()
-    private val pumpJobs = AtomicReference<List<Job>>(emptyList())
+    private val socketParentJob = AtomicReference<Job?>(null)
 
     suspend fun await(interest: SelectInterest) = withTimeout(timeout) { events.receiveAsFlow().first { it == interest } }
 
     /** The selectable whose latest [interest] request went to the shared selector. */
     fun parkedOn(interest: SelectInterest): Selectable = checkNotNull(lastSelectable[interest]) { "no $interest select was made" }
 
-    /** Both I/O pump jobs of the consumer socket, captured on the first select while they run. */
-    fun pumps(): List<Job> = pumpJobs.get()
+    /**
+     * Both I/O pump jobs of the consumer socket. Enumerated on demand: the read pump registers its
+     * first READ before the write pump is attached, so a snapshot taken then can hold only one.
+     */
+    fun pumps(): List<Job> =
+        socketParentJob
+            .get()
+            ?.children
+            ?.toList()
+            .orEmpty()
 
     /**
      * The request for [interest] that has been outstanding for a while and has not completed, which
@@ -287,17 +295,11 @@ private class RecordingSelectorManager(
         val wait = SelectWait(selectable)
         activeWaits[interest] = wait
         lastSelectable[interest] = selectable
-        // I/O pump jobs are siblings under the socket's own context, and the first READ or WRITE
-        // request sees both while they are still running. Other interests (the connect handshake)
-        // come from a different scope.
+        // I/O pump jobs are siblings under the socket's own context; remember that context (the
+        // selecting job's parent) so pumps() can list the pumps once setup has attached them all.
+        // Other interests (the connect handshake) come from a different scope.
         if (interest == SelectInterest.READ || interest == SelectInterest.WRITE) {
-            val pumps =
-                currentCoroutineContext()[Job]
-                    ?.parent
-                    ?.children
-                    ?.toList()
-                    .orEmpty()
-            if (pumps.isNotEmpty()) pumpJobs.compareAndSet(emptyList(), pumps)
+            currentCoroutineContext()[Job]?.parent?.let { socketParentJob.compareAndSet(null, it) }
         }
         events.trySend(interest)
         var thrown: Throwable? = null
