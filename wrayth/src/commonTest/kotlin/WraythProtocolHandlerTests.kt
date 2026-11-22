@@ -132,6 +132,14 @@ class WraythProtocolHandlerTests {
     }
 
     @Test
+    fun whitespaceBeforeAClosingSlashStillClosesTheTag() {
+        // INSIDE mode skips S, so `< /d>` closes the tag: " outside" is separate text.
+        val link = listOf(WraythHandledEvent, WraythHandledEvent, WraythActionEvent("look", "look"))
+        val tail = listOf(WraythDataReceivedEvent(" outside"), WraythEolEvent(true))
+        assertEquals(link + tail, parse("<d>look< /d> outside"))
+    }
+
+    @Test
     fun twoCommandLinksInOneLineAreIndependent() {
         val events =
             WraythProtocolHandler()

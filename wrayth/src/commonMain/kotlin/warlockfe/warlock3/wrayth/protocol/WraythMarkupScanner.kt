@@ -5,19 +5,20 @@ import warlockfe.warlock3.wrayth.util.unescapeXml
 /**
  * A single-pass replacement for the WraythLexer + WraythParser + WraythNodeVisitor pipeline on one
  * line of protocol markup. It reproduces the grammar's token rules and the quirks the protocol
- * relies on: quoted attribute values read past inner quotes, comments are skipped (which makes the
- * text around them two TEXT tokens, and `content` accepts only one in a row), and malformed tags
- * contribute no element. `WraythProtocolHandlerTests` pins the observable behavior, while
- * `WraythParserTests` keeps the grammar itself honest.
+ * relies on: quoted attribute values read past inner quotes, comments are skipped, and malformed
+ * tags contribute no element. `WraythProtocolHandlerTests` pins the observable behavior.
  */
 internal object WraythMarkupScanner {
-    fun scan(line: String): List<Content> = LineScanner(line).scan()
+    fun scan(
+        line: String,
+        emit: (Content) -> Unit,
+    ) = LineScanner(line, emit).scan()
 }
 
 private class LineScanner(
     private val line: String,
+    private val emit: (Content) -> Unit,
 ) {
-    private val contents = mutableListOf<Content>()
     private var index = 0
     private var tagName = ""
 
@@ -26,7 +27,10 @@ private class LineScanner(
     // TEXT tokens without an element or reference between them.
     private var afterText = false
 
-    fun scan(): List<Content> {
+    // A missed '-->' search rules out every later opener, keeping repeated '<!--' linear.
+    private var commentSearchExhausted = false
+
+    fun scan() {
         while (index < line.length) {
             when (line[index]) {
                 '<' -> {
@@ -35,9 +39,7 @@ private class LineScanner(
                         index = commentEnd
                         continue
                     }
-                    val tag = scanTag(index) ?: break
-                    contents.addAll(tag.contents)
-                    index = tag.end
+                    index = scanTag(index) ?: break
                     afterText = false
                 }
 
@@ -46,7 +48,7 @@ private class LineScanner(
                     if (end < 0) {
                         index = failedReferenceEnd(index)
                     } else {
-                        contents.add(CharData(unescapeXml(line.substring(index, end))))
+                        emit(CharData(unescapeXml(line.substring(index, end))))
                         index = end
                         afterText = false
                     }
@@ -56,20 +58,23 @@ private class LineScanner(
                     var end = index
                     while (end < line.length && line[end] != '<' && line[end] != '&') end++
                     if (afterText) break
-                    contents.add(CharData(line.substring(index, end)))
+                    emit(CharData(line.substring(index, end)))
                     afterText = true
                     index = end
                 }
             }
         }
-        return contents
     }
 
     // COMMENT : '<!--' .*? '-->' -> skip. Only in the default mode, and only when it is complete.
     private fun commentEnd(start: Int): Int {
-        if (!line.startsWith("<!--", start)) return -1
+        if (commentSearchExhausted || !line.startsWith("<!--", start)) return -1
         val end = line.indexOf("-->", start + 4)
-        return if (end < 0) -1 else end + 3
+        if (end < 0) {
+            commentSearchExhausted = true
+            return -1
+        }
+        return end + 3
     }
 
     // EntityRef : '&' Name ';' | CharRef : '&#' DIGIT+ ';' | '&#x' HEXDIGIT+ ';'.
@@ -122,11 +127,11 @@ private class LineScanner(
     // Lexes OPEN ... CLOSE, OPEN SLASH Name CLOSE, or OPEN Name ... SLASH_CLOSE. Null means the
     // fragment runs off the end of the line, from which the parser builds nothing at all. A
     // malformed but closed tag yields no content and scanning resumes after its closing '>'.
-    private fun scanTag(start: Int): ScannedTag? {
-        var i = start + 1
+    private fun scanTag(start: Int): Int? {
+        // S and stray characters are skipped before the slash or name, so `< /d>` closes like `</d>`.
+        var i = skipTagRemovable(start + 1)
         val endTag = i < line.length && line[i] == '/'
-        if (endTag) i++
-        i = skipTagRemovable(i)
+        if (endTag) i = skipTagRemovable(i + 1)
         if (i >= line.length || !isNameStart(line[i])) return malformedTag(i)
         val nameStart = i
         i++
@@ -135,16 +140,20 @@ private class LineScanner(
         return if (endTag) scanEndTag(i) else scanStartTag(i)
     }
 
-    private fun scanEndTag(start: Int): ScannedTag? {
+    private fun scanEndTag(start: Int): Int? {
         var i = start
         while (i < line.length) {
             when (line[i]) {
                 '>' -> {
-                    return ScannedTag(listOf(EndElement(tagName)), i + 1)
+                    emit(EndElement(tagName))
+                    return i + 1
                 }
 
                 '/' -> {
-                    if (i + 1 < line.length && line[i + 1] == '>') return ScannedTag(listOf(EndElement(tagName)), i + 2)
+                    if (i + 1 < line.length && line[i + 1] == '>') {
+                        emit(EndElement(tagName))
+                        return i + 2
+                    }
                     i++
                 }
 
@@ -162,7 +171,7 @@ private class LineScanner(
         return null
     }
 
-    private fun scanStartTag(start: Int): ScannedTag? {
+    private fun scanStartTag(start: Int): Int? {
         val attributes = HashMap<String, String>()
         var i = start
         while (true) {
@@ -170,12 +179,15 @@ private class LineScanner(
             if (i >= line.length) return null
             when (line[i]) {
                 '>' -> {
-                    return ScannedTag(listOf(StartElement(tagName, attributes)), i + 1)
+                    emit(StartElement(tagName, attributes))
+                    return i + 1
                 }
 
                 '/' -> {
                     if (i + 1 < line.length && line[i + 1] == '>') {
-                        return ScannedTag(listOf(StartElement(tagName, attributes), EndElement(tagName)), i + 2)
+                        emit(StartElement(tagName, attributes))
+                        emit(EndElement(tagName))
+                        return i + 2
                     }
                     return malformedTag(i)
                 }
@@ -209,12 +221,12 @@ private class LineScanner(
 
     // The parser turns a closed but malformed tag into an error node with no content and carries on
     // after its closing '>'. An unterminated quoted string swallows the rest of the line instead.
-    private fun malformedTag(start: Int): ScannedTag? {
+    private fun malformedTag(start: Int): Int? {
         var i = start
         while (i < line.length) {
             when (line[i]) {
                 '>' -> {
-                    return ScannedTag(emptyList(), i + 1)
+                    return i + 1
                 }
 
                 '"', '\'' -> {
@@ -270,9 +282,4 @@ private class LineScanner(
     private fun isNameChar(c: Char) = isNameStart(c) || c in '0'..'9'
 
     private fun isHexDigit(c: Char) = c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F'
-
-    private class ScannedTag(
-        val contents: List<Content>,
-        val end: Int,
-    )
 }

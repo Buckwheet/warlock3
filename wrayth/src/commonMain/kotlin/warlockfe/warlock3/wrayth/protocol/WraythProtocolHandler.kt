@@ -259,7 +259,7 @@ class WraythProtocolHandler {
                 if (text.isEmpty()) return listOf(WraythEolEvent(false))
                 return listOf(WraythDataReceivedEvent(text), WraythEolEvent(false))
             }
-            handleContent(WraythMarkupScanner.scan(text))
+            handleContent(text)
         } catch (e: Exception) {
             logger.e(e) { "Error parsing line" }
             listOf(WraythParseErrorEvent(line))
@@ -275,7 +275,7 @@ class WraythProtocolHandler {
         return if (pair) line.take(last - 1) else line
     }
 
-    private fun handleContent(contents: List<Content>): List<WraythEvent> {
+    private fun handleContent(line: String): List<WraythEvent> {
         // open/close tags must occur on the same line
         var lineHasTags = false
         val tagStack = ArrayDeque<OpenTag>()
@@ -283,7 +283,7 @@ class WraythProtocolHandler {
 
         fun close(tag: OpenTag): WraythEvent? = elementListeners[tag.name]?.endElement(tag.element.attributes, tag.chars.toString())
 
-        for (content in contents) {
+        WraythMarkupScanner.scan(line) { content ->
             when (content) {
                 is StartElement -> {
                     lineHasTags = true
@@ -311,7 +311,7 @@ class WraythProtocolHandler {
                     lineHasTags = true
                     val topOfStack =
                         tagStack.firstOrNull()
-                            ?: continue // rule #1
+                            ?: return@scan // rule #1
                     val tagName = content.name
                     val matched: OpenTag
                     if (topOfStack.name != tagName) {
@@ -326,7 +326,7 @@ class WraythProtocolHandler {
                             matched = tagStack.first()
                         } else {
                             // ignore unmatched end tag - rule #2
-                            continue
+                            return@scan
                         }
                     } else {
                         // remove the matched tag from the stack - rule #0
