@@ -190,10 +190,8 @@ private class WarlockCommand : CliktCommand() {
 
         FileKit.init("warlock")
 
-        // A later launch opens a window here; scripted modes and --single-instance=false stay independent.
         val ownsEndpoint = singleInstance && !stdin && inputFiles.isEmpty()
         val portFile = File(appDirs.getUserConfigDir(), "single_instance.port")
-        // Before the endpoint: early launches queue on it while the database and Compose state come up.
         val admissionLock = Any()
         val admission = LaunchAdmission(admissionLock)
         var delegated = false
@@ -220,11 +218,9 @@ private class WarlockCommand : CliktCommand() {
             exitProcess(0)
         }
         if (refused) {
-            // The primary is alive but refused this launch, so it keeps its endpoint; run this one
-            // locally rather than publishing over it.
+            // The primary is alive but refused this launch, so it keeps its endpoint; run locally.
             logger.i { "The running Warlock instance refused this launch; continuing without it" }
         }
-
         val credentials = parseCredentials(logger)
 
         // Settings that are on disk but unreadable stop the launch here rather than further in.
@@ -408,7 +404,6 @@ private class WarlockCommand : CliktCommand() {
                                 autoConnectAttempted = request.hasLoginTarget
                                 loginInProgress = request.hasLoginTarget
                             }
-                        // Its sender already started its own process, so no window or login here.
                         if (!admission.accept(pending) { games.add(state) }) continue
                         loginJobs[state] =
                             launch(Dispatchers.IO) {
@@ -416,7 +411,6 @@ private class WarlockCommand : CliktCommand() {
                             }.also { job -> job.invokeOnCompletion { state.loginInProgress = false } }
                     }
                 }
-
                 games.forEach { gameState ->
                     key(gameState) {
                         val bounds = gameState.initialBounds
@@ -517,7 +511,6 @@ private class WarlockCommand : CliktCommand() {
                                     showUpdateDialog = { showUpdateDialog = true },
                                     sgeSettings = sgeSettings,
                                 )
-                                // The omitted axis keeps the platform's placement; Unspecified reaches Tao as NaN.
                                 LaunchedEffect(windowState, bounds) {
                                     if ((bounds?.positionX == null) == (bounds?.positionY == null)) return@LaunchedEffect
                                     var platform: WindowPosition? = null
@@ -878,7 +871,6 @@ private class WarlockCommand : CliktCommand() {
         val fatal: Boolean,
     )
 
-    /** Connect [gameState] from a launch request, returning a failure instead of exiting. */
     private suspend fun launchGame(
         appContainer: AppContainer,
         request: LaunchRequest,
@@ -901,7 +893,6 @@ private class WarlockCommand : CliktCommand() {
         val name = request.autoConnectName ?: return null
         val connection =
             appContainer.connectionRepository.getByName(name) ?: return LaunchFailure("Invalid connection name: $name", fatal = true)
-        // A telnet MUD needs no login server: dial it and open the game screen.
         if (connection.protocol == ConnectionProtocol.TELNET) {
             return (appContainer.connectToTelnetUseCase(connection, gameState) as? TelnetConnectResult.Failure)
                 ?.let { LaunchFailure(it.message, fatal = true) }

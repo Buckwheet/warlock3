@@ -132,7 +132,7 @@ class SingleInstanceTest {
                 // The refusal came from a live primary, so its endpoint stays published for the
                 // next launch instead of looking stale.
                 assertTrue(portFile.exists())
-                assertEquals(server.localPort.toString(), portFile.readText().trim())
+                assertEquals(endpointOf(server), portFile.readText().trim())
             } finally {
                 server.close()
             }
@@ -158,7 +158,7 @@ class SingleInstanceTest {
                 // A refusal from the live primary must not read as a stale endpoint.
                 assertFalse(SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(autoConnectName = "First"), logger))
                 assertTrue(portFile.exists())
-                assertEquals(primary.localPort.toString(), portFile.readText().trim())
+                assertEquals(endpointOf(primary), portFile.readText().trim())
                 // A refused launch runs on its own without publishing over the primary's endpoint.
                 var refused = false
                 assertNull(
@@ -170,7 +170,7 @@ class SingleInstanceTest {
                     ) { _, _, _ -> error("a refused launch must not become the primary") },
                 )
                 assertTrue(refused)
-                assertEquals(primary.localPort.toString(), portFile.readText().trim())
+                assertEquals(endpointOf(primary), portFile.readText().trim())
                 // The next launch still reaches the original primary rather than a third process.
                 val second = LaunchRequest(autoConnectName = "Second")
                 assertTrue(SingleInstanceHelper.tryDelegateToExisting(portFile, second, logger))
@@ -186,18 +186,47 @@ class SingleInstanceTest {
         withTempDir { dir ->
             val portFile = File(dir, "single_instance.port")
             // Something else holds the port and replies, but not as an accepting Warlock would.
+            val token = "other"
             ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { other ->
-                portFile.writeText(other.localPort.toString())
+                portFile.writeText("${other.localPort}:$token")
                 thread(isDaemon = true) {
                     other.accept().use { socket ->
-                        socket.getInputStream().bufferedReader(Charsets.UTF_8).readLine()
-                        socket.getOutputStream().bufferedWriter(Charsets.UTF_8).apply {
-                            write("NOPE\n")
-                            flush()
-                        }
+                        val input = socket.getInputStream().bufferedReader(Charsets.UTF_8)
+                        val output = socket.getOutputStream().bufferedWriter(Charsets.UTF_8)
+                        input.readLine()
+                        output.write("WARLOCK:$token\n")
+                        output.flush()
+                        input.readLine()
+                        input.readLine()
+                        output.write("NOPE\n")
+                        output.flush()
                     }
                 }
                 assertFalse(SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger))
+                assertFalse(portFile.exists())
+            }
+        }
+    }
+
+    @Test
+    fun `a reused port that closes without a Warlock token is retired promptly`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            // Something else now owns the port and hangs up at once: with no ownership proof the
+            // endpoint is stale, not a live primary that might still accept the launch.
+            ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { other ->
+                portFile.writeText("${other.localPort}:gone")
+                thread(isDaemon = true) {
+                    while (true) {
+                        val socket = runCatching { other.accept() }.getOrNull() ?: break
+                        socket.close()
+                    }
+                }
+                val started = System.nanoTime()
+                // An unverified handshake must not fall into confirmation polling forever.
+                assertFalse(SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger))
+                val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                assertTrue(elapsed < 2_000, "delegation took ${elapsed}ms")
                 assertFalse(portFile.exists())
             }
         }
@@ -238,23 +267,23 @@ class SingleInstanceTest {
                     },
                 )
             try {
-                val successorPort = successor.localPort
+                val successorEndpoint = endpointOf(successor)
                 // Any port this live socket holds cannot also be the dead one picked below.
                 val deadPort = ServerSocket(0).use { it.localPort }
-                portFile.writeText(deadPort.toString())
+                portFile.writeText("$deadPort:dead")
 
                 var publishedDuringCleanup = false
                 val delegated =
                     SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger) {
                         // A successor publishes its endpoint between the failed probe and cleanup.
                         publishedDuringCleanup = true
-                        portFile.writeText(successorPort.toString())
+                        portFile.writeText(successorEndpoint)
                     }
 
                 assertFalse(delegated)
                 assertTrue(publishedDuringCleanup)
                 // The failed probe must not delete the endpoint that replaced it, and it stays reachable.
-                assertEquals(successorPort.toString(), portFile.readText().trim())
+                assertEquals(successorEndpoint, portFile.readText().trim())
                 val request = LaunchRequest(autoConnectName = "Alice")
                 assertTrue(SingleInstanceHelper.tryDelegateToExisting(portFile, request, logger))
                 assertEquals(request, received.poll(5, TimeUnit.SECONDS))
@@ -401,6 +430,7 @@ class SingleInstanceTest {
                 Socket().use { client ->
                     client.connect(InetSocketAddress("127.0.0.1", server.localPort), 2_000)
                     client.soTimeout = 5_000
+                    client.greet(server.token)
                     val deadline = System.currentTimeMillis() + 700
                     // The deadline arrives, the payload never does: the listener must not sit on its
                     // own 2-second default while the caller's process has already given up.
@@ -436,6 +466,7 @@ class SingleInstanceTest {
                 Socket().use { client ->
                     client.connect(InetSocketAddress("127.0.0.1", server.localPort), 2_000)
                     client.soTimeout = 5_000
+                    client.greet(server.token)
                     val output = client.getOutputStream()
                     // The default payload is short: keep the cutoff early enough that the trickled
                     // line still completes only after it.
@@ -605,6 +636,7 @@ class SingleInstanceTest {
                 Socket().use { client ->
                     client.connect(InetSocketAddress("127.0.0.1", server.localPort), 2_000)
                     client.soTimeout = 5_000
+                    client.greet(server.token)
                     client.getOutputStream().bufferedWriter(Charsets.UTF_8).run {
                         val deadline = System.currentTimeMillis() + 4_000
                         write("_deadline=$deadline\n${LaunchRequest(autoConnectName = "Alice").toPayload()}\n")
@@ -825,7 +857,7 @@ class SingleInstanceTest {
             assertEquals(1, delegated.count { it == true }, "the other launch must delegate")
             val primary = assertNotNull(listeners.filterNotNull().single())
             try {
-                assertEquals(primary.localPort.toString(), portFile.readText().trim())
+                assertEquals(endpointOf(primary), portFile.readText().trim())
                 // The losing launch did not initialize a second instance; its request reached the winner.
                 val forwarded = received.poll(5, TimeUnit.SECONDS)
                 assertNotNull(forwarded)
@@ -970,14 +1002,20 @@ class SingleInstanceTest {
             // A primary that closes the launch socket without replying, then writes part of a line
             // before closing each confirmation: only a complete frame may decide the launch.
             ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { primary ->
-                portFile.writeText(primary.localPort.toString())
+                val token = "primary"
+                portFile.writeText("${primary.localPort}:$token")
                 val queries = AtomicInteger()
                 thread(isDaemon = true) {
                     while (true) {
                         val client = runCatching { primary.accept() }.getOrNull() ?: break
                         thread(isDaemon = true) {
                             client.use {
-                                val line = it.getInputStream().bufferedReader(Charsets.UTF_8).readLine() ?: return@use
+                                val input = it.getInputStream().bufferedReader(Charsets.UTF_8)
+                                val output = it.getOutputStream()
+                                if (input.readLine() != "_hello=$token") return@use
+                                output.write("WARLOCK:$token\n".toByteArray(Charsets.UTF_8))
+                                output.flush()
+                                val line = input.readLine() ?: return@use
                                 if (!line.startsWith("_query=")) return@use
                                 val reply =
                                     when (queries.incrementAndGet()) {
@@ -985,8 +1023,8 @@ class SingleInstanceTest {
                                         2 -> "NO"
                                         else -> "OK\n"
                                     }
-                                it.getOutputStream().write(reply.toByteArray(Charsets.UTF_8))
-                                it.getOutputStream().flush()
+                                output.write(reply.toByteArray(Charsets.UTF_8))
+                                output.flush()
                             }
                         }
                     }
@@ -1009,18 +1047,24 @@ class SingleInstanceTest {
             // A primary that closes the launch socket without replying (ambiguous), then answers the
             // first confirmation with an unknown complete frame before confirming the second.
             ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { primary ->
-                portFile.writeText(primary.localPort.toString())
+                val token = "primary"
+                portFile.writeText("${primary.localPort}:$token")
                 val queries = AtomicInteger()
                 thread(isDaemon = true) {
                     while (true) {
                         val client = runCatching { primary.accept() }.getOrNull() ?: break
                         thread(isDaemon = true) {
                             client.use {
-                                val line = it.getInputStream().bufferedReader(Charsets.UTF_8).readLine() ?: return@use
+                                val input = it.getInputStream().bufferedReader(Charsets.UTF_8)
+                                val output = it.getOutputStream()
+                                if (input.readLine() != "_hello=$token") return@use
+                                output.write("WARLOCK:$token\n".toByteArray(Charsets.UTF_8))
+                                output.flush()
+                                val line = input.readLine() ?: return@use
                                 if (!line.startsWith("_query=")) return@use
                                 val reply = if (queries.incrementAndGet() == 1) "NOPE\n" else "OK\n"
-                                it.getOutputStream().write(reply.toByteArray(Charsets.UTF_8))
-                                it.getOutputStream().flush()
+                                output.write(reply.toByteArray(Charsets.UTF_8))
+                                output.flush()
                             }
                         }
                     }
@@ -1065,7 +1109,7 @@ class SingleInstanceTest {
                 val sender = thread(isDaemon = true) { admission.admit(LaunchRequest(), id = "launch-1") }
                 val pending = runBlocking { withTimeout(5_000) { admission.requests.receive() } }
                 val answers = CompletableDeferred<String?>()
-                thread(isDaemon = true) { answers.complete(query(server.localPort, "launch-1", cutoff)) }
+                thread(isDaemon = true) { answers.complete(query(server.localPort, "launch-1", cutoff, server.token)) }
                 assertTrue(staleRead.await(5, TimeUnit.SECONDS))
                 // The window registers after the stale read, before the launch's own cutoff.
                 assertTrue(admission.accept(pending) {})
@@ -1073,7 +1117,7 @@ class SingleInstanceTest {
                 // Answering "NO" here would have used a decision read before that registration.
                 assertEquals("PENDING", runBlocking { withTimeout(10_000) { answers.await() } })
                 // Observed after the cutoff, the decision is final: the window already exists.
-                assertEquals("OK", query(server.localPort, "launch-1", cutoff))
+                assertEquals("OK", query(server.localPort, "launch-1", cutoff, server.token))
                 sender.join(5_000)
                 assertFalse(sender.isAlive)
             } finally {
@@ -1090,7 +1134,8 @@ class SingleInstanceTest {
             // A primary that trickles an unfinished launch reply one byte per 200ms: every read
             // succeeds, so only an absolute deadline can end the caller's wait.
             ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { primary ->
-                portFile.writeText(primary.localPort.toString())
+                val token = "primary"
+                portFile.writeText("${primary.localPort}:$token")
                 val queries = AtomicInteger()
                 thread(isDaemon = true) {
                     while (true) {
@@ -1098,16 +1143,21 @@ class SingleInstanceTest {
                         thread(isDaemon = true) {
                             client.use {
                                 runCatching {
-                                    val line = it.getInputStream().bufferedReader(Charsets.UTF_8).readLine() ?: return@use
+                                    val input = it.getInputStream().bufferedReader(Charsets.UTF_8)
+                                    val output = it.getOutputStream()
+                                    if (input.readLine() != "_hello=$token") return@use
+                                    output.write("WARLOCK:$token\n".toByteArray(Charsets.UTF_8))
+                                    output.flush()
+                                    val line = input.readLine() ?: return@use
                                     if (line.startsWith("_query=")) {
                                         queries.incrementAndGet()
-                                        it.getOutputStream().write("OK\n".toByteArray(Charsets.UTF_8))
-                                        it.getOutputStream().flush()
+                                        output.write("OK\n".toByteArray(Charsets.UTF_8))
+                                        output.flush()
                                     } else {
                                         "OK".forEach { ch ->
                                             Thread.sleep(200)
-                                            it.getOutputStream().write(ch.code)
-                                            it.getOutputStream().flush()
+                                            output.write(ch.code)
+                                            output.flush()
                                         }
                                         // Never completed: the frame stays open until the socket closes.
                                         Thread.sleep(2_000)
@@ -1163,6 +1213,7 @@ class SingleInstanceTest {
                     },
                 )
             val heldClient = Socket()
+            val lateClient = Socket()
             try {
                 // A committed decision the later confirmation asks about.
                 val sender = thread(isDaemon = true) { admission.admit(LaunchRequest(), id = "launch-1") }
@@ -1172,6 +1223,7 @@ class SingleInstanceTest {
                 // A launch worker whose "OK" is still unwritten when teardown begins.
                 heldClient.connect(InetSocketAddress("127.0.0.1", server.localPort), 2_000)
                 heldClient.soTimeout = 5_000
+                heldClient.greet(server.token)
                 heldClient.getOutputStream().bufferedWriter(Charsets.UTF_8).run {
                     val deadline = System.currentTimeMillis() + 9_000
                     write("_deadline=$deadline&id=held\n${LaunchRequest().toPayload()}\n")
@@ -1180,9 +1232,17 @@ class SingleInstanceTest {
                 assertTrue(heldLaunchArrived.await(5, TimeUnit.SECONDS))
                 val closer = thread(isDaemon = true) { server.close() }
                 assertTrue(shutdownBegan.await(5, TimeUnit.SECONDS))
+                // Accepted after shutdown's initial claim and stalled mid-header: teardown must hang
+                // it up rather than wait out its read cutoff before joining its worker.
+                lateClient.connect(InetSocketAddress("127.0.0.1", server.localPort), 2_000)
+                lateClient.soTimeout = 5_000
+                lateClient.getOutputStream().write("_hello=slow".toByteArray(Charsets.UTF_8))
+                lateClient.getOutputStream().flush()
                 // The confirmation is accepted while the drain still waits on the held reply.
                 val answer = CompletableDeferred<String?>()
-                thread(isDaemon = true) { answer.complete(query(server.localPort, "launch-1", System.currentTimeMillis() + 9_000)) }
+                thread(
+                    isDaemon = true,
+                ) { answer.complete(query(server.localPort, "launch-1", System.currentTimeMillis() + 9_000, server.token)) }
                 assertTrue(queryArrived.await(5, TimeUnit.SECONDS))
                 // Finishing the original reply worker must not end teardown: the confirmation it
                 // admitted still owes a committed "OK" and must not have its socket cut off.
@@ -1193,11 +1253,15 @@ class SingleInstanceTest {
                 assertEquals("OK", runBlocking { withTimeout(10_000) { answer.await() } })
                 closer.join(5_000)
                 assertFalse(closer.isAlive)
+                // The stalled late reader was hung up by teardown, not left to its own timeout.
+                val lateRead = runCatching { lateClient.getInputStream().read() }
+                assertTrue(lateRead.isFailure || lateRead.getOrNull() == -1)
                 assertFalse(portFile.exists())
             } finally {
                 launchReplyHeld.countDown()
                 releaseQuery.countDown()
                 heldClient.close()
+                lateClient.close()
                 server.close()
             }
         }
@@ -1217,10 +1281,12 @@ class SingleInstanceTest {
         port: Int,
         id: String,
         cutoff: Long,
+        token: String,
     ): String? =
         Socket().use { client ->
             client.connect(InetSocketAddress("127.0.0.1", port), 2_000)
             client.soTimeout = 5_000
+            client.greet(token)
             client
                 .getOutputStream()
                 .bufferedWriter(Charsets.UTF_8)
@@ -1229,6 +1295,17 @@ class SingleInstanceTest {
                 }.flush()
             client.getInputStream().bufferedReader(Charsets.UTF_8).readLine()
         }
+
+    /** Prove the endpoint's ownership before submitting anything, as every client exchange does. */
+    private fun Socket.greet(token: String) {
+        getOutputStream().bufferedWriter(Charsets.UTF_8).run {
+            write("_hello=$token\n")
+            flush()
+        }
+        assertEquals("WARLOCK:$token", getInputStream().bufferedReader(Charsets.UTF_8).readLine())
+    }
+
+    private fun endpointOf(listener: SingleInstanceListener) = "${listener.localPort}:${listener.token}"
 
     private fun withTempDir(block: (File) -> Unit) {
         val dir = Files.createTempDirectory("warlock-single-instance").toFile()

@@ -7,6 +7,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.net.ConnectException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -39,7 +40,6 @@ data class LaunchRequest(
 ) {
     val hasLoginTarget: Boolean get() = autoConnectName != null || salFile != null || (host != null && port != null && key != null)
 
-    /** The fields in constructor order, each URL-encoded so no value can contain the separator. */
     fun toPayload(): String =
         listOf(
             autoConnectName,
@@ -100,7 +100,6 @@ class PendingLaunch internal constructor(
     internal val decision = CompletableDeferred<Boolean>()
 }
 
-/** Couples a launch's "OK" with its window registration: both settle under [lock], so an expired request never opens one. */
 class LaunchAdmission(
     private val lock: Any = Any(),
     val timeoutMillis: Long = SingleInstanceHelper.DEFAULT_TIMEOUT_MILLIS,
@@ -108,11 +107,9 @@ class LaunchAdmission(
     private var accepting = true
     private val pending = mutableSetOf<PendingLaunch>()
     private val settled = mutableMapOf<String, Boolean>()
-
     val requests = Channel<PendingLaunch>(Channel.UNLIMITED)
 
-    /** Queue [request] for the consumer, settling it no later than the absolute epoch [cutoffMillis]:
-     * waiting for the lock counts against the deadline, so a launch whose sender fell back is refused. */
+    /** Settle no later than the absolute epoch [cutoffMillis]: waiting for the lock counts against it. */
     fun admit(
         request: LaunchRequest,
         cutoffMillis: Long = System.currentTimeMillis() + timeoutMillis,
@@ -131,7 +128,6 @@ class LaunchAdmission(
         val remaining = cutoffMillis - System.currentTimeMillis()
         return runBlocking { withTimeoutOrNull(remaining) { launch.decision.await() } }
             ?: synchronized(lock) {
-                // The consumer may have won the race just as the timeout fired; honour its decision.
                 pending.remove(launch)
                 launch.outcome ?: refuse(launch)
             }
@@ -139,7 +135,6 @@ class LaunchAdmission(
 
     fun statusOf(id: String): Boolean? = synchronized(lock) { settled[id] }
 
-    /** Register the window and settle the sender, or report false once this launch has expired. */
     fun accept(
         launch: PendingLaunch,
         register: () -> Unit,
@@ -170,110 +165,117 @@ class LaunchAdmission(
     }
 }
 
+private typealias Endpoint = Pair<Int, String>
+
+private fun readLine(
+    socket: Socket,
+    input: InputStream,
+    deadline: Long,
+): String? {
+    val line = StringBuilder()
+    while (true) {
+        val remaining = deadline - System.currentTimeMillis()
+        if (remaining <= 0) return null
+        socket.soTimeout = remaining.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        val next = runCatching { input.read() }.getOrNull() ?: return null
+        if (next == -1) return null
+        if (next == '\n'.code) return line.toString()
+        if (next != '\r'.code) line.append(next.toChar())
+    }
+}
+
+private fun Socket.reply(text: String) {
+    getOutputStream().write("$text\n".toByteArray(Charsets.UTF_8))
+    getOutputStream().flush()
+}
+
 object SingleInstanceHelper {
     private const val HOST = "127.0.0.1"
     internal const val DEFAULT_TIMEOUT_MILLIS = 5000L
     private const val QUERY_TIMEOUT_MILLIS = 500
     private val processLocks = ConcurrentHashMap<String, ReentrantLock>()
 
-    /** Publication and deletion run under both locks, so a successor's endpoint is never deleted. */
-    private fun <T> withPortFileLock(
-        portFile: File,
-        block: () -> T,
-    ): T {
-        val lockFile = File("${portFile.path}.lock")
+    private fun <T> File.withPortFileLock(block: () -> T): T {
+        val lockFile = File("$path.lock")
         val key = runCatching { lockFile.canonicalPath }.getOrDefault(lockFile.absolutePath)
         return processLocks.computeIfAbsent(key) { ReentrantLock() }.withLock {
-            portFile.parentFile?.mkdirs()
+            parentFile?.mkdirs()
             FileChannel
                 .open(lockFile.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
                 .use { channel -> channel.lock().use { block() } }
         }
     }
 
-    private fun readPort(portFile: File): Int? = runCatching { portFile.readText().trim().toInt() }.getOrNull()?.takeIf { it in 1..65535 }
+    private fun readEndpoint(portFile: File): Endpoint? =
+        runCatching {
+            val fields = portFile.readText().trim().split(':', limit = 2)
+            val port = fields[0].toIntOrNull()?.takeIf { it in 1..65535 } ?: return@runCatching null
+            val token = fields.getOrNull(1)?.takeIf { it.isNotEmpty() } ?: return@runCatching null
+            port to token
+        }.getOrNull()
 
     private enum class Reply { Ok, Refused, Pending, Ambiguous, Stale, Unreachable }
 
-    /** What an attempt to hand this launch to the published endpoint proved. */
     private enum class Delegation { Delegated, Refused, Absent }
 
-    /** One socket exchange, bounded by the single absolute epoch [deadline] across connect and every
-     * byte of the reply: a reply trickled in pieces cannot extend the caller's wait. */
     private fun exchange(
         port: Int,
+        token: String,
         request: String,
         deadline: Long,
-        unknownAsAmbiguous: Boolean = false,
     ): Reply =
         Socket().use { socket ->
+            var verified = false
             try {
                 val connectBudget = deadline - System.currentTimeMillis()
                 if (connectBudget <= 0) return@use Reply.Ambiguous
                 socket.connect(InetSocketAddress(HOST, port), connectBudget.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+                val input = socket.getInputStream()
+                socket.getOutputStream().write("_hello=$token\n".toByteArray(Charsets.UTF_8))
+                socket.getOutputStream().flush()
+                // A reused port returning EOF must not leave every later launch polling forever.
+                if (readLine(socket, input, deadline) != "WARLOCK:$token") return@use Reply.Stale
+                verified = true
                 socket.getOutputStream().write("$request\n".toByteArray(Charsets.UTF_8))
                 socket.getOutputStream().flush()
-                val input = socket.getInputStream()
-                // Only a complete frame is a decision: EOF, with or without a partial line, is not one.
-                val frame = StringBuilder()
-                while (true) {
-                    val remaining = deadline - System.currentTimeMillis()
-                    if (remaining <= 0) return@use Reply.Ambiguous
-                    socket.soTimeout = remaining.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                    val next = input.read()
-                    if (next == -1) return@use Reply.Ambiguous
-                    if (next == '\n'.code) break
-                    frame.append(next.toChar())
-                }
-                when (frame.toString()) {
+                val frame = readLine(socket, input, deadline) ?: return@use Reply.Ambiguous
+                // An unknown frame proves "not the primary" on a launch; a confirmation may still settle.
+                when (frame) {
                     "OK" -> Reply.Ok
-
-                    // A live listener refused this launch; that says nothing about its endpoint.
                     "NO" -> Reply.Refused
-
                     "PENDING" -> Reply.Pending
-
-                    // On the initial probe an unknown line proves "not the primary"; a confirmation
-                    // may precede the primary's decision, where it proves nothing.
-                    else -> if (unknownAsAmbiguous) Reply.Ambiguous else Reply.Stale
+                    else -> if (request.startsWith("_query=")) Reply.Ambiguous else Reply.Stale
                 }
             } catch (e: IOException) {
-                // A refused connection ends confirmation; a timeout proves nothing about the decision.
-                if (e is ConnectException) Reply.Unreachable else Reply.Ambiguous
+                when {
+                    e is ConnectException -> Reply.Unreachable
+                    verified -> Reply.Ambiguous
+                    else -> Reply.Stale
+                }
             }
         }
 
     private fun delegateToPort(
         port: Int,
+        token: String,
         request: LaunchRequest,
         deadline: Long,
     ): Delegation {
         val id = UUID.randomUUID().toString()
-        when (exchange(port, "_deadline=$deadline&id=$id\n${request.toPayload()}", deadline)) {
+        when (exchange(port, token, "_deadline=$deadline&id=$id\n${request.toPayload()}", deadline)) {
             Reply.Ok -> return Delegation.Delegated
-
             Reply.Refused -> return Delegation.Refused
-
             Reply.Stale, Reply.Unreachable -> return Delegation.Absent
-
-            // Missing the initial reply's deadline is not a decision: confirm before falling back.
             Reply.Pending, Reply.Ambiguous -> Unit
         }
-        // Only an explicit decision or a refused connection ends confirmation: anything else may be a
-        // live primary still working on the launch, and falling back would duplicate it.
+        // Only an explicit decision or a refused connection ends confirmation; anything else may be live.
         while (true) {
-            val query =
-                exchange(
-                    port,
-                    "_query=$id&deadline=$deadline",
-                    System.currentTimeMillis() + QUERY_TIMEOUT_MILLIS,
-                    unknownAsAmbiguous = true,
-                )
+            val query = exchange(port, token, "_query=$id&deadline=$deadline", System.currentTimeMillis() + QUERY_TIMEOUT_MILLIS)
             when (query) {
                 Reply.Ok -> return Delegation.Delegated
                 Reply.Refused -> return Delegation.Refused
-                Reply.Unreachable -> return Delegation.Absent
-                Reply.Pending, Reply.Ambiguous, Reply.Stale -> Thread.sleep(50)
+                Reply.Stale, Reply.Unreachable -> return Delegation.Absent
+                Reply.Pending, Reply.Ambiguous -> Thread.sleep(50)
             }
         }
     }
@@ -285,21 +287,18 @@ object SingleInstanceHelper {
         replyTimeoutMillis: Long,
         onProbeFailedBeforeCleanup: () -> Unit,
     ): Delegation {
-        val port =
-            withPortFileLock(portFile) { readPort(portFile).also { if (it == null) portFile.delete() } }
+        val endpoint =
+            portFile.withPortFileLock { readEndpoint(portFile).also { if (it == null) portFile.delete() } }
                 ?: return Delegation.Absent
-        val outcome = delegateToPort(port, request, System.currentTimeMillis() + replyTimeoutMillis)
+        val outcome = delegateToPort(endpoint.first, endpoint.second, request, System.currentTimeMillis() + replyTimeoutMillis)
         if (outcome != Delegation.Absent) return outcome
         // Only an endpoint that proved stale is retired here; a refusal belongs to a live primary.
         onProbeFailedBeforeCleanup()
-        removePortFile(portFile, port, logger)
+        removePortFile(portFile, endpoint.first, endpoint.second, logger)
         return Delegation.Absent
     }
 
-    /** Become the primary, or delegate to the owner of [portFile] and return null. Probing and
-     * publishing share one lock, so two cold starts cannot initialize separately. A live primary
-     * that refuses this launch also yields null, without this process publishing over its endpoint;
-     * [onRefused] tells the caller which of the two happened so it can run locally. */
+    /** Become the primary, or delegate to the owner of [portFile] and return null. */
     fun acquireOrDelegate(
         portFile: File,
         logger: Logger,
@@ -312,34 +311,24 @@ object SingleInstanceHelper {
     ): SingleInstanceListener? {
         while (true) {
             when (delegateToExisting(portFile, request, logger, replyTimeoutMillis) {}) {
-                Delegation.Delegated -> {
-                    return null
-                }
-
-                // The primary is alive and keeps its endpoint: this launch runs on its own.
-                Delegation.Refused -> {
-                    onRefused()
-                    return null
-                }
-
-                Delegation.Absent -> {
-                    Unit
-                }
+                Delegation.Delegated -> return null
+                Delegation.Refused -> return null.also { onRefused() }
+                Delegation.Absent -> Unit
             }
             val primary =
-                withPortFileLock(portFile) {
-                    // The endpoint file is the claim: bind and publish before releasing the lock.
-                    if (readPort(portFile) != null) return@withPortFileLock null
+                portFile.withPortFileLock {
+                    if (readEndpoint(portFile) != null) return@withPortFileLock null
                     val server =
                         runCatching { ServerSocket(0, 50, InetAddress.getByName(HOST)) }
                             .onFailure { logger.e(it) { "Could not start the single-instance listener" } }
                             .getOrNull() ?: throw IOException("Could not start the single-instance listener")
-                    runCatching { portFile.writeText(server.localPort.toString()) }
+                    val token = UUID.randomUUID().toString().replace("-", "")
+                    runCatching { portFile.writeText("${server.localPort}:$token") }
                         .onFailure {
                             logger.e(it) { "Could not write ${portFile.absolutePath}" }
                             server.close()
                         }.getOrThrow()
-                    SingleInstanceListener(server, portFile, logger, onLaunchReceived, onQuery, onBeginShutdown).start()
+                    SingleInstanceListener(server, token, portFile, logger, onLaunchReceived, onQuery, onBeginShutdown).start()
                 }
             if (primary != null) return primary
         }
@@ -350,18 +339,19 @@ object SingleInstanceHelper {
         request: LaunchRequest,
         logger: Logger,
         replyTimeoutMillis: Long = DEFAULT_TIMEOUT_MILLIS,
-        onProbeFailedBeforeCleanup: () -> Unit = {
-        },
+        onProbeFailedBeforeCleanup: () -> Unit = {},
     ): Boolean = delegateToExisting(portFile, request, logger, replyTimeoutMillis, onProbeFailedBeforeCleanup) == Delegation.Delegated
 
     fun removePortFile(
         portFile: File,
         port: Int,
+        token: String,
         logger: Logger,
     ) {
         runCatching {
-            withPortFileLock(portFile) {
-                if (readPort(portFile)?.let { it == port } != false) portFile.delete()
+            portFile.withPortFileLock {
+                val current = readEndpoint(portFile)
+                if (current == null || current == (port to token)) portFile.delete()
             }
         }.onFailure { logger.w(it) { "Could not clean up ${portFile.absolutePath}" } }
     }
@@ -369,12 +359,12 @@ object SingleInstanceHelper {
 
 class SingleInstanceListener internal constructor(
     private val server: ServerSocket,
+    internal val token: String,
     private val portFile: File,
     private val logger: Logger,
     private val onLaunchReceived: (LaunchRequest, Long, String?) -> Boolean,
     private val onQuery: (String) -> Boolean?,
-    private val onBeginShutdown: () -> Unit = {
-    },
+    private val onBeginShutdown: () -> Unit = {},
 ) : AutoCloseable {
     val localPort: Int = server.localPort
     private val stateLock = Any()
@@ -405,10 +395,10 @@ class SingleInstanceListener internal constructor(
 
     override fun close() {
         val current = Thread.currentThread()
+        val workers: List<Thread>
         var abort: List<Pair<Socket, Thread>> = emptyList()
         var hook: Thread? = null
         var listener: Thread? = null
-        val workers: List<Thread>
         val closer =
             synchronized(stateLock) {
                 workers = clients.values.toList()
@@ -430,20 +420,15 @@ class SingleInstanceListener internal constructor(
             onBeginShutdown()
             abort.forEach { (socket, worker) -> if (worker !== current) runCatching { socket.close() } }
             workers.forEach { if (it !== current) runCatching { it.join() } }
-            // Keep the listener serving committed decisions while replies drain: a sender whose "OK"
-            // missed its deadline must still learn the outcome instead of starting a duplicate.
+            // Hang up late readers before joining them: a stalled header must not hold application exit.
             runCatching { server.close() }
             hook?.let { runCatching { Runtime.getRuntime().removeShutdownHook(it) } }
             listener?.takeIf { it !== current }?.join()
-            // A confirmation accepted while the replies drain has a committed answer to flush, so
-            // join it before any socket is closed rather than cutting off its "OK".
-            while (true) {
-                val remaining = synchronized(stateLock) { clients.values.toList() }.filter { it !== current }
-                if (remaining.isEmpty()) break
-                remaining.forEach { runCatching { it.join() } }
-            }
-            synchronized(stateLock) { clients.keys.toList() }.forEach { runCatching { it.close() } }
-            SingleInstanceHelper.removePortFile(portFile, localPort, logger)
+            synchronized(stateLock) { clients.filterKeys { reading.remove(it) }.keys.toList() }
+                .forEach { runCatching { it.close() } }
+            synchronized(stateLock) { clients.values.toList() }
+                .forEach { if (it !== current) runCatching { it.join() } }
+            SingleInstanceHelper.removePortFile(portFile, localPort, token, logger)
         } finally {
             teardown.countDown()
         }
@@ -465,18 +450,18 @@ class SingleInstanceListener internal constructor(
         try {
             socket.use {
                 runCatching {
-                    socket.soTimeout = SingleInstanceHelper.DEFAULT_TIMEOUT_MILLIS.toInt()
-                    val reader = socket.getInputStream().bufferedReader(Charsets.UTF_8)
-                    val first = reader.readLine() ?: return@use
-                    // Read-only, and still answered during teardown: a committed decision stays reachable.
+                    // The header shares one absolute epoch, so a trickled byte cannot keep it alive.
+                    val cutoff = System.currentTimeMillis() + SingleInstanceHelper.DEFAULT_TIMEOUT_MILLIS
+                    val input = socket.getInputStream()
+                    if (readLine(socket, input, cutoff) != "_hello=$token") return@use socket.reply("STALE")
+                    socket.reply("WARLOCK:$token")
+                    val first = readLine(socket, input, cutoff) ?: return@use
                     if (first.startsWith("_query=")) {
                         synchronized(stateLock) { reading.remove(socket) }
                         val parts = first.removePrefix("_query=").split('&')
-                        val cutoff = parts.getOrNull(1)?.removePrefix("deadline=")?.toLongOrNull()
-                        // Observe expiry before reading the decision: past its cutoff the admission
-                        // registers nothing (accept() checks the same cutoff under the same lock), so a
-                        // null read is definitive, not a snapshot taken before a registration.
-                        val expired = cutoff == null || System.currentTimeMillis() > cutoff
+                        val queryCutoff = parts.getOrNull(1)?.removePrefix("deadline=")?.toLongOrNull()
+                        // Observe expiry before the decision: accept() checks the same cutoff under the lock.
+                        val expired = queryCutoff == null || System.currentTimeMillis() > queryCutoff
                         val status = onQuery(parts.first().trim())
                         val answer =
                             when {
@@ -484,7 +469,7 @@ class SingleInstanceListener internal constructor(
                                 expired -> "NO"
                                 else -> "PENDING"
                             }
-                        reply(socket, answer)
+                        socket.reply(answer)
                         return@use
                     }
                     val header = first.removePrefix("_deadline=").split('&')
@@ -492,31 +477,19 @@ class SingleInstanceListener internal constructor(
                     val launchId = header.drop(1).firstOrNull { it.startsWith("id=") }?.removePrefix("id=")
                     socket.soTimeout =
                         (deadline - System.currentTimeMillis()).coerceIn(1L, SingleInstanceHelper.DEFAULT_TIMEOUT_MILLIS).toInt()
-                    val line = reader.readLine() ?: return@use
+                    val line = input.bufferedReader(Charsets.UTF_8).readLine() ?: return@use
                     afterPayloadRead?.invoke()
-                    if (!synchronized(stateLock) { !closed && reading.remove(socket) }) {
-                        reply(socket, "NO")
-                        return@use
-                    }
+                    if (!synchronized(stateLock) { !closed && reading.remove(socket) }) return@use socket.reply("NO")
                     val request = LaunchRequest.fromPayload(line) ?: return@use
-                    // One absolute cutoff for admission too: a slow payload or a stalled worker must not
-                    // register a window after that sender has fallen back.
+                    // One absolute cutoff for admission too: a stalled worker cannot register after fallback.
                     val admitCutoff = minOf(deadline - 400L, System.currentTimeMillis() + SingleInstanceHelper.DEFAULT_TIMEOUT_MILLIS)
                     val admitted = admitCutoff > System.currentTimeMillis() && onLaunchReceived(request, admitCutoff, launchId)
-                    reply(socket, if (admitted) "OK" else "NO")
+                    socket.reply(if (admitted) "OK" else "NO")
                 }.onFailure { if (!closed) logger.w(it) { "Failed to handle a single-instance launch" } }
             }
         } finally {
             reading.remove(socket)
             synchronized(stateLock) { clients.remove(socket) }
         }
-    }
-
-    private fun reply(
-        socket: Socket,
-        text: String,
-    ) {
-        socket.getOutputStream().write("$text\n".toByteArray(Charsets.UTF_8))
-        socket.getOutputStream().flush()
     }
 }
