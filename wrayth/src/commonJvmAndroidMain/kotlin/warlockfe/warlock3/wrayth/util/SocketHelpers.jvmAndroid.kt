@@ -25,10 +25,10 @@ actual suspend fun openPlainSocket(
         readChannel = socket.openReadChannel(),
         writeChannel = socket.openWriteChannel(autoFlush = true),
         close = {
-            // close() waits for any buffered output; cancelling the context aborts a writer that
-            // is parked on WRITE because the peer stopped reading.
+            // Arming the close flag makes Ktor's finalizer cancel a writer parked on WRITE and
+            // close the TCP channel once the I/O jobs finish. Cancelling the socket context here
+            // would kill that finalizer, and its completion callbacks may already have run.
             socket.close()
-            socket.socketContext.cancel()
         },
     )
 }
@@ -66,12 +66,11 @@ actual suspend fun openTLSSocket(
         readChannel = socket.openReadChannel(),
         writeChannel = socket.openWriteChannel(autoFlush = true),
         close = {
-            // The TLS wrapper's close() passes the wait for buffered output down to the raw
-            // socket, which a peer that stopped reading blocks on WRITE indefinitely. Closing
-            // and cancelling the raw socket's context aborts that wait.
+            // The TLS wrapper closes the raw socket when its handshake job completes; close the
+            // raw socket too so its finalizer cancels a writer parked on WRITE and closes the
+            // channel. Cancelling the raw socket's context would kill that finalizer.
             socket.close()
             rawSocket.close()
-            rawSocket.socketContext.cancel()
         },
     )
 }

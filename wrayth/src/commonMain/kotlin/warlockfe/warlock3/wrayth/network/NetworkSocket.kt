@@ -74,15 +74,16 @@ class NetworkSocket(
     override fun close() {
         logger.d { "Closing connection" }
         closed = true
-        // SocketBase.close() waits for the writer to flush before it closes the channel. A peer
-        // that stopped reading leaves that writer parked on WRITE forever, so close() alone can
-        // hang. close() still arms the flag that closes the channel; cancelling the connection's
-        // own channels and context aborts the parked job so it gets there.
+        // SocketBase.close() returns at once: it arms the close flag and launches Ktor's finalizer
+        // on the socket's own context. That finalizer cancels the writer parked on WRITE and closes
+        // the TCP channel, but it cannot run if its context is cancelled here, and if both I/O jobs
+        // had already finished their completion callbacks have run and will not close it either.
+        // So only the application channels are cancelled, which lets the read pump's flushAndClose()
+        // finish when nobody is draining it.
         val cause = CancellationException("Socket closed")
         socket?.close()
         if (::sendChannel.isInitialized) sendChannel.cancel(cause)
         if (::receiveChannel.isInitialized) receiveChannel.cancel(cause)
-        socket?.socketContext?.cancel(cause)
         if (ownsSelector) selector.close()
     }
 }

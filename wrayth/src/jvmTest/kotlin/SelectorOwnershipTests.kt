@@ -18,13 +18,11 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.wrayth.network.NetworkSocket
 import warlockfe.warlock3.wrayth.network.SgeClientImpl
 import java.net.ServerSocket
-import java.net.SocketTimeoutException
 import java.nio.channels.ClosedSelectorException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -91,6 +89,49 @@ class SelectorOwnershipTests {
         }
 
     /**
+     * Ktor's close finalizer runs on the socket's own context, so it is gone if that context is
+     * cancelled. When both I/O jobs have already finished, their completion callbacks have run
+     * (before the close flag was set) and will not close the descriptor either. Closing then must
+     * still close the transport channel.
+     */
+    @Test
+    fun closingAfterBothIoJobsFinishedStillClosesTransport(): Unit =
+        runBlocking {
+            SelectorManager(Dispatchers.IO).use { shared ->
+                val host = "127.0.0.1"
+                aSocket(shared).tcp().bind(host, 0).use { server ->
+                    val port = (server.localAddress as InetSocketAddress).port
+                    val recorder = RecordingSelectorManager(shared)
+                    val client = NetworkSocket(Dispatchers.IO, recorder)
+                    var peer: Socket? = null
+                    try {
+                        withTimeout(timeout) { client.connect(host, port) }
+                        recorder.await(SelectInterest.READ)
+                        val transport = recorder.parkedOn(SelectInterest.READ)
+                        peer = withTimeout(timeout) { server.accept() }
+                        // The read pump finishes at EOF.
+                        peer.close()
+                        assertTrue(withTimeout(timeout) { client.readLine() } == null)
+                        // Then the write pump finishes on the first write that fails.
+                        withTimeout(timeout) {
+                            while (runCatching { client.write("x") }.isSuccess) delay(10)
+                        }
+                        // Both jobs' completion callbacks have now seen the flag unset; only the
+                        // finalizer can still close the descriptor.
+                        delay(100)
+                        client.close()
+                        withTimeout(timeout) {
+                            while (transport.channel.isOpen) delay(10)
+                        }
+                    } finally {
+                        client.close()
+                        runCatching { peer?.close() }
+                    }
+                }
+            }
+        }
+
+    /**
      * A peer that stops reading fills the send buffer, and Ktor's writer parks on WRITE. Closing
      * the connection must release that writer and the TCP socket, and must leave the shared
      * selector able to accept another connection.
@@ -133,28 +174,17 @@ class SelectorOwnershipTests {
                             }
                         }
                     recorder.awaitParked(SelectInterest.WRITE)
+                    val transport = recorder.parkedOn(SelectInterest.WRITE)
                     awaitStalled(writes)
                     client.close()
                     // 1. The parked writer is no longer waiting on the peer.
                     withTimeout(timeout) { writer.join() }
-                    // 2. The TCP socket really closed: draining what the kernel buffered ends at
-                    // EOF, or the reset that follows surfaces as an error. A read that merely
-                    // times out means the connection is still open.
-                    val drain =
-                        runCatching {
-                            withContext(Dispatchers.IO) {
-                                peerSocket.soTimeout = timeout.inWholeMilliseconds.toInt()
-                                val input = peerSocket.getInputStream()
-                                val buffer = ByteArray(64 * 1024)
-                                while (input.read(buffer) >= 0) {
-                                    // Discard until the peer sees the connection end.
-                                }
-                            }
-                        }
-                    assertTrue(
-                        drain.isSuccess || drain.exceptionOrNull() !is SocketTimeoutException,
-                        "peer never saw the connection end: ${drain.exceptionOrNull()}",
-                    )
+                    // 2. The transport channel itself closed, asserted while the peer still is not
+                    // reading: draining it would remove the backpressure a broken teardown could
+                    // be waiting on, and EOF alone can come from Ktor closing only the output side.
+                    withTimeout(timeout) {
+                        while (transport.channel.isOpen) delay(10)
+                    }
                 } finally {
                     client.close()
                     writerScope.cancel()
@@ -225,8 +255,12 @@ private class RecordingSelectorManager(
     private val events = Channel<SelectInterest>(Channel.UNLIMITED)
     private val inFlight = ConcurrentHashMap<SelectInterest, AtomicInteger>()
     private val startedAt = ConcurrentHashMap<SelectInterest, Long>()
+    private val lastSelectable = ConcurrentHashMap<SelectInterest, Selectable>()
 
     suspend fun await(interest: SelectInterest) = withTimeout(timeout) { events.receiveAsFlow().first { it == interest } }
+
+    /** The selectable whose latest [interest] request went to the shared selector. */
+    fun parkedOn(interest: SelectInterest): Selectable = checkNotNull(lastSelectable[interest]) { "no $interest select was made" }
 
     /**
      * Waits until a single request for [interest] has been outstanding for a while, which is what
@@ -251,6 +285,7 @@ private class RecordingSelectorManager(
         val counter = inFlight.getOrPut(interest) { AtomicInteger() }
         counter.incrementAndGet()
         startedAt[interest] = System.nanoTime()
+        lastSelectable[interest] = selectable
         events.trySend(interest)
         try {
             delegate.select(selectable, interest)
