@@ -13,6 +13,7 @@ import warlockfe.warlock3.wrayth.protocol.WraythEvent
 import warlockfe.warlock3.wrayth.protocol.WraythHandledEvent
 import warlockfe.warlock3.wrayth.protocol.WraythNavEvent
 import warlockfe.warlock3.wrayth.protocol.WraythOpenUrlEvent
+import warlockfe.warlock3.wrayth.protocol.WraythParseErrorEvent
 import warlockfe.warlock3.wrayth.protocol.WraythProtocolHandler
 import warlockfe.warlock3.wrayth.protocol.WraythUnhandledTagEvent
 import warlockfe.warlock3.wrayth.util.WraythDialogWindow
@@ -137,6 +138,23 @@ class WraythProtocolHandlerTests {
         val link = listOf(WraythHandledEvent, WraythHandledEvent, WraythActionEvent("look", "look"))
         val tail = listOf(WraythDataReceivedEvent(" outside"), WraythEolEvent(true))
         assertEquals(link + tail, parse("<d>look< /d> outside"))
+    }
+
+    @Test
+    fun closingTagsAreRecoveredLikeTheParserRecoveredThem() {
+        // The parser deleted the stray '=' and inserted a missing '>' at end of line.
+        val link = listOf(WraythHandledEvent, WraythHandledEvent, WraythActionEvent("look", "look"))
+        assertEquals(link + listOf(WraythDataReceivedEvent(" outside"), WraythEolEvent(true)), parse("<d>look</=d> outside"))
+        assertEquals(link + WraythEolEvent(true), parse("<d>look</d"))
+        // A close with no name at all crashed the visitor, which the handler reports as a parse error.
+        assertEquals(listOf(WraythParseErrorEvent("</")), parse("</"))
+        assertEquals(listOf(WraythParseErrorEvent("<d>look</")), parse("<d>look</"))
+    }
+
+    @Test
+    fun aFailedReferenceConsumesASupplementaryCharacterWhole() {
+        // Lexer recovery advances one code point, so the emoji leaves no orphan low surrogate behind.
+        assertEquals(listOf(WraythDataReceivedEvent("x"), WraythEolEvent(false)), parse("&\uD83D\uDE00x"))
     }
 
     @Test
