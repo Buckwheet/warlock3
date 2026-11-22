@@ -48,11 +48,12 @@ data class LaunchRequest(
     fun sgeSettings(defaults: SgeSettings) =
         SgeSettings(sgeHost ?: defaults.host, sgePort ?: defaults.port, defaults.certificate, sgeSecure ?: defaults.secure)
 
+    // An absent field is empty; a present one is "=" plus its encoded value, which is never empty.
     fun toPayload(): String =
         (
             listOf(autoConnectName, width, height, positionX, positionY, host, port, key) +
                 listOf(salFile, sgeHost, sgePort, sgeSecure, exitOnDisconnect)
-        ).joinToString("|") { value -> value?.let { URLEncoder.encode(it.toString(), Charsets.UTF_8) } ?: "" }
+        ).joinToString("|") { value -> value?.let { "=" + URLEncoder.encode(it.toString(), Charsets.UTF_8) } ?: "" }
 
     companion object {
         private const val FIELD_COUNT = 13
@@ -66,8 +67,7 @@ data class LaunchRequest(
                     ?.split('|') ?: return null
             if (fields.size != FIELD_COUNT) return null
 
-            // Positional, in constructor order: a bad number decodes as absent instead of failing.
-            fun text(index: Int) = decode(fields[index]).takeIf { it.isNotEmpty() }
+            fun text(index: Int) = decode(fields[index])
             return LaunchRequest(
                 autoConnectName = text(0),
                 width = text(1)?.toIntOrNull(),
@@ -85,7 +85,10 @@ data class LaunchRequest(
             )
         }
 
-        private fun decode(value: String) = runCatching { URLDecoder.decode(value, Charsets.UTF_8) }.getOrDefault(value)
+        private fun decode(value: String): String? {
+            val encoded = value.takeIf { it.isNotEmpty() }?.removePrefix("=") ?: return null
+            return runCatching { URLDecoder.decode(encoded, Charsets.UTF_8) }.getOrDefault(encoded)
+        }
     }
 }
 
@@ -161,8 +164,6 @@ class LaunchAdmission(
     }
 }
 
-private typealias Endpoint = Pair<Int, String>
-
 private fun readLine(
     socket: Socket,
     input: InputStream,
@@ -173,7 +174,7 @@ private fun readLine(
         val remaining = deadline - System.currentTimeMillis()
         if (remaining <= 0) return null
         socket.soTimeout = remaining.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-        val next = runCatching { input.read() }.getOrNull() ?: return null
+        val next = input.read()
         if (next == -1) return null
         if (next == '\n'.code) return line.toString()
         if (next != '\r'.code) line.append(next.toChar())
@@ -185,11 +186,10 @@ private fun Socket.reply(text: String) {
     getOutputStream().flush()
 }
 
-private val writeTimer: ScheduledExecutorService by lazy {
+private val writeTimer: ScheduledExecutorService =
     Executors.newSingleThreadScheduledExecutor { Thread(it, "Warlock-SingleInstance-WriteTimer").apply { isDaemon = true } }
-}
 
-/** Write under [deadline]: a verified peer that stops reading must not hold the caller past it. */
+// Write under [deadline]: a verified peer that stops reading must not hold the caller past it.
 private fun Socket.replyBefore(
     deadline: Long,
     text: String,
@@ -221,12 +221,10 @@ object SingleInstanceHelper {
         }
     }
 
-    private fun readEndpoint(portFile: File): Endpoint? =
+    private fun readEndpoint(portFile: File): Pair<Int, String>? =
         runCatching {
-            val fields = portFile.readText().trim().split(':', limit = 2)
-            val port = fields[0].toIntOrNull()?.takeIf { it in 1..65535 } ?: return@runCatching null
-            val token = fields.getOrNull(1)?.takeIf { it.isNotEmpty() } ?: return@runCatching null
-            port to token
+            val (port, token) = portFile.readText().trim().split(':', limit = 2)
+            port.toIntOrNull()?.takeIf { it in 1..65535 && token.isNotEmpty() }?.let { it to token }
         }.getOrNull()
 
     private enum class Reply { Ok, Refused, Pending, Ambiguous, Stale, Unreachable }
@@ -244,13 +242,20 @@ object SingleInstanceHelper {
         Socket().use { socket ->
             var verified = false
             var submitted = false
+
+            // A local deadline proves nothing about the peer: refuse an undelivered launch, keep polling for a delivered one.
+            fun expired() = if (confirming || submitted) Reply.Ambiguous else Reply.Refused
             try {
                 val budget = deadline - System.currentTimeMillis()
-                if (budget <= 0) return@use Reply.Unreachable
+                if (budget <= 0) return@use expired()
                 socket.connect(InetSocketAddress(HOST, port), budget.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
                 val input = socket.getInputStream()
                 socket.replyBefore(deadline, "_hello=$token")
-                if (readLine(socket, input, deadline) != "WARLOCK:$token") return@use if (confirming) Reply.Ambiguous else Reply.Stale
+                val hello = readLine(socket, input, deadline)
+                if (hello != "WARLOCK:$token") {
+                    if (hello == null && System.currentTimeMillis() >= deadline) return@use expired()
+                    return@use if (confirming) Reply.Ambiguous else Reply.Stale
+                }
                 verified = true
                 socket.replyBefore(deadline, request)
                 submitted = true
@@ -265,6 +270,7 @@ object SingleInstanceHelper {
                     e is ConnectException -> Reply.Unreachable
                     confirming || submitted -> Reply.Ambiguous
                     verified -> Reply.Refused
+                    e is SocketTimeoutException -> expired()
                     else -> Reply.Stale
                 }
             }
@@ -277,17 +283,15 @@ object SingleInstanceHelper {
         replyTimeoutMillis: Long,
         onProbeFailedBeforeCleanup: () -> Unit,
     ): Delegation {
-        val endpoint =
+        val (port, token) =
             portFile.withPortFileLock { readEndpoint(portFile).also { if (it == null) portFile.delete() } }
                 ?: return Delegation.Absent
-        val (port, token) = endpoint
         val id = UUID.randomUUID().toString()
         val deadline = System.currentTimeMillis() + replyTimeoutMillis
         var reply = exchange(port, token, "_deadline=$deadline&id=$id\n${request.toPayload()}", deadline)
         while (true) {
             if (reply == Reply.Ok) return Delegation.Delegated
             if (reply == Reply.Refused) return Delegation.Refused
-            // Only the delivery probe can prove staleness; confirmation maps it to ambiguous.
             if (reply == Reply.Stale || reply == Reply.Unreachable) break
             Thread.sleep(50)
             reply =
@@ -403,7 +407,6 @@ class SingleInstanceListener internal constructor(
                 if (closed) return@synchronized false
                 closed = true
                 closerThread = current
-                // Leaving `reading` and shutdown's claim on it are one step; committed sockets reply.
                 abort = clients.filterKeys { reading.remove(it) }.toList()
                 hook = shutdownHook.also { shutdownHook = null }
                 listener = this.listener
@@ -449,12 +452,12 @@ class SingleInstanceListener internal constructor(
         try {
             socket.use {
                 runCatching {
-                    // The header shares one absolute epoch, so a trickled byte cannot keep it alive.
                     val cutoff = System.currentTimeMillis() + SingleInstanceHelper.DEFAULT_TIMEOUT_MILLIS
                     val input = socket.getInputStream()
-                    if (readLine(socket, input, cutoff) != "_hello=$token") return@use socket.reply("STALE")
+                    val read = { deadline: Long -> runCatching { readLine(socket, input, deadline) }.getOrNull() }
+                    if (read(cutoff) != "_hello=$token") return@use socket.reply("STALE")
                     socket.reply("WARLOCK:$token")
-                    val first = readLine(socket, input, cutoff) ?: return@use
+                    val first = read(cutoff) ?: return@use
                     if (first.startsWith("_query=")) {
                         synchronized(stateLock) { reading.remove(socket) }
                         val parts = first.removePrefix("_query=").split('&')
@@ -468,9 +471,8 @@ class SingleInstanceListener internal constructor(
                     val header = first.removePrefix("_deadline=").split('&')
                     val deadline = header.firstOrNull()?.toLongOrNull() ?: return@use
                     val launchId = header.drop(1).firstOrNull { it.startsWith("id=") }?.removePrefix("id=")
-                    // A complete frame before the caller's deadline: EOF, a late line, or a claimed
-                    // deadline that outlives our own window is no launch.
-                    val line = readLine(socket, input, minOf(deadline, cutoff)) ?: return@use socket.reply("NO")
+                    // A complete frame before the caller's deadline, not a late line or a claimed one.
+                    val line = read(minOf(deadline, cutoff)) ?: return@use socket.reply("NO")
                     afterPayloadRead?.invoke()
                     if (!synchronized(stateLock) { !closed && reading.remove(socket) }) return@use socket.reply("NO")
                     val request = LaunchRequest.fromPayload(line) ?: return@use socket.reply("NO")

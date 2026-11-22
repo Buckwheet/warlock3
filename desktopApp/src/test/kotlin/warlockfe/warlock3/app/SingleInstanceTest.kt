@@ -55,6 +55,40 @@ class SingleInstanceTest {
     }
 
     @Test
+    fun `payload distinguishes an absent field from an explicitly empty one`() {
+        val absent = LaunchRequest(host = "game.example.com", port = 4900)
+        val emptyKey = LaunchRequest(host = "game.example.com", port = 4900, key = "")
+        assertEquals(absent, LaunchRequest.fromPayload(absent.toPayload()))
+        assertEquals(emptyKey, LaunchRequest.fromPayload(emptyKey.toPayload()))
+        // Only the explicit key makes this a login target; an absent key must stay absent.
+        assertFalse(absent.hasLoginTarget)
+        assertTrue(emptyKey.hasLoginTarget)
+    }
+
+    @Test
+    fun `a forwarded empty key reaches the primary as present`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            val received = LinkedBlockingQueue<LaunchRequest>()
+            val server =
+                assertNotNull(
+                    SingleInstanceHelper.acquireOrDelegate(portFile, logger, LaunchRequest()) { request, _, _ ->
+                        received.offer(request)
+                        true
+                    },
+                )
+            try {
+                val request = LaunchRequest(host = "game.example.com", port = 4900, key = "")
+                assertTrue(SingleInstanceHelper.tryDelegateToExisting(portFile, request, logger))
+                // An empty key must arrive empty, not absent: absent would auto-connect the last character.
+                assertEquals(request, received.poll(5, TimeUnit.SECONDS))
+            } finally {
+                server.close()
+            }
+        }
+    }
+
+    @Test
     fun `payload tolerates bad numbers`() {
         // Fields in constructor order, so a bad number decodes as absent rather than failing the launch.
         val fields = listOf("", "wide", "720", "nope", "", "", "nope", "", "", "", "", "sometimes", "")
@@ -1120,6 +1154,8 @@ class SingleInstanceTest {
                 val token = "primary"
                 val published = "${primary.localPort}:$token"
                 portFile.writeText(published)
+                val committed = LinkedBlockingQueue<String>()
+                val queried = LinkedBlockingQueue<String>()
                 val connections = AtomicInteger()
                 thread(isDaemon = true) {
                     while (true) {
@@ -1135,12 +1171,19 @@ class SingleInstanceTest {
                                 output.write("WARLOCK:$token\n".toByteArray(Charsets.UTF_8))
                                 output.flush()
                                 if (connection == 1) {
-                                    // The launch is delivered, but its reply is lost.
-                                    input.readLine()
+                                    // The whole launch arrives, but its "OK" misses the caller's deadline.
+                                    val header = input.readLine() ?: return@use
+                                    input.readLine() ?: return@use
+                                    committed.offer(header.split('&').first { it.startsWith("id=") }.removePrefix("id="))
+                                    Thread.sleep(1_000)
                                     return@use
                                 }
-                                if (input.readLine()?.startsWith("_query=") != true) return@use
-                                output.write("OK\n".toByteArray(Charsets.UTF_8))
+                                val id =
+                                    input.readLine()?.removePrefix("_query=")?.substringBefore('&') ?: return@use
+                                queried.offer(id)
+                                // Only the committed launch's own id proves its window is on screen.
+                                val reply = if (id == committed.peek()) "OK\n" else "NO\n"
+                                output.write(reply.toByteArray(Charsets.UTF_8))
                                 output.flush()
                             }
                         }
@@ -1154,9 +1197,39 @@ class SingleInstanceTest {
                         replyTimeoutMillis = 300,
                     ),
                 )
-                // A transient handshake failure is not proof that the primary is gone.
+                // The launch was delivered and committed; only then did its reply and a handshake drop out.
+                assertEquals(listOf(assertNotNull(committed.poll(5, TimeUnit.SECONDS))), queried.toList())
                 assertEquals(published, portFile.readText())
                 assertEquals(3, connections.get())
+            }
+        }
+    }
+
+    @Test
+    fun `a probe that times out locally is a refusal, not a stale endpoint`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            // A peer that accepts but never proves ownership: that is our own deadline, not its loss.
+            ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { primary ->
+                val published = "${primary.localPort}:primary"
+                portFile.writeText(published)
+                thread(isDaemon = true) {
+                    val client = runCatching { primary.accept() }.getOrNull() ?: return@thread
+                    client.use {
+                        it.getInputStream().bufferedReader(Charsets.UTF_8).readLine()
+                        Thread.sleep(2_000)
+                    }
+                }
+                assertFalse(
+                    SingleInstanceHelper.tryDelegateToExisting(
+                        portFile,
+                        LaunchRequest(autoConnectName = "Alice"),
+                        logger,
+                        replyTimeoutMillis = 200,
+                    ),
+                )
+                // Falling back to a stale cleanup here would let a second primary publish over this one.
+                assertEquals(published, portFile.readText())
             }
         }
     }
