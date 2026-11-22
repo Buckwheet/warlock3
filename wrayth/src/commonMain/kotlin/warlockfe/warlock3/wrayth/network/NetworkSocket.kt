@@ -11,6 +11,7 @@ import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.availableForRead
 import io.ktor.utils.io.writeByteArray
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import warlockfe.warlock3.core.client.WarlockSocket
 import warlockfe.warlock3.core.util.encodeWindows1252
@@ -73,7 +74,15 @@ class NetworkSocket(
     override fun close() {
         logger.d { "Closing connection" }
         closed = true
+        // SocketBase.close() waits for the writer to flush before it closes the channel. A peer
+        // that stopped reading leaves that writer parked on WRITE forever, so close() alone can
+        // hang. close() still arms the flag that closes the channel; cancelling the connection's
+        // own channels and context aborts the parked job so it gets there.
+        val cause = CancellationException("Socket closed")
         socket?.close()
+        if (::sendChannel.isInitialized) sendChannel.cancel(cause)
+        if (::receiveChannel.isInitialized) receiveChannel.cancel(cause)
+        socket?.socketContext?.cancel(cause)
         if (ownsSelector) selector.close()
     }
 }

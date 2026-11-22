@@ -5,6 +5,7 @@ import io.ktor.network.selector.SelectorManager
 import io.ktor.utils.io.availableForRead
 import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.writeFully
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -100,8 +101,16 @@ class TelnetSocket(
         if (closed) return
         logger.d { "Closing connection" }
         closed = true
-        connection?.close?.invoke()
-        scope.cancel()
+        // Closing the connection alone waits for the writer to flush; a peer that stopped reading
+        // parks it on WRITE forever. Cancel this connection's channels and scope so that wait ends,
+        // while leaving the shared selector alive for other connections.
+        val cause = CancellationException("Socket closed")
+        val conn = connection
+        connection = null
+        conn?.close?.invoke()
+        conn?.writeChannel?.cancel(cause)
+        conn?.readChannel?.cancel(cause)
+        scope.cancel(cause)
         if (ownsSelector) selector.close()
     }
 
