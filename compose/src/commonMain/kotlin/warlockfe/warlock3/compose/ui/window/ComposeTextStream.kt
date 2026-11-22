@@ -783,11 +783,8 @@ internal fun StyledString.toStreamLineWithObserver(
 ): StreamTextLine {
     val source = this
 
-    // Only the first pass supplies the returned line, so observe that pass alone.
-    var observe = onHighlighted != null
-
     // Runs the full per-line transform once and returns the line plus a per-stage timing breakdown.
-    fun render(): RenderedLine {
+    fun render(observer: ((AnnotatedString) -> Unit)?): RenderedLine {
         val t0 = TimeSource.Monotonic.markNow()
         val text =
             if (showTimestamp) {
@@ -832,8 +829,7 @@ internal fun StyledString.toStreamLineWithObserver(
                     AnnotatedStringHighlightResult(content, emptyList())
                 }
             }
-        if (observe) highlightedResult?.text?.let { onHighlighted?.invoke(it) }
-        observe = false
+        if (observer != null) highlightedResult?.text?.let(observer)
         val tHighlighted = TimeSource.Monotonic.markNow()
         val highlightedLineStyles = highlightedResult?.entireLineStyles ?: emptyList()
         val componentLineStyles = getEntireLineStyles(variables = components, styleMap = presets)
@@ -867,12 +863,12 @@ internal fun StyledString.toStreamLineWithObserver(
         )
     }
 
-    val rendered = render()
+    val rendered = render(onHighlighted)
     if (rendered.total >= SLOW_LINE_THRESHOLD) {
         // The first pass can be inflated by a one-off GC/JIT pause that has nothing to do with this
         // line's real cost, so re-run it and only warn if it is reproducibly slow. The retry breakdown
         // reflects steady-state cost; the first-pass total is reported for reference.
-        val retry = render()
+        val retry = render(null)
         if (retry.total >= SLOW_LINE_THRESHOLD) {
             logSlowLine(
                 streamName = streamName,

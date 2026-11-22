@@ -141,11 +141,10 @@ private fun AnnotatedString.Builder.appendStyledStringLeaf(
 fun StyledString.getEntireLineStyles(
     variables: Map<String, StyledString>,
     styleMap: Map<String, StyleLayer>,
-): List<StyleDefinition> {
-    var result: MutableList<StyleDefinition>? = null
-    for (leaf in substrings) result = leaf.collectEntireLineStyles(variables, styleMap, result)
-    return result ?: emptyList()
-}
+): List<StyleDefinition> =
+    substrings.fold<StyledStringLeaf, MutableList<StyleDefinition>?>(null) { result, leaf ->
+        leaf.collectEntireLineStyles(variables, styleMap, result)
+    } ?: emptyList()
 
 fun StyledStringLeaf.getEntireLineStyles(
     variables: Map<String, StyledString>,

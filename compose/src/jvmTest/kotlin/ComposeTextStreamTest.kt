@@ -886,13 +886,12 @@ class ComposeTextStreamTest {
     fun entireLineStylesMatchOnlyEntireLineStylesAndPassThrough() {
         val variables = mapOf("hp" to StyledString(persistentListOf("100".leaf("hp"))))
         val hp = StyleLayer(entireLine = true, underline = true)
-        val roomFont = StyleLayer(weight = 700)
         val room = StyleLayer(entireLine = true, weight = 700)
-        val matching = StyledString(persistentListOf("a".leaf("roomName"), StyledStringVariable("hp", persistentListOf())))
+        val matching = StyledString(persistentListOf("a ".leaf("roomName"), StyledStringVariable("hp", persistentListOf())))
         assertSame(emptyList<StyleDefinition>(), matching.getEntireLineStyles(variables, mapOf("hp" to StyleLayer(underline = true))))
         val expected = listOf(StyleDefinition(entireLine = true, bold = true), StyleDefinition(entireLine = true, underline = true))
         assertEquals(expected, matching.getEntireLineStyles(variables, mapOf("roomName" to room, "hp" to hp)))
-        val preset = mapOf("roomName" to roomFont)
+        val preset = mapOf("roomName" to StyleLayer(weight = 700))
         var seen: AnnotatedString? = null
         val plain = styledWithStyle("a room", "roomName").renderLine(preset, applyStyling = true, onHighlighted = { seen = it })
         assertNull(plain.entireLineStyle)
@@ -900,9 +899,9 @@ class ComposeTextStreamTest {
         assertEquals("a room" to (0 to "a room".length), plain.text!!.text to (span.start to span.end))
         assertEquals(700, span.item.fontWeight?.weight)
         assertSame(seen, plain.text)
-        val highlights = HighlightIndex(listOf(entireLineHighlight("a")))
+        val highlights = HighlightIndex(listOf(entireLineHighlight("a").copy(style = StyleLayer(entireLine = true, italic = true))))
         val merged = matching.renderLine(mapOf("roomName" to room, "hp" to hp), variables, highlights, true)
-        assertTrue(merged.entireLineStyle!!.let { it.bold && it.underline })
-        assertEquals("a100", merged.text?.text)
+        assertTrue(merged.entireLineStyle!!.let { it.entireLine && it.bold && it.italic && it.underline })
+        assertEquals("a 100", merged.text?.text)
     }
 }
