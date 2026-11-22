@@ -23,7 +23,9 @@ import warlockfe.warlock3.compose.ui.window.StreamTextLine
 import warlockfe.warlock3.compose.ui.window.StreamWorkQueue
 import warlockfe.warlock3.compose.ui.window.effectiveMaxLines
 import warlockfe.warlock3.compose.ui.window.initialBufferCapacity
+import warlockfe.warlock3.compose.ui.window.toStreamLine
 import warlockfe.warlock3.compose.util.HighlightIndex
+import warlockfe.warlock3.compose.util.getEntireLineStyles
 import warlockfe.warlock3.core.prefs.models.AlterationEntity
 import warlockfe.warlock3.core.prefs.models.IgnoreMatchMode
 import warlockfe.warlock3.core.text.StyleDefinition
@@ -39,8 +41,10 @@ import warlockfe.warlock3.wrayth.util.CompiledAlteration
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
@@ -137,6 +141,33 @@ class ComposeTextStreamTest {
             style = StyleDefinition(entireLine = true, bold = true).toLayer(),
             sound = null,
         )
+
+    // Renders a line through the same entry point the stream uses, without going through the buffer.
+    private fun StyledString.renderLine(
+        presets: Map<String, StyleLayer> = emptyMap(),
+        components: Map<String, StyledString> = emptyMap(),
+        highlightIndex: HighlightIndex = HighlightIndex(emptyList()),
+        applyStyling: Boolean = false,
+    ): StreamTextLine =
+        toStreamLine(
+            streamName = "main",
+            showTimestamp = false,
+            ignoreWhenBlank = false,
+            serialNumber = 1,
+            showWhenClosed = null,
+            isPrompt = false,
+            timestamp = Instant.fromEpochSeconds(0),
+            highlightIndex = highlightIndex,
+            alterations = emptyList(),
+            presets = presets,
+            monoFont = null,
+            components = components,
+            actionHandler = {},
+            markLinks = false,
+            applyStyling = applyStyling,
+        )
+
+    private fun String.leaf(styleName: String) = StyledStringSubstring(this, persistentListOf(WarlockStyle(styleName)))
 
     @OptIn(ExperimentalUuidApi::class)
     private fun replaceAlteration(
@@ -847,4 +878,51 @@ class ComposeTextStreamTest {
                 assertFalse(f.stream.hasSubscribers)
             }
         }
+
+    // Styles that are not entire-line are skipped, including a component variable's; a matching style
+    // is projected, whether it comes from the line itself or from the component's resolved value.
+    @Test
+    fun entireLineStylesMatchOnlyEntireLineStyles() {
+        val components = mapOf("hp" to StyledString(persistentListOf("100".leaf("hp"))))
+        val plain = mapOf("hp" to StyleLayer(underline = true))
+        assertEquals(emptyList(), lineWithComponent("hp: ", "hp").getEntireLineStyles(components, plain))
+
+        val presets =
+            mapOf(
+                "roomName" to StyleLayer(entireLine = true, weight = 700),
+                "hp" to StyleLayer(entireLine = true, underline = true),
+            )
+        val matching = StyledString(persistentListOf("a room".leaf("roomName"), StyledStringVariable("hp", persistentListOf())))
+        assertEquals(
+            listOf(
+                StyleDefinition(entireLine = true, bold = true),
+                StyleDefinition(entireLine = true, underline = true),
+            ),
+            matching.getEntireLineStyles(components, presets),
+        )
+    }
+
+    // With no entire-line style the rendered line is passed through with its text and span intact;
+    // a highlight's and a component's styles are merged when present.
+    @Test
+    fun lineStyleIsNullWithoutEntireLineStylesAndMergesWhenPresent() {
+        val plain =
+            styledWithStyle("a room", "roomName")
+                .renderLine(presets = mapOf("roomName" to StyleLayer(weight = 700)))
+        assertNull(plain.entireLineStyle)
+        assertEquals("a room", plain.text?.text)
+        assertTrue(plain.text!!.spanStyles.isNotEmpty(), "the leaf's span must survive the render")
+
+        val components = mapOf("hp" to StyledString(persistentListOf("100".leaf("hp"))))
+        val line =
+            lineWithComponent("an orc ", "hp").renderLine(
+                presets = mapOf("hp" to StyleLayer(entireLine = true, underline = true)),
+                components = components,
+                highlightIndex = HighlightIndex(listOf(entireLineHighlight("orc"))),
+                applyStyling = true,
+            )
+        val style = line.entireLineStyle!!
+        assertTrue(style.entireLine && style.bold && style.underline)
+        assertEquals("an orc 100", line.text?.text)
+    }
 }

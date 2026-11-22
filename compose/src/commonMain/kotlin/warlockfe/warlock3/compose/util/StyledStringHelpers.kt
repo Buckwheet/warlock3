@@ -141,7 +141,17 @@ private fun AnnotatedString.Builder.appendStyledStringLeaf(
 fun StyledString.getEntireLineStyles(
     variables: Map<String, StyledString>,
     styleMap: Map<String, StyleLayer>,
-): List<StyleDefinition> = substrings.flatMap { substring -> substring.getEntireLineStyles(variables, styleMap) }
+): List<StyleDefinition> {
+    // Most lines have no entire-line style at all, so stay on emptyList() until one is found.
+    var result: MutableList<StyleDefinition>? = null
+    for (substring in substrings) {
+        val styles = substring.getEntireLineStyles(variables, styleMap)
+        if (styles.isNotEmpty()) {
+            (result ?: ArrayList<StyleDefinition>().also { result = it }).addAll(styles)
+        }
+    }
+    return result ?: emptyList()
+}
 
 fun StyledStringLeaf.getEntireLineStyles(
     variables: Map<String, StyledString>,
@@ -149,21 +159,23 @@ fun StyledStringLeaf.getEntireLineStyles(
 ): List<StyleDefinition> {
     // Entire-line styling still flows through the dense [StyleDefinition] path shared with highlights, so
     // project each matching layer down (per-item fonts, which entire-line backgrounds don't use, are lost).
-    val entireLineStyles =
-        styles
-            .mapNotNull { styleMap[it.name] }
-            .filter { it.entireLine == true }
-            .map { resolve(listOf(it)).toStyleDefinition() }
+    var result: MutableList<StyleDefinition>? = null
+    for (style in styles) {
+        val layer = styleMap[style.name]?.takeIf { it.entireLine == true } ?: continue
+        (result ?: ArrayList<StyleDefinition>().also { result = it }).add(resolve(listOf(layer)).toStyleDefinition())
+    }
     return when (this) {
-        is StyledStringSubstring -> {
-            entireLineStyles
+        is StyledStringVariable -> {
+            val nested = variables[name]?.getEntireLineStyles(variables, styleMap)
+            when {
+                result == null -> nested ?: emptyList()
+                nested.isNullOrEmpty() -> result
+                else -> result + nested
+            }
         }
 
-        is StyledStringVariable -> {
-            entireLineStyles + (
-                variables[name]?.getEntireLineStyles(variables, styleMap)
-                    ?: emptyList()
-            )
+        else -> {
+            result ?: emptyList()
         }
     }
 }

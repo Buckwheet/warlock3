@@ -31,6 +31,7 @@ import warlockfe.warlock3.core.client.WarlockAction
 import warlockfe.warlock3.core.text.FontConfig
 import warlockfe.warlock3.core.text.StyleLayer
 import warlockfe.warlock3.core.text.StyledString
+import warlockfe.warlock3.core.text.StyledStringVariable
 import warlockfe.warlock3.core.text.flattenStyles
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.window.TextStream
@@ -242,6 +243,9 @@ class ComposeTextStream(
         text: StyledString,
         serialNumber: Long,
     ) {
+        // getComponents() only reports top-level variable leaves, so a line without one has no
+        // components to index; skip building the persistent set in that (overwhelmingly common) case.
+        if (text.substrings.none { it is StyledStringVariable }) return
         text.getComponents().forEach { name ->
             val locations = componentLocations.getOrPut(name) { ArrayDeque() }
             // A partial line re-registers its serial every time it grows, and serials only ever
@@ -790,22 +794,27 @@ fun StyledString.toStreamLine(
                 }
             }
         val tHighlighted = TimeSource.Monotonic.markNow()
+        val highlightedLineStyles = highlightedResult?.entireLineStyles ?: emptyList()
+        val componentLineStyles = getEntireLineStyles(variables = components, styleMap = presets)
         val lineStyle =
-            flattenStyles(
-                (highlightedResult?.entireLineStyles ?: emptyList()) +
-                    getEntireLineStyles(
-                        variables = components,
-                        styleMap = presets,
-                    ),
-            )
+            if (highlightedLineStyles.isEmpty() && componentLineStyles.isEmpty()) {
+                // The common case: nothing to merge and nothing to push onto the text.
+                null
+            } else {
+                flattenStyles(highlightedLineStyles + componentLineStyles)
+            }
         val line =
             StreamTextLine(
                 text =
                     highlightedResult?.let {
-                        buildAnnotatedString {
-                            lineStyle?.let { style -> pushStyle(style.toSpanStyle(monoFont)) }
-                            append(it.text)
-                            if (lineStyle != null) pop()
+                        if (lineStyle == null) {
+                            it.text
+                        } else {
+                            buildAnnotatedString {
+                                pushStyle(lineStyle.toSpanStyle(monoFont))
+                                append(it.text)
+                                pop()
+                            }
                         }
                     },
                 entireLineStyle = lineStyle,
