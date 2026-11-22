@@ -1,5 +1,6 @@
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -15,13 +16,15 @@ import warlockfe.warlock3.core.prefs.repositories.CharacterRepository
 import warlockfe.warlock3.core.prefs.repositories.ClientSettingRepository
 import warlockfe.warlock3.core.prefs.repositories.LoggingRepository
 import warlockfe.warlock3.core.util.FileLogger
-import warlockfe.warlock3.core.util.LogType
+import warlockfe.warlock3.core.util.PlatformBufferedWriter
 import warlockfe.warlock3.core.util.WarlockDirs
 import warlockfe.warlock3.wrayth.network.WraythClient
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -33,7 +36,7 @@ class WraythLogBufferTests {
     fun bufferedLinesAreBoundedAndCloseRetiresThem() =
         runBlocking {
             val dir = Files.createTempDirectory("wrayth-log").toString()
-            val scope = CoroutineScope(Dispatchers.IO)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined) // starts in place
             val app = "<app game='GS4' char='Tholan'/>"
             val nav = (1..WraythClient.MAX_LOG_BUFFER_SIZE).map { "<nav rm='$it'/>" }
             try {
@@ -42,15 +45,12 @@ class WraythLogBufferTests {
                 withTimeout(10.seconds) { while (logFile(dir).lastOrNull() != app) delay(10) }
                 val logged = logFile(dir)
                 assertTrue(logged.size == WraythClient.MAX_LOG_BUFFER_SIZE && logged.first() == "<nav rm='2'/>")
-                // Capture the writer under the log lock; the rejection below must not be a map lookup.
-                val writer = writers(client).single()
+                val writer = opened.single() // the client's own logger, captured before close forgets it
                 client.close()
                 // The cleanup holds logMutex across the writer close, so this waits it out.
                 awaitClosed(client)
                 assertEquals(0, logState(client).second)
-                writer.write("<nav rm='dropped'/>", false, LogType.COMPLETE)
-                // The closed writer drops the line without touching the file.
-                assertEquals(logged, logFile(dir))
+                assertWriterClosed(writer)
                 // A session closed before <app> names a character drops only the pending lines.
                 val pending = newClient(dir, scope, listOf("<nav rm='1'/>"))
                 pending.awaitDisconnect()
@@ -71,8 +71,6 @@ class WraythLogBufferTests {
 
     private suspend fun awaitClosed(client: WraythClient) = withTimeout(10.seconds) { while (!logState(client).first) delay(1) }
 
-    private suspend fun writers(client: WraythClient): List<FileLogger> = (value(client, "logMutex") as Mutex).withLock { opened.toList() }
-
     private suspend fun logState(client: WraythClient): Pair<Boolean, Int> =
         (value(client, "logMutex") as Mutex).withLock {
             (value(client, "logClosed") as Boolean) to (value(client, "logBuffer") as ArrayDeque<*>).size
@@ -86,6 +84,11 @@ class WraythLogBufferTests {
             .getDeclaredField(name)
             .apply { isAccessible = true }
             .get(client)
+
+    private fun assertWriterClosed(logger: FileLogger) {
+        val field = FileLogger::class.java.getDeclaredField("writer").apply { isAccessible = true }
+        assertFailsWith<IOException> { (field.get(logger) as PlatformBufferedWriter).writer!!.write("closed") }
+    }
 
     private suspend fun newClient(
         dir: String,
