@@ -1,15 +1,14 @@
 package warlockfe.warlock3.core.util
 
 import co.touchlab.kermit.Logger
-import kotlinx.coroutines.CloseableCoroutineDispatcher
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.DelicateCoroutinesApi
-import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.newSingleThreadContext
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
@@ -17,15 +16,13 @@ import kotlinx.io.IOException
 import kotlinx.io.files.Path
 import kotlin.time.Clock
 
-@OptIn(DelicateCoroutinesApi::class, ExperimentalCoroutinesApi::class)
 class FileLogger private constructor(
     private val writer: PlatformBufferedWriter,
-    private val dispatcher: CloseableCoroutineDispatcher = newSingleThreadContext("FileLogger"),
 ) {
     private val channel = Channel<String>(Channel.UNLIMITED)
 
     private val job: Job =
-        CoroutineScope(dispatcher).launch {
+        CoroutineScope(sharedDispatcher).launch {
             try {
                 for (message in channel) {
                     writer.write(message)
@@ -74,11 +71,18 @@ class FileLogger private constructor(
         } catch (e: IOException) {
             logger.e(e) { "Error closing log writer" }
         }
-        dispatcher.close()
     }
 
     companion object {
         private val logger = Logger.withTag("FileLogger")
+
+        /**
+         * Shared by every logger instead of a thread per instance. Serializing on one thread is all
+         * a logger needs: each instance writes its own file, and the messages of a single instance
+         * arrive in order. It belongs to the process, so [close] never closes it -- that would stop
+         * every other logger, including the ones opened after this one is closed.
+         */
+        private val sharedDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1)
 
         fun getLogger(
             directory: Path,

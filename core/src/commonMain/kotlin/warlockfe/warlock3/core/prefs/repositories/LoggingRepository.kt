@@ -59,6 +59,25 @@ class LoggingRepository(
         }
     }
 
+    /**
+     * Closes and forgets the logger for [name]. Under the same lock as [getLogger] so a line cannot
+     * open a second logger for the file while the first one is still flushing its queue. The next
+     * line logged under [name] opens a fresh logger.
+     */
+    suspend fun closeLogger(name: String) {
+        mutex.withLock {
+            loggers.remove(name)?.close()
+        }
+    }
+
+    /** Closes every open logger, e.g. when the client shuts down. Logging can continue afterwards. */
+    suspend fun close() {
+        mutex.withLock {
+            loggers.values.forEach { it?.close() }
+            loggers.clear()
+        }
+    }
+
     private suspend fun getLogger(
         path: String,
         name: String,
