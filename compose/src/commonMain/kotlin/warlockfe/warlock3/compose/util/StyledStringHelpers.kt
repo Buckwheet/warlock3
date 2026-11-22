@@ -150,7 +150,27 @@ fun StyledString.getEntireLineStyles(
 fun StyledStringLeaf.getEntireLineStyles(
     variables: Map<String, StyledString>,
     styleMap: Map<String, StyleLayer>,
-) = collectEntireLineStyles(variables, styleMap, null) ?: emptyList()
+): List<StyleDefinition> {
+    // Entire-line styling still flows through the dense [StyleDefinition] path shared with highlights, so
+    // project each matching layer down (per-item fonts, which entire-line backgrounds don't use, are lost).
+    val entireLineStyles =
+        styles
+            .mapNotNull { styleMap[it.name] }
+            .filter { it.entireLine == true }
+            .map { resolve(listOf(it)).toStyleDefinition() }
+    return when (this) {
+        is StyledStringSubstring -> {
+            entireLineStyles
+        }
+
+        is StyledStringVariable -> {
+            entireLineStyles + (
+                variables[name]?.getEntireLineStyles(variables, styleMap)
+                    ?: emptyList()
+            )
+        }
+    }
+}
 
 private fun StyledStringLeaf.collectEntireLineStyles(
     variables: Map<String, StyledString>,

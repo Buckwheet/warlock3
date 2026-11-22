@@ -24,7 +24,7 @@ import warlockfe.warlock3.compose.ui.window.StreamTextLine
 import warlockfe.warlock3.compose.ui.window.StreamWorkQueue
 import warlockfe.warlock3.compose.ui.window.effectiveMaxLines
 import warlockfe.warlock3.compose.ui.window.initialBufferCapacity
-import warlockfe.warlock3.compose.ui.window.toStreamLine
+import warlockfe.warlock3.compose.ui.window.toStreamLineWithObserver
 import warlockfe.warlock3.compose.util.HighlightIndex
 import warlockfe.warlock3.compose.util.getEntireLineStyles
 import warlockfe.warlock3.core.prefs.models.AlterationEntity
@@ -149,9 +149,9 @@ class ComposeTextStreamTest {
         components: Map<String, StyledString> = emptyMap(),
         highlightIndex: HighlightIndex = HighlightIndex(emptyList()),
         applyStyling: Boolean = false,
-        highlightedText: AnnotatedString? = null,
+        onHighlighted: ((AnnotatedString) -> Unit)? = null,
     ): StreamTextLine =
-        toStreamLine(
+        toStreamLineWithObserver(
             streamName = "main",
             showTimestamp = false,
             ignoreWhenBlank = false,
@@ -167,7 +167,7 @@ class ComposeTextStreamTest {
             actionHandler = {},
             markLinks = false,
             applyStyling = applyStyling,
-            highlightedText = highlightedText,
+            onHighlighted = onHighlighted,
         )
 
     private fun String.leaf(styleName: String) = StyledStringSubstring(this, persistentListOf(WarlockStyle(styleName)))
@@ -883,41 +883,26 @@ class ComposeTextStreamTest {
         }
 
     @Test
-    fun entireLineStylesMatchOnlyEntireLineStyles() {
-        val components = mapOf("hp" to StyledString(persistentListOf("100".leaf("hp"))))
-        val plain = mapOf("hp" to StyleLayer(underline = true))
-        assertSame(emptyList<StyleDefinition>(), lineWithComponent("hp: ", "hp").getEntireLineStyles(components, plain))
-        val presets =
-            mapOf(
-                "roomName" to StyleLayer(entireLine = true, weight = 700),
-                "hp" to StyleLayer(entireLine = true, underline = true),
-            )
-        val matching = StyledString(persistentListOf("a room".leaf("roomName"), StyledStringVariable("hp", persistentListOf())))
-        assertEquals(
-            listOf(StyleDefinition(entireLine = true, bold = true), StyleDefinition(entireLine = true, underline = true)),
-            matching.getEntireLineStyles(components, presets),
-        )
-    }
-
-    @Test
-    fun lineStyleIsNullWithoutEntireLineStylesAndMergesWhenPresent() {
-        val plain = styledWithStyle("a room", "roomName").renderLine(presets = mapOf("roomName" to StyleLayer(weight = 700)))
+    fun entireLineStylesMatchOnlyEntireLineStylesAndPassThrough() {
+        val variables = mapOf("hp" to StyledString(persistentListOf("100".leaf("hp"))))
+        val hp = StyleLayer(entireLine = true, underline = true)
+        val roomFont = StyleLayer(weight = 700)
+        val room = StyleLayer(entireLine = true, weight = 700)
+        val matching = StyledString(persistentListOf("a".leaf("roomName"), StyledStringVariable("hp", persistentListOf())))
+        assertSame(emptyList<StyleDefinition>(), matching.getEntireLineStyles(variables, mapOf("hp" to StyleLayer(underline = true))))
+        val expected = listOf(StyleDefinition(entireLine = true, bold = true), StyleDefinition(entireLine = true, underline = true))
+        assertEquals(expected, matching.getEntireLineStyles(variables, mapOf("roomName" to room, "hp" to hp)))
+        val preset = mapOf("roomName" to roomFont)
+        var seen: AnnotatedString? = null
+        val plain = styledWithStyle("a room", "roomName").renderLine(preset, applyStyling = true, onHighlighted = { seen = it })
         assertNull(plain.entireLineStyle)
-        assertEquals("a room", plain.text?.text)
         val span = plain.text!!.spanStyles.single()
-        assertEquals(0 to "a room".length, span.start to span.end)
+        assertEquals("a room" to (0 to "a room".length), plain.text!!.text to (span.start to span.end))
         assertEquals(700, span.item.fontWeight?.weight)
-        assertSame(plain.text, StyledString("a room").renderLine(highlightedText = plain.text).text)
-        val components = mapOf("hp" to StyledString(persistentListOf("100".leaf("hp"))))
-        val line =
-            lineWithComponent("an orc ", "hp").renderLine(
-                presets = mapOf("hp" to StyleLayer(entireLine = true, underline = true)),
-                components = components,
-                highlightIndex = HighlightIndex(listOf(entireLineHighlight("orc"))),
-                applyStyling = true,
-            )
-        val style = line.entireLineStyle!!
-        assertTrue(style.entireLine && style.bold && style.underline)
-        assertEquals("an orc 100", line.text?.text)
+        assertSame(seen, plain.text)
+        val highlights = HighlightIndex(listOf(entireLineHighlight("a")))
+        val merged = matching.renderLine(mapOf("roomName" to room, "hp" to hp), variables, highlights, true)
+        assertTrue(merged.entireLineStyle!!.let { it.bold && it.underline })
+        assertEquals("a100", merged.text?.text)
     }
 }

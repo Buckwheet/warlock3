@@ -742,9 +742,49 @@ fun StyledString.toStreamLine(
     actionHandler: (WarlockAction) -> Unit,
     markLinks: Boolean,
     applyStyling: Boolean,
-    highlightedText: AnnotatedString? = null,
+): StreamTextLine =
+    toStreamLineWithObserver(
+        streamName = streamName,
+        showTimestamp = showTimestamp,
+        ignoreWhenBlank = ignoreWhenBlank,
+        serialNumber = serialNumber,
+        showWhenClosed = showWhenClosed,
+        isPrompt = isPrompt,
+        timestamp = timestamp,
+        highlightIndex = highlightIndex,
+        alterations = alterations,
+        presets = presets,
+        monoFont = monoFont,
+        components = components,
+        actionHandler = actionHandler,
+        markLinks = markLinks,
+        applyStyling = applyStyling,
+    )
+
+// Observational test seam: onHighlighted receives the highlighted text the normal pipeline produced,
+// before any entire-line style is applied. It never replaces or bypasses that result.
+internal fun StyledString.toStreamLineWithObserver(
+    streamName: String,
+    showTimestamp: Boolean,
+    ignoreWhenBlank: Boolean,
+    serialNumber: Long,
+    showWhenClosed: String?,
+    isPrompt: Boolean,
+    timestamp: Instant,
+    highlightIndex: HighlightIndex,
+    alterations: List<CompiledAlteration>,
+    presets: Map<String, StyleLayer>,
+    monoFont: FontConfig?,
+    components: Map<String, StyledString>,
+    actionHandler: (WarlockAction) -> Unit,
+    markLinks: Boolean,
+    applyStyling: Boolean,
+    onHighlighted: ((AnnotatedString) -> Unit)? = null,
 ): StreamTextLine {
     val source = this
+
+    // Only the first pass supplies the returned line, so observe that pass alone.
+    var observe = onHighlighted != null
 
     // Runs the full per-line transform once and returns the line plus a per-stage timing breakdown.
     fun render(): RenderedLine {
@@ -785,14 +825,15 @@ fun StyledString.toStreamLine(
             }
         val tLinked = TimeSource.Monotonic.markNow()
         val highlightedResult =
-            highlightedText?.let { AnnotatedStringHighlightResult(it, emptyList()) }
-                ?: textWithLinks?.let { content ->
-                    if (applyStyling && content.text.isNotEmpty()) {
-                        content.highlight(highlightIndex, monoFont)
-                    } else {
-                        AnnotatedStringHighlightResult(content, emptyList())
-                    }
+            textWithLinks?.let { content ->
+                if (applyStyling && content.text.isNotEmpty()) {
+                    content.highlight(highlightIndex, monoFont)
+                } else {
+                    AnnotatedStringHighlightResult(content, emptyList())
                 }
+            }
+        if (observe) highlightedResult?.text?.let { onHighlighted?.invoke(it) }
+        observe = false
         val tHighlighted = TimeSource.Monotonic.markNow()
         val highlightedLineStyles = highlightedResult?.entireLineStyles ?: emptyList()
         val componentLineStyles = getEntireLineStyles(variables = components, styleMap = presets)
