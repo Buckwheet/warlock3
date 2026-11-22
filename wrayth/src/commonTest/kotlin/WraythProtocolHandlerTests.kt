@@ -163,8 +163,7 @@ class WraythProtocolHandlerTests {
         val outside = listOf(WraythDataReceivedEvent(" outside"), WraythEolEvent(true))
         assertEquals(link + outside, parse("<d>look</\"\uDBFF\uE000d> outside"))
         // Past a closing quote the greedy match backtracks to it, so the pair is only skipped.
-        val skipped =
-            listOf(WraythHandledEvent, WraythHandledEvent, WraythActionEvent("hi", "a"), WraythEolEvent(true))
+        val skipped = listOf(WraythHandledEvent, WraythHandledEvent, WraythActionEvent("hi", "a"), WraythEolEvent(true))
         assertEquals(skipped, parse("<d cmd=\"a\"\uDBFF\uE000>hi</d>"))
         // An unquoted value is an error node with no content, but the text after it still arrives.
         assertEquals(listOf(WraythDataReceivedEvent("hi"), WraythEolEvent(true)), parse("<d cmd=\"x\uDBFF\uE000>hi</d>"))
@@ -172,6 +171,10 @@ class WraythProtocolHandlerTests {
         assertEquals(listOf(WraythDataReceivedEvent("tail"), WraythEolEvent(true)), parse("</\"\uDBFF\uE000>tail"))
         // Recognition resumes in the value position, where the next quoted run supplies the value.
         assertEquals(listOf(WraythNavEvent(roomId = "42"), WraythEolEvent(true)), parse("<nav rm=\"x\uDBFF\uE000'42'/>"))
+        // S before that next token is skipped like any other, so the same value still arrives.
+        assertEquals(listOf(WraythNavEvent(roomId = "42"), WraythEolEvent(true)), parse("<nav rm=\"x\uDBFF\uE000 '42'/>"))
+        // A failed quoted run before the first attribute emits no token: `rm` and the tag still parse.
+        assertEquals(listOf(WraythNavEvent(roomId = "42"), WraythEolEvent(true)), parse("<nav \"x\uDBFF\uE000 rm=\"42\"/>"))
         // `.*?` cannot match that code point either, so the comment never forms and the opener lexes as a tag.
         val nav = listOf(WraythNavEvent(roomId = "rm"), WraythDataReceivedEvent("-->tail"), WraythEolEvent(true))
         assertEquals(nav, parse("<!--\uDBFF\uE000nav rm/>-->tail"))

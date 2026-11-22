@@ -150,7 +150,15 @@ internal class WraythMarkupScanner(
                 if (slashClose) emit(EndElement(tagName))
                 return i + if (slashClose) 2 else 1
             }
-            if (c == '=' || c == '"' || c == '\'') return malformedTag(i)
+            if (c == '=') return malformedTag(i)
+            // A failed STRING emits no token and resumes here; a real one is an error node.
+            if (c == '"' || c == '\'') {
+                val close = stringEnd(i)
+                if (close == -1) return null
+                if (close > 0) return malformedTag(i)
+                i = -close
+                continue
+            }
             val attrStart = i
             while (i < line.length && isNameChar(line[i])) i++
             val attrName = line.substring(attrStart, i)
@@ -163,14 +171,15 @@ internal class WraythMarkupScanner(
             if (valueStart >= line.length || line[valueStart] !in "\"'") return malformedTag(equals)
             var quote = valueStart
             var close = stringEnd(quote)
-            // A failed STRING emits no token, so recognition resumes after the voided code point: a
-            // quoted run there still supplies the value (`rm="x\uDBFF\uE000'42'/>` takes `42`).
-            while (close < -1 && -close < line.length && line[-close] in "\"'") {
-                quote = -close
+            // A failed STRING emits no token, so the lexer resumes after the voided code point and
+            // skips to the next token: a quoted run there still supplies the value (`rm="x\uDBFF\uE000 '42'/>` takes `42`).
+            while (close < -1) {
+                quote = skipTagRemovable(-close)
+                if (quote >= line.length || line[quote] !in "\"'") return malformedTag(quote)
                 close = stringEnd(quote)
             }
-            // An unrepresentable code point left `=` with no value, so this is an error node.
-            if (close < 0) return if (close == -1) null else malformedTag(-close)
+            // An unterminated STRING swallows the line; a failed one never gets here with no value.
+            if (close == -1) return null
             attributes[attrName] = line.substring(quote + 1, close)
             i = close + 1
         }
