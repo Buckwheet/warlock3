@@ -49,12 +49,10 @@ data class LaunchRequest(
     fun sgeSettings(defaults: SgeSettings) =
         SgeSettings(sgeHost ?: defaults.host, sgePort ?: defaults.port, defaults.certificate, sgeSecure ?: defaults.secure)
 
-    // An absent field is empty; a present one is "=" plus its encoded value, which is never empty.
     fun toPayload(): String =
-        (
-            listOf(autoConnectName, width, height, positionX, positionY, host, port, key) +
-                listOf(salFile, sgeHost, sgePort, sgeSecure, exitOnDisconnect)
-        ).joinToString("|") { value -> value?.let { "=" + URLEncoder.encode(it.toString(), Charsets.UTF_8) } ?: "" }
+        listOf(autoConnectName, width, height, positionX, positionY, host, port, key)
+            .plus(listOf(salFile, sgeHost, sgePort, sgeSecure, exitOnDisconnect))
+            .joinToString("|") { value -> value?.let { "=" + URLEncoder.encode(it.toString(), Charsets.UTF_8) } ?: "" }
 
     companion object {
         private const val FIELD_COUNT = 13
@@ -127,11 +125,10 @@ class LaunchAdmission(
             requests.trySend(launch)
         }
         val remaining = cutoffMillis - System.currentTimeMillis()
-        return runBlocking { withTimeoutOrNull(remaining) { launch.decision.await() } }
-            ?: synchronized(lock) {
-                pending.remove(launch)
-                launch.outcome ?: refuse(launch)
-            }
+        return runBlocking { withTimeoutOrNull(remaining) { launch.decision.await() } } ?: synchronized(lock) {
+            pending.remove(launch)
+            launch.outcome ?: refuse(launch)
+        }
     }
 
     fun statusOf(id: String): Boolean? = synchronized(lock) { settled[id] }
@@ -190,9 +187,7 @@ private fun Socket.reply(text: String) {
 private val writeTimer: ScheduledExecutorService =
     Executors.newSingleThreadScheduledExecutor { Thread(it, "Warlock-SingleInstance-WriteTimer").apply { isDaemon = true } }
 
-// Write under [deadline]: a verified peer that stops reading must not hold the caller past it.
-// A watchdog close is a local deadline, so record it: the socket exception it raises says nothing
-// about the peer's liveness.
+// Bound the write by [deadline]; a watchdog close is our deadline, not evidence of peer loss.
 private fun Socket.replyBefore(
     deadline: Long,
     text: String,
@@ -241,9 +236,8 @@ object SingleInstanceHelper {
 
     private enum class Reply { Ok, Refused, Pending, Ambiguous, Stale, Unreachable }
 
-    private enum class Delegation { Delegated, Refused, Absent }
+    private enum class Delegation { Delegated, Refused, Absent, Unknown }
 
-    /** Prove ownership, then deliver [request]; once [confirming], lost replies stay unknown. */
     private fun exchange(
         port: Int,
         token: String,
@@ -254,7 +248,6 @@ object SingleInstanceHelper {
         Socket().use { socket ->
             var verified = false
             var submitted = false
-            // Set by the write watchdog; a close it causes is our deadline, not the peer's loss.
             val timedOut = AtomicBoolean(false)
 
             // A local deadline proves nothing about the peer: refuse an undelivered launch, keep polling for a delivered one.
@@ -281,8 +274,7 @@ object SingleInstanceHelper {
                 }
             } catch (e: IOException) {
                 when {
-                    // The watchdog can close the socket mid-write, which surfaces as a bare
-                    // SocketException; classify it from our own deadline before blaming the peer.
+                    // The watchdog's mid-write close is our own deadline, not the peer's loss.
                     timedOut.get() -> expired()
 
                     e is ConnectException -> Reply.Unreachable
@@ -311,10 +303,14 @@ object SingleInstanceHelper {
         val id = UUID.randomUUID().toString()
         val deadline = System.currentTimeMillis() + replyTimeoutMillis
         var reply = exchange(port, token, "_deadline=$deadline&id=$id\n${request.toPayload()}", deadline)
+        // Once submitted, only a refusal proves no window was registered; a lost endpoint is unknown.
+        val submitted = reply == Reply.Ambiguous || reply == Reply.Pending
         while (true) {
             if (reply == Reply.Ok) return Delegation.Delegated
             if (reply == Reply.Refused) return Delegation.Refused
-            if (reply == Reply.Stale || reply == Reply.Unreachable) break
+            if (reply == Reply.Stale || reply == Reply.Unreachable) {
+                return if (submitted) Delegation.Unknown else break
+            }
             Thread.sleep(50)
             reply =
                 exchange(port, token, "_query=$id&deadline=$deadline", System.currentTimeMillis() + QUERY_TIMEOUT_MILLIS, confirming = true)
@@ -336,7 +332,7 @@ object SingleInstanceHelper {
     ): SingleInstanceListener? {
         while (true) {
             when (delegateToExisting(portFile, request, logger, replyTimeoutMillis) {}) {
-                Delegation.Delegated -> return null
+                Delegation.Delegated, Delegation.Unknown -> return null
                 Delegation.Refused -> return null.also { onRefused() }
                 Delegation.Absent -> Unit
             }
@@ -364,7 +360,10 @@ object SingleInstanceHelper {
         logger: Logger,
         replyTimeoutMillis: Long = DEFAULT_TIMEOUT_MILLIS,
         onProbeFailedBeforeCleanup: () -> Unit = {},
-    ): Boolean = delegateToExisting(portFile, request, logger, replyTimeoutMillis, onProbeFailedBeforeCleanup) == Delegation.Delegated
+    ): Boolean =
+        delegateToExisting(portFile, request, logger, replyTimeoutMillis, onProbeFailedBeforeCleanup)
+            // An unknown outcome may already be a registered window; never replay it locally.
+            .let { it != Delegation.Refused && it != Delegation.Absent }
 
     fun removePortFile(
         portFile: File,
@@ -435,7 +434,6 @@ class SingleInstanceListener internal constructor(
                 true
             }
         if (!closer) {
-            // A second caller must not report teardown done while a reply is still being flushed.
             if (current !== closerThread && workers.none { it === current }) teardown.await()
             return
         }

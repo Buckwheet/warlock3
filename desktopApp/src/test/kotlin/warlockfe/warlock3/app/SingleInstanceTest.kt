@@ -217,13 +217,14 @@ class SingleInstanceTest {
     }
 
     @Test
-    fun `an endpoint that answers wrongly is discarded`() {
+    fun `an endpoint that vanishes after an unknown launch reply is not discarded`() {
         withTempDir { dir ->
             val portFile = File(dir, "single_instance.port")
             // Something else holds the port and replies, but not as an accepting Warlock would.
             val token = "other"
             ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { other ->
-                portFile.writeText("${other.localPort}:$token")
+                val published = "${other.localPort}:$token"
+                portFile.writeText(published)
                 thread(isDaemon = true) {
                     other.accept().use { socket ->
                         val input = socket.getInputStream().bufferedReader(Charsets.UTF_8)
@@ -235,12 +236,12 @@ class SingleInstanceTest {
                         input.readLine()
                         output.write("NOPE\n")
                         output.flush()
-                        // A delivered launch stays unknown until the port itself is gone.
+                        // A delivered launch stays unknown, even if the port itself is gone.
                         other.close()
                     }
                 }
-                assertFalse(SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger))
-                assertFalse(portFile.exists())
+                assertTrue(SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger))
+                assertEquals(published, portFile.readText())
             }
         }
     }
@@ -1207,6 +1208,48 @@ class SingleInstanceTest {
     }
 
     @Test
+    fun `a launch whose listener closes after registration is not replayed locally`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { primary ->
+                val token = "primary"
+                val published = "${primary.localPort}:$token"
+                portFile.writeText(published)
+                val registered = CountDownLatch(1)
+                thread(isDaemon = true) {
+                    val client = runCatching { primary.accept() }.getOrNull() ?: return@thread
+                    client.use {
+                        runCatching {
+                            val input = it.getInputStream().bufferedReader(Charsets.UTF_8)
+                            val output = it.getOutputStream()
+                            if (input.readLine() != "_hello=$token") return@use
+                            output.write("WARLOCK:$token\n".toByteArray(Charsets.UTF_8))
+                            output.flush()
+                            // The window is registered, then the listener goes away without its "OK".
+                            if (input.readLine()?.startsWith("_deadline=") != true) return@use
+                            if (input.readLine() == null) return@use
+                            registered.countDown()
+                            primary.close()
+                        }
+                    }
+                }
+                val endpoint =
+                    SingleInstanceHelper.acquireOrDelegate(portFile, logger, LaunchRequest(autoConnectName = "Alice")) { _, _, _ ->
+                        true
+                    }
+                try {
+                    // The launch was delivered; without its reply, replaying it would open a second window.
+                    assertNull(endpoint)
+                    assertTrue(registered.await(5, TimeUnit.SECONDS))
+                    assertEquals(published, portFile.readText())
+                } finally {
+                    endpoint?.close()
+                }
+            }
+        }
+    }
+
+    @Test
     fun `a probe that times out locally is a refusal, not a stale endpoint`() {
         withTempDir { dir ->
             val portFile = File(dir, "single_instance.port")
@@ -1293,26 +1336,40 @@ class SingleInstanceTest {
         withTempDir { dir ->
             val portFile = File(dir, "single_instance.port")
             ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { primary ->
-                // A token this long keeps the ownership line blocked in the peer's buffers, so the
-                // deadline watchdog, not the peer, interrupts the handshake write.
-                val token = "t".repeat(1024 * 1024)
+                // Shrink the receive window before the connection exists, then hand over a
+                // handshake larger than any sender buffer: the ownership line stays blocked.
+                primary.receiveBufferSize = 4_096
+                val token = "t".repeat(16 * 1024 * 1024)
+                val helloBytes = "_hello=$token\n".length.toLong()
                 val published = "${primary.localPort}:$token"
                 portFile.writeText(published)
                 val accepted = CountDownLatch(1)
                 val delegateReturned = CountDownLatch(1)
+                val peerDone = CountDownLatch(1)
                 val peerClosedBeforeReturn = AtomicBoolean(false)
+                val written = AtomicLong()
                 thread(isDaemon = true) {
                     Thread.sleep(3_000)
                     runCatching { primary.close() }
                 }
                 thread(isDaemon = true) {
-                    val client = runCatching { primary.accept() }.getOrNull() ?: return@thread
-                    client.receiveBufferSize = 4_096
-                    accepted.countDown()
-                    client.use {
-                        // A live primary that simply never consumes the handshake: the sender's own
-                        // deadline is what aborts the write.
-                        if (!delegateReturned.await(5, TimeUnit.SECONDS)) peerClosedBeforeReturn.set(true)
+                    try {
+                        val client = runCatching { primary.accept() }.getOrNull() ?: return@thread
+                        client.receiveBufferSize = 4_096
+                        accepted.countDown()
+                        client.use {
+                            // A live primary that simply never consumes the handshake: the sender's
+                            // own deadline is what aborts the write.
+                            if (!delegateReturned.await(5, TimeUnit.SECONDS)) peerClosedBeforeReturn.set(true)
+                            val buffer = ByteArray(64 * 1024)
+                            while (true) {
+                                val read = runCatching { it.getInputStream().read(buffer) }.getOrDefault(-1)
+                                if (read < 0) break
+                                written.addAndGet(read.toLong())
+                            }
+                        }
+                    } finally {
+                        peerDone.countDown()
                     }
                 }
                 val started = System.nanoTime()
@@ -1329,6 +1386,9 @@ class SingleInstanceTest {
                 assertFalse(delegated)
                 assertTrue(elapsed < 2_000, "delegation took ${elapsed}ms")
                 assertFalse(peerClosedBeforeReturn.get(), "the peer socket closed before the caller returned")
+                // Draining the aborted write proves the deadline interrupted it mid-line.
+                assertTrue(peerDone.await(5, TimeUnit.SECONDS))
+                assertTrue(written.get() in 1 until helloBytes, "the handshake write completed: ${written.get()} bytes")
                 // The socket exception a watchdog close raises says nothing about the peer: the
                 // interrupted handshake must not retire a live primary's endpoint.
                 assertEquals(published, portFile.readText())

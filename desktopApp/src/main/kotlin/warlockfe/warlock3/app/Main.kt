@@ -157,7 +157,6 @@ private class WarlockCommand : CliktCommand() {
     ).multiple()
     val autoConnectName: String? by option("-c", "--connection", help = "Auto-connect to the named connection")
     val salFile: String? by argument("SAL_FILE", help = "Path to a .sal launch file to connect with").optional()
-
     val sgeHost: String? by option("--sge-host", help = "Credentials/SGE host")
     val sgePort: Int? by option("--sge-port", help = "Credentials/SGE port").int()
     val sgeSecure: Boolean? by option("--sge-secure", help = "Credentials/SGE uses encryption").boolean()
@@ -217,10 +216,7 @@ private class WarlockCommand : CliktCommand() {
             logger.i { "Forwarded this launch to the running Warlock instance" }
             exitProcess(0)
         }
-        if (refused) {
-            // The primary is alive but refused this launch, so it keeps its endpoint; run locally.
-            logger.i { "The running Warlock instance refused this launch; continuing without it" }
-        }
+        if (refused) logger.i { "The running Warlock instance refused this launch; continuing without it" }
         val credentials = parseCredentials(logger)
 
         // Settings that are on disk but unreadable stop the launch here rather than further in.
@@ -409,7 +405,14 @@ private class WarlockCommand : CliktCommand() {
                         if (!admission.accept(pending) { games.add(state) }) continue
                         loginJobs[state] =
                             launch(Dispatchers.IO) {
-                                connectDelegatedGameState(appContainer, request, state.sgeSettings ?: defaultSgeSettings, state, logger)
+                                try {
+                                    launchGame(appContainer, request, state, state.sgeSettings ?: defaultSgeSettings, logger)
+                                        ?.let { logger.e { "Forwarded window failed: ${it.message}" } }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    logger.e(e) { "Failed to open the forwarded window" }
+                                }
                             }.also { job -> job.invokeOnCompletion { state.loginInProgress = false } }
                     }
                 }
@@ -454,7 +457,6 @@ private class WarlockCommand : CliktCommand() {
                             scope.launch {
                                 closeMutex.withLock {
                                     if (games.none { it === gameState }) return@withLock
-                                    // Join a login in flight: it must not hand a client to a window that is gone.
                                     loginJobs.remove(gameState)?.cancelAndJoin()
                                     (gameState.screen as? GameScreen.ConnectedGameState)?.let { runCatching { it.viewModel.close() } }
                                     val exit =
@@ -518,9 +520,8 @@ private class WarlockCommand : CliktCommand() {
                                     var platform: WindowPosition? = null
                                     withTimeoutOrNull(2.seconds) {
                                         while (platform == null) {
-                                            platform =
-                                                (windowState.position as? WindowPosition.Absolute)
-                                                    ?: nucleusWindow.boundsOnScreen()?.let { WindowPosition(it.x.dp, it.y.dp) }
+                                            platform = windowState.position as? WindowPosition.Absolute
+                                                ?: nucleusWindow.boundsOnScreen()?.let { WindowPosition(it.x.dp, it.y.dp) }
                                             if (platform == null) delay(50)
                                         }
                                     }
@@ -528,8 +529,8 @@ private class WarlockCommand : CliktCommand() {
                                 }
                                 LaunchedEffect(windowState, connectedCharacter?.id) {
                                     val characterId = connectedCharacter?.id ?: return@LaunchedEffect
-                                    val repository = appContainer.characterSettingsRepository
-                                    val saved = repository.getMainWindowBounds(characterId) ?: return@LaunchedEffect
+                                    val saved =
+                                        appContainer.characterSettingsRepository.getMainWindowBounds(characterId) ?: return@LaunchedEffect
                                     // Explicit overrides win field by field; a partial one leaves the rest saved.
                                     val savedWidth = saved.width.takeIf { it >= 240 }?.dp
                                     val savedHeight = saved.height.takeIf { it >= 240 }?.dp
@@ -866,8 +867,6 @@ private class WarlockCommand : CliktCommand() {
             }
         }
 
-    /** A launch failure, and whether the process must stop for it: a game-server failure is already
-     *  on the game screen, so exiting would take that error screen down with it. */
     private class LaunchFailure(
         val message: String,
         val fatal: Boolean,
@@ -885,10 +884,9 @@ private class WarlockCommand : CliktCommand() {
                 runCatching { parseSalCredentials(File(path).readText()) }
                     .onFailure { logger.e(it) { "Failed to read $path: ${it.message}" } }
                     .getOrNull()
+            } ?: request.host?.let { host ->
+                request.port?.let { port -> request.key?.let { key -> SimuGameCredentials(host, port, key) } }
             }
-                ?: request.host?.let { host ->
-                    request.port?.let { port -> request.key?.let { key -> SimuGameCredentials(host, port, key) } }
-                }
         if (credentials != null) {
             return connectGame(appContainer, credentials, ConnectionProxySettings(false, null, null, null), gameState, logger)
         }
@@ -923,7 +921,6 @@ private class WarlockCommand : CliktCommand() {
     ): LaunchFailure? =
         try {
             appContainer.connectToGameUseCase(credentials, proxySettings, gameState)
-            // The use case reports a refused game connection by putting it on the screen.
             (gameState.screen as? GameScreen.ErrorState)?.let { LaunchFailure(it.message, fatal = false) }
         } catch (e: CancellationException) {
             throw e
@@ -947,27 +944,10 @@ private class WarlockCommand : CliktCommand() {
                         println(failure.message)
                         exitProcess(-1)
                     }
-                    // The game screen already shows it; keep the app up so it can be read.
                     logger.e { failure.message }
                 }
             }
         }
-
-    private suspend fun connectDelegatedGameState(
-        appContainer: AppContainer,
-        request: LaunchRequest,
-        sgeSettings: SgeSettings,
-        gameState: GameState,
-        logger: Logger,
-    ) {
-        try {
-            launchGame(appContainer, request, gameState, sgeSettings, logger)?.let { logger.e { "Forwarded window failed: ${it.message}" } }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            logger.e(e) { "Failed to open the forwarded window" }
-        }
-    }
 
     private fun buildUpdater(clientSettings: ClientSettingRepository): ChannelUpdater {
         val resolvedVersion = version ?: "0.0.0"
@@ -984,10 +964,8 @@ private class WarlockCommand : CliktCommand() {
     }
 }
 
-/**
- * A launch position whose omitted axis comes from [native], the platform's own placement.
- * Never Dp.Unspecified: the Tao runtime passes that to setOuterPosition as NaN.
- */
+/** A launch position whose omitted axis comes from [native], the platform's own placement; never
+ *  Dp.Unspecified, which the Tao runtime passes to setOuterPosition as NaN. */
 internal fun WindowBounds.withPlatformAxis(native: WindowPosition): WindowPosition? {
     val base = native as? WindowPosition.Absolute ?: return null
     return WindowPosition(positionX?.dp ?: base.x, positionY?.dp ?: base.y)
