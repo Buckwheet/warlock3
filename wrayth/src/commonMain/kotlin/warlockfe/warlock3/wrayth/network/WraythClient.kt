@@ -227,7 +227,10 @@ class WraythClient(
     private var components = persistentMapOf<String, StyledString>()
 
     private val logMutex = Mutex()
-    private val logBuffer = mutableListOf<suspend () -> Unit>()
+    private val logBuffer = ArrayDeque<suspend () -> Unit>()
+
+    // Set once close() has retired the session's logging, under [logMutex].
+    private var logClosed = false
     private var logName: String? = null
 
     private val windows = mutableMapOf<String, WraythStreamWindow>()
@@ -466,9 +469,11 @@ class WraythClient(
                     val characterId = "${event.game}:${event.character}".lowercase()
                     _characterId.value = characterId
                     logMutex.withLock {
-                        logName = "${event.game}_${event.character}"
-                        logBuffer.forEach { it() }
-                        logBuffer.clear()
+                        if (!logClosed) {
+                            logName = "${event.game}_${event.character}"
+                            logBuffer.forEach { it() }
+                            logBuffer.clear()
+                        }
                     }
                     if (characterRepository.getCharacter(characterId) == null) {
                         characterRepository.saveCharacter(
@@ -1265,6 +1270,16 @@ class WraythClient(
 
     override fun close() {
         scope.cancel()
+        // Off [scope], which was just cancelled: retiring the character's logger has to finish
+        // even though the session it belonged to is over.
+        CoroutineScope(ioDispatcher).launch {
+            logMutex.withLock {
+                logClosed = true
+                logBuffer.clear()
+                logName?.let { fileLogging.closeLogger(it) }
+                logName = null
+            }
+        }
         if (!socket.isClosed) {
             socket.close()
         }
@@ -1273,24 +1288,21 @@ class WraythClient(
         _disconnected.value = true
     }
 
-    private suspend fun logComplete(message: () -> String) {
-        logMutex.withLock {
-            val name = logName
-            if (name != null) {
-                fileLogging.logComplete(name, message)
-            } else {
-                logBuffer.add { fileLogging.logComplete(logName!!, message) }
-            }
-        }
-    }
+    private suspend fun logComplete(message: () -> String) = logBuffered { name -> fileLogging.logComplete(name, message) }
 
-    private suspend fun logSimple(message: () -> String) {
+    private suspend fun logSimple(message: () -> String) = logBuffered { name -> fileLogging.logSimple(name, message) }
+
+    // Until <app> names the character, lines wait in a bounded buffer. Each closure resolves the
+    // name when it runs, and a line logged after close() is dropped rather than reopening a logger.
+    private suspend fun logBuffered(write: suspend (String) -> Unit) {
         logMutex.withLock {
+            if (logClosed) return
             val name = logName
             if (name != null) {
-                fileLogging.logSimple(name, message)
+                write(name)
             } else {
-                logBuffer.add { fileLogging.logSimple(logName!!, message) }
+                if (logBuffer.size >= MAX_LOG_BUFFER_SIZE) logBuffer.removeFirst()
+                logBuffer.addLast { logName?.let { write(it) } }
             }
         }
     }
@@ -1307,6 +1319,10 @@ class WraythClient(
             .replace("@", cmdNoun ?: "")
             .replace("#", cmdId?.let { "#$it" } ?: "")
             .replace("%", eventNoun ?: "")
+
+    companion object {
+        internal const val MAX_LOG_BUFFER_SIZE = 2000
+    }
 }
 
 val TextStream?.isMainStream
