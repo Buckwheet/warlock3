@@ -167,6 +167,22 @@ class WraythProtocolHandlerTests {
     }
 
     @Test
+    fun quoteRecoveryStopsAtAnUnrepresentableCodePoint() {
+        // U+DBFF + U+E000 names U+110000, which no STRING can match: the lexer drops the partial
+        // string and that code point, then resumes at `d`, so the close still ends the link.
+        val outside = listOf(WraythDataReceivedEvent(" outside"), WraythEolEvent(true))
+        assertEquals(link + outside, parse("<d>look</\"\uDBFF\uE000d> outside"))
+        // Past a closing quote the greedy match backtracks to it, so the pair is only skipped.
+        assertEquals(
+            listOf(WraythHandledEvent, WraythHandledEvent, WraythActionEvent("hi", "a"), WraythEolEvent(true)),
+            parse("<d cmd=\"a\"\uDBFF\uE000>hi</d>"),
+        )
+        // In an attribute value the failure leaves '=' without a STRING: the start tag is an error
+        // node with no content, as for any unquoted value, and the text after it still arrives.
+        assertEquals(listOf(WraythDataReceivedEvent("hi"), WraythEolEvent(true)), parse("<d cmd=\"x\uDBFF\uE000>hi</d>"))
+    }
+
+    @Test
     fun unknownTagReportsFollowTheOldVisitorsReach() {
         // A line the scanner rejects records nothing: the old parser never ran the visitor. A
         // listener that throws keeps the sightings before it; <cli/> fails on its missing

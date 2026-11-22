@@ -115,9 +115,14 @@ internal class WraythMarkupScanner(
                 continue
             }
             if (c != '"' && c != '\'') return i
-            // An unfinished STRING swallows the rest of the line, leaving no name.
             val close = stringEnd(i)
-            if (close < 0) return -1
+            // An unfinished STRING swallows the rest of the line, leaving no name.
+            if (close == -1) return -1
+            // A STRING that failed on an unrepresentable code point resumes lexing after it.
+            if (close < 0) {
+                i = -close
+                continue
+            }
             i = close + 1
         }
     }
@@ -131,10 +136,10 @@ internal class WraythMarkupScanner(
                 return i + if (c == '>') 1 else 2
             }
             if (c == '"' || c == '\'') {
-                // A failed STRING match makes the lexer swallow the rest of the line; the name closes.
                 val close = stringEnd(i)
-                if (close < 0) break
-                i = close + 1
+                // A failed STRING match makes the lexer swallow the rest of the line; the name closes.
+                if (close == -1) break
+                i = if (close < 0) -close else close + 1
             } else {
                 i++ // Anything else between the name and CLOSE is deleted by recovery.
             }
@@ -174,9 +179,10 @@ internal class WraythMarkupScanner(
             val valueStart = skipTagRemovable(equals + 1)
             val quote = if (valueStart < line.length) line[valueStart] else '\u0000'
             if (quote != '"' && quote != '\'') return malformedTag(equals)
-            // An unterminated STRING sends the lexer's recovery to the end of the line.
             val close = stringEnd(valueStart)
-            if (close < 0) return null
+            // An unrepresentable code point voided the STRING, so `=` has no value: the tag is an
+            // error node, as it is for any `=` the lexer cannot follow with a STRING.
+            if (close < 0) return if (close == -1) null else malformedTag(-close)
             attributes[attrName] = unescapeXml(line.substring(valueStart + 1, close))
             i = close + 1
         }
@@ -187,24 +193,44 @@ internal class WraythMarkupScanner(
         var i = start
         while (i < line.length) {
             when (line[i]) {
-                '>' -> return i + 1
-                '"', '\'' -> stringEnd(i).let { if (it < 0) return null else i = it + 1 }
-                else -> i++
+                '>' -> {
+                    return i + 1
+                }
+
+                '"', '\'' -> {
+                    val close = stringEnd(i)
+                    if (close == -1) return null
+                    i = if (close < 0) -close else close + 1
+                }
+
+                else -> {
+                    i++
+                }
             }
         }
         return null
     }
 
-    // STRING : '"' ~'"'* ('"' ~["=>]*)* '"' (same for '\''): past inner quotes, up to '=' or '>', or -1.
+    // STRING : '"' ~'"'* ('"' ~["=>]*)* '"' (same for '\''): past inner quotes, up to '=' or '>'.
+    // Returns the closing quote's index, or -1 when the line runs out first. `~` cannot match a code
+    // point past U+10FFFF, so such a code point fails the match: the lexer drops the partial match
+    // and resumes after it, reported here as -resume. A later run that fails backtracks to the last
+    // quote, which is why only a failure before the first quote needs a new position.
     private fun stringEnd(quoteStart: Int): Int {
         val quote = line[quoteStart]
         var i = quoteStart + 1
-        while (i < line.length && line[i] != quote) i++
+        while (i < line.length && line[i] != quote) {
+            if (outOfRange(i)) return -i - 2
+            i++
+        }
         if (i >= line.length) return -1
         var end = i++
         while (i < line.length) {
             var next = i
-            while (next < line.length && line[next] != quote && line[next] != '=' && line[next] != '>') next++
+            while (next < line.length && line[next] != quote && line[next] != '=' && line[next] != '>') {
+                if (outOfRange(next)) return end
+                next++
+            }
             if (next >= line.length || line[next] != quote) break
             end = next
             i = next + 1
