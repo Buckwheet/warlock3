@@ -197,6 +197,7 @@ private class WarlockCommand : CliktCommand() {
         val admissionLock = Any()
         val admission = LaunchAdmission(admissionLock)
         var delegated = false
+        var refused = false
         val endpoint =
             if (!ownsEndpoint) {
                 null
@@ -209,13 +210,19 @@ private class WarlockCommand : CliktCommand() {
                             request = launchRequest(),
                             onBeginShutdown = admission::refuseAll,
                             onQuery = admission::statusOf,
+                            onRefused = { refused = true },
                             onLaunchReceived = admission::admit,
-                        ).also { delegated = it == null }
+                        ).also { delegated = it == null && !refused }
                 }.onFailure { logger.e(it) { "Could not start the single-instance listener" } }.getOrNull()
             }
         if (delegated) {
             logger.i { "Forwarded this launch to the running Warlock instance" }
             exitProcess(0)
+        }
+        if (refused) {
+            // The primary is alive but refused this launch, so it keeps its endpoint; run this one
+            // locally rather than publishing over it.
+            logger.i { "The running Warlock instance refused this launch; continuing without it" }
         }
 
         val credentials = parseCredentials(logger)

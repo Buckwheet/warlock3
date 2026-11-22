@@ -129,10 +129,54 @@ class SingleInstanceTest {
             try {
                 // No "OK": the caller starts its own process rather than exiting with no window.
                 assertFalse(SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger))
-                // The refused endpoint is dead to this launch, so it must not stay published.
-                assertFalse(portFile.exists())
+                // The refusal came from a live primary, so its endpoint stays published for the
+                // next launch instead of looking stale.
+                assertTrue(portFile.exists())
+                assertEquals(server.localPort.toString(), portFile.readText().trim())
             } finally {
                 server.close()
+            }
+            assertFalse(portFile.exists())
+        }
+    }
+
+    @Test
+    fun `a refused launch keeps the live primary's endpoint for the next launch`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            val received = LinkedBlockingQueue<LaunchRequest>()
+            val primary =
+                assertNotNull(
+                    SingleInstanceHelper.acquireOrDelegate(portFile, logger, LaunchRequest()) { request, _, _ ->
+                        // Slow startup: everything but the next real launch is refused.
+                        val accepted = request.autoConnectName == "Second"
+                        if (accepted) received.offer(request)
+                        accepted
+                    },
+                )
+            try {
+                // A refusal from the live primary must not read as a stale endpoint.
+                assertFalse(SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(autoConnectName = "First"), logger))
+                assertTrue(portFile.exists())
+                assertEquals(primary.localPort.toString(), portFile.readText().trim())
+                // A refused launch runs on its own without publishing over the primary's endpoint.
+                var refused = false
+                assertNull(
+                    SingleInstanceHelper.acquireOrDelegate(
+                        portFile,
+                        logger,
+                        LaunchRequest(autoConnectName = "Third"),
+                        onRefused = { refused = true },
+                    ) { _, _, _ -> error("a refused launch must not become the primary") },
+                )
+                assertTrue(refused)
+                assertEquals(primary.localPort.toString(), portFile.readText().trim())
+                // The next launch still reaches the original primary rather than a third process.
+                val second = LaunchRequest(autoConnectName = "Second")
+                assertTrue(SingleInstanceHelper.tryDelegateToExisting(portFile, second, logger))
+                assertEquals(second, received.poll(5, TimeUnit.SECONDS))
+            } finally {
+                primary.close()
             }
         }
     }
@@ -323,8 +367,8 @@ class SingleInstanceTest {
                             replyTimeoutMillis = 2_000,
                         ),
                     )
-                    // The caller starts its own process and retires the endpoint.
-                    assertFalse(portFile.exists())
+                    // The caller starts its own process, but the primary is alive and keeps its endpoint.
+                    assertTrue(portFile.exists())
                     // Its timeout claimed the queued request, so it cannot register a window later.
                     val pending = runBlocking { withTimeout(2_000) { admission.requests.receive() } }
                     assertFalse(admission.accept(pending) { registered.add(pending.request) })
@@ -1034,6 +1078,126 @@ class SingleInstanceTest {
                 assertFalse(sender.isAlive)
             } finally {
                 registered.countDown()
+                server.close()
+            }
+        }
+    }
+
+    @Test
+    fun `a reply trickled past its deadline enters confirmation instead of extending the wait`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            // A primary that trickles an unfinished launch reply one byte per 200ms: every read
+            // succeeds, so only an absolute deadline can end the caller's wait.
+            ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { primary ->
+                portFile.writeText(primary.localPort.toString())
+                val queries = AtomicInteger()
+                thread(isDaemon = true) {
+                    while (true) {
+                        val client = runCatching { primary.accept() }.getOrNull() ?: break
+                        thread(isDaemon = true) {
+                            client.use {
+                                runCatching {
+                                    val line = it.getInputStream().bufferedReader(Charsets.UTF_8).readLine() ?: return@use
+                                    if (line.startsWith("_query=")) {
+                                        queries.incrementAndGet()
+                                        it.getOutputStream().write("OK\n".toByteArray(Charsets.UTF_8))
+                                        it.getOutputStream().flush()
+                                    } else {
+                                        "OK".forEach { ch ->
+                                            Thread.sleep(200)
+                                            it.getOutputStream().write(ch.code)
+                                            it.getOutputStream().flush()
+                                        }
+                                        // Never completed: the frame stays open until the socket closes.
+                                        Thread.sleep(2_000)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                val request = LaunchRequest(autoConnectName = "Alice")
+                val started = System.nanoTime()
+                assertTrue(SingleInstanceHelper.tryDelegateToExisting(portFile, request, logger, replyTimeoutMillis = 300))
+                val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                // The probe gave up at its 300ms deadline, not after the last trickled byte.
+                assertTrue(elapsed < 600, "delegation took ${elapsed}ms")
+                // Missing the deadline is not a refusal: the caller confirmed instead of falling back.
+                assertEquals(1, queries.get())
+            }
+        }
+    }
+
+    @Test
+    fun `a confirmation admitted during teardown still gets its acknowledgement`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            val admission = LaunchAdmission(timeoutMillis = 10_000)
+            val heldLaunchArrived = CountDownLatch(1)
+            val shutdownBegan = CountDownLatch(1)
+            val launchReplyHeld = CountDownLatch(1)
+            val queryArrived = CountDownLatch(1)
+            val releaseQuery = CountDownLatch(1)
+            val server =
+                assertNotNull(
+                    SingleInstanceHelper.acquireOrDelegate(
+                        portFile,
+                        logger,
+                        request = LaunchRequest(),
+                        onBeginShutdown = { shutdownBegan.countDown() },
+                        onQuery = { id ->
+                            queryArrived.countDown()
+                            releaseQuery.await(5, TimeUnit.SECONDS)
+                            admission.statusOf(id)
+                        },
+                    ) { _, cutoff, id ->
+                        if (id == "held") {
+                            // The reply is held between its admission and its "OK" write.
+                            heldLaunchArrived.countDown()
+                            launchReplyHeld.await(5, TimeUnit.SECONDS)
+                            true
+                        } else {
+                            admission.admit(LaunchRequest(), cutoff, id)
+                        }
+                    },
+                )
+            val heldClient = Socket()
+            try {
+                // A committed decision the later confirmation asks about.
+                val sender = thread(isDaemon = true) { admission.admit(LaunchRequest(), id = "launch-1") }
+                val pending = runBlocking { withTimeout(5_000) { admission.requests.receive() } }
+                assertTrue(admission.accept(pending) {})
+                sender.join(5_000)
+                // A launch worker whose "OK" is still unwritten when teardown begins.
+                heldClient.connect(InetSocketAddress("127.0.0.1", server.localPort), 2_000)
+                heldClient.soTimeout = 5_000
+                heldClient.getOutputStream().bufferedWriter(Charsets.UTF_8).run {
+                    val deadline = System.currentTimeMillis() + 9_000
+                    write("_deadline=$deadline&id=held\n${LaunchRequest().toPayload()}\n")
+                    flush()
+                }
+                assertTrue(heldLaunchArrived.await(5, TimeUnit.SECONDS))
+                val closer = thread(isDaemon = true) { server.close() }
+                assertTrue(shutdownBegan.await(5, TimeUnit.SECONDS))
+                // The confirmation is accepted while the drain still waits on the held reply.
+                val answer = CompletableDeferred<String?>()
+                thread(isDaemon = true) { answer.complete(query(server.localPort, "launch-1", System.currentTimeMillis() + 9_000)) }
+                assertTrue(queryArrived.await(5, TimeUnit.SECONDS))
+                // Finishing the original reply worker must not end teardown: the confirmation it
+                // admitted still owes a committed "OK" and must not have its socket cut off.
+                launchReplyHeld.countDown()
+                Thread.sleep(500)
+                assertTrue(closer.isAlive, "teardown returned before the later confirmation replied")
+                releaseQuery.countDown()
+                assertEquals("OK", runBlocking { withTimeout(10_000) { answer.await() } })
+                closer.join(5_000)
+                assertFalse(closer.isAlive)
+                assertFalse(portFile.exists())
+            } finally {
+                launchReplyHeld.countDown()
+                releaseQuery.countDown()
+                heldClient.close()
                 server.close()
             }
         }

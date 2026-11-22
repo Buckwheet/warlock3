@@ -193,25 +193,34 @@ object SingleInstanceHelper {
 
     private fun readPort(portFile: File): Int? = runCatching { portFile.readText().trim().toInt() }.getOrNull()?.takeIf { it in 1..65535 }
 
-    private enum class Reply { Ok, No, Pending, Ambiguous, Unreachable }
+    private enum class Reply { Ok, Refused, Pending, Ambiguous, Stale, Unreachable }
 
+    /** What an attempt to hand this launch to the published endpoint proved. */
+    private enum class Delegation { Delegated, Refused, Absent }
+
+    /** One socket exchange, bounded by the single absolute epoch [deadline] across connect and every
+     * byte of the reply: a reply trickled in pieces cannot extend the caller's wait. */
     private fun exchange(
         port: Int,
         request: String,
-        timeoutMillis: Int,
+        deadline: Long,
         unknownAsAmbiguous: Boolean = false,
     ): Reply =
         Socket().use { socket ->
             try {
-                socket.connect(InetSocketAddress(HOST, port), timeoutMillis)
+                val connectBudget = deadline - System.currentTimeMillis()
+                if (connectBudget <= 0) return@use Reply.Ambiguous
+                socket.connect(InetSocketAddress(HOST, port), connectBudget.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
                 socket.getOutputStream().write("$request\n".toByteArray(Charsets.UTF_8))
                 socket.getOutputStream().flush()
-                socket.soTimeout = timeoutMillis
-                val reader = socket.getInputStream().bufferedReader(Charsets.UTF_8)
+                val input = socket.getInputStream()
                 // Only a complete frame is a decision: EOF, with or without a partial line, is not one.
                 val frame = StringBuilder()
                 while (true) {
-                    val next = reader.read()
+                    val remaining = deadline - System.currentTimeMillis()
+                    if (remaining <= 0) return@use Reply.Ambiguous
+                    socket.soTimeout = remaining.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                    val next = input.read()
                     if (next == -1) return@use Reply.Ambiguous
                     if (next == '\n'.code) break
                     frame.append(next.toChar())
@@ -219,13 +228,14 @@ object SingleInstanceHelper {
                 when (frame.toString()) {
                     "OK" -> Reply.Ok
 
-                    "NO" -> Reply.No
+                    // A live listener refused this launch; that says nothing about its endpoint.
+                    "NO" -> Reply.Refused
 
                     "PENDING" -> Reply.Pending
 
                     // On the initial probe an unknown line proves "not the primary"; a confirmation
                     // may precede the primary's decision, where it proves nothing.
-                    else -> if (unknownAsAmbiguous) Reply.Ambiguous else Reply.No
+                    else -> if (unknownAsAmbiguous) Reply.Ambiguous else Reply.Stale
                 }
             } catch (e: IOException) {
                 // A refused connection ends confirmation; a timeout proves nothing about the decision.
@@ -237,25 +247,59 @@ object SingleInstanceHelper {
         port: Int,
         request: LaunchRequest,
         deadline: Long,
-    ): Boolean {
+    ): Delegation {
         val id = UUID.randomUUID().toString()
-        val timeout = (deadline - System.currentTimeMillis()).coerceIn(1, Int.MAX_VALUE.toLong()).toInt()
-        val reply = exchange(port, "_deadline=$deadline&id=$id\n${request.toPayload()}", timeout)
-        if (reply == Reply.Ok) return true
-        if (reply != Reply.Ambiguous) return false
+        when (exchange(port, "_deadline=$deadline&id=$id\n${request.toPayload()}", deadline)) {
+            Reply.Ok -> return Delegation.Delegated
+
+            Reply.Refused -> return Delegation.Refused
+
+            Reply.Stale, Reply.Unreachable -> return Delegation.Absent
+
+            // Missing the initial reply's deadline is not a decision: confirm before falling back.
+            Reply.Pending, Reply.Ambiguous -> Unit
+        }
         // Only an explicit decision or a refused connection ends confirmation: anything else may be a
         // live primary still working on the launch, and falling back would duplicate it.
         while (true) {
-            when (exchange(port, "_query=$id&deadline=$deadline", QUERY_TIMEOUT_MILLIS, unknownAsAmbiguous = true)) {
-                Reply.Ok -> return true
-                Reply.No, Reply.Unreachable -> return false
-                Reply.Pending, Reply.Ambiguous -> Thread.sleep(50)
+            val query =
+                exchange(
+                    port,
+                    "_query=$id&deadline=$deadline",
+                    System.currentTimeMillis() + QUERY_TIMEOUT_MILLIS,
+                    unknownAsAmbiguous = true,
+                )
+            when (query) {
+                Reply.Ok -> return Delegation.Delegated
+                Reply.Refused -> return Delegation.Refused
+                Reply.Unreachable -> return Delegation.Absent
+                Reply.Pending, Reply.Ambiguous, Reply.Stale -> Thread.sleep(50)
             }
         }
     }
 
+    private fun delegateToExisting(
+        portFile: File,
+        request: LaunchRequest,
+        logger: Logger,
+        replyTimeoutMillis: Long,
+        onProbeFailedBeforeCleanup: () -> Unit,
+    ): Delegation {
+        val port =
+            withPortFileLock(portFile) { readPort(portFile).also { if (it == null) portFile.delete() } }
+                ?: return Delegation.Absent
+        val outcome = delegateToPort(port, request, System.currentTimeMillis() + replyTimeoutMillis)
+        if (outcome != Delegation.Absent) return outcome
+        // Only an endpoint that proved stale is retired here; a refusal belongs to a live primary.
+        onProbeFailedBeforeCleanup()
+        removePortFile(portFile, port, logger)
+        return Delegation.Absent
+    }
+
     /** Become the primary, or delegate to the owner of [portFile] and return null. Probing and
-     * publishing share one lock, so two cold starts cannot initialize separately. */
+     * publishing share one lock, so two cold starts cannot initialize separately. A live primary
+     * that refuses this launch also yields null, without this process publishing over its endpoint;
+     * [onRefused] tells the caller which of the two happened so it can run locally. */
     fun acquireOrDelegate(
         portFile: File,
         logger: Logger,
@@ -263,10 +307,25 @@ object SingleInstanceHelper {
         replyTimeoutMillis: Long = DEFAULT_TIMEOUT_MILLIS,
         onBeginShutdown: () -> Unit = {},
         onQuery: (String) -> Boolean? = { false },
+        onRefused: () -> Unit = {},
         onLaunchReceived: (LaunchRequest, Long, String?) -> Boolean,
     ): SingleInstanceListener? {
         while (true) {
-            if (tryDelegateToExisting(portFile, request, logger, replyTimeoutMillis)) return null
+            when (delegateToExisting(portFile, request, logger, replyTimeoutMillis) {}) {
+                Delegation.Delegated -> {
+                    return null
+                }
+
+                // The primary is alive and keeps its endpoint: this launch runs on its own.
+                Delegation.Refused -> {
+                    onRefused()
+                    return null
+                }
+
+                Delegation.Absent -> {
+                    Unit
+                }
+            }
             val primary =
                 withPortFileLock(portFile) {
                     // The endpoint file is the claim: bind and publish before releasing the lock.
@@ -293,15 +352,7 @@ object SingleInstanceHelper {
         replyTimeoutMillis: Long = DEFAULT_TIMEOUT_MILLIS,
         onProbeFailedBeforeCleanup: () -> Unit = {
         },
-    ): Boolean {
-        val port = withPortFileLock(portFile) { readPort(portFile).also { if (it == null) portFile.delete() } } ?: return false
-        val delegated = delegateToPort(port, request, System.currentTimeMillis() + replyTimeoutMillis)
-        if (!delegated) {
-            onProbeFailedBeforeCleanup()
-            removePortFile(portFile, port, logger)
-        }
-        return delegated
-    }
+    ): Boolean = delegateToExisting(portFile, request, logger, replyTimeoutMillis, onProbeFailedBeforeCleanup) == Delegation.Delegated
 
     fun removePortFile(
         portFile: File,
@@ -384,6 +435,13 @@ class SingleInstanceListener internal constructor(
             runCatching { server.close() }
             hook?.let { runCatching { Runtime.getRuntime().removeShutdownHook(it) } }
             listener?.takeIf { it !== current }?.join()
+            // A confirmation accepted while the replies drain has a committed answer to flush, so
+            // join it before any socket is closed rather than cutting off its "OK".
+            while (true) {
+                val remaining = synchronized(stateLock) { clients.values.toList() }.filter { it !== current }
+                if (remaining.isEmpty()) break
+                remaining.forEach { runCatching { it.join() } }
+            }
             synchronized(stateLock) { clients.keys.toList() }.forEach { runCatching { it.close() } }
             SingleInstanceHelper.removePortFile(portFile, localPort, logger)
         } finally {
