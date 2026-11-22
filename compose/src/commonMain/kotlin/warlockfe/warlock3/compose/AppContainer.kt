@@ -14,14 +14,17 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -96,6 +99,7 @@ import warlockfe.warlock3.wrayth.network.SgeClientImpl
 import warlockfe.warlock3.wrayth.network.WraythClient
 import warlockfe.warlock3.wrayth.settings.WraythImporter
 import warlockfe.warlock3.wrayth.util.CommandListStore
+import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -403,9 +407,20 @@ class AppContainer(
         )
     }
 
+    /**
+     * CIO's dispatcher, kept so close can wait for the teardown Ktor runs on coroutines of its own:
+     * closing the engine only completes its requests job, while a separate coroutine then closes
+     * the engine's selector and the selector's actor finishes at its own pace. Every job dispatched
+     * through this wrapper is recorded until it completes, which is what lets [close] await both.
+     */
+    private val cioDispatcher = JobTrackingDispatcher(ioDispatcher)
+
     private val lazyMudMobileHttpClient =
         lazy {
             HttpClient(CIO) {
+                engine {
+                    dispatcher = cioDispatcher
+                }
                 // The REST API rides this client, and so does the game stream: MUD Mobile's router
                 // speaks WebSocket, which is the one transport every platform we target can open.
                 install(WebSockets)
@@ -566,27 +581,64 @@ class AppContainer(
      * Releases what only this container owns. The SGE and telnet clients are handed [selectorManager]
      * rather than making their own, so closing it here is what actually stops the NIO thread and
      * releases its descriptors when the app exits. Only resources something built are touched, and
-     * each close is followed by a join: Ktor finishes the selector's and CIO's teardown on their
-     * coroutines, so returning from here without waiting would let a process exit cut them off.
+     * every close is followed by a join: Ktor finishes the selector's and CIO's teardown on
+     * coroutines of its own, so returning from here without waiting would let a process exit cut
+     * them off. The closes are issued before any join, and the joins share one deadline, so a
+     * selector that is slow to stop cannot keep the HTTP client from closing at all.
      */
+    @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun close() {
-        if (lazySelectorManager.isInitialized()) {
+        val closeSelector = lazySelectorManager.isInitialized()
+        val closeHttpClient = lazyMudMobileHttpClient.isInitialized()
+        if (closeSelector) {
             selectorManager.close()
             selectorJob.complete()
-            withTimeoutOrNull(closeTimeout) { selectorJob.join() }
         }
-        if (lazyMudMobileHttpClient.isInitialized()) {
-            mudMobileHttpClient.close()
-            // The client's own job can finish while CIO's separate cleanup coroutine is still
-            // closing the engine's selector, so wait on the engine's job instead of the client's.
-            val engineJob = mudMobileHttpClient.engine.coroutineContext[Job]
-            withTimeoutOrNull(closeTimeout) { engineJob?.join() }
+        // The engine's requests job is only the first half: a separate coroutine joins it, then
+        // closes the engine's selector, whose actor then finishes on the dispatcher. The client job
+        // and its parent's children cover that cleanup coroutine; the dispatcher covers the actor.
+        val engineJob = if (closeHttpClient) mudMobileHttpClient.engine.coroutineContext[Job] else null
+        if (closeHttpClient) mudMobileHttpClient.close()
+        withTimeoutOrNull(closeTimeout) {
+            buildList {
+                if (closeSelector) add(selectorJob)
+                if (engineJob != null) {
+                    add(engineJob)
+                    engineJob.parent?.children?.forEach { add(it) }
+                    addAll(cioDispatcher.activeJobs)
+                }
+            }.filterNot { it.isCompleted }.forEach { it.join() }
         }
     }
 
     private companion object {
         /** A wedged connection must not hang the exit; both closes are best-effort past this. */
         val closeTimeout = 2.seconds
+    }
+}
+
+/**
+ * A dispatcher that remembers which coroutines it runs, so their owner can wait for them to finish.
+ * Only a job's first dispatch is recorded: later resumptions of the same coroutine are not new work.
+ */
+private class JobTrackingDispatcher(
+    private val delegate: CoroutineDispatcher,
+) : CoroutineDispatcher() {
+    private val tracked = MutableStateFlow<Set<Job>>(emptySet())
+
+    val activeJobs: Set<Job> get() = tracked.value
+
+    override fun dispatch(
+        context: CoroutineContext,
+        block: Runnable,
+    ) {
+        context[Job]?.let { job ->
+            if (job !in tracked.value) {
+                tracked.update { it + job }
+                job.invokeOnCompletion { tracked.update { jobs -> jobs - job } }
+            }
+        }
+        delegate.dispatch(context, block)
     }
 }
 
