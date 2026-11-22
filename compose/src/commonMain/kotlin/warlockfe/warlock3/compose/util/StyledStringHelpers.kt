@@ -142,21 +142,28 @@ fun StyledString.getEntireLineStyles(
     variables: Map<String, StyledString>,
     styleMap: Map<String, StyleLayer>,
 ): List<StyleDefinition> {
-    if (substrings.none { it.getEntireLineStyles(variables, styleMap).isNotEmpty() }) return emptyList()
-    return substrings.flatMap { it.getEntireLineStyles(variables, styleMap) }
+    var result: MutableList<StyleDefinition>? = null
+    for (leaf in substrings) result = leaf.collectEntireLineStyles(variables, styleMap, result)
+    return result ?: emptyList()
 }
 
 fun StyledStringLeaf.getEntireLineStyles(
     variables: Map<String, StyledString>,
     styleMap: Map<String, StyleLayer>,
-): List<StyleDefinition> {
-    // Entire-line styles project through the dense [StyleDefinition] path; per-item fonts are lost.
-    var result: MutableList<StyleDefinition>? = null
+) = collectEntireLineStyles(variables, styleMap, null) ?: emptyList()
+
+private fun StyledStringLeaf.collectEntireLineStyles(
+    variables: Map<String, StyledString>,
+    styleMap: Map<String, StyleLayer>,
+    target: MutableList<StyleDefinition>?,
+): MutableList<StyleDefinition>? {
+    var result = target
     for (style in styles) {
-        val layer = styleMap[style.name]?.takeIf { it.entireLine == true } ?: continue
-        (result ?: mutableListOf<StyleDefinition>().also { result = it }).add(resolve(listOf(layer)).toStyleDefinition())
+        styleMap[style.name]?.takeIf { it.entireLine == true }?.let { layer ->
+            (result ?: mutableListOf<StyleDefinition>().also { result = it }).add(resolve(listOf(layer)).toStyleDefinition())
+        }
     }
-    if (this !is StyledStringVariable) return result ?: emptyList()
-    val nested = variables[name]?.getEntireLineStyles(variables, styleMap) ?: emptyList()
-    return if (nested.isEmpty()) result ?: emptyList() else (result ?: emptyList()) + nested
+    if (this !is StyledStringVariable) return result
+    variables[name]?.substrings?.forEach { result = it.collectEntireLineStyles(variables, styleMap, result) }
+    return result
 }

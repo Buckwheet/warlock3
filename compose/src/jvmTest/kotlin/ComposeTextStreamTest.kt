@@ -1,3 +1,4 @@
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CoroutineScope
@@ -23,7 +24,6 @@ import warlockfe.warlock3.compose.ui.window.StreamTextLine
 import warlockfe.warlock3.compose.ui.window.StreamWorkQueue
 import warlockfe.warlock3.compose.ui.window.effectiveMaxLines
 import warlockfe.warlock3.compose.ui.window.initialBufferCapacity
-import warlockfe.warlock3.compose.ui.window.renderLineText
 import warlockfe.warlock3.compose.ui.window.toStreamLine
 import warlockfe.warlock3.compose.util.HighlightIndex
 import warlockfe.warlock3.compose.util.getEntireLineStyles
@@ -144,12 +144,12 @@ class ComposeTextStreamTest {
             sound = null,
         )
 
-    // Renders a line through the same entry point the stream uses, without going through the buffer.
     private fun StyledString.renderLine(
         presets: Map<String, StyleLayer> = emptyMap(),
         components: Map<String, StyledString> = emptyMap(),
         highlightIndex: HighlightIndex = HighlightIndex(emptyList()),
         applyStyling: Boolean = false,
+        highlightedText: AnnotatedString? = null,
     ): StreamTextLine =
         toStreamLine(
             streamName = "main",
@@ -167,6 +167,7 @@ class ComposeTextStreamTest {
             actionHandler = {},
             markLinks = false,
             applyStyling = applyStyling,
+            highlightedText = highlightedText,
         )
 
     private fun String.leaf(styleName: String) = StyledStringSubstring(this, persistentListOf(WarlockStyle(styleName)))
@@ -881,14 +882,11 @@ class ComposeTextStreamTest {
             }
         }
 
-    // Styles that are not entire-line are skipped, including a component variable's; a matching style
-    // is projected, whether it comes from the line itself or from the component's resolved value.
     @Test
     fun entireLineStylesMatchOnlyEntireLineStyles() {
         val components = mapOf("hp" to StyledString(persistentListOf("100".leaf("hp"))))
         val plain = mapOf("hp" to StyleLayer(underline = true))
         assertSame(emptyList<StyleDefinition>(), lineWithComponent("hp: ", "hp").getEntireLineStyles(components, plain))
-
         val presets =
             mapOf(
                 "roomName" to StyleLayer(entireLine = true, weight = 700),
@@ -896,28 +894,20 @@ class ComposeTextStreamTest {
             )
         val matching = StyledString(persistentListOf("a room".leaf("roomName"), StyledStringVariable("hp", persistentListOf())))
         assertEquals(
-            listOf(
-                StyleDefinition(entireLine = true, bold = true),
-                StyleDefinition(entireLine = true, underline = true),
-            ),
+            listOf(StyleDefinition(entireLine = true, bold = true), StyleDefinition(entireLine = true, underline = true)),
             matching.getEntireLineStyles(components, presets),
         )
     }
 
-    // With no entire-line style the rendered line is passed through with its text and span intact;
-    // a highlight's and a component's styles are merged when present.
     @Test
     fun lineStyleIsNullWithoutEntireLineStylesAndMergesWhenPresent() {
-        val plain =
-            styledWithStyle("a room", "roomName")
-                .renderLine(presets = mapOf("roomName" to StyleLayer(weight = 700)))
+        val plain = styledWithStyle("a room", "roomName").renderLine(presets = mapOf("roomName" to StyleLayer(weight = 700)))
         assertNull(plain.entireLineStyle)
         assertEquals("a room", plain.text?.text)
         val span = plain.text!!.spanStyles.single()
         assertEquals(0 to "a room".length, span.start to span.end)
         assertEquals(700, span.item.fontWeight?.weight)
-        assertSame(plain.text, renderLineText(plain.text, null))
-
+        assertSame(plain.text, StyledString("a room").renderLine(highlightedText = plain.text).text)
         val components = mapOf("hp" to StyledString(persistentListOf("100".leaf("hp"))))
         val line =
             lineWithComponent("an orc ", "hp").renderLine(

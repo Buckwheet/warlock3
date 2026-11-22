@@ -1,7 +1,6 @@
 package warlockfe.warlock3.compose.ui.window
 
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import co.touchlab.kermit.Logger
 import kotlinx.collections.immutable.PersistentList
@@ -727,18 +726,6 @@ private val streamLineLogger = Logger.withTag("toStreamLine")
 // consuming a significant fraction of a frame. Set to Duration.ZERO to log every line.
 private val SLOW_LINE_THRESHOLD = 500.microseconds
 
-// Reuses the highlighted content when there is no entire-line style, avoiding a needless copy.
-internal fun renderLineText(
-    content: AnnotatedString,
-    spanStyle: SpanStyle?,
-): AnnotatedString =
-    spanStyle?.let {
-        buildAnnotatedString {
-            pushStyle(it)
-            append(content)
-        }
-    } ?: content
-
 fun StyledString.toStreamLine(
     streamName: String,
     showTimestamp: Boolean,
@@ -755,6 +742,7 @@ fun StyledString.toStreamLine(
     actionHandler: (WarlockAction) -> Unit,
     markLinks: Boolean,
     applyStyling: Boolean,
+    highlightedText: AnnotatedString? = null,
 ): StreamTextLine {
     val source = this
 
@@ -797,13 +785,14 @@ fun StyledString.toStreamLine(
             }
         val tLinked = TimeSource.Monotonic.markNow()
         val highlightedResult =
-            textWithLinks?.let { content ->
-                if (applyStyling && content.text.isNotEmpty()) {
-                    content.highlight(highlightIndex, monoFont)
-                } else {
-                    AnnotatedStringHighlightResult(content, emptyList())
+            highlightedText?.let { AnnotatedStringHighlightResult(it, emptyList()) }
+                ?: textWithLinks?.let { content ->
+                    if (applyStyling && content.text.isNotEmpty()) {
+                        content.highlight(highlightIndex, monoFont)
+                    } else {
+                        AnnotatedStringHighlightResult(content, emptyList())
+                    }
                 }
-            }
         val tHighlighted = TimeSource.Monotonic.markNow()
         val highlightedLineStyles = highlightedResult?.entireLineStyles ?: emptyList()
         val componentLineStyles = getEntireLineStyles(variables = components, styleMap = presets)
@@ -811,7 +800,15 @@ fun StyledString.toStreamLine(
         val lineStyle = if (hasEntireLineStyles) flattenStyles(highlightedLineStyles + componentLineStyles) else null
         val line =
             StreamTextLine(
-                text = highlightedResult?.let { renderLineText(it.text, lineStyle?.toSpanStyle(monoFont)) },
+                text =
+                    highlightedResult?.let { result ->
+                        lineStyle?.toSpanStyle(monoFont)?.let { style ->
+                            buildAnnotatedString {
+                                pushStyle(style)
+                                append(result.text)
+                            }
+                        } ?: result.text
+                    },
                 entireLineStyle = lineStyle,
                 serialNumber = serialNumber,
                 showWhenClosed = showWhenClosed,
