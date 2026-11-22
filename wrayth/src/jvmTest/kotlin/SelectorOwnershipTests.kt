@@ -13,6 +13,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.wrayth.network.NetworkSocket
 import warlockfe.warlock3.wrayth.network.SgeClientImpl
@@ -22,6 +23,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.channels.ClosedSelectorException
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -57,6 +59,11 @@ class SelectorOwnershipTests {
                     }.exceptionOrNull()
                 assertIs<ClosedSelectorException>(error)
             } finally {
+                // Independent of the fix: if close() failed to release the owned selector, the test
+                // must still not leak its thread and descriptors. Closing an already closed selector
+                // is harmless for the test's purposes.
+                runCatching { client.close() }
+                runCatching { selector.close() }
                 runCatching { server.close() }
             }
         }
@@ -68,24 +75,37 @@ class SelectorOwnershipTests {
             val shared = RecordingSelectorManager()
             val server =
                 loopbackServer { socket ->
-                    // The SGE handshake: "K\n" in, a 32-byte password hash out. The connection is then
-                    // closed so the client's read loop finishes instead of waiting on a silent peer.
+                    socket.soTimeout = 5_000
+                    // The SGE handshake: "K\n" in, a 32-byte password hash out. Answer only once the
+                    // client's selector has actually waited for READ: a loopback connect, an
+                    // already-buffered reply and EOF can all complete without a single select(), so
+                    // replying earlier would make "the injected selector was used" flaky.
                     DataInputStream(socket.getInputStream()).readFully(ByteArray(2))
+                    withTimeout(5.seconds) { shared.readAwaited.await() }
                     socket.getOutputStream().write(ByteArray(32))
                     socket.getOutputStream().flush()
                 }
             try {
                 val client = SgeClientImpl(Dispatchers.IO, shared)
-                // Not a private copy quietly replacing the one it was handed.
-                assertSame(shared, client.selectorManager)
-                assertTrue(
-                    client.connect(SgeSettings("127.0.0.1", server.port, ByteArray(0), secure = false)),
-                )
-                client.close()
+                try {
+                    // Not a private copy quietly replacing the one it was handed.
+                    assertSame(shared, client.selectorManager)
+                    assertTrue(
+                        withTimeout(5.seconds) {
+                            client.connect(
+                                SgeSettings("127.0.0.1", server.port, ByteArray(0), secure = false),
+                            )
+                        },
+                    )
+                } finally {
+                    client.close()
+                }
 
                 assertTrue(shared.selects > 0, "the SGE client never used the injected selector")
                 assertUsable(shared)
             } finally {
+                // The peer's blocking reads are interrupted by closing its end, and the worker is
+                // joined; cancelling the coroutine alone would leave it on a live Java socket.
                 server.close()
                 shared.close()
             }
@@ -97,17 +117,24 @@ class SelectorOwnershipTests {
             val shared = RecordingSelectorManager()
             val server =
                 loopbackServer { socket ->
+                    socket.soTimeout = 5_000
                     val reader = socket.getInputStream().bufferedReader(Charsets.ISO_8859_1)
                     val line = reader.readLine()
+                    // Reply only after the socket's selector has waited for READ, so the echo
+                    // cannot arrive before any select() has been made through the injected selector.
+                    withTimeout(5.seconds) { shared.readAwaited.await() }
                     socket.getOutputStream().write("$line\r\n".toByteArray(Charsets.ISO_8859_1))
                     socket.getOutputStream().flush()
                 }
             try {
                 val socket = NetworkSocket(Dispatchers.IO, shared)
-                socket.connect("127.0.0.1", server.port)
-                socket.write("pong\r\n")
-                assertEquals("pong", socket.readLine())
-                socket.close()
+                try {
+                    withTimeout(5.seconds) { socket.connect("127.0.0.1", server.port) }
+                    withTimeout(5.seconds) { socket.write("pong\r\n") }
+                    assertEquals("pong", withTimeout(5.seconds) { socket.readLine() })
+                } finally {
+                    socket.close()
+                }
 
                 assertTrue(shared.selects > 0, "the socket never used the injected selector")
                 assertUsable(shared)
@@ -128,7 +155,9 @@ class SelectorOwnershipTests {
                 // is what proves the selector still handles I/O.
                 val accepted = async { withTimeout(5.seconds) { server.accept().close() } }
                 withTimeout(5.seconds) { selector.acceptAwaited.await() }
-                aSocket(selector).tcp().connect("127.0.0.1", port).close()
+                withTimeout(5.seconds) {
+                    aSocket(selector).tcp().connect("127.0.0.1", port).close()
+                }
                 accepted.await()
             }
         } finally {
@@ -150,6 +179,9 @@ private class RecordingSelectorManager(
     /** Completed the first time an `accept()` waits on this selector. */
     val acceptAwaited = CompletableDeferred<Unit>()
 
+    /** Completed the first time a `read()` waits on this selector. */
+    val readAwaited = CompletableDeferred<Unit>()
+
     val selects: Int get() = selectCalls.get()
 
     override suspend fun select(
@@ -157,7 +189,17 @@ private class RecordingSelectorManager(
         interest: SelectInterest,
     ) {
         selectCalls.incrementAndGet()
-        if (interest == SelectInterest.ACCEPT) acceptAwaited.complete(Unit)
+        when (interest) {
+            SelectInterest.ACCEPT -> {
+                acceptAwaited.complete(Unit)
+            }
+
+            SelectInterest.READ -> {
+                readAwaited.complete(Unit)
+            }
+
+            else -> {}
+        }
         delegate.select(selectable, interest)
     }
 
@@ -166,25 +208,33 @@ private class RecordingSelectorManager(
 
 /**
  * A one-connection loopback server outside Ktor, so the selector under test is only the client's.
- * It closes the accepted socket once [respond] returns, which also ends the client's connection.
+ * The accepted socket is kept so [close] can shut both ends of the fixture and unblock a peer
+ * sitting in a blocking Java read; cancelling the coroutine cannot interrupt one of those.
  */
 private class LoopbackServer(
-    respond: (Socket) -> Unit,
+    private val respond: suspend (Socket) -> Unit,
 ) {
     private val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val accepted = AtomicReference<Socket?>(null)
     private val job =
         scope.launch {
-            server.accept().use(respond)
+            val socket = runCatching { server.accept() }.getOrElse { return@launch }
+            accepted.set(socket)
+            socket.use { runCatching { respond(it) } }
         }
 
     val port: Int get() = server.localPort
 
-    fun close() {
+    suspend fun close() {
         runCatching { server.close() }
+        // Closing the accepted end is what unblocks a blocking read in `respond`; only then can the
+        // worker be joined instead of leaking a live socket past the test.
+        runCatching { accepted.get()?.close() }
         job.cancel()
+        withTimeoutOrNull(5.seconds) { job.join() }
         scope.cancel()
     }
 }
 
-private fun loopbackServer(respond: (Socket) -> Unit) = LoopbackServer(respond)
+private fun loopbackServer(respond: suspend (Socket) -> Unit) = LoopbackServer(respond)
