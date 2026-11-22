@@ -194,7 +194,32 @@ private class WarlockCommand : CliktCommand() {
         // A later launch opens a window here; scripted modes and --single-instance=false stay independent.
         val ownsEndpoint = singleInstance && !stdin && inputFiles.isEmpty()
         val portFile = File(appDirs.getUserConfigDir(), "single_instance.port")
-        if (ownsEndpoint && SingleInstanceHelper.tryDelegateToExisting(portFile, launchRequest(), logger)) {
+        // Created before the endpoint so early launches can queue on it while the database and
+        // Compose state come up, rather than being refused for arriving during a cold start.
+        val admissionLock = Any()
+        val admission = LaunchAdmission(admissionLock)
+        var delegated = false
+        val singleInstance =
+            if (ownsEndpoint) {
+                try {
+                    SingleInstanceHelper
+                        .acquireOrDelegate(
+                            portFile = portFile,
+                            logger = logger,
+                            request = launchRequest(),
+                            onBeginShutdown = admission::refuseAll,
+                            onQuery = admission::statusOf,
+                            onLaunchReceived = admission::admit,
+                        ).also { delegated = it == null }
+                } catch (e: java.io.IOException) {
+                    // Without a published endpoint this launch still runs, just without forwarding.
+                    logger.e(e) { "Could not start the single-instance listener" }
+                    null
+                }
+            } else {
+                null
+            }
+        if (delegated) {
             logger.i { "Forwarded this launch to the running Warlock instance" }
             exitProcess(0)
         }
@@ -217,6 +242,9 @@ private class WarlockCommand : CliktCommand() {
                     runBlocking { container.initialize() }
                 }
             } catch (e: SettingsUnreadableException) {
+                // This process is exiting rather than opening windows: hand the endpoint straight to
+                // the next launch instead of leaving it published until the shutdown hook runs.
+                singleInstance?.close()
                 reportUnreadableSettingsAndExit(e.problem, logger)
             }
         val simuCert = runBlocking { Res.readBytes("files/simu.pem") }
@@ -244,21 +272,6 @@ private class WarlockCommand : CliktCommand() {
 
         val updater = buildUpdater(clientSettings)
         val updateSupported = updater.isUpdateSupported()
-
-        val admissionLock = Any()
-        val admission = LaunchAdmission(admissionLock)
-        val singleInstance =
-            if (ownsEndpoint) {
-                SingleInstanceHelper.startServer(
-                    portFile,
-                    logger,
-                    admission::refuseAll,
-                    admission::statusOf,
-                    admission::admit,
-                )
-            } else {
-                null
-            }
 
         // Tao windows: the native event loop owns the main thread and there is no AWT in the process.
         nucleusApplication(enableSingleInstance = false) {

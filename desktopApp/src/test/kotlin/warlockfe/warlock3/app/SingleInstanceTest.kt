@@ -14,6 +14,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -396,8 +398,9 @@ class SingleInstanceTest {
                         output.write(chunk.toByteArray(Charsets.UTF_8))
                         output.flush()
                     }
-                    // The completed line was too late to act on, so the listener answers nothing.
-                    assertNull(client.getInputStream().bufferedReader(Charsets.UTF_8).readLine())
+                    // The completed line was too late to act on: an explicit refusal, not a silent close
+                    // the sender would have to treat as unknown.
+                    assertEquals("NO", client.getInputStream().bufferedReader(Charsets.UTF_8).readLine())
                 }
                 // No window may open once the caller has fallen back to its own process.
                 assertEquals(1L, callbackRan.count)
@@ -663,6 +666,181 @@ class SingleInstanceTest {
                 assertEquals(true, runBlocking { delegated.await() })
             } finally {
                 release.countDown()
+                server.close()
+            }
+        }
+    }
+
+    @Test
+    fun `two simultaneous cold starts publish exactly one endpoint`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            val received = LinkedBlockingQueue<LaunchRequest>()
+            val start = CountDownLatch(1)
+            val listeners = arrayOfNulls<SingleInstanceListener>(2)
+            val delegated = arrayOfNulls<Boolean>(2)
+            val threads =
+                (0 until 2).map { index ->
+                    thread(isDaemon = true) {
+                        start.await(5, TimeUnit.SECONDS)
+                        val request = LaunchRequest(autoConnectName = "Cold$index")
+                        val listener =
+                            SingleInstanceHelper.acquireOrDelegate(
+                                portFile,
+                                logger,
+                                request,
+                                onLaunchReceived = { forwarded, _, _ ->
+                                    received.offer(forwarded)
+                                    true
+                                },
+                            )
+                        listeners[index] = listener
+                        delegated[index] = listener == null
+                    }
+                }
+            start.countDown()
+            threads.forEach {
+                it.join(10_000)
+                assertFalse(it.isAlive)
+            }
+            // From an empty endpoint file, both processes may see no owner; exactly one must win
+            // and publish before releasing the lock, so the other can delegate to it instead.
+            assertEquals(1, listeners.count { it != null }, "exactly one process must own the endpoint")
+            assertEquals(1, delegated.count { it == true }, "the other launch must delegate")
+            val primary = assertNotNull(listeners.filterNotNull().single())
+            try {
+                assertEquals(primary.localPort.toString(), portFile.readText().trim())
+                // The losing launch did not initialize a second instance; its request reached the winner.
+                val forwarded = received.poll(5, TimeUnit.SECONDS)
+                assertNotNull(forwarded)
+                assertTrue(forwarded.autoConnectName?.startsWith("Cold") == true)
+            } finally {
+                primary.close()
+            }
+            assertFalse(portFile.exists())
+        }
+    }
+
+    @Test
+    fun `a launch whose cutoff passes before admission is never queued or registered`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            val admission = LaunchAdmission(timeoutMillis = 10_000)
+            val paused = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            val cutoffSeen = AtomicLong()
+            val registered = mutableListOf<LaunchRequest>()
+            val server =
+                assertNotNull(
+                    SingleInstanceHelper.startServer(portFile, logger) { request, cutoff, id ->
+                        // Stall exactly between the listener computing its cutoff and admission,
+                        // which is where the sender's confirmation can already have been answered NO.
+                        cutoffSeen.set(cutoff)
+                        paused.countDown()
+                        resume.await(5, TimeUnit.SECONDS)
+                        admission.admit(request, cutoff, id)
+                    },
+                )
+            try {
+                val delegated = CompletableDeferred<Boolean>()
+                val sender =
+                    thread(isDaemon = true) {
+                        delegated.complete(
+                            SingleInstanceHelper.tryDelegateToExisting(
+                                portFile,
+                                LaunchRequest(autoConnectName = "Alice"),
+                                logger,
+                                replyTimeoutMillis = 1_000,
+                            ),
+                        )
+                    }
+                assertTrue(paused.await(5, TimeUnit.SECONDS))
+                // The held reply misses the caller's deadline and the confirmation answers NO once the
+                // cutoff passes, so the caller falls back to its own process.
+                assertEquals(false, runBlocking { withTimeout(5_000) { delegated.await() } })
+                sender.join(5_000)
+                assertFalse(sender.isAlive)
+                resume.countDown()
+                // The worker resumed after that cutoff: the absolute cutoff refuses it under the
+                // admission lock instead of starting a fresh ten-second budget.
+                Thread.sleep(300)
+                assertNull(admission.requests.tryReceive().getOrNull())
+                val expired = PendingLaunch(LaunchRequest(autoConnectName = "Alice"), cutoffSeen.get())
+                assertFalse(admission.accept(expired) { registered.add(expired.request) })
+                assertTrue(registered.isEmpty())
+            } finally {
+                resume.countDown()
+                server.close()
+            }
+        }
+    }
+
+    @Test
+    fun `confirmation keeps polling after a query ends or times out`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            val admission = LaunchAdmission(timeoutMillis = 10_000)
+            val registered = CountDownLatch(1)
+            val launchReplyHeld = CountDownLatch(1)
+            val queryAttempts = AtomicInteger()
+            val server =
+                assertNotNull(
+                    SingleInstanceHelper.startServer(
+                        portFile,
+                        logger,
+                        onQuery = { id ->
+                            when (queryAttempts.incrementAndGet()) {
+                                // The query socket ends without a reply (the sender reads EOF).
+                                1 -> {
+                                    error("query socket closed without a reply")
+                                }
+
+                                // The query outlives its read timeout before it can answer.
+                                2 -> {
+                                    Thread.sleep(700)
+                                    admission.statusOf(id)
+                                }
+
+                                else -> {
+                                    admission.statusOf(id)
+                                }
+                            }
+                        },
+                    ) { request, cutoff, id ->
+                        val accepted = admission.admit(request, cutoff, id)
+                        if (accepted) {
+                            registered.countDown()
+                            launchReplyHeld.await(5, TimeUnit.SECONDS)
+                        }
+                        accepted
+                    },
+                )
+            try {
+                thread(isDaemon = true) {
+                    val pending = runBlocking { withTimeout(5_000) { admission.requests.receive() } }
+                    admission.accept(pending) {}
+                }
+                val delegated = CompletableDeferred<Boolean>()
+                val sender =
+                    thread(isDaemon = true) {
+                        delegated.complete(
+                            SingleInstanceHelper.tryDelegateToExisting(
+                                portFile,
+                                LaunchRequest(autoConnectName = "Alice"),
+                                logger,
+                                replyTimeoutMillis = 500,
+                            ),
+                        )
+                    }
+                assertTrue(registered.await(5, TimeUnit.SECONDS))
+                // Neither EOF nor a timeout proves the primary is gone: it already holds the window,
+                // so confirmation must keep polling until the later query answers OK.
+                assertEquals(true, runBlocking { withTimeout(10_000) { delegated.await() } })
+                sender.join(5_000)
+                assertTrue(queryAttempts.get() >= 3, "confirmation stopped after ${queryAttempts.get()} queries")
+                assertNull(admission.requests.tryReceive().getOrNull())
+            } finally {
+                launchReplyHeld.countDown()
                 server.close()
             }
         }
