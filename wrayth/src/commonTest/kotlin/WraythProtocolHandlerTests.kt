@@ -10,6 +10,7 @@ import warlockfe.warlock3.wrayth.protocol.WraythDialogWindowEvent
 import warlockfe.warlock3.wrayth.protocol.WraythDynaStreamEvent
 import warlockfe.warlock3.wrayth.protocol.WraythEolEvent
 import warlockfe.warlock3.wrayth.protocol.WraythEvent
+import warlockfe.warlock3.wrayth.protocol.WraythHandledEvent
 import warlockfe.warlock3.wrayth.protocol.WraythNavEvent
 import warlockfe.warlock3.wrayth.protocol.WraythOpenUrlEvent
 import warlockfe.warlock3.wrayth.protocol.WraythProtocolHandler
@@ -18,7 +19,9 @@ import warlockfe.warlock3.wrayth.util.WraythDialogWindow
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotSame
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class WraythProtocolHandlerTests {
@@ -27,15 +30,37 @@ class WraythProtocolHandlerTests {
     @Test
     fun plainTextLineProducesTheDataThenEolEvents() {
         // No '<' and no '&': the fast path skips the parser and emits what it used to.
-        assertEquals(
-            listOf(WraythDataReceivedEvent("You see a kobold."), WraythEolEvent(ignoreWhenBlank = false)),
-            parse("You see a kobold."),
-        )
+        assertEquals(listOf(WraythDataReceivedEvent("You see a kobold."), WraythEolEvent(false)), parse("You see a kobold."))
     }
 
     @Test
     fun anEmptyLineIsAnEolWithNothingToPrint() {
         assertEquals(listOf(WraythEolEvent(ignoreWhenBlank = false)), parse(""))
+    }
+
+    @Test
+    fun plainTextAndEmptyLinesNeverReachTheParser() {
+        val handler = WraythProtocolHandler()
+        val untouched = handler.parserTokenStream
+        assertEquals(listOf(WraythDataReceivedEvent("plain"), WraythEolEvent(false)), handler.parseLine("plain"))
+        assertSame(untouched, handler.parserTokenStream)
+        assertEquals(listOf(WraythEolEvent(false)), handler.parseLine(""))
+        assertSame(untouched, handler.parserTokenStream)
+        handler.parseLine("<b>x</b>") // control: markup must replace the token stream
+        assertNotSame(untouched, handler.parserTokenStream)
+    }
+
+    @Test
+    fun aTrailingSupplementaryCharacterIsDroppedLikeTheParserDroppedIt() {
+        // ANTLR 1.0.14 reads a line's final supplementary code point (or lone high surrogate) as EOF.
+        val emoji = "\uD83D\uDE00"
+        val eol = WraythEolEvent(false)
+        assertEquals(listOf(WraythDataReceivedEvent("Hello"), eol), parse("Hello$emoji"))
+        assertEquals(listOf(eol), parse(emoji))
+        assertEquals(listOf(WraythDataReceivedEvent("a${emoji}b"), eol), parse("a${emoji}b$emoji"))
+        assertEquals(listOf(WraythDataReceivedEvent("Hello"), eol), parse("Hello\uD800"))
+        assertEquals(listOf(WraythDataReceivedEvent("x\uDC00"), eol), parse("x\uDC00"))
+        assertEquals(listOf(WraythDataReceivedEvent("$emoji x"), eol), parse("$emoji x"))
     }
 
     // The tests below pin current ANTLR behaviour on malformed and quirky input so the parser
@@ -67,22 +92,17 @@ class WraythProtocolHandlerTests {
     @Test
     fun aValuelessAttributeTakesItsNameAsItsValue() {
         // A bare attribute becomes `name = "name"`; <nav rm/> is where that value is observable.
-        assertEquals(WraythNavEvent(roomId = "rm"), parse("<nav rm/>").filterIsInstance<WraythNavEvent>().single())
+        assertEquals(listOf(WraythNavEvent(roomId = "rm"), WraythEolEvent(true)), parse("<nav rm/>"))
     }
 
     @Test
     fun anInnerQuotedStringDoesNotEndTheAttribute() {
         // The lexer's STRING rule is deliberately not XML: it reads past inner quotes and only
-        // stops before '>' or '='.
-        val expected = WraythActionEvent(text = "hi", command = "say - [\"Kertigen's Honor\"]")
-        assertEquals(
-            expected,
-            parse("<d cmd=\"say - [\"Kertigen's Honor\"]\">hi</d>").filterIsInstance<WraythActionEvent>().single(),
-        )
-        assertEquals(
-            expected,
-            parse("<d cmd='say - [\"Kertigen's Honor\"]'>hi</d>").filterIsInstance<WraythActionEvent>().single(),
-        )
+        // stops before '>' or '='. Both quote styles carry the same complete event sequence.
+        val action = WraythActionEvent("hi", "say - [\"Kertigen's Honor\"]")
+        val expected = listOf(WraythHandledEvent, WraythHandledEvent, action, WraythEolEvent(true))
+        assertEquals(expected, parse("<d cmd=\"say - [\"Kertigen's Honor\"]\">hi</d>"))
+        assertEquals(expected, parse("<d cmd='say - [\"Kertigen's Honor\"]'>hi</d>"))
     }
 
     @Test

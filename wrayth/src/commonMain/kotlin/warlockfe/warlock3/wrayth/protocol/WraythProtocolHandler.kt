@@ -3,6 +3,7 @@ package warlockfe.warlock3.wrayth.protocol
 import co.touchlab.kermit.Logger
 import org.antlr.v4.kotlinruntime.CharStreams
 import org.antlr.v4.kotlinruntime.CommonTokenStream
+import org.antlr.v4.kotlinruntime.TokenStream
 import warlockfe.warlock3.wrayth.parsers.generated.WraythLexer
 import warlockfe.warlock3.wrayth.parsers.generated.WraythParser
 import warlockfe.warlock3.wrayth.protocol.elements.AHandler
@@ -251,6 +252,9 @@ class WraythProtocolHandler {
     private val lexer = WraythLexer(CharStreams.fromString("")).apply { removeErrorListeners() }
     private val parser = WraythParser(CommonTokenStream(lexer)).apply { removeErrorListeners() }
 
+    // Read-only test hook: fast-path lines must not replace the reused parser's token stream.
+    internal val parserTokenStream: TokenStream get() = parser.tokenStream
+
     fun parseLine(line: String): List<WraythEvent> {
         return try {
             // Ignore lines with Wizard commands
@@ -260,14 +264,13 @@ class WraythProtocolHandler {
             if (line.isEmpty()) {
                 return listOf(WraythEolEvent(ignoreWhenBlank = false))
             }
-            // Without '<' or '&' there is no markup and no entity reference to parse. Skip the
-            // CharStream/token-stream/parse-tree/AST allocation entirely and emit the same two
-            // events the parser would produce for a line of plain text.
+            // Without '<' or '&' there is no markup to parse: skip the CharStream/token
+            // stream/parse tree entirely and emit what the parser would have produced. It still
+            // reads a trailing supplementary code point as EOF, so drop that first (as before).
             if (line.indexOf('<') < 0 && line.indexOf('&') < 0) {
-                return listOf(
-                    WraythDataReceivedEvent(line),
-                    WraythEolEvent(ignoreWhenBlank = false),
-                )
+                val text = withoutTrailingSupplementary(line)
+                if (text.isEmpty()) return listOf(WraythEolEvent(false))
+                return listOf(WraythDataReceivedEvent(text), WraythEolEvent(false))
             }
             // Reuse the lexer/parser (and their ATN simulators / DFA cache) across lines, resetting
             // them per call, to avoid per-line allocation. Safe because parseLine is only ever called
@@ -282,6 +285,15 @@ class WraythProtocolHandler {
             logger.e(e) { "Error parsing line" }
             listOf(WraythParseErrorEvent(line))
         }
+    }
+
+    // ANTLR 1.0.14 reads a line's final supplementary code point (or lone high surrogate) as EOF.
+    private fun withoutTrailingSupplementary(line: String): String {
+        val last = line.length - 1
+        if (last < 0) return line
+        if (line[last].isHighSurrogate()) return line.take(last)
+        val pair = line[last].isLowSurrogate() && last > 0 && line[last - 1].isHighSurrogate()
+        return if (pair) line.take(last - 1) else line
     }
 
     private fun handleContent(contents: List<Content>): List<WraythEvent> {
