@@ -8,6 +8,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import warlockfe.warlock3.compose.model.WindowBounds
 import java.io.File
+import java.io.InputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -1242,36 +1243,94 @@ class SingleInstanceTest {
                 val token = "primary"
                 val published = "${primary.localPort}:$token"
                 portFile.writeText(published)
+                val prefixReceived = CountDownLatch(1)
+                val delegateReturned = CountDownLatch(1)
+                val peerClosedBeforeReturn = AtomicBoolean(false)
                 // Fails the test's timing bound instead of hanging if the write never blocks.
                 thread(isDaemon = true) {
                     Thread.sleep(3_000)
                     runCatching { primary.close() }
                 }
                 thread(isDaemon = true) {
-                    while (true) {
-                        val client = runCatching { primary.accept() }.getOrNull() ?: break
-                        thread(isDaemon = true) {
-                            client.use {
-                                val input = it.getInputStream().bufferedReader(Charsets.UTF_8)
-                                val output = it.getOutputStream()
-                                if (input.readLine() != "_hello=$token") return@use
-                                output.write("WARLOCK:$token\n".toByteArray(Charsets.UTF_8))
-                                output.flush()
-                                // Ownership is proven, then reading stops: a payload past the socket
-                                // buffers would block its sender forever without a write deadline.
-                                Thread.sleep(5_000)
-                            }
-                        }
+                    val client = runCatching { primary.accept() }.getOrNull() ?: return@thread
+                    // A small receive buffer, and a payload far larger than it, keep the rest of the
+                    // payload blocked in the socket once the peer stops reading.
+                    client.receiveBufferSize = 4_096
+                    client.use {
+                        val input = it.getInputStream()
+                        val output = it.getOutputStream()
+                        // Read the handshake one byte at a time so no read-ahead swallows the payload.
+                        if (readAsciiLine(input) != "_hello=$token") return@use
+                        output.write("WARLOCK:$token\n".toByteArray(Charsets.UTF_8))
+                        output.flush()
+                        if (readAsciiLine(input)?.startsWith("_deadline=") != true) return@use
+                        // Ownership is proven and a payload prefix arrives, so the sender really is
+                        // inside its handshake-and-deliver exchange; then reading stops for good.
+                        if (input.read() == -1) return@use
+                        prefixReceived.countDown()
+                        // Stay open without reading until the caller has returned: closing sooner
+                        // would let it blame the peer instead of its own deadline.
+                        if (!delegateReturned.await(5, TimeUnit.SECONDS)) peerClosedBeforeReturn.set(true)
                     }
                 }
                 val request = LaunchRequest(autoConnectName = "A".repeat(8 * 1024 * 1024))
                 val started = System.nanoTime()
-                assertFalse(
-                    SingleInstanceHelper.tryDelegateToExisting(portFile, request, logger, replyTimeoutMillis = 300),
-                )
+                val delegated = SingleInstanceHelper.tryDelegateToExisting(portFile, request, logger, replyTimeoutMillis = 300)
                 val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                delegateReturned.countDown()
+                assertFalse(delegated)
+                assertTrue(prefixReceived.await(2, TimeUnit.SECONDS), "payload prefix never reached the verified peer")
                 assertTrue(elapsed < 2_000, "delegation took ${elapsed}ms")
+                assertFalse(peerClosedBeforeReturn.get(), "the peer socket closed before the caller returned")
                 // The verified primary was never proven stale, so its endpoint stays published.
+                assertEquals(published, portFile.readText())
+            }
+        }
+    }
+
+    @Test
+    fun `a handshake write cut off by the deadline keeps the live primary's endpoint`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { primary ->
+                // A token this long keeps the ownership line blocked in the peer's buffers, so the
+                // deadline watchdog, not the peer, interrupts the handshake write.
+                val token = "t".repeat(1024 * 1024)
+                val published = "${primary.localPort}:$token"
+                portFile.writeText(published)
+                val accepted = CountDownLatch(1)
+                val delegateReturned = CountDownLatch(1)
+                val peerClosedBeforeReturn = AtomicBoolean(false)
+                thread(isDaemon = true) {
+                    Thread.sleep(3_000)
+                    runCatching { primary.close() }
+                }
+                thread(isDaemon = true) {
+                    val client = runCatching { primary.accept() }.getOrNull() ?: return@thread
+                    client.receiveBufferSize = 4_096
+                    accepted.countDown()
+                    client.use {
+                        // A live primary that simply never consumes the handshake: the sender's own
+                        // deadline is what aborts the write.
+                        if (!delegateReturned.await(5, TimeUnit.SECONDS)) peerClosedBeforeReturn.set(true)
+                    }
+                }
+                val started = System.nanoTime()
+                val delegated =
+                    SingleInstanceHelper.tryDelegateToExisting(
+                        portFile,
+                        LaunchRequest(autoConnectName = "Alice"),
+                        logger,
+                        replyTimeoutMillis = 300,
+                    )
+                val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                delegateReturned.countDown()
+                assertTrue(accepted.await(2, TimeUnit.SECONDS))
+                assertFalse(delegated)
+                assertTrue(elapsed < 2_000, "delegation took ${elapsed}ms")
+                assertFalse(peerClosedBeforeReturn.get(), "the peer socket closed before the caller returned")
+                // The socket exception a watchdog close raises says nothing about the peer: the
+                // interrupted handshake must not retire a live primary's endpoint.
                 assertEquals(published, portFile.readText())
             }
         }
@@ -1588,6 +1647,17 @@ class SingleInstanceTest {
     }
 
     private fun endpointOf(listener: SingleInstanceListener) = "${listener.localPort}:${listener.token}"
+
+    /** Read one ASCII line without read-ahead, so a payload that follows stays in the socket. */
+    private fun readAsciiLine(input: InputStream): String? {
+        val line = StringBuilder()
+        while (true) {
+            val next = input.read()
+            if (next == -1) return null
+            if (next == '\n'.code) return line.toString()
+            if (next != '\r'.code) line.append(next.toChar())
+        }
+    }
 
     private fun withTempDir(block: (File) -> Unit) {
         val dir = Files.createTempDirectory("warlock-single-instance").toFile()

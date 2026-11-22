@@ -25,6 +25,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -190,13 +191,24 @@ private val writeTimer: ScheduledExecutorService =
     Executors.newSingleThreadScheduledExecutor { Thread(it, "Warlock-SingleInstance-WriteTimer").apply { isDaemon = true } }
 
 // Write under [deadline]: a verified peer that stops reading must not hold the caller past it.
+// A watchdog close is a local deadline, so record it: the socket exception it raises says nothing
+// about the peer's liveness.
 private fun Socket.replyBefore(
     deadline: Long,
     text: String,
+    timedOut: AtomicBoolean,
 ) {
     val remaining = deadline - System.currentTimeMillis()
     if (remaining <= 0) throw SocketTimeoutException("deadline passed")
-    val abort = writeTimer.schedule({ runCatching { close() } }, remaining, TimeUnit.MILLISECONDS)
+    val abort =
+        writeTimer.schedule(
+            {
+                timedOut.set(true)
+                runCatching { close() }
+            },
+            remaining,
+            TimeUnit.MILLISECONDS,
+        )
     try {
         reply(text)
     } finally {
@@ -242,6 +254,8 @@ object SingleInstanceHelper {
         Socket().use { socket ->
             var verified = false
             var submitted = false
+            // Set by the write watchdog; a close it causes is our deadline, not the peer's loss.
+            val timedOut = AtomicBoolean(false)
 
             // A local deadline proves nothing about the peer: refuse an undelivered launch, keep polling for a delivered one.
             fun expired() = if (confirming || submitted) Reply.Ambiguous else Reply.Refused
@@ -250,14 +264,14 @@ object SingleInstanceHelper {
                 if (budget <= 0) return@use expired()
                 socket.connect(InetSocketAddress(HOST, port), budget.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
                 val input = socket.getInputStream()
-                socket.replyBefore(deadline, "_hello=$token")
+                socket.replyBefore(deadline, "_hello=$token", timedOut)
                 val hello = readLine(socket, input, deadline)
                 if (hello != "WARLOCK:$token") {
                     if (hello == null && System.currentTimeMillis() >= deadline) return@use expired()
                     return@use if (confirming) Reply.Ambiguous else Reply.Stale
                 }
                 verified = true
-                socket.replyBefore(deadline, request)
+                socket.replyBefore(deadline, request, timedOut)
                 submitted = true
                 when (readLine(socket, input, deadline)) {
                     "OK" -> Reply.Ok
@@ -267,10 +281,18 @@ object SingleInstanceHelper {
                 }
             } catch (e: IOException) {
                 when {
+                    // The watchdog can close the socket mid-write, which surfaces as a bare
+                    // SocketException; classify it from our own deadline before blaming the peer.
+                    timedOut.get() -> expired()
+
                     e is ConnectException -> Reply.Unreachable
+
                     confirming || submitted -> Reply.Ambiguous
+
                     verified -> Reply.Refused
+
                     e is SocketTimeoutException -> expired()
+
                     else -> Reply.Stale
                 }
             }
