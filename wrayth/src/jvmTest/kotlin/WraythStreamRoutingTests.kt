@@ -248,30 +248,35 @@ class WraythStreamRoutingTests {
             val main = mutableListOf<ClientTextEvent>()
             val streams = mutableListOf<ClientTextEvent>()
             val mainSubscribed = CompletableDeferred<Unit>()
-            // Unconfined, so each collector takes a line inside the client's own send: nothing can
-            // still be buffered when the client disconnects, and scope.cancel below loses nothing.
-            scope.launch(Dispatchers.Unconfined) {
-                client.eventFlow.onSubscription { mainSubscribed.complete(Unit) }.collect { event ->
-                    if (event is ClientTextEvent) {
-                        synchronized(main) { main += event }
-                    }
-                }
-            }
-            // Undispatched, so each is subscribed before the client connects.
-            for (stream in watched) {
-                scope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
-                    client.streamLines(stream).collect { event ->
-                        synchronized(streams) { streams += event }
-                    }
-                }
-            }
-            mainSubscribed.await()
             try {
+                // Unconfined, so each collector takes a line inside the client's own send: nothing
+                // can still be buffered when the client disconnects, and scope.cancel loses nothing.
+                scope.launch(Dispatchers.Unconfined) {
+                    client.eventFlow.onSubscription { mainSubscribed.complete(Unit) }.collect { event ->
+                        if (event is ClientTextEvent) {
+                            synchronized(main) { main += event }
+                        }
+                    }
+                }
+                // Undispatched, so each is subscribed before the client connects.
+                for (stream in watched) {
+                    scope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                        client.streamLines(stream).collect { event ->
+                            synchronized(streams) { streams += event }
+                        }
+                    }
+                }
+                mainSubscribed.await()
                 beforeConnect(client)
                 client.connect("key")
                 withTimeout(10.seconds) { client.disconnected.first { it } }
             } finally {
-                scope.cancel()
+                // Server EOF only closes the socket; the client's own workers run until close.
+                try {
+                    client.close()
+                } finally {
+                    scope.cancel()
+                }
             }
             registry to TextEvents(synchronized(main) { main.toList() }, synchronized(streams) { streams.toList() })
         }
