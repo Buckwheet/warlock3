@@ -156,6 +156,8 @@ class WraythProtocolHandlerTests {
         // A close with no name before '>' gets a synthetic name, which matches nothing on the
         // stack; the line still counts as tagged, so its blank text is ignored.
         assertEquals(listOf(WraythEolEvent(true)), parse("</ >"))
+        // `=` is not a name, so `</=>tail` gets no synthetic name and the line is rejected instead.
+        assertEquals(listOf(WraythParseErrorEvent("</=>tail")), parse("</=>tail"))
         // Without a closing quote the lexer consumes the rest of the line: the name still closes the
         // tag, but " outside" never becomes text.
         assertEquals(listOf(WraythEolEvent(true)), parse("</d \"unterminated"))

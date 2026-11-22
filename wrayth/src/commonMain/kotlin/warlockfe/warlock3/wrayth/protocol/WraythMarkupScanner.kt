@@ -82,8 +82,7 @@ private class LineScanner(
             if (i < line.length && line[i] == ';') return i + 1
         }
         if (i >= line.length) return -i
-        val pair = line[i].isHighSurrogate() && i + 1 < line.length && line[i + 1].isLowSurrogate()
-        return -(i + if (pair) 2 else 1)
+        return -(i + if (line[i].isHighSurrogate() && i + 1 < line.length && line[i + 1].isLowSurrogate()) 2 else 1)
     }
 
     // Lexes OPEN ... CLOSE, OPEN SLASH Name CLOSE, or OPEN Name ... SLASH_CLOSE; null runs off the line.
@@ -103,21 +102,21 @@ private class LineScanner(
             }
         }
         if (i >= line.length || !isNameStart(line[i])) return malformedTag(i)
-        val nameStart = i
-        i++
+        val nameStart = i++
         while (i < line.length && isNameChar(line[i])) i++
         tagName = line.substring(nameStart, i)
         return if (endTag) scanEndTag(i) else scanStartTag(i)
     }
 
-    // The parser deletes stray tokens before an end tag's name, so `</=d>` still closes `d`.
+    // Stray tokens before the name are deleted (`</=d>` closes `d`); a missing name inserts only at CLOSE.
     private fun skipEndTagJunk(start: Int): Int {
         var i = start
         while (true) {
+            val before = i
             i = skipTagRemovable(i)
             if (i >= line.length) return -1
             val c = line[i]
-            if (c == '>') return i
+            if (c == '>') return if (before == start) i else -1
             if (c == '=' || c == '/') {
                 i++
                 continue
