@@ -4,10 +4,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import warlockfe.warlock3.compose.model.LiteralHighlight
@@ -36,6 +38,7 @@ import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.wrayth.util.CompiledAlteration
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.ExperimentalUuidApi
@@ -821,6 +824,27 @@ class ComposeTextStreamTest {
                     f.stream.lines.value
                         .texts(),
                 )
+            }
+        }
+
+    // Wrayth skips buffering its debug stream while nothing displays it, and decides that on this.
+    @Test
+    fun hasSubscribersFollowsWhetherTheLinesAreCollected() =
+        runBlocking {
+            withFixture { f ->
+                assertFalse(f.stream.hasSubscribers)
+                val collector = launch(Dispatchers.Default) { f.stream.lines.collect {} }
+                try {
+                    f.stream.lines.awaitSubscriber()
+                    assertTrue(f.stream.hasSubscribers)
+                } finally {
+                    collector.cancelAndJoin()
+                }
+                withTimeout(5.seconds) {
+                    f.stream.lines.subscriptionCount
+                        .first { it == 0 }
+                }
+                assertFalse(f.stream.hasSubscribers)
             }
         }
 }

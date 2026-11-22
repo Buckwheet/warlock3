@@ -106,6 +106,35 @@ class WraythStreamRoutingTests {
     }
 
     @Test
+    fun anUnwatchedDebugStreamBuffersNothing() {
+        val registry = RecordingWindowRegistry()
+        (registry.getOrCreateStream("debug") as RecordingStream).hasSubscribers = false
+        val (_, events) =
+            run("<mode id=\"GAME\"/>", "a goblin arrives", registry = registry, watched = emptyList())
+        // The client still processed the lines; only its copy for the hidden debug stream is gone.
+        assertTrue("a goblin arrives" in registry.lines("main"))
+        assertEquals(emptyList(), registry.lines("debug"))
+        assertTrue(events.streams.isEmpty())
+    }
+
+    @Test
+    fun aWatchedDebugStreamStillFeedsStreamLinesWithoutBuffering() {
+        val registry = RecordingWindowRegistry()
+        (registry.getOrCreateStream("debug") as RecordingStream).hasSubscribers = false
+        val (_, events) = run("<mode id=\"GAME\"/>", registry = registry, watched = listOf("debug"))
+        assertTrue(ClientTextEvent("<mode id=\"GAME\"/>", "debug") in events.streams)
+        assertEquals(emptyList(), registry.lines("debug"))
+    }
+
+    @Test
+    fun aShownDebugStreamKeepsEveryServerLine() {
+        val registry = RecordingWindowRegistry()
+        (registry.getOrCreateStream("debug") as RecordingStream).hasSubscribers = true
+        run("<mode id=\"GAME\"/>", registry = registry, watched = emptyList())
+        assertEquals(listOf("<mode id=\"GAME\"/>"), registry.lines("debug"))
+    }
+
+    @Test
     fun onlyTheWatchedStreamsAreSent() {
         val feed = StreamLineFeed()
         val (_, events) =
@@ -196,6 +225,7 @@ class WraythStreamRoutingTests {
         vararg lines: String,
         feed: StreamLineFeed = StreamLineFeed(),
         watched: List<String> = WATCHED,
+        registry: RecordingWindowRegistry = RecordingWindowRegistry(),
         beforeConnect: suspend (WraythClient) -> Unit = {},
     ): Pair<RecordingWindowRegistry, TextEvents> =
         runBlocking {
@@ -205,7 +235,6 @@ class WraythStreamRoutingTests {
             configStore.mutateClient { it.copy(logType = "NONE") }
             val dirs = WarlockDirs(homeDir = tempDir, dataDir = tempDir, configDir = tempDir, logDir = tempDir)
             val settings = ClientSettingRepository(InMemoryClientSettingDao(), configStore, dirs, SettingsProblems(tempDir))
-            val registry = RecordingWindowRegistry()
             val client =
                 WraythClient(
                     characterRepository = CharacterRepository(configStore),
@@ -237,10 +266,13 @@ class WraythStreamRoutingTests {
                 }
             }
             mainSubscribed.await()
-            beforeConnect(client)
-            client.connect("key")
-            withTimeout(10.seconds) { client.disconnected.first { it } }
-            scope.cancel()
+            try {
+                beforeConnect(client)
+                client.connect("key")
+                withTimeout(10.seconds) { client.disconnected.first { it } }
+            } finally {
+                scope.cancel()
+            }
             registry to TextEvents(synchronized(main) { main.toList() }, synchronized(streams) { streams.toList() })
         }
 }
@@ -337,6 +369,8 @@ internal class RecordingStream(
     override val id: String,
 ) : TextStream {
     val lines: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
+
+    override var hasSubscribers: Boolean = true
 
     override suspend fun appendPartial(
         text: StyledString,

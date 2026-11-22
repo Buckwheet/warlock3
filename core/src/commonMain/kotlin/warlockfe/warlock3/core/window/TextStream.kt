@@ -10,6 +10,10 @@ import warlockfe.warlock3.core.text.StyledStringVariable
 interface TextStream {
     val id: String
 
+    // Whether anything displays this stream. Defaults to true so a stream is buffered unless it
+    // knows better, and implementations backed by an observable buffer report their real state.
+    val hasSubscribers: Boolean get() = true
+
     suspend fun appendPartial(
         text: StyledString,
         isPrompt: Boolean,

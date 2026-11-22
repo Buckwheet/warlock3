@@ -77,6 +77,10 @@ class ComposeTextStream(
     // first published OffsetList equal to it (both empty) and let StateFlow swallow that emission.
     val lines = MutableStateFlow<List<StreamLine>>(OffsetList(persistentListOf(), 0))
 
+    // Nothing collects `lines` unless a window is showing this stream, so the buffer (and the raw
+    // XML line it would hold) can be skipped when nobody is watching.
+    override val hasSubscribers: Boolean get() = lines.subscriptionCount.value > 0
+
     // The displayed lines are an append-only persistent list plus a logical start index. Once the
     // buffer fills, evicting the oldest displayed line (which happens on every newline) is then an
     // O(1) start bump rather than an O(n) front removal, while appends stay O(log n). The backing is

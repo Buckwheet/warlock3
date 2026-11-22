@@ -1179,7 +1179,16 @@ class WraythClient(
     }
 
     override suspend fun debug(message: String) {
-        appendClientLine(StyledString(message), getStream("debug"))
+        val debugStream = getStream("debug")
+        val watched = streamLineFeed.isWatched("debug")
+        // This is every line from the server: skip it entirely for a stream nobody is showing.
+        if (!debugStream.hasSubscribers && !watched) return
+        if (debugStream.hasSubscribers) {
+            doAppendToStream(StyledString(message), debugStream, false)
+        }
+        if (watched && message.isNotBlank()) {
+            streamLineFeed.send(ClientTextEvent(message, "debug"))
+        }
     }
 
     override suspend fun scriptDebug(message: String) {
