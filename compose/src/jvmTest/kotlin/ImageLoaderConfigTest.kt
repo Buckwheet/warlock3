@@ -2,7 +2,6 @@ import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
 import coil3.annotation.DelicateCoilApi
-import warlockfe.warlock3.compose.util.WARLOCK_IMAGE_MEMORY_CACHE_BYTES
 import warlockfe.warlock3.compose.util.buildWarlockImageLoader
 import warlockfe.warlock3.compose.util.configureWarlockImageLoader
 import kotlin.test.Test
@@ -14,7 +13,7 @@ class ImageLoaderConfigTest {
     fun buildWarlockImageLoaderBoundsMemoryCache() {
         val loader = buildWarlockImageLoader(PlatformContext.INSTANCE)
         try {
-            assertEquals(WARLOCK_IMAGE_MEMORY_CACHE_BYTES, loader.memoryCache?.maxSize)
+            assertEquals(32L * 1024 * 1024, loader.memoryCache?.maxSize)
         } finally {
             loader.shutdown()
         }
@@ -27,7 +26,7 @@ class ImageLoaderConfigTest {
         try {
             configureWarlockImageLoader()
             loader = SingletonImageLoader.get(PlatformContext.INSTANCE)
-            assertEquals(WARLOCK_IMAGE_MEMORY_CACHE_BYTES, loader.memoryCache?.maxSize)
+            assertEquals(32L * 1024 * 1024, loader.memoryCache?.maxSize)
         } finally {
             loader?.shutdown()
             SingletonImageLoader.reset()
