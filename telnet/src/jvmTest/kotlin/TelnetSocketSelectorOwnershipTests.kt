@@ -78,10 +78,11 @@ class TelnetSocketSelectorOwnershipTests {
                     val recorder = RecordingSelectorManager(shared)
                     val socket = TelnetSocket(Dispatchers.IO, recorder)
                     var peer: Socket? = null
+                    var transport: Selectable? = null
                     try {
                         withTimeout(timeout) { socket.connect(host, port, tls = false) }
                         recorder.await(SelectInterest.READ)
-                        val transport = recorder.parkedOn(SelectInterest.READ)
+                        transport = recorder.parkedOn(SelectInterest.READ)
                         // Both pumps' completion callbacks are what SocketBase uses to close the
                         // channel, so signal them before triggering EOF: a late callback would
                         // otherwise be able to close the transport after close() arms the flag and
@@ -103,13 +104,14 @@ class TelnetSocketSelectorOwnershipTests {
                         // Both completion callbacks have now run with the flag unset, and only the
                         // finalizer can still close the descriptor.
                         pumpsFinished.forEach { withTimeout(timeout) { it.await() } }
-                        assertTrue(transport.channel.isOpen)
+                        assertTrue(transport!!.channel.isOpen)
                         socket.close()
                         withTimeout(timeout) {
-                            while (transport.channel.isOpen) delay(10)
+                            while (transport!!.channel.isOpen) delay(10)
                         }
                     } finally {
                         socket.close()
+                        runCatching { transport?.channel?.close() }
                         runCatching { peer?.close() }
                     }
                 }
