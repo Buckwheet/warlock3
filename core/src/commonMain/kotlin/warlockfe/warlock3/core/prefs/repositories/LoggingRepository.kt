@@ -1,11 +1,13 @@
 package warlockfe.warlock3.core.prefs.repositories
 
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
 import warlockfe.warlock3.core.util.FileLogger
 import warlockfe.warlock3.core.util.LogType
@@ -13,6 +15,7 @@ import warlockfe.warlock3.core.util.LogType
 class LoggingRepository(
     clientSettingRepository: ClientSettingRepository,
     externalScope: CoroutineScope,
+    private val openLogger: (Path) -> FileLogger? = { FileLogger.getLogger(it) },
 ) {
     private val mutex = Mutex()
 
@@ -60,21 +63,24 @@ class LoggingRepository(
     }
 
     /**
-     * Closes and forgets the logger for [name]. Under the same lock as [getLogger] so a line cannot
-     * open a second logger for the file while the first one is still flushing its queue. The next
-     * line logged under [name] opens a fresh logger.
+     * Closes and forgets the logger for [name], under the same lock as [getLogger]; the drain and
+     * writer close finish even if the caller is cancelled once it has taken the logger.
      */
     suspend fun closeLogger(name: String) {
         mutex.withLock {
-            loggers.remove(name)?.close()
+            withContext(NonCancellable) {
+                loggers.remove(name)?.close()
+            }
         }
     }
 
     /** Closes every open logger, e.g. when the client shuts down. Logging can continue afterwards. */
     suspend fun close() {
         mutex.withLock {
-            loggers.values.forEach { it?.close() }
-            loggers.clear()
+            withContext(NonCancellable) {
+                loggers.values.forEach { it?.close() }
+                loggers.clear()
+            }
         }
     }
 
@@ -85,7 +91,7 @@ class LoggingRepository(
         return mutex.withLock {
             loggers[name]?.let { return@withLock it }
             val directory = Path(path, name)
-            val logger = FileLogger.getLogger(directory)
+            val logger = openLogger(directory)
             logger.also { loggers[name] = it }
         }
     }

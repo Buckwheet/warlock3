@@ -4,6 +4,7 @@ import co.touchlab.kermit.Logger
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -16,6 +17,7 @@ import kotlinx.io.IOException
 import kotlinx.io.files.Path
 import kotlin.time.Clock
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class FileLogger private constructor(
     private val writer: PlatformBufferedWriter,
 ) {
@@ -76,12 +78,7 @@ class FileLogger private constructor(
     companion object {
         private val logger = Logger.withTag("FileLogger")
 
-        /**
-         * Shared by every logger instead of a thread per instance. Serializing on one thread is all
-         * a logger needs: each instance writes its own file, and the messages of a single instance
-         * arrive in order. It belongs to the process, so [close] never closes it -- that would stop
-         * every other logger, including the ones opened after this one is closed.
-         */
+        /** Shared by every logger; [close] must never stop the loggers opened after this one. */
         private val sharedDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1)
 
         fun getLogger(
