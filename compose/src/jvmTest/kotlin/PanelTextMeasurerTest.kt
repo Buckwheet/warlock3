@@ -6,7 +6,6 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.runComposeUiTest
-import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -17,7 +16,6 @@ import warlockfe.warlock3.core.client.PanelObject
 import warlockfe.warlock3.core.client.Percentage
 import warlockfe.warlock3.core.text.WarlockColor
 import kotlin.test.Test
-import kotlin.test.assertNotNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -28,17 +26,16 @@ class PanelTextMeasurerTest {
     @Test
     fun barsInsideAPanelShareOneTextMeasurer() =
         runComposeUiTest {
-            val used = mutableMapOf<String, TextMeasurer>()
+            val used = mutableMapOf<String, Any?>()
             setContent {
                 CompositionLocalProvider(LocalPanelTextMeasurerObserver provides { id, m -> used[id] = m }) {
-                    PanelObjectLayout(dataObjects = listOf(bar("stamina"), bar("mana"))) { data, skinObject ->
-                        PanelProgressBar(skinObject, data as PanelObject.ProgressBar, TextStyle.Default, Modifier.size(120.dp, 20.dp))
+                    PanelObjectLayout(listOf(bar("stamina"), bar("mana"))) { data, skin ->
+                        PanelProgressBar(skin, data as PanelObject.ProgressBar, TextStyle.Default, Modifier.size(120.dp, 20.dp))
                     }
                 }
             }
             waitForIdle()
-            val stamina = assertNotNull(used["stamina"], "the stamina bar should resolve a measurer")
-            assertSame(stamina, used["mana"], "both bars should use the panel's measurer")
+            assertSame(used.getValue("stamina"), used.getValue("mana"), "the bars should share the panel's measurer")
         }
 
     @Test
@@ -56,8 +53,8 @@ class PanelTextMeasurerTest {
             waitForIdle()
             val pixels = onRoot().captureToImage().toPixelMap()
             val drewLabel =
-                (0 until pixels.height).any { y ->
-                    (0 until pixels.width).any { x -> pixels[x, y].let { it.red > 0.8f && it.green < 0.3f && it.blue < 0.3f } }
+                (0 until pixels.width).any { x ->
+                    (0 until pixels.height).any { y -> pixels[x, y].run { red > 0.8f && green < 0.3f && blue < 0.3f } }
                 }
             assertTrue(drewLabel, "the standalone bar should draw its label")
         }

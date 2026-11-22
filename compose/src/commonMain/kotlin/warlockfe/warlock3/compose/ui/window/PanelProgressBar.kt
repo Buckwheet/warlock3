@@ -28,10 +28,7 @@ import warlockfe.warlock3.compose.util.toColor
 import warlockfe.warlock3.core.client.PanelObject
 import warlockfe.warlock3.core.text.WarlockColor
 
-// The TextMeasurer shared by every bar of a panel (provided by PanelObjectLayout); null outside one.
 internal val LocalPanelTextMeasurer = staticCompositionLocalOf<TextMeasurer?> { null }
-
-// Test seam: reports the measurer a bar resolved (by bar id), proving bars reuse the panel's one.
 internal val LocalPanelTextMeasurerObserver = staticCompositionLocalOf<((String, TextMeasurer) -> Unit)?> { null }
 
 // Dark halo stamped behind light progress-bar labels (the vital bars' white-text-with-outline

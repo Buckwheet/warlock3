@@ -131,7 +131,6 @@ kotlin {
             // The host's Skia/desktop runtime, for the tests that drive a real ImageComposeScene
             // (the library compilation doesn't bundle the skiko native lib).
             implementation(compose.desktop.currentOs)
-            // runComposeUiTest, for the tests that compose and draw real widgets.
             implementation(libs.compose.ui.test)
         }
 

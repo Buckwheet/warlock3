@@ -77,20 +77,15 @@ fun PanelObjectLayout(
         }
     }
 
-    // One TextMeasurer, and so one text-layout cache, shared by every bar in this panel.
     val textMeasurer = rememberTextMeasurer()
-
     Layout(
         modifier = modifier.clipToBounds(),
         content = {
-            // Emit each object, paired with the skin child that styles it (matched by id). Keyed by
-            // id so a widget's UI state follows the widget rather than its position: without it a
-            // widget that changes place hands its state (a dropdown's selection, a checkbox's tick)
-            // to whatever now occupies the slot. Ids are unique here - the panel state keys on them.
-            dataObjects.forEach { data ->
-                key(data.id) {
-                    // Each object gets the panel's one TextMeasurer, so its bars share one text cache.
-                    CompositionLocalProvider(LocalPanelTextMeasurer provides textMeasurer) {
+            // Provide the panel's measurer once, so every bar in it shares one text cache.
+            CompositionLocalProvider(LocalPanelTextMeasurer provides textMeasurer) {
+                // Emit each object keyed by id, so UI state follows the widget, not its slot.
+                dataObjects.forEach { data ->
+                    key(data.id) {
                         content(data, skinObjects.getIgnoringCase(data.id))
                     }
                 }
