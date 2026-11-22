@@ -1,6 +1,8 @@
 package warlockfe.warlock3.compose.model
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
+import kotlin.io.encoding.Base64
 
 @Serializable
 data class SkinObject(
@@ -40,4 +42,25 @@ data class SkinImage(
     // Name of a bundled Compose drawable resource (a `Res.allDrawableResources` key) to use as the
     // image, for skin entries that reference a built-in asset instead of carrying their own bytes.
     val name: String? = null,
-)
+) {
+    // Decoded [data] bytes, computed once so repeated renders and image loaders see one instance.
+    @Transient
+    private var cachedBytes: ByteArray? = null
+
+    /** The decoded image bytes, or null when there are none. Repeated calls return the same array. */
+    fun decodedBytes(): ByteArray? {
+        cachedBytes?.let { return it }
+        val decoded = data?.let { runCatching { Base64.decode(it) }.getOrNull() } ?: return null
+        cachedBytes = decoded
+        return decoded
+    }
+
+    internal fun withResolvedBytes(bytes: ByteArray): SkinImage = copy(data = Base64.encode(bytes)).also { it.cachedBytes = bytes }
+}
+
+/** Decodes every image in this object and its children up front. */
+internal fun SkinObject.predecode(): SkinObject {
+    image?.decodedBytes()
+    children.values.forEach { it.predecode() }
+    return this
+}

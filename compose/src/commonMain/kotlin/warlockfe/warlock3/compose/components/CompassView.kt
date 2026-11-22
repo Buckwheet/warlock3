@@ -19,7 +19,6 @@ import org.jetbrains.compose.resources.decodeToImageBitmap
 import warlockfe.warlock3.compose.model.SkinObject
 import warlockfe.warlock3.compose.util.LocalSkin
 import warlockfe.warlock3.core.compass.Direction
-import kotlin.io.encoding.Base64
 import kotlin.math.roundToInt
 
 private const val DEFAULT_COMPASS_WIDTH = 81
@@ -40,8 +39,8 @@ fun CompassView(
         remember(skin) {
             children
                 .mapNotNull { (key, child) ->
-                    child.image?.data?.let { data ->
-                        runCatching { Base64.decode(data).decodeToImageBitmap() }.getOrNull()?.let { key to it }
+                    child.image?.decodedBytes()?.let { data ->
+                        runCatching { data.decodeToImageBitmap() }.getOrNull()?.let { key to it }
                     }
                 }.toMap()
         }

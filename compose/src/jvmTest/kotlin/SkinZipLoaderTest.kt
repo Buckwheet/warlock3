@@ -5,9 +5,11 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.io.encoding.Base64
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 
 class SkinZipLoaderTest {
     private fun zipOf(entries: Map<String, ByteArray>): ByteArray {
@@ -154,6 +156,38 @@ class SkinZipLoaderTest {
 
         val childImage = skin["compass"]?.children?.get("n")?.image
         assertEquals(Base64.encode(imageBytes), childImage?.data)
+    }
+
+    @Test
+    fun decoded_bytes_are_cached_for_json_skin() {
+        val imageBytes = byteArrayOf(1, 2, 3)
+        val skinJson =
+            """{ "injury1": { "image": { "type": "image/png", "data": "${Base64.encode(imageBytes)}" } } }"""
+
+        val skin = SkinLoader.parse(skinJson.toByteArray())
+
+        val image = skin["injury1"]?.image
+        assertContentEquals(imageBytes, image?.decodedBytes())
+        assertSame(image?.decodedBytes(), image?.decodedBytes())
+    }
+
+    @Test
+    fun decoded_bytes_are_cached_for_zip_skin() {
+        val imageBytes = byteArrayOf(4, 5, 6)
+        val skinJson = """{ "injury1": { "image": { "file": "injury1.png" } } }"""
+        val zip =
+            zipOf(
+                mapOf(
+                    "skin.json" to skinJson.toByteArray(),
+                    "injury1.png" to imageBytes,
+                ),
+            )
+
+        val skin = SkinLoader.parse(zip)
+
+        val image = skin["injury1"]?.image
+        assertContentEquals(imageBytes, image?.decodedBytes())
+        assertSame(image?.decodedBytes(), image?.decodedBytes())
     }
 
     @Test

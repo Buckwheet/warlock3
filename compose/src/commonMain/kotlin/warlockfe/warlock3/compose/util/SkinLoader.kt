@@ -3,7 +3,7 @@ package warlockfe.warlock3.compose.util
 import kotlinx.serialization.json.Json
 import warlockfe.warlock3.compose.model.SkinImage
 import warlockfe.warlock3.compose.model.SkinObject
-import kotlin.io.encoding.Base64
+import warlockfe.warlock3.compose.model.predecode
 
 /**
  * Parses a skin from raw bytes. The bytes may be either:
@@ -24,7 +24,9 @@ object SkinLoader {
         if (bytes.looksLikeZip()) {
             parseZip(bytes)
         } else {
-            json.decodeFromString(bytes.decodeToString())
+            json
+                .decodeFromString<Map<String, SkinObject>>(bytes.decodeToString())
+                .mapValues { (_, skinObject) -> skinObject.predecode() }
         }
 
     private fun parseZip(bytes: ByteArray): Map<String, SkinObject> {
@@ -42,7 +44,7 @@ private fun SkinObject.resolveFiles(entries: Map<String, ByteArray>): SkinObject
     copy(
         image = image?.resolveFile(entries),
         children = children.mapValues { (_, child) -> child.resolveFiles(entries) },
-    )
+    ).predecode()
 
 private fun SkinImage.resolveFile(entries: Map<String, ByteArray>): SkinImage {
     val reference = file
@@ -51,7 +53,7 @@ private fun SkinImage.resolveFile(entries: Map<String, ByteArray>): SkinImage {
         entries[reference]
             ?: entries.entries.firstOrNull { it.key.equals(reference, ignoreCase = true) }?.value
             ?: return this
-    return copy(data = Base64.encode(fileBytes))
+    return withResolvedBytes(fileBytes)
 }
 
 // Zip archives start with the local-file-header signature "PK" (or the empty-archive and

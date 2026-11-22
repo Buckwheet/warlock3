@@ -26,7 +26,6 @@ import warlockfe.warlock3.compose.model.SkinObject
 import warlockfe.warlock3.compose.util.LocalSkin
 import warlockfe.warlock3.compose.util.getColorGroup
 import warlockfe.warlock3.core.util.getIgnoringCase
-import kotlin.io.encoding.Base64
 
 @Composable
 internal fun PanelImage(
@@ -57,7 +56,7 @@ internal fun PanelImage(
         contentAlignment = Alignment.Center,
     ) {
         val imageEntry = imageData?.takeIf { it.image != null } ?: skinObject
-        val image = imageEntry?.image?.data?.let { Base64.decode(it) }
+        val image = imageEntry?.image?.decodedBytes()
         val drawable = imageEntry?.image?.name?.let { Res.allDrawableResources[it] }
         if (image != null) {
             AsyncImage(image, contentDescription = null)
