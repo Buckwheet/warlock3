@@ -13,6 +13,7 @@ import io.ktor.utils.io.availableForRead
 import io.ktor.utils.io.writeByteArray
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Job
 import warlockfe.warlock3.core.client.WarlockSocket
 import warlockfe.warlock3.core.util.encodeWindows1252
 
@@ -72,16 +73,25 @@ class NetworkSocket(
     }
 
     override fun close() {
+        if (closed) return
         logger.d { "Closing connection" }
         closed = true
         // SocketBase.close() returns at once: it arms the close flag and launches Ktor's finalizer
-        // on the socket's own context. That finalizer cancels the writer parked on WRITE and closes
-        // the TCP channel, but it cannot run if its context is cancelled here, and if both I/O jobs
-        // had already finished their completion callbacks have run and will not close it either.
-        // So only the application channels are cancelled, which lets the read pump's flushAndClose()
-        // finish when nobody is draining it.
+        // on the socket's own context. The finalizer waits for the I/O pumps before closing the TCP
+        // channel, so a writer parked on WRITE would keep it waiting forever. Capture the pumps that
+        // exist before the finalizer is launched, arm the flag, then cancel only those: the parked
+        // writer wakes, the finalizer (never in priorJobs) still runs, and cancelling the socket
+        // context itself would kill it.
         val cause = CancellationException("Socket closed")
+        val priorJobs =
+            socket
+                ?.coroutineContext
+                ?.get(Job)
+                ?.children
+                ?.toList()
+                .orEmpty()
         socket?.close()
+        priorJobs.forEach { it.cancel(cause) }
         if (::sendChannel.isInitialized) sendChannel.cancel(cause)
         if (::receiveChannel.isInitialized) receiveChannel.cancel(cause)
         if (ownsSelector) selector.close()

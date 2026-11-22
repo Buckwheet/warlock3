@@ -6,6 +6,8 @@ import io.ktor.network.sockets.Socket
 import io.ktor.network.sockets.aSocket
 import io.ktor.network.sockets.openWriteChannel
 import io.ktor.utils.io.writeByteArray
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -22,9 +24,9 @@ import kotlinx.coroutines.withTimeout
 import warlockfe.warlock3.telnet.network.TelnetSocket
 import java.net.ServerSocket
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -141,17 +143,23 @@ class TelnetSocketSelectorOwnershipTests {
                                 // Expected: teardown cancels the parked write.
                             }
                         }
-                    recorder.awaitParked(SelectInterest.WRITE)
-                    val transport = recorder.parkedOn(SelectInterest.WRITE)
+                    // Let the peer's receive window close first, so the write that is outstanding
+                    // is the one backpressure parked, not merely one that has not resumed yet.
                     awaitStalled(writes)
+                    // The exact request teardown must interrupt: parked, and not completed yet.
+                    val parkedWait = recorder.awaitParked(SelectInterest.WRITE)
+                    assertTrue(!parkedWait.completion.isCompleted)
                     socket.close()
-                    // 1. The parked writer is no longer waiting on the peer.
+                    // 1. Closing the socket itself interrupted that parked select(WRITE).
+                    val waitFailure = withTimeout(timeout) { parkedWait.completion.await() }
+                    assertIs<CancellationException>(waitFailure)
+                    // 2. The parked application writer is no longer waiting on the peer.
                     withTimeout(timeout) { writer.join() }
-                    // 2. The transport channel itself closed, asserted while the peer still is not
+                    // 3. The transport channel itself closed, asserted while the peer still is not
                     // reading: draining it would remove the backpressure a broken teardown could
                     // be waiting on, and EOF alone can come from Ktor closing only the output side.
                     withTimeout(timeout) {
-                        while (transport.channel.isOpen) delay(10)
+                        while (parkedWait.selectable.channel.isOpen) delay(10)
                     }
                 } finally {
                     socket.close()
@@ -216,13 +224,21 @@ private suspend fun probeAccept(
     }
 }
 
+/** One outstanding select request; [completion] carries what ended it, null when it reported ready. */
+private class SelectWait(
+    val selectable: Selectable,
+    val startedAtNanos: Long = System.nanoTime(),
+    val completion: CompletableDeferred<Throwable?> = CompletableDeferred(),
+) {
+    val parkedForNanos: Long get() = System.nanoTime() - startedAtNanos
+}
+
 /** A real selector that reports the interests asked of it; one instance per consumer or probe. */
 private class RecordingSelectorManager(
     private val delegate: SelectorManager,
 ) : SelectorManager by delegate {
     private val events = Channel<SelectInterest>(Channel.UNLIMITED)
-    private val inFlight = ConcurrentHashMap<SelectInterest, AtomicInteger>()
-    private val startedAt = ConcurrentHashMap<SelectInterest, Long>()
+    private val activeWaits = ConcurrentHashMap<SelectInterest, SelectWait>()
     private val lastSelectable = ConcurrentHashMap<SelectInterest, Selectable>()
 
     suspend fun await(interest: SelectInterest) = withTimeout(timeout) { events.receiveAsFlow().first { it == interest } }
@@ -231,34 +247,37 @@ private class RecordingSelectorManager(
     fun parkedOn(interest: SelectInterest): Selectable = checkNotNull(lastSelectable[interest]) { "no $interest select was made" }
 
     /**
-     * Waits until a single request for [interest] has been outstanding for a while, which is what
-     * it means to be parked on backpressure. A selector that keeps reporting ready between two
-     * writes completes each request, so the start time keeps moving and this does not return.
+     * The request for [interest] that has been outstanding for a while and has not completed, which
+     * is what it means to be parked on backpressure. A selector that keeps reporting ready between
+     * two writes completes each request, so its start time keeps moving and this does not return.
      */
-    suspend fun awaitParked(interest: SelectInterest): Unit =
+    suspend fun awaitParked(interest: SelectInterest): SelectWait =
         withTimeout(timeout) {
-            while (true) {
-                val since = startedAt[interest] ?: 0L
-                if ((inFlight[interest]?.get() ?: 0) > 0 && System.nanoTime() - since >= 200_000_000L) {
-                    return@withTimeout
-                }
+            var wait = activeWaits[interest]
+            while (wait == null || wait.parkedForNanos < 200_000_000L) {
                 delay(10)
+                wait = activeWaits[interest]
             }
+            wait
         }
 
     override suspend fun select(
         selectable: Selectable,
         interest: SelectInterest,
     ) {
-        val counter = inFlight.getOrPut(interest) { AtomicInteger() }
-        counter.incrementAndGet()
-        startedAt[interest] = System.nanoTime()
+        val wait = SelectWait(selectable)
+        activeWaits[interest] = wait
         lastSelectable[interest] = selectable
         events.trySend(interest)
+        var thrown: Throwable? = null
         try {
             delegate.select(selectable, interest)
+        } catch (t: Throwable) {
+            thrown = t
+            throw t
         } finally {
-            counter.decrementAndGet()
+            activeWaits.remove(interest, wait)
+            wait.completion.complete(thrown)
         }
     }
 }
