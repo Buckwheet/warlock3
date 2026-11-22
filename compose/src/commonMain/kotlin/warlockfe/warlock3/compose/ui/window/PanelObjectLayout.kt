@@ -1,11 +1,13 @@
 package warlockfe.warlock3.compose.ui.window
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.key
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Placeable
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -75,16 +77,21 @@ fun PanelObjectLayout(
         }
     }
 
+    // One TextMeasurer, and so one text-layout cache, shared by every bar in this panel.
+    val textMeasurer = rememberTextMeasurer()
+
     Layout(
         modifier = modifier.clipToBounds(),
         content = {
-            // Emit each object, paired with the skin child that styles it (matched by id). Keyed by
-            // id so a widget's UI state follows the widget rather than its position: without it a
-            // widget that changes place hands its state (a dropdown's selection, a checkbox's tick)
-            // to whatever now occupies the slot. Ids are unique here - the panel state keys on them.
-            dataObjects.forEach { data ->
-                key(data.id) {
-                    content(data, skinObjects.getIgnoringCase(data.id))
+            CompositionLocalProvider(LocalPanelTextMeasurer provides textMeasurer) {
+                // Emit each object, paired with the skin child that styles it (matched by id). Keyed by
+                // id so a widget's UI state follows the widget rather than its position: without it a
+                // widget that changes place hands its state (a dropdown's selection, a checkbox's tick)
+                // to whatever now occupies the slot. Ids are unique here - the panel state keys on them.
+                dataObjects.forEach { data ->
+                    key(data.id) {
+                        content(data, skinObjects.getIgnoringCase(data.id))
+                    }
                 }
             }
         },
