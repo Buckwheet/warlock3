@@ -137,9 +137,8 @@ class WraythProtocolHandlerTests {
     }
 
     @Test
-    fun closingTagsAreRecoveredLikeTheParserRecoveredThem() {
-        // INSIDE mode skips S and the parser deletes stray tokens before the name, so `< /d>`,
-        // `</=d>` and `</==d>` all close the tag; it also inserts a missing '>' at end of line.
+    fun closingTagsAndUnfinishedStringsAreRecoveredLikeTheParserRecoveredThem() {
+        // INSIDE mode skips S and deletes stray tokens before the name, so `< /d>`, `</=d>` and `</==d>` all close.
         val outside = listOf(WraythDataReceivedEvent(" outside"), WraythEolEvent(true))
         assertEquals(link + outside, parse("<d>look< /d> outside"))
         assertEquals(link + outside, parse("<d>look</=d> outside"))
@@ -149,73 +148,52 @@ class WraythProtocolHandlerTests {
         // A close with no name at all crashed the visitor, which the handler reports as a parse error.
         assertEquals(listOf(WraythParseErrorEvent("</")), parse("</"))
         assertEquals(listOf(WraythParseErrorEvent("<d>look</")), parse("<d>look</"))
-    }
-
-    @Test
-    fun unfinishedStringsAndNamelessClosesAreRecoveredLikeTheParserRecoveredThem() {
-        // A close with no name before '>' gets a synthetic name, which matches nothing on the
-        // stack; the line still counts as tagged, so its blank text is ignored.
+        // A nameless close gets a synthetic name matching nothing; `=` is not a name, so `</=>tail` is rejected.
         assertEquals(listOf(WraythEolEvent(true)), parse("</ >"))
-        // `=` is not a name, so `</=>tail` gets no synthetic name and the line is rejected instead.
         assertEquals(listOf(WraythParseErrorEvent("</=>tail")), parse("</=>tail"))
-        // Without a closing quote the lexer consumes the rest of the line: the name still closes the
-        // tag, but " outside" never becomes text.
+        // Without a closing quote the lexer consumes the line; a quote before the name does the same.
         assertEquals(listOf(WraythEolEvent(true)), parse("</d \"unterminated"))
         assertEquals(link + WraythEolEvent(true), parse("<d>look</d \"unterminated> outside"))
-        // A quote before the name swallows the line the same way, leaving the close nameless.
         assertEquals(listOf(WraythParseErrorEvent("</\"d> outside")), parse("</\"d> outside"))
     }
 
     @Test
-    fun quoteRecoveryStopsAtAnUnrepresentableCodePoint() {
-        // U+DBFF + U+E000 names U+110000, which no STRING can match: the lexer drops the partial
-        // string and that code point, then resumes at `d`, so the close still ends the link.
+    fun quoteAndReferenceRecoveryStopsAtUnrepresentableCodePoints() {
+        // U+DBFF + U+E000 names U+110000, which no STRING can match: the lexer drops it and resumes at `d`.
         val outside = listOf(WraythDataReceivedEvent(" outside"), WraythEolEvent(true))
         assertEquals(link + outside, parse("<d>look</\"\uDBFF\uE000d> outside"))
         // Past a closing quote the greedy match backtracks to it, so the pair is only skipped.
-        assertEquals(
-            listOf(WraythHandledEvent, WraythHandledEvent, WraythActionEvent("hi", "a"), WraythEolEvent(true)),
-            parse("<d cmd=\"a\"\uDBFF\uE000>hi</d>"),
-        )
-        // In an attribute value the failure leaves '=' without a STRING: the start tag is an error
-        // node with no content, as for any unquoted value, and the text after it still arrives.
+        val skipped =
+            listOf(WraythHandledEvent, WraythHandledEvent, WraythActionEvent("hi", "a"), WraythEolEvent(true))
+        assertEquals(skipped, parse("<d cmd=\"a\"\uDBFF\uE000>hi</d>"))
+        // An unquoted value is an error node with no content, but the text after it still arrives.
         assertEquals(listOf(WraythDataReceivedEvent("hi"), WraythEolEvent(true)), parse("<d cmd=\"x\uDBFF\uE000>hi</d>"))
-    }
-
-    @Test
-    fun unknownTagReportsFollowTheOldVisitorsReach() {
-        // A line the scanner rejects records nothing: the old parser never ran the visitor. A
-        // listener that throws keeps the sightings before it; <cli/> fails on its missing
-        // attributes after <newTag/> was recorded.
-        val rejected = WraythProtocolHandler()
-        assertEquals(listOf(WraythParseErrorEvent("<newTag/></")), rejected.parseLine("<newTag/></"))
-        assertEquals(
-            listOf(WraythUnhandledTagEvent(tag = "newTag", firstSighting = true), WraythEolEvent(true)),
-            rejected.parseLine("<newTag/>"),
-        )
-        val listenerThrew = WraythProtocolHandler()
-        assertEquals(listOf(WraythParseErrorEvent("<newTag/><cli/>")), listenerThrew.parseLine("<newTag/><cli/>"))
-        assertEquals(
-            listOf(WraythUnhandledTagEvent(tag = "newTag", firstSighting = false), WraythEolEvent(true)),
-            listenerThrew.parseLine("<newTag/>"),
-        )
-        // When a listener and the scan both fail, the scan's failure wins, as it did when the old
-        // pipeline rejected the line before visiting it.
-        val bothFailed = WraythProtocolHandler()
-        assertEquals(listOf(WraythParseErrorEvent("<newTag/><cli/></")), bothFailed.parseLine("<newTag/><cli/></"))
-        assertEquals(
-            listOf(WraythUnhandledTagEvent(tag = "newTag", firstSighting = true), WraythEolEvent(true)),
-            bothFailed.parseLine("<newTag/>"),
-        )
-    }
-
-    @Test
-    fun aFailedReferenceConsumesASupplementaryCharacterWhole() {
+        // `.*?` cannot match that code point either, so the comment never forms and the opener lexes as a tag.
+        val nav = listOf(WraythNavEvent(roomId = "rm"), WraythDataReceivedEvent("-->tail"), WraythEolEvent(true))
+        assertEquals(nav, parse("<!--\uDBFF\uE000nav rm/>-->tail"))
         // Lexer recovery advances one code point, so the emoji leaves no orphan low surrogate behind.
         assertEquals(listOf(WraythDataReceivedEvent("x"), WraythEolEvent(false)), parse("&\uD83D\uDE00x"))
         // A lone high surrogate is not a code point: only the surrogate is lost, not the text after it.
         assertEquals(listOf(WraythDataReceivedEvent("x"), WraythEolEvent(false)), parse("&\uD800x"))
         assertEquals(listOf(WraythDataReceivedEvent("\uE000x"), WraythEolEvent(false)), parse("&bad#\uDBFF\uE000x"))
+    }
+
+    @Test
+    fun unknownTagReportsFollowTheOldVisitorsReach() {
+        // A rejected line records nothing; a throwing listener keeps sightings made before it.
+        val first = WraythUnhandledTagEvent(tag = "newTag", firstSighting = true)
+        val later = WraythUnhandledTagEvent(tag = "newTag", firstSighting = false)
+        val rejected = WraythProtocolHandler()
+        assertEquals(listOf(WraythParseErrorEvent("<newTag/></")), rejected.parseLine("<newTag/></"))
+        assertEquals(listOf(first, WraythEolEvent(true)), rejected.parseLine("<newTag/>"))
+        val listenerThrew = WraythProtocolHandler()
+        assertEquals(listOf(WraythParseErrorEvent("<newTag/><cli/>")), listenerThrew.parseLine("<newTag/><cli/>"))
+        assertEquals(listOf(later, WraythEolEvent(true)), listenerThrew.parseLine("<newTag/>"))
+        // When a listener and the scan both fail, the scan's failure wins, as it did when the old
+        // pipeline rejected the line before visiting it.
+        val bothFailed = WraythProtocolHandler()
+        assertEquals(listOf(WraythParseErrorEvent("<newTag/><cli/></")), bothFailed.parseLine("<newTag/><cli/></"))
+        assertEquals(listOf(first, WraythEolEvent(true)), bothFailed.parseLine("<newTag/>"))
     }
 
     @Test

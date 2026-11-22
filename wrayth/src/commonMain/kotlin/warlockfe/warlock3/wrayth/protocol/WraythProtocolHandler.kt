@@ -290,9 +290,8 @@ class WraythProtocolHandler {
             unknownTagEvents.clear()
         }
 
-        // The old pipeline accepted a whole line before running a listener, so a scan failure wins:
-        // hold the first listener exception, finish scanning, then keep the earlier sightings and
-        // rethrow it. The rest of the line is not visited, as the old visitor's caller stopped there.
+        // The old pipeline accepted a whole line before running a listener, so a scan failure wins: hold
+        // the first listener exception, finish scanning, keep the earlier sightings, then rethrow it.
         var listenerFailure: Exception? = null
 
         fun callListener(block: () -> WraythEvent?): WraythEvent? {

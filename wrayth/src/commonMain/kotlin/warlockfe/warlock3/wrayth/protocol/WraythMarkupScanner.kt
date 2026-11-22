@@ -9,29 +9,20 @@ internal class WraythMarkupScanner(
 ) {
     private var index = 0
     private var tagName = ""
-
-    // `content` accepts one TEXT in a row; a second means the rest of the line is never visited.
-    private var afterText = false
-
-    // A missed '-->' search rules out every later opener, keeping repeated '<!--' linear.
-    private var commentSearchExhausted = false
+    private var afterText = false // `content` takes one TEXT in a row; a second ends the visit.
+    private var commentFrom = 0 // Cursor for the comment search: no comment closes before it.
 
     fun scan() {
         while (index < line.length) {
             val c = line[index]
             if (c == '<') {
-                val commentEnd = commentEnd(index)
-                if (commentEnd >= 0) {
-                    index = commentEnd
-                    continue
-                }
-                index = scanTag(index) ?: break
-                afterText = false
+                val end = commentEnd(index)
+                index = if (end >= 0) end else scanTag(index) ?: return
+                if (end < 0) afterText = false
             } else if (c == '&') {
                 val end = referenceEnd(index)
-                if (end < 0) {
-                    index = -end
-                } else {
+                if (end < 0) index = -end
+                if (end > 0) {
                     emit(CharData(unescapeXml(line.substring(index, end))))
                     index = end
                     afterText = false
@@ -39,28 +30,37 @@ internal class WraythMarkupScanner(
             } else {
                 var end = index
                 while (end < line.length && line[end] != '<' && line[end] != '&' && !outOfRange(end)) end++
+                // No token starts at an unrepresentable code point, so recovery drops it alone.
                 if (end == index) index++
-                if (end > index) {
-                    if (afterText) break
-                    emit(CharData(line.substring(index, end)))
-                    afterText = true
-                    index = end
-                }
+                if (end <= index) continue
+                if (afterText) return
+                emit(CharData(line.substring(index, end)))
+                afterText = true
+                index = end
             }
         }
     }
 
-    // COMMENT : '<!--' .*? '-->' -> skip, in the default mode and only when it is complete.
+    // COMMENT : '<!--' .*? '-->' -> skip, but `.` matches no code point past U+10FFFF, so a '-->' beyond
+    // one leaves the comment unmatched and the opener falls back to tag parsing instead.
     private fun commentEnd(start: Int): Int {
-        if (commentSearchExhausted || !line.startsWith("<!--", start)) return -1
-        val end = line.indexOf("-->", start + 4)
-        if (end < 0) commentSearchExhausted = true
-        return if (end < 0) -1 else end + 3
+        if (!line.startsWith("<!--", start)) return -1
+        var i = maxOf(start + 4, commentFrom)
+        while (i < line.length) {
+            if (outOfRange(i)) {
+                commentFrom = i
+                return -1
+            }
+            if (i > start + 5 && line[i] == '>' && line[i - 1] == '-' && line[i - 2] == '-') return i + 1
+            i++
+        }
+        commentFrom = line.length
+        return -1
     }
 
-    // EntityRef : '&' Name ';' | CharRef : '&#' DIGIT+ ';' | '&#x' HEXDIGIT+ ';'. Returns the end of
-    // a valid reference, or the negated index to resume at after a failed one: lexer recovery drops
-    // the failed match and one more code point (`&#X27;` loses `&#X`, `&bad#12;x` loses `&bad#`).
+    // EntityRef : '&' Name ';' | CharRef : '&#' DIGIT+ ';' | '&#x' HEXDIGIT+ ';'. Returns the end, or the
+    // negated resume index after a failure: recovery drops the match and one more code point (`&#X27;`
+    // loses `&#X`, `&bad#12;x` loses `&bad#`).
     private fun referenceEnd(start: Int): Int {
         var i = start + 1
         if (i < line.length && line[i] == '#') {
@@ -75,7 +75,8 @@ internal class WraythMarkupScanner(
             if (i < line.length && line[i] == ';') return i + 1
         }
         if (i >= line.length) return -i
-        return -(i + if (line[i].isHighSurrogate() && i + 1 < line.length && line[i + 1].isLowSurrogate()) 2 else 1)
+        val pair = i + 1 < line.length && line[i].isHighSurrogate() && line[i + 1].isLowSurrogate()
+        return -(i + if (pair) 2 else 1)
     }
 
     // Lexes OPEN ... CLOSE, OPEN SLASH Name CLOSE, or OPEN Name ... SLASH_CLOSE; null runs off the line.
@@ -108,26 +109,20 @@ internal class WraythMarkupScanner(
             val before = i
             i = skipTagRemovable(i)
             if (i >= line.length) return -1
-            val c = line[i]
-            if (c == '>') return if (before == start) i else -1
-            if (c == '=' || c == '/') {
+            if (line[i] == '>') return if (before == start) i else -1
+            if (line[i] == '=' || line[i] == '/') {
                 i++
                 continue
             }
-            if (c != '"' && c != '\'') return i
+            if (line[i] != '"' && line[i] != '\'') return i
             val close = stringEnd(i)
-            // An unfinished STRING swallows the rest of the line, leaving no name.
+            // An unfinished STRING swallows the line; a failed one resumes after the code point.
             if (close == -1) return -1
-            // A STRING that failed on an unrepresentable code point resumes lexing after it.
-            if (close < 0) {
-                i = -close
-                continue
-            }
-            i = close + 1
+            i = if (close < 0) -close else close + 1
         }
     }
 
-    private fun scanEndTag(start: Int): Int? {
+    private fun scanEndTag(start: Int): Int {
         var i = start
         while (i < line.length) {
             val c = line[i]
@@ -137,15 +132,13 @@ internal class WraythMarkupScanner(
             }
             if (c == '"' || c == '\'') {
                 val close = stringEnd(i)
-                // A failed STRING match makes the lexer swallow the rest of the line; the name closes.
-                if (close == -1) break
+                if (close == -1) break // A failed STRING swallows the line; the name still closes.
                 i = if (close < 0) -close else close + 1
             } else {
                 i++ // Anything else between the name and CLOSE is deleted by recovery.
             }
         }
-        // A name with no CLOSE still closes: the parser inserts the missing token at end of line.
-        emit(EndElement(tagName))
+        emit(EndElement(tagName)) // No CLOSE still closes: the parser inserts the token at end of line.
         return line.length
     }
 
@@ -156,19 +149,16 @@ internal class WraythMarkupScanner(
             i = skipTagRemovable(i)
             if (i >= line.length) return null
             val c = line[i]
-            if (c == '>') {
-                emit(StartElement(tagName, attributes))
-                return i + 1
-            }
-            if (c == '/') {
-                if (i + 1 >= line.length || line[i + 1] != '>') return malformedTag(i)
-                emit(StartElement(tagName, attributes))
-                emit(EndElement(tagName))
-                return i + 2
+            if (c == '>' || c == '/') {
+                val slashClose = c == '/'
+                if (slashClose && (i + 1 >= line.length || line[i + 1] != '>')) return malformedTag(i)
+                // Decode on acceptance only: a discarded tag never pays for attribute values.
+                emit(StartElement(tagName, attributes.mapValues { unescapeXml(it.value) }))
+                if (slashClose) emit(EndElement(tagName))
+                return i + if (slashClose) 2 else 1
             }
             if (c == '=' || c == '"' || c == '\'') return malformedTag(i)
             val attrStart = i
-            i++
             while (i < line.length && isNameChar(line[i])) i++
             val attrName = line.substring(attrStart, i)
             val equals = skipTagRemovable(i)
@@ -177,13 +167,11 @@ internal class WraythMarkupScanner(
                 continue
             }
             val valueStart = skipTagRemovable(equals + 1)
-            val quote = if (valueStart < line.length) line[valueStart] else '\u0000'
-            if (quote != '"' && quote != '\'') return malformedTag(equals)
+            if (valueStart >= line.length || line[valueStart] !in "\"'") return malformedTag(equals)
             val close = stringEnd(valueStart)
-            // An unrepresentable code point voided the STRING, so `=` has no value: the tag is an
-            // error node, as it is for any `=` the lexer cannot follow with a STRING.
+            // An unrepresentable code point voided the STRING: `=` has no value, so this is an error node.
             if (close < 0) return if (close == -1) null else malformedTag(-close)
-            attributes[attrName] = unescapeXml(line.substring(valueStart + 1, close))
+            attributes[attrName] = line.substring(valueStart + 1, close)
             i = close + 1
         }
     }
@@ -192,30 +180,22 @@ internal class WraythMarkupScanner(
     private fun malformedTag(start: Int): Int? {
         var i = start
         while (i < line.length) {
-            when (line[i]) {
-                '>' -> {
-                    return i + 1
-                }
-
-                '"', '\'' -> {
-                    val close = stringEnd(i)
-                    if (close == -1) return null
-                    i = if (close < 0) -close else close + 1
-                }
-
-                else -> {
-                    i++
-                }
+            if (line[i] == '>') return i + 1
+            if (line[i] != '"' && line[i] != '\'') {
+                i++
+                continue
             }
+            val close = stringEnd(i)
+            if (close == -1) return null
+            i = if (close < 0) -close else close + 1
         }
         return null
     }
 
-    // STRING : '"' ~'"'* ('"' ~["=>]*)* '"' (same for '\''): past inner quotes, up to '=' or '>'.
-    // Returns the closing quote's index, or -1 when the line runs out first. `~` cannot match a code
-    // point past U+10FFFF, so such a code point fails the match: the lexer drops the partial match
-    // and resumes after it, reported here as -resume. A later run that fails backtracks to the last
-    // quote, which is why only a failure before the first quote needs a new position.
+    // STRING : '"' ~'"'* ('"' ~["=>]*)* '"' (same for '\''): past inner quotes, up to '=' or '>'. Returns
+    // the closing quote's index, or -1 when the line runs out. `~` cannot match a code point past U+10FFFF,
+    // so the lexer drops the partial match and resumes after it (-resume); a later run that fails backtracks
+    // to the last quote, so only a failure before the first needs a new position.
     private fun stringEnd(quoteStart: Int): Int {
         val quote = line[quoteStart]
         var i = quoteStart + 1
