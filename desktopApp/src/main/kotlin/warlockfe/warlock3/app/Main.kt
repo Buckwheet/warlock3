@@ -176,8 +176,28 @@ private class WarlockCommand : CliktCommand() {
     ).flag()
     val singleInstance: Boolean by option("--single-instance", help = "Run in single-instance multi-window mode").boolean().default(true)
 
-    @OptIn(FlowPreview::class, ExperimentalFoundationApi::class)
+    /**
+     * Runs the application and guarantees that whatever the launch acquired is released, however it
+     * ends. Startup itself can ask to stop (a fatal `--connection`, an unreadable settings file),
+     * and the desktop loop returns when the last window closes; both leave through this finally, so
+     * the container's selector and HTTP client do not depend on the composition ever having been
+     * created. A process exit waits for that cleanup rather than racing it.
+     */
     override fun run() {
+        val cleanups = mutableListOf<() -> Unit>()
+        var exitStatus: Int? = null
+        try {
+            runApplication(cleanups)
+        } catch (e: StartupExit) {
+            exitStatus = e.status
+        } finally {
+            cleanups.forEach { cleanup -> runCatching { cleanup() } }
+        }
+        exitStatus?.let { exitProcess(it) }
+    }
+
+    @OptIn(FlowPreview::class, ExperimentalFoundationApi::class)
+    private fun runApplication(cleanups: MutableList<() -> Unit>) {
         val started = TimeSource.Monotonic.markNow()
         Logger.setLogWriters(platformLogWriter())
         ComposeFoundationFlags.isNewContextMenuEnabled = true
@@ -217,6 +237,8 @@ private class WarlockCommand : CliktCommand() {
             exitProcess(0)
         }
         if (refused) logger.i { "The running Warlock instance refused this launch; continuing without it" }
+        // The listener exists from here on: whatever ends the launch from now, it is released.
+        cleanups += { endpoint?.close() }
         val credentials = parseCredentials(logger)
 
         // Settings that are on disk but unreadable stop the launch here rather than further in.
@@ -235,9 +257,11 @@ private class WarlockCommand : CliktCommand() {
                     runBlocking { container.initialize() }
                 }
             } catch (e: SettingsUnreadableException) {
-                endpoint?.close()
                 reportUnreadableSettingsAndExit(e.problem, logger)
             }
+        // From here on the container owns the shared selector and HTTP client; the finally in
+        // run() is what closes them, whether startup or the desktop loop ends the launch.
+        cleanups += { appContainer.close() }
         val simuCert = runBlocking { Res.readBytes("files/simu.pem") }
 
         val clientSettings = appContainer.clientSettings
@@ -580,14 +604,8 @@ private class WarlockCommand : CliktCommand() {
                         )
                     }
                 }
-                // Releases the container's shared selector and HTTP client when the application
-                // composition goes away, i.e. on exit.
-                DisposableEffect(Unit) {
-                    onDispose {
-                        endpoint?.close()
-                        appContainer.close()
-                    }
-                }
+                // The container's shared selector and HTTP client are released by the cleanup
+                // boundary in run(), which covers startup and the desktop loop alike.
             }
         }
     }
@@ -668,8 +686,12 @@ private class WarlockCommand : CliktCommand() {
                 }
             }
         }
-        exitProcess(1)
+        throw StartupExit(1)
     }
+
+    private class StartupExit(
+        val status: Int,
+    ) : RuntimeException()
 
     private val appDirs =
         AppDirs {
@@ -711,7 +733,7 @@ private class WarlockCommand : CliktCommand() {
             val file = File(salFile!!)
             if (!file.exists()) {
                 println("SAL file does not exist: $salFile")
-                exitProcess(-1)
+                throw StartupExit(-1)
             }
             try {
                 parseSalCredentials(file.readText()).also {
@@ -719,7 +741,7 @@ private class WarlockCommand : CliktCommand() {
                 }
             } catch (e: Exception) {
                 println("Failed to parse .sal file: ${e.message}")
-                exitProcess(-1)
+                throw StartupExit(-1)
             }
         } else if (port != null && host != null && key != null) {
             logger.d { "Connecting to $host:$port with $key" }
@@ -799,7 +821,7 @@ private class WarlockCommand : CliktCommand() {
                     val file = File(path)
                     if (!file.exists()) {
                         logger.e { "Input file does not exist: $path" }
-                        exitProcess(1)
+                        throw StartupExit(1)
                     }
                     connectSocketGameState(appContainer, key = "", logger) {
                         WarlockStreamSocket(file.inputStream())
@@ -936,7 +958,7 @@ private class WarlockCommand : CliktCommand() {
                 launchGame(appContainer, request, this@apply, sgeSettings, logger)?.let { failure ->
                     if (failure.fatal) {
                         println(failure.message)
-                        exitProcess(-1)
+                        throw StartupExit(-1)
                     }
                     logger.e { failure.message }
                 }
