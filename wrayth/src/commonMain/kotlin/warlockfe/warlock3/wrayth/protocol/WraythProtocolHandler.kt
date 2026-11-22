@@ -280,6 +280,10 @@ class WraythProtocolHandler {
         var lineHasTags = false
         val tagStack = ArrayDeque<OpenTag>()
         val events = mutableListOf<WraythEvent>()
+        // Positions in [events] of unknown-tag reports. The old handler ran the visitor only after
+        // the parser accepted the line, so a line that fails to scan must not spend one of the
+        // MAX_UNKNOWN_TAGS_REPORTED slots on a tag it did see before failing.
+        val unknownTagEvents = mutableListOf<Int>()
 
         fun close(tag: OpenTag): WraythEvent? = elementListeners[tag.name]?.endElement(tag.element.attributes, tag.chars.toString())
 
@@ -295,8 +299,8 @@ class WraythProtocolHandler {
                             events.add(it)
                         }
                     } else {
-                        val firstSighting = warnOnUnknownTag(tagName)
-                        events.add(WraythUnhandledTagEvent(content.name, firstSighting))
+                        unknownTagEvents.add(events.size)
+                        events.add(WraythUnhandledTagEvent(content.name))
                     }
                 }
 
@@ -357,6 +361,12 @@ class WraythProtocolHandler {
                     }
                 }
             }
+        }
+        // The whole line scanned cleanly, so the old parser would have handed these tags to the
+        // visitor: only now do they count as seen, and only now are the warnings worth logging.
+        for (eventIndex in unknownTagEvents) {
+            val event = events[eventIndex] as WraythUnhandledTagEvent
+            events[eventIndex] = event.copy(firstSighting = warnOnUnknownTag(event.tag))
         }
         // Close remaining open tags - rule #5
         while (tagStack.isNotEmpty()) {

@@ -152,9 +152,33 @@ class WraythProtocolHandlerTests {
     }
 
     @Test
+    fun closingTagsWithNoNameAreRecoveredLikeTheParserRecoveredThem() {
+        // A close with no name before '>' gets a synthetic name, which matches nothing on the
+        // stack; the line still counts as tagged, so its blank text is ignored.
+        assertEquals(listOf(WraythEolEvent(true)), parse("</ >"))
+        // The unfinished string is dropped and the close for 'd' survives to end of line.
+        assertEquals(listOf(WraythEolEvent(true)), parse("</d \"unterminated"))
+    }
+
+    @Test
+    fun aRejectedLineDoesNotConsumeAnUnknownTagReport() {
+        // The old parser rejected the line before the visitor ran, so the tag it saw first was
+        // still a first sighting on the next line.
+        val handler = WraythProtocolHandler()
+        assertEquals(listOf(WraythParseErrorEvent("<newTag/></")), handler.parseLine("<newTag/></"))
+
+        assertEquals(
+            listOf(WraythUnhandledTagEvent(tag = "newTag", firstSighting = true), WraythEolEvent(true)),
+            handler.parseLine("<newTag/>"),
+        )
+    }
+
+    @Test
     fun aFailedReferenceConsumesASupplementaryCharacterWhole() {
         // Lexer recovery advances one code point, so the emoji leaves no orphan low surrogate behind.
         assertEquals(listOf(WraythDataReceivedEvent("x"), WraythEolEvent(false)), parse("&\uD83D\uDE00x"))
+        // A lone high surrogate is not a code point: only the surrogate is lost, not the text after it.
+        assertEquals(listOf(WraythDataReceivedEvent("x"), WraythEolEvent(false)), parse("&\uD800x"))
     }
 
     @Test

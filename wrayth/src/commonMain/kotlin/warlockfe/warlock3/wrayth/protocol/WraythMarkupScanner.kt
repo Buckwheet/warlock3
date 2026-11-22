@@ -14,6 +14,9 @@ internal object WraythMarkupScanner {
     ) = LineScanner(line, emit).scan()
 }
 
+// The text ANTLR gives a token it inserts while recovering a missing element name.
+private const val MISSING_NAME = "<missing Name>"
+
 private class LineScanner(
     private val line: String,
     private val emit: (Content) -> Unit,
@@ -124,6 +127,12 @@ private class LineScanner(
             if (i + 1 < line.length && line[i + 1] == '>') return i + 2
             i = skipEndTagJunk(i + 1)
             if (i < 0) throw IllegalStateException("closing tag without a name")
+            // A close with no name left before it recovers by inserting a missing name: `</ >`
+            // yields an end element for that synthetic name, which matches nothing on the stack.
+            if (line[i] == '>') {
+                emit(EndElement(MISSING_NAME))
+                return i + 1
+            }
         }
         if (i >= line.length || !isNameStart(line[i])) return malformedTag(i)
         val nameStart = i
@@ -174,8 +183,9 @@ private class LineScanner(
             }
             if (c == '"' || c == '\'') {
                 val close = stringEnd(i)
-                if (close < 0) return null
-                i = close + 1
+                // The lexer drops an unfinished string one character at a time, so the close is
+                // still reachable after it and the end tag still closes at '>' or end of line.
+                i = if (close < 0) i + 1 else close + 1
             } else {
                 i++ // Anything else between the name and CLOSE is deleted by recovery.
             }
@@ -286,6 +296,15 @@ private class LineScanner(
 
     private fun isHexDigit(c: Char) = c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F'
 
-    // The lexer advances one code point at a time, so a supplementary character is never split.
-    private fun codePointWidth(index: Int) = if (line[index].isHighSurrogate() && index + 1 < line.length) 2 else 1
+    // The lexer advances one code point at a time, so a real surrogate pair is never split. A lone
+    // high surrogate is not a code point, though, and must only consume itself.
+    private fun codePointWidth(index: Int) =
+        if (line[index].isHighSurrogate() &&
+            index + 1 < line.length &&
+            line[index + 1].isLowSurrogate()
+        ) {
+            2
+        } else {
+            1
+        }
 }
