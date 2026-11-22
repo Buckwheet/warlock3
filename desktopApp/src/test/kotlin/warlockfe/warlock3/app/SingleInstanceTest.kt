@@ -1,9 +1,12 @@
 package warlockfe.warlock3.app
 
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.WindowPosition
 import co.touchlab.kermit.Logger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import warlockfe.warlock3.compose.model.WindowBounds
 import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -680,6 +683,67 @@ class SingleInstanceTest {
     }
 
     @Test
+    fun `a committed decision stays queryable while its reply drains`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            val admission = LaunchAdmission(timeoutMillis = 10_000)
+            val registered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val server =
+                assertNotNull(
+                    SingleInstanceHelper.acquireOrDelegate(
+                        portFile,
+                        logger,
+                        request = LaunchRequest(),
+                        onBeginShutdown = admission::refuseAll,
+                        onQuery = admission::statusOf,
+                    ) { request, cutoff, id ->
+                        val accepted = admission.admit(request, cutoff, id)
+                        if (accepted) {
+                            // Hold the "OK" past the caller's own deadline.
+                            registered.countDown()
+                            release.await(5, TimeUnit.SECONDS)
+                        }
+                        accepted
+                    },
+                )
+            try {
+                val delegated = CompletableDeferred<Boolean>()
+                val sender =
+                    thread(isDaemon = true) {
+                        delegated.complete(
+                            SingleInstanceHelper.tryDelegateToExisting(
+                                portFile,
+                                LaunchRequest(autoConnectName = "Alice"),
+                                logger,
+                                replyTimeoutMillis = 500,
+                            ),
+                        )
+                    }
+                val pending = runBlocking { withTimeout(5_000) { admission.requests.receive() } }
+                assertTrue(admission.accept(pending) {})
+                assertTrue(registered.await(5, TimeUnit.SECONDS))
+                // Teardown starts with the window registered and its "OK" still unwritten.
+                val closer = thread(isDaemon = true) { server.close() }
+                // The caller's deadline passes and it asks again; the closing listener has already
+                // committed the decision, so refusing or hanging up would start a duplicate.
+                assertEquals(true, runBlocking { withTimeout(10_000) { delegated.await() } })
+                assertTrue(closer.isAlive)
+                sender.join(5_000)
+                assertFalse(sender.isAlive)
+                release.countDown()
+                closer.join(5_000)
+                assertFalse(closer.isAlive)
+                assertFalse(portFile.exists())
+                assertNull(admission.requests.tryReceive().getOrNull())
+            } finally {
+                release.countDown()
+                server.close()
+            }
+        }
+    }
+
+    @Test
     fun `two simultaneous cold starts publish exactly one endpoint`() {
         withTempDir { dir ->
             val portFile = File(dir, "single_instance.port")
@@ -973,6 +1037,16 @@ class SingleInstanceTest {
                 server.close()
             }
         }
+    }
+
+    @Test
+    fun `a lone launch axis keeps the platform placement on the other one`() {
+        val platform = WindowPosition(7.dp, 11.dp)
+        // Both single-axis cases, with no saved bounds to fill the missing coordinate.
+        assertEquals(WindowPosition(100.dp, 11.dp), WindowBounds(positionX = 100).withPlatformAxis(platform))
+        assertEquals(WindowPosition(7.dp, 100.dp), WindowBounds(positionY = 100).withPlatformAxis(platform))
+        // No platform position yet, or a position with no axis: nothing to apply, never Unspecified.
+        assertNull(WindowBounds(positionX = 100).withPlatformAxis(WindowPosition.PlatformDefault))
     }
 
     private fun query(

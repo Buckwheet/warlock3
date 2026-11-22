@@ -29,7 +29,6 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboard
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowPosition
@@ -71,6 +70,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -84,6 +84,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.IOException
 import kotlinx.io.files.SystemFileSystem
 import org.jetbrains.compose.resources.painterResource
@@ -235,7 +236,6 @@ private class WarlockCommand : CliktCommand() {
                     runBlocking { container.initialize() }
                 }
             } catch (e: SettingsUnreadableException) {
-                // Exiting without windows: hand the endpoint on rather than letting the hook retire it.
                 endpoint?.close()
                 reportUnreadableSettingsAndExit(e.problem, logger)
             }
@@ -415,17 +415,15 @@ private class WarlockCommand : CliktCommand() {
                         val bounds = gameState.initialBounds
                         val windowState =
                             remember {
+                                val x = bounds?.positionX
+                                val y = bounds?.positionY
                                 WindowState(
                                     width = (bounds?.width ?: initialWidth).dp,
                                     height = (bounds?.height ?: initialHeight).dp,
-                                    // Either supplied axis places the window; the other is left to the
-                                    // platform rather than dropping both coordinates.
+                                    // A lone axis waits for the platform's other one; Unspecified is NaN to Tao.
                                     position =
-                                        if (bounds?.positionX != null || bounds?.positionY != null) {
-                                            WindowPosition(
-                                                x = bounds.positionX?.dp ?: Dp.Unspecified,
-                                                y = bounds.positionY?.dp ?: Dp.Unspecified,
-                                            )
+                                        if (x != null && y != null) {
+                                            WindowPosition(x.dp, y.dp)
                                         } else {
                                             WindowPosition.PlatformDefault
                                         },
@@ -512,12 +510,25 @@ private class WarlockCommand : CliktCommand() {
                                     showUpdateDialog = { showUpdateDialog = true },
                                     sgeSettings = sgeSettings,
                                 )
+                                // The omitted axis keeps the platform's placement; Unspecified reaches Tao as NaN.
+                                LaunchedEffect(windowState, bounds) {
+                                    if ((bounds?.positionX == null) == (bounds?.positionY == null)) return@LaunchedEffect
+                                    var platform: WindowPosition? = null
+                                    withTimeoutOrNull(2.seconds) {
+                                        while (platform == null) {
+                                            platform =
+                                                (windowState.position as? WindowPosition.Absolute)
+                                                    ?: nucleusWindow.boundsOnScreen()?.let { WindowPosition(it.x.dp, it.y.dp) }
+                                            if (platform == null) delay(50)
+                                        }
+                                    }
+                                    bounds?.withPlatformAxis(platform ?: return@LaunchedEffect)?.let { windowState.position = it }
+                                }
                                 LaunchedEffect(windowState, connectedCharacter?.id) {
                                     val characterId = connectedCharacter?.id ?: return@LaunchedEffect
                                     val repository = appContainer.characterSettingsRepository
                                     val saved = repository.getMainWindowBounds(characterId) ?: return@LaunchedEffect
-                                    // Explicit per-window overrides (command line or forwarded) win
-                                    // field by field, so a partial override leaves the saved remainder.
+                                    // Explicit overrides win field by field; a partial one leaves the rest saved.
                                     val savedWidth = saved.width.takeIf { it >= 240 }?.dp
                                     val savedHeight = saved.height.takeIf { it >= 240 }?.dp
                                     windowState.size =
@@ -853,25 +864,12 @@ private class WarlockCommand : CliktCommand() {
             }
         }
 
-    /**
-     * Why a launch failed before a game screen exists, or after one was created.
-     *
-     * The distinction matters at startup: a lookup, .sal, telnet or SGE failure has no window to
-     * show it in, so the process prints it and exits. A game-server failure has already been put
-     * on the game screen by [warlockfe.warlock3.compose.ConnectToGameUseCase], so exiting would
-     * take that error screen down with it.
-     */
-    private sealed interface LaunchFailure {
-        val message: String
-
-        data class Fatal(
-            override val message: String,
-        ) : LaunchFailure
-
-        data class GameServer(
-            override val message: String,
-        ) : LaunchFailure
-    }
+    /** A launch failure, and whether the process must stop for it: a game-server failure is already
+     *  on the game screen, so exiting would take that error screen down with it. */
+    private class LaunchFailure(
+        val message: String,
+        val fatal: Boolean,
+    )
 
     /** Connect [gameState] from a launch request, returning a failure instead of exiting. */
     private suspend fun launchGame(
@@ -894,11 +892,12 @@ private class WarlockCommand : CliktCommand() {
             return connectGame(appContainer, credentials, ConnectionProxySettings(false, null, null, null), gameState, logger)
         }
         val name = request.autoConnectName ?: return null
-        val connection = appContainer.connectionRepository.getByName(name) ?: return LaunchFailure.Fatal("Invalid connection name: $name")
+        val connection =
+            appContainer.connectionRepository.getByName(name) ?: return LaunchFailure("Invalid connection name: $name", fatal = true)
         // A telnet MUD needs no login server: dial it and open the game screen.
         if (connection.protocol == ConnectionProtocol.TELNET) {
             return (appContainer.connectToTelnetUseCase(connection, gameState) as? TelnetConnectResult.Failure)
-                ?.let { LaunchFailure.Fatal(it.message) }
+                ?.let { LaunchFailure(it.message, fatal = true) }
         }
         val sge =
             SgeSettings(
@@ -915,7 +914,7 @@ private class WarlockCommand : CliktCommand() {
                 sgeClient.close()
             }
         return if (result is AutoConnectResult.Failure) {
-            LaunchFailure.Fatal(result.reason)
+            LaunchFailure(result.reason, fatal = true)
         } else {
             connectGame(appContainer, (result as AutoConnectResult.Success).credentials, connection.proxySettings, gameState, logger)
         }
@@ -931,12 +930,12 @@ private class WarlockCommand : CliktCommand() {
         try {
             appContainer.connectToGameUseCase(credentials, proxySettings, gameState)
             // The use case reports a refused game connection by putting it on the screen.
-            (gameState.screen as? GameScreen.ErrorState)?.let { LaunchFailure.GameServer(it.message) }
+            (gameState.screen as? GameScreen.ErrorState)?.let { LaunchFailure(it.message, fatal = false) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             logger.e(e) { "Failed to connect to Warlock" }
-            LaunchFailure.Fatal("Error connecting to server: ${e.message}")
+            LaunchFailure("Error connecting to server: ${e.message}", fatal = true)
         }
 
     /** Build a [GameState] auto-connected to the named CLI connection via SGE. */
@@ -948,27 +947,14 @@ private class WarlockCommand : CliktCommand() {
         GameState().apply {
             autoConnectAttempted = true
             runBlocking {
-                when (
-                    val failure =
-                        launchGame(
-                            appContainer,
-                            LaunchRequest(autoConnectName = autoConnectName),
-                            this@apply,
-                            sgeSettings,
-                            logger,
-                        )
-                ) {
-                    null -> {}
-
-                    is LaunchFailure.Fatal -> {
+                val request = LaunchRequest(autoConnectName = autoConnectName)
+                launchGame(appContainer, request, this@apply, sgeSettings, logger)?.let { failure ->
+                    if (failure.fatal) {
                         println(failure.message)
                         exitProcess(-1)
                     }
-
                     // The game screen already shows it; keep the app up so it can be read.
-                    is LaunchFailure.GameServer -> {
-                        logger.e { failure.message }
-                    }
+                    logger.e { failure.message }
                 }
             }
         }
@@ -1002,6 +988,15 @@ private class WarlockCommand : CliktCommand() {
             },
         )
     }
+}
+
+/**
+ * A launch position whose omitted axis comes from [native], the platform's own placement.
+ * Never Dp.Unspecified: the Tao runtime passes that to setOuterPosition as NaN.
+ */
+internal fun WindowBounds.withPlatformAxis(native: WindowPosition): WindowPosition? {
+    val base = native as? WindowPosition.Absolute ?: return null
+    return WindowPosition(positionX?.dp ?: base.x, positionY?.dp ?: base.y)
 }
 
 fun main(args: Array<String>) =

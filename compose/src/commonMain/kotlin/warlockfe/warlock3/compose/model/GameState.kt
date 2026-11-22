@@ -19,7 +19,6 @@ class GameState {
         private set
 
     var initialBounds: WindowBounds? = null
-
     var exitOnDisconnect: Boolean = false
     var loginInProgress by mutableStateOf(false)
 
