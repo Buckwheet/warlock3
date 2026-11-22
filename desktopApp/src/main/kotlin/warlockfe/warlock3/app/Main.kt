@@ -130,7 +130,6 @@ import warlockfe.warlock3.core.sge.SimuGameCredentials
 import warlockfe.warlock3.core.sge.parseSalCredentials
 import warlockfe.warlock3.core.util.DesktopSoundPlayer
 import warlockfe.warlock3.core.util.WarlockDirs
-import warlockfe.warlock3.wrayth.network.NetworkSocket
 import java.io.File
 import kotlin.system.exitProcess
 import kotlin.time.Duration.Companion.seconds
@@ -255,7 +254,8 @@ private class WarlockCommand : CliktCommand() {
         // registration settle under one lock, so a sender that gave up never gets a window.
         val admissionLock = Any()
         val admission = LaunchAdmission(admissionLock)
-        val singleInstance = if (ownsEndpoint) SingleInstanceHelper.startServer(portFile, logger, admission::admit) else null
+        val singleInstance =
+            if (ownsEndpoint) SingleInstanceHelper.startServer(portFile, logger, admission::refuseAll, admission::admit) else null
 
         // Tao windows: the native event loop owns the main thread and there is no AWT in the process.
         nucleusApplication(enableSingleInstance = false) {
@@ -560,14 +560,8 @@ private class WarlockCommand : CliktCommand() {
                     }
                 }
                 // Compose disposal is the teardown Nucleus runs before exiting; the JVM hook is the
-                // fallback. Refuse launches first: the listener may be blocked in admit waiting for
-                // this consumer, and close() joins it on this thread.
-                DisposableEffect(Unit) {
-                    onDispose {
-                        admission.refuseAll()
-                        singleInstance?.close()
-                    }
-                }
+                // fallback. close() refuses launches first, then joins any worker blocked on one.
+                DisposableEffect(Unit) { onDispose { singleInstance?.close() } }
             }
         }
     }
@@ -798,11 +792,9 @@ private class WarlockCommand : CliktCommand() {
 
             credentials != null -> {
                 listOf(
-                    connectSocketGameState(appContainer, key = credentials.key, logger) {
-                        NetworkSocket(Dispatchers.IO)
-                            .also { socket ->
-                                socket.connect(credentials.host, credentials.port)
-                            }
+                    GameState().apply {
+                        autoConnectAttempted = true
+                        runBlocking { connectDirectGameState(appContainer, credentials, this@apply, logger) }
                     },
                 )
             }
@@ -842,6 +834,23 @@ private class WarlockCommand : CliktCommand() {
                 }
             }
         }
+
+    /** Connect [gameState] straight to [credentials]; a refused connection is logged, never fatal. */
+    private suspend fun connectDirectGameState(
+        appContainer: AppContainer,
+        credentials: SimuGameCredentials,
+        gameState: GameState,
+        logger: Logger,
+    ) {
+        try {
+            appContainer.connectToGameUseCase(credentials, ConnectionProxySettings(false, null, null, null), gameState)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.e(e) { "Failed to connect to Warlock" }
+        }
+        (gameState.screen as? GameScreen.ErrorState)?.let { logger.e { it.message } }
+    }
 
     /** Build a [GameState] auto-connected to the named CLI connection via SGE. */
     private fun createAutoConnectGameState(
@@ -911,13 +920,12 @@ private class WarlockCommand : CliktCommand() {
                     null
                 }
             if (credentials != null) {
-                appContainer.connectToGameUseCase(credentials, ConnectionProxySettings(false, null, null, null), gameState)
+                connectDirectGameState(appContainer, credentials, gameState, logger)
             } else if (request.autoConnectName != null) {
                 val sge = request.sgeSettings(sgeSettings)
                 autoConnectGameState(appContainer, sge, gameState, request.autoConnectName)?.let { logger.e { it } }
+                (gameState.screen as? GameScreen.ErrorState)?.let { logger.e { "Forwarded window failed: ${it.message}" } }
             }
-            // A refused connection becomes an error screen instead of throwing; name it in the log.
-            (gameState.screen as? GameScreen.ErrorState)?.let { logger.e { "Forwarded window failed: ${it.message}" } }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

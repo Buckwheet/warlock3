@@ -248,6 +248,7 @@ object SingleInstanceHelper {
     fun startServer(
         portFile: File,
         logger: Logger,
+        onBeginShutdown: () -> Unit = {},
         onLaunchReceived: (LaunchRequest, Long) -> Boolean,
     ): SingleInstanceListener? {
         val server =
@@ -262,7 +263,7 @@ object SingleInstanceHelper {
             server.close()
             return null
         }
-        return SingleInstanceListener(server, portFile, logger).start(onLaunchReceived)
+        return SingleInstanceListener(server, portFile, logger, onBeginShutdown).start(onLaunchReceived)
     }
 }
 
@@ -271,11 +272,13 @@ class SingleInstanceListener internal constructor(
     private val server: ServerSocket,
     private val portFile: File,
     private val logger: Logger,
+    private val onBeginShutdown: () -> Unit = {},
 ) : AutoCloseable {
     val localPort: Int = server.localPort
 
     private val stateLock = Any()
     private val clients = mutableMapOf<Socket, Thread>()
+    private val reading = ConcurrentHashMap.newKeySet<Socket>()
     private var shutdownHook: Thread? = null
     private var listener: Thread? = null
 
@@ -307,9 +310,10 @@ class SingleInstanceListener internal constructor(
             hook = shutdownHook.also { shutdownHook = null }
             listener = this.listener
         }
+        onBeginShutdown()
         val current = Thread.currentThread()
         clients.forEach { (socket, worker) ->
-            runCatching { socket.close() }
+            if (worker !== current && socket in reading) runCatching { socket.close() }
             if (worker !== current) runCatching { worker.join() }
         }
         // During JVM shutdown this hook is already running and cannot be removed; either way an
@@ -329,6 +333,7 @@ class SingleInstanceListener internal constructor(
                     return
                 }
                 clients[client] = worker
+                reading.add(client)
                 worker.start()
             }
         }
@@ -345,13 +350,17 @@ class SingleInstanceListener internal constructor(
                     val reader = socket.getInputStream().bufferedReader(Charsets.UTF_8)
                     // The deadline is its own line, so the payload read below is bounded by it too.
                     val deadline = reader.readLine()?.removePrefix("_deadline=")?.toLongOrNull() ?: return@use
-                    val budgetMillis =
-                        (deadline - System.currentTimeMillis() - 400L).coerceAtMost(SingleInstanceHelper.DEFAULT_TIMEOUT_MILLIS)
-                    if (budgetMillis <= 0) return@use
-                    socket.soTimeout = budgetMillis.toInt()
-                    val request = LaunchRequest.fromPayload(reader.readLine() ?: return@use) ?: return@use
+                    socket.soTimeout =
+                        (deadline - System.currentTimeMillis()).coerceIn(1L, SingleInstanceHelper.DEFAULT_TIMEOUT_MILLIS).toInt()
+                    val line = reader.readLine() ?: return@use
+                    // The client owns its reply from here, even if teardown starts now.
+                    reading.remove(socket)
+                    val request = LaunchRequest.fromPayload(line) ?: return@use
+                    // Recompute: a slow payload must not outlive the caller's own deadline.
+                    val remaining = (deadline - System.currentTimeMillis() - 400L).coerceAtMost(SingleInstanceHelper.DEFAULT_TIMEOUT_MILLIS)
+                    if (remaining <= 0) return@use
                     // Before the acknowledgement: the sender exits on "OK" and will not retry.
-                    if (!onLaunchReceived(request, budgetMillis)) return@use
+                    if (!onLaunchReceived(request, remaining)) return@use
                     socket.getOutputStream().bufferedWriter(Charsets.UTF_8).apply {
                         write("OK\n")
                         flush()
@@ -359,6 +368,7 @@ class SingleInstanceListener internal constructor(
                 }.onFailure { if (!closed) logger.w(it) { "Failed to handle a single-instance launch" } }
             }
         } finally {
+            reading.remove(socket)
             synchronized(stateLock) { clients.remove(socket) }
         }
     }

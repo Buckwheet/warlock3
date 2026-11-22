@@ -10,6 +10,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
@@ -354,6 +355,89 @@ class SingleInstanceTest {
                     assertTrue(elapsed < 1_500, "listener waited ${elapsed}ms")
                 }
             } finally {
+                server.close()
+            }
+        }
+    }
+
+    @Test
+    fun `a payload that arrives after its deadline is not admitted`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            val admission = LaunchAdmission(timeoutMillis = 10_000)
+            val server =
+                assertNotNull(
+                    SingleInstanceHelper.startServer(portFile, logger) { request, budget ->
+                        admission.admit(request, budget)
+                    },
+                )
+            try {
+                Socket().use { client ->
+                    client.connect(InetSocketAddress("127.0.0.1", server.localPort), 2_000)
+                    client.soTimeout = 5_000
+                    val deadline = System.currentTimeMillis() + 1_400
+                    client.getOutputStream().bufferedWriter(Charsets.UTF_8).run {
+                        write("_deadline=$deadline\n")
+                        flush()
+                    }
+                    // The payload is complete but slower than the caller's own cutoff.
+                    Thread.sleep(1_200)
+                    client.getOutputStream().bufferedWriter(Charsets.UTF_8).run {
+                        write("${LaunchRequest(autoConnectName = "Alice").toPayload()}\n")
+                        flush()
+                    }
+                    assertNull(client.getInputStream().bufferedReader(Charsets.UTF_8).readLine())
+                }
+                // No window may open once the caller has fallen back to its own process.
+                assertNull(admission.requests.tryReceive().getOrNull())
+            } finally {
+                server.close()
+            }
+        }
+    }
+
+    @Test
+    fun `a window registered before teardown still gets its acknowledgement`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            val admission = LaunchAdmission(timeoutMillis = 10_000)
+            val registered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val server =
+                assertNotNull(
+                    SingleInstanceHelper.startServer(portFile, logger) { request, budget ->
+                        // Hold the worker between its window registration and its "OK" write.
+                        val accepted = admission.admit(request, budget)
+                        registered.countDown()
+                        release.await(5, TimeUnit.SECONDS)
+                        accepted
+                    },
+                )
+            try {
+                val delegated = CompletableDeferred<Boolean>()
+                val sender =
+                    thread(isDaemon = true) {
+                        delegated.complete(
+                            SingleInstanceHelper.tryDelegateToExisting(
+                                portFile,
+                                LaunchRequest(autoConnectName = "Alice"),
+                                logger,
+                            ),
+                        )
+                    }
+                val pending = runBlocking { withTimeout(5_000) { admission.requests.receive() } }
+                assertTrue(admission.accept(pending) {})
+                assertTrue(registered.await(5, TimeUnit.SECONDS))
+                // Teardown starts while the accepted window's acknowledgement is still unwritten.
+                val closer = thread(isDaemon = true) { server.close() }
+                Thread.sleep(300)
+                release.countDown()
+                sender.join(5_000)
+                closer.join(5_000)
+                // The reply was flushed: the caller did not fall back and start a second process.
+                assertEquals(true, runBlocking { delegated.await() })
+            } finally {
+                release.countDown()
                 server.close()
             }
         }
