@@ -1213,6 +1213,7 @@ class SingleInstanceTest {
                     // Delegation must give up within its 300ms launch + 500ms confirmation budget.
                     // Running it off-thread keeps a deadline regression from hanging the test instead.
                     val outcome = AtomicReference<SingleInstanceListener?>()
+                    val refused = AtomicBoolean(false)
                     val completed = CountDownLatch(1)
                     val started = System.nanoTime()
                     worker =
@@ -1224,6 +1225,7 @@ class SingleInstanceTest {
                                     LaunchRequest(autoConnectName = "Alice"),
                                     replyTimeoutMillis = 300,
                                     confirmTimeoutMillis = 500,
+                                    onRefused = { refused.set(true) },
                                 ) { _, _, _ -> true },
                             )
                             completed.countDown()
@@ -1231,6 +1233,8 @@ class SingleInstanceTest {
                     val elapsed = { TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) }
                     assertTrue(completed.await(2, TimeUnit.SECONDS), "delegation took over ${elapsed()}ms")
                     assertNull(outcome.get())
+                    // Unknown, not refused: a refusal would send Main.kt on to start locally.
+                    assertFalse(refused.get())
                     assertTrue(launchRead.await(5, TimeUnit.SECONDS))
                     assertTrue(queries.get() >= 1, "confirmation never queried the silent peer")
                     assertTrue(elapsed() < 2_000, "delegation took ${elapsed()}ms")
