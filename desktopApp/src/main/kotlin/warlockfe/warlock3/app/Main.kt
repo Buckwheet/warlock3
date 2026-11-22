@@ -142,9 +142,6 @@ private val version = NucleusApp.version?.takeIf { it.isNotBlank() }
 // release behind it.
 private val isDev = version?.startsWith("0.0.0") ?: true
 
-private fun WindowBounds?.positionOr(default: WindowPosition) =
-    this?.let { b -> b.positionX?.let { x -> b.positionY?.let { y -> WindowPosition(x.dp, y.dp) } } } ?: default
-
 private class WarlockCommand : CliktCommand() {
     val port: Int? by option("-p", "--port", help = "Port to connect to").int()
     val host: String? by option("-H", "--host", help = "Host to connect to")
@@ -194,14 +191,15 @@ private class WarlockCommand : CliktCommand() {
         // A later launch opens a window here; scripted modes and --single-instance=false stay independent.
         val ownsEndpoint = singleInstance && !stdin && inputFiles.isEmpty()
         val portFile = File(appDirs.getUserConfigDir(), "single_instance.port")
-        // Created before the endpoint so early launches can queue on it while the database and
-        // Compose state come up, rather than being refused for arriving during a cold start.
+        // Before the endpoint: early launches queue on it while the database and Compose state come up.
         val admissionLock = Any()
         val admission = LaunchAdmission(admissionLock)
         var delegated = false
-        val singleInstance =
-            if (ownsEndpoint) {
-                try {
+        val endpoint =
+            if (!ownsEndpoint) {
+                null
+            } else {
+                runCatching {
                     SingleInstanceHelper
                         .acquireOrDelegate(
                             portFile = portFile,
@@ -211,13 +209,7 @@ private class WarlockCommand : CliktCommand() {
                             onQuery = admission::statusOf,
                             onLaunchReceived = admission::admit,
                         ).also { delegated = it == null }
-                } catch (e: java.io.IOException) {
-                    // Without a published endpoint this launch still runs, just without forwarding.
-                    logger.e(e) { "Could not start the single-instance listener" }
-                    null
-                }
-            } else {
-                null
+                }.onFailure { logger.e(it) { "Could not start the single-instance listener" } }.getOrNull()
             }
         if (delegated) {
             logger.i { "Forwarded this launch to the running Warlock instance" }
@@ -242,9 +234,8 @@ private class WarlockCommand : CliktCommand() {
                     runBlocking { container.initialize() }
                 }
             } catch (e: SettingsUnreadableException) {
-                // This process is exiting rather than opening windows: hand the endpoint straight to
-                // the next launch instead of leaving it published until the shutdown hook runs.
-                singleInstance?.close()
+                // Exiting without windows: hand the endpoint on rather than letting the hook retire it.
+                endpoint?.close()
                 reportUnreadableSettingsAndExit(e.problem, logger)
             }
         val simuCert = runBlocking { Res.readBytes("files/simu.pem") }
@@ -426,7 +417,9 @@ private class WarlockCommand : CliktCommand() {
                                 WindowState(
                                     width = (bounds?.width ?: initialWidth).dp,
                                     height = (bounds?.height ?: initialHeight).dp,
-                                    position = bounds.positionOr(WindowPosition.PlatformDefault),
+                                    position =
+                                        bounds?.positionX?.let { x -> bounds.positionY?.let { y -> WindowPosition(x.dp, y.dp) } }
+                                            ?: WindowPosition.PlatformDefault,
                                 )
                             }
                         // Where this window's game screen publishes its dock state.
@@ -453,9 +446,7 @@ private class WarlockCommand : CliktCommand() {
                                     if (games.none { it === gameState }) return@withLock
                                     // Join a login in flight: it must not hand a client to a window that is gone.
                                     loginJobs.remove(gameState)?.cancelAndJoin()
-                                    (gameState.screen as? GameScreen.ConnectedGameState)?.let {
-                                        runCatching { it.viewModel.close() }
-                                    }
+                                    (gameState.screen as? GameScreen.ConnectedGameState)?.let { runCatching { it.viewModel.close() } }
                                     val exit =
                                         synchronized(admissionLock) {
                                             games.remove(gameState)
@@ -514,17 +505,17 @@ private class WarlockCommand : CliktCommand() {
                                 )
                                 LaunchedEffect(windowState, connectedCharacter?.id) {
                                     val characterId = connectedCharacter?.id ?: return@LaunchedEffect
-                                    val saved =
-                                        appContainer.characterSettingsRepository
-                                            .getMainWindowBounds(characterId)
-                                            ?: return@LaunchedEffect
+                                    val repository = appContainer.characterSettingsRepository
+                                    val saved = repository.getMainWindowBounds(characterId) ?: return@LaunchedEffect
                                     // Explicit per-window overrides (command line or forwarded) win field by field.
-                                    val sizeOverridden = bounds?.width != null || bounds?.height != null
-                                    if (!sizeOverridden && saved.width >= 240 && saved.height >= 240) {
+                                    if (bounds?.width == null && bounds?.height == null && saved.width >= 240 && saved.height >= 240) {
                                         windowState.size = DpSize(saved.width.dp, saved.height.dp)
                                     }
-                                    val positionOverridden = bounds?.positionX != null || bounds?.positionY != null
-                                    if (!positionOverridden) windowState.position = WindowPosition(saved.x.dp, saved.y.dp)
+                                    if (bounds?.positionX == null &&
+                                        bounds?.positionY == null
+                                    ) {
+                                        windowState.position = WindowPosition(saved.x.dp, saved.y.dp)
+                                    }
                                 }
                                 LaunchedEffect(windowState) {
                                     snapshotFlow { windowState.size }
@@ -574,8 +565,7 @@ private class WarlockCommand : CliktCommand() {
                         )
                     }
                 }
-                // Compose disposal is the teardown Nucleus runs before exiting; the JVM hook is the fallback.
-                DisposableEffect(Unit) { onDispose { singleInstance?.close() } }
+                DisposableEffect(Unit) { onDispose { endpoint?.close() } }
             }
         }
     }
@@ -726,10 +716,10 @@ private class WarlockCommand : CliktCommand() {
             host = host,
             port = port,
             key = key,
+            salFile = salFile?.let { File(it).absolutePath },
             sgeHost = sgeHost,
             sgePort = sgePort,
             sgeSecure = sgeSecure,
-            salFile = salFile?.let { File(it).absolutePath },
             exitOnDisconnect = exitOnDisconnect,
         )
 
@@ -807,13 +797,14 @@ private class WarlockCommand : CliktCommand() {
                 listOf(
                     GameState().apply {
                         autoConnectAttempted = true
-                        runBlocking { connectDirectGameState(appContainer, credentials, this@apply, logger) }
+                        val request = LaunchRequest(host = credentials.host, port = credentials.port, key = credentials.key)
+                        runBlocking { launchGame(appContainer, request, this@apply, sgeSettings, logger)?.let { logger.e { it } } }
                     },
                 )
             }
 
             autoConnectName != null -> {
-                listOf(createAutoConnectGameState(appContainer, sgeSettings))
+                listOf(createAutoConnectGameState(appContainer, sgeSettings, logger))
             }
 
             else -> {
@@ -848,66 +839,85 @@ private class WarlockCommand : CliktCommand() {
             }
         }
 
-    private suspend fun connectDirectGameState(
+    /** Connect [gameState] from a launch request, returning a failure message instead of exiting. */
+    private suspend fun launchGame(
         appContainer: AppContainer,
-        credentials: SimuGameCredentials,
+        request: LaunchRequest,
         gameState: GameState,
+        sgeSettings: SgeSettings,
         logger: Logger,
-    ) {
-        try {
-            appContainer.connectToGameUseCase(credentials, ConnectionProxySettings(false, null, null, null), gameState)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            logger.e(e) { "Failed to connect to Warlock" }
-        }
-        (gameState.screen as? GameScreen.ErrorState)?.let { logger.e { it.message } }
-    }
-
-    /** Build a [GameState] auto-connected to the named CLI connection via SGE. */
-    private fun createAutoConnectGameState(
-        appContainer: AppContainer,
-        sgeSettings: SgeSettings,
-    ): GameState =
-        GameState().apply {
-            autoConnectAttempted = true
-            runBlocking {
-                autoConnectGameState(appContainer, sgeSettings, this@apply, autoConnectName!!)?.let {
-                    println(it)
-                    exitProcess(-1)
-                }
-            }
-        }
-
-    private suspend fun autoConnectGameState(
-        appContainer: AppContainer,
-        sgeSettings: SgeSettings,
-        gameState: GameState,
-        name: String,
     ): String? {
+        val credentials =
+            request.salFile?.let { path ->
+                runCatching { parseSalCredentials(File(path).readText()) }
+                    .onFailure { logger.e(it) { "Failed to read $path: ${it.message}" } }
+                    .getOrNull()
+            }
+                ?: request.host?.let { host ->
+                    request.port?.let { port -> request.key?.let { key -> SimuGameCredentials(host, port, key) } }
+                }
+        if (credentials != null) {
+            return connectGame(appContainer, credentials, ConnectionProxySettings(false, null, null, null), gameState, logger)
+        }
+        val name = request.autoConnectName ?: return null
         val connection = appContainer.connectionRepository.getByName(name) ?: return "Invalid connection name: $name"
         // A telnet MUD needs no login server: dial it and open the game screen.
         if (connection.protocol == ConnectionProtocol.TELNET) {
             return (appContainer.connectToTelnetUseCase(connection, gameState) as? TelnetConnectResult.Failure)?.message
         }
+        val sge =
+            SgeSettings(
+                request.sgeHost ?: sgeSettings.host,
+                request.sgePort ?: sgeSettings.port,
+                sgeSettings.certificate,
+                request.sgeSecure ?: sgeSettings.secure,
+            )
         val sgeClient = appContainer.sgeClientFactory.create()
         val result =
             try {
-                sgeClient.autoConnect(sgeSettings, connection)
+                sgeClient.autoConnect(sge, connection)
             } finally {
                 sgeClient.close()
             }
-        if (result is AutoConnectResult.Failure) return result.reason
-        val credentials = (result as AutoConnectResult.Success).credentials
-        return try {
-            appContainer.connectToGameUseCase(credentials, connection.proxySettings, gameState)
-            null
+        return if (result is AutoConnectResult.Failure) {
+            result.reason
+        } else {
+            connectGame(appContainer, (result as AutoConnectResult.Success).credentials, connection.proxySettings, gameState, logger)
+        }
+    }
+
+    private suspend fun connectGame(
+        appContainer: AppContainer,
+        credentials: SimuGameCredentials,
+        proxySettings: ConnectionProxySettings,
+        gameState: GameState,
+        logger: Logger,
+    ): String? =
+        try {
+            appContainer.connectToGameUseCase(credentials, proxySettings, gameState)
+            (gameState.screen as? GameScreen.ErrorState)?.message
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            logger.e(e) { "Failed to connect to Warlock" }
             "Error connecting to server: ${e.message}"
         }
-    }
+
+    /** Build a [GameState] auto-connected to the named CLI connection via SGE. */
+    private fun createAutoConnectGameState(
+        appContainer: AppContainer,
+        sgeSettings: SgeSettings,
+        logger: Logger,
+    ): GameState =
+        GameState().apply {
+            autoConnectAttempted = true
+            runBlocking {
+                launchGame(appContainer, LaunchRequest(autoConnectName = autoConnectName), this@apply, sgeSettings, logger)?.let {
+                    println(it)
+                    exitProcess(-1)
+                }
+            }
+        }
 
     private suspend fun connectDelegatedGameState(
         appContainer: AppContainer,
@@ -917,32 +927,13 @@ private class WarlockCommand : CliktCommand() {
         logger: Logger,
     ) {
         try {
-            val credentials =
-                request.salFile?.let { path ->
-                    runCatching { parseSalCredentials(File(path).readText()) }
-                        .onFailure { logger.e { "Failed to read $path: ${it.message}" } }
-                        .getOrNull()
-                } ?: if (request.host != null && request.port != null && request.key != null) {
-                    SimuGameCredentials(request.host, request.port, request.key)
-                } else {
-                    null
-                }
-            if (credentials != null) {
-                connectDirectGameState(appContainer, credentials, gameState, logger)
-            } else if (request.autoConnectName != null) {
-                val sge = request.sgeSettings(sgeSettings)
-                autoConnectGameState(appContainer, sge, gameState, request.autoConnectName)?.let { logger.e { it } }
-                (gameState.screen as? GameScreen.ErrorState)?.let { logger.e { "Forwarded window failed: ${it.message}" } }
-            }
+            launchGame(appContainer, request, gameState, sgeSettings, logger)?.let { logger.e { "Forwarded window failed: $it" } }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             logger.e(e) { "Failed to open the forwarded window" }
         }
     }
-
-    private fun LaunchRequest.sgeSettings(defaults: SgeSettings): SgeSettings =
-        SgeSettings(sgeHost ?: defaults.host, sgePort ?: defaults.port, defaults.certificate, sgeSecure ?: defaults.secure)
 
     private fun buildUpdater(clientSettings: ClientSettingRepository): ChannelUpdater {
         val resolvedVersion = version ?: "0.0.0"

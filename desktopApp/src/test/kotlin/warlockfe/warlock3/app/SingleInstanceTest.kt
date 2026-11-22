@@ -53,12 +53,15 @@ class SingleInstanceTest {
 
     @Test
     fun `payload tolerates bad numbers`() {
-        val decoded = LaunchRequest.fromPayload("width=wide&height=720&port=nope&sgeSecure=sometimes")
+        // Fields in constructor order, so a bad number decodes as absent rather than failing the launch.
+        val fields = listOf("", "wide", "720", "nope", "", "", "nope", "", "", "", "", "sometimes", "")
+        val decoded = LaunchRequest.fromPayload(fields.joinToString("|"))
         assertNull(decoded?.width)
         assertEquals(720, decoded?.height)
         assertNull(decoded?.port)
         assertNull(decoded?.sgeSecure)
         assertEquals(false, decoded?.exitOnDisconnect)
+        assertNull(LaunchRequest.fromPayload("only|two"))
     }
 
     @Test
@@ -68,7 +71,7 @@ class SingleInstanceTest {
             val received = LinkedBlockingQueue<LaunchRequest>()
             val server =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(portFile, logger) { request, _, _ ->
+                    SingleInstanceHelper.acquireOrDelegate(portFile, logger, LaunchRequest()) { request, _, _ ->
                         received.offer(request)
                         true
                     },
@@ -87,7 +90,7 @@ class SingleInstanceTest {
     fun `closing the endpoint hangs up its client and stops the listener`() {
         withTempDir { dir ->
             val portFile = File(dir, "single_instance.port")
-            val server = assertNotNull(SingleInstanceHelper.startServer(portFile, logger) { _, _, _ -> true })
+            val server = assertNotNull(SingleInstanceHelper.acquireOrDelegate(portFile, logger, LaunchRequest()) { _, _, _ -> true })
             try {
                 Socket().use { client ->
                     client.connect(InetSocketAddress("127.0.0.1", server.localPort), 2000)
@@ -119,7 +122,7 @@ class SingleInstanceTest {
     fun `a refused launch is not acknowledged`() {
         withTempDir { dir ->
             val portFile = File(dir, "single_instance.port")
-            val server = assertNotNull(SingleInstanceHelper.startServer(portFile, logger) { _, _, _ -> false })
+            val server = assertNotNull(SingleInstanceHelper.acquireOrDelegate(portFile, logger, LaunchRequest()) { _, _, _ -> false })
             try {
                 // No "OK": the caller starts its own process rather than exiting with no window.
                 assertFalse(SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger))
@@ -182,7 +185,7 @@ class SingleInstanceTest {
             val received = LinkedBlockingQueue<LaunchRequest>()
             val successor =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(portFile, logger) { request, _, _ ->
+                    SingleInstanceHelper.acquireOrDelegate(portFile, logger, LaunchRequest()) { request, _, _ ->
                         received.offer(request)
                         true
                     },
@@ -265,7 +268,7 @@ class SingleInstanceTest {
             val received = LinkedBlockingQueue<LaunchRequest>()
             val server =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(portFile, logger) { request, _, _ ->
+                    SingleInstanceHelper.acquireOrDelegate(portFile, logger, LaunchRequest()) { request, _, _ ->
                         received.offer(request)
                         true
                     },
@@ -299,7 +302,7 @@ class SingleInstanceTest {
             val registered = mutableListOf<LaunchRequest>()
             val server =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(portFile, logger) { request, budget, id ->
+                    SingleInstanceHelper.acquireOrDelegate(portFile, logger, LaunchRequest()) { request, budget, id ->
                         admission.admit(request, budget, id)
                     },
                 )
@@ -346,7 +349,7 @@ class SingleInstanceTest {
     fun `the listener cuts a stalled payload read at the caller's deadline`() {
         withTempDir { dir ->
             val portFile = File(dir, "single_instance.port")
-            val server = assertNotNull(SingleInstanceHelper.startServer(portFile, logger) { _, _, _ -> true })
+            val server = assertNotNull(SingleInstanceHelper.acquireOrDelegate(portFile, logger, LaunchRequest()) { _, _, _ -> true })
             try {
                 Socket().use { client ->
                     client.connect(InetSocketAddress("127.0.0.1", server.localPort), 2_000)
@@ -377,7 +380,7 @@ class SingleInstanceTest {
             val callbackRan = CountDownLatch(1)
             val server =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(portFile, logger) { request, budget, id ->
+                    SingleInstanceHelper.acquireOrDelegate(portFile, logger, LaunchRequest()) { request, budget, id ->
                         callbackRan.countDown()
                         admission.admit(request, budget, id)
                     },
@@ -387,7 +390,9 @@ class SingleInstanceTest {
                     client.connect(InetSocketAddress("127.0.0.1", server.localPort), 2_000)
                     client.soTimeout = 5_000
                     val output = client.getOutputStream()
-                    val deadline = System.currentTimeMillis() + 1_200
+                    // The default payload is short: keep the cutoff early enough that the trickled
+                    // line still completes only after it.
+                    val deadline = System.currentTimeMillis() + 600
                     output.write("_deadline=$deadline\n".toByteArray(Charsets.UTF_8))
                     output.flush()
                     // Trickle the payload: every chunk resets the listener's read timeout, so it
@@ -421,9 +426,10 @@ class SingleInstanceTest {
             val heldOnce = AtomicBoolean(false)
             val server =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(
+                    SingleInstanceHelper.acquireOrDelegate(
                         portFile,
                         logger,
+                        request = LaunchRequest(),
                         onQuery = admission::statusOf,
                     ) { request, budget, id ->
                         val accepted = admission.admit(request, budget, id)
@@ -472,9 +478,10 @@ class SingleInstanceTest {
             val queryHeld = CountDownLatch(1)
             val server =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(
+                    SingleInstanceHelper.acquireOrDelegate(
                         portFile,
                         logger,
+                        request = LaunchRequest(),
                         onQuery = { id ->
                             // Hold every confirmation past its own deadline: the primary is alive and
                             // has registered the window, so the caller must keep asking, not fall back.
@@ -534,9 +541,10 @@ class SingleInstanceTest {
             val shutdownBegan = CountDownLatch(1)
             val server =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(
+                    SingleInstanceHelper.acquireOrDelegate(
                         portFile,
                         logger,
+                        request = LaunchRequest(),
                         onBeginShutdown = { shutdownBegan.countDown() },
                     ) { request, budget, id ->
                         admission.admit(request, budget, id)
@@ -582,7 +590,7 @@ class SingleInstanceTest {
             val release = CountDownLatch(1)
             val server =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(portFile, logger) { request, budget, id ->
+                    SingleInstanceHelper.acquireOrDelegate(portFile, logger, LaunchRequest()) { request, budget, id ->
                         val accepted = admission.admit(request, budget, id)
                         registered.countDown()
                         release.await(5, TimeUnit.SECONDS)
@@ -633,7 +641,7 @@ class SingleInstanceTest {
             val release = CountDownLatch(1)
             val server =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(portFile, logger) { request, budget, id ->
+                    SingleInstanceHelper.acquireOrDelegate(portFile, logger, LaunchRequest()) { request, budget, id ->
                         // Hold the worker between its window registration and its "OK" write.
                         val accepted = admission.admit(request, budget, id)
                         registered.countDown()
@@ -732,7 +740,7 @@ class SingleInstanceTest {
             val registered = mutableListOf<LaunchRequest>()
             val server =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(portFile, logger) { request, cutoff, id ->
+                    SingleInstanceHelper.acquireOrDelegate(portFile, logger, LaunchRequest()) { request, cutoff, id ->
                         // Stall exactly between the listener computing its cutoff and admission,
                         // which is where the sender's confirmation can already have been answered NO.
                         cutoffSeen.set(cutoff)
@@ -785,9 +793,10 @@ class SingleInstanceTest {
             val queryAttempts = AtomicInteger()
             val server =
                 assertNotNull(
-                    SingleInstanceHelper.startServer(
+                    SingleInstanceHelper.acquireOrDelegate(
                         portFile,
                         logger,
+                        request = LaunchRequest(),
                         onQuery = { id ->
                             when (queryAttempts.incrementAndGet()) {
                                 // The query socket ends without a reply (the sender reads EOF).
@@ -845,6 +854,109 @@ class SingleInstanceTest {
             }
         }
     }
+
+    @Test
+    fun `a truncated confirmation reply is not a refusal`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            // A primary that closes the launch socket without replying, then writes part of a line
+            // before closing each confirmation: only a complete frame may decide the launch.
+            ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { primary ->
+                portFile.writeText(primary.localPort.toString())
+                val queries = AtomicInteger()
+                thread(isDaemon = true) {
+                    while (true) {
+                        val client = runCatching { primary.accept() }.getOrNull() ?: break
+                        thread(isDaemon = true) {
+                            client.use {
+                                val line = it.getInputStream().bufferedReader(Charsets.UTF_8).readLine() ?: return@use
+                                if (!line.startsWith("_query=")) return@use
+                                val reply =
+                                    when (queries.incrementAndGet()) {
+                                        1 -> "N"
+                                        2 -> "NO"
+                                        else -> "OK\n"
+                                    }
+                                it.getOutputStream().write(reply.toByteArray(Charsets.UTF_8))
+                                it.getOutputStream().flush()
+                            }
+                        }
+                    }
+                }
+                val request = LaunchRequest(autoConnectName = "Alice")
+                assertTrue(
+                    SingleInstanceHelper.tryDelegateToExisting(portFile, request, logger, replyTimeoutMillis = 200),
+                )
+                // Both truncated replies were ambiguous, so confirmation asked again before the
+                // complete "OK" that proves the window is on screen.
+                assertEquals(3, queries.get())
+            }
+        }
+    }
+
+    @Test
+    fun `expiry is observed before the decision so a window registered meanwhile still confirms`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            val admission = LaunchAdmission(timeoutMillis = 10_000)
+            val staleRead = CountDownLatch(1)
+            val registered = CountDownLatch(1)
+            val cutoff = System.currentTimeMillis() + 2_000
+            val server =
+                assertNotNull(
+                    SingleInstanceHelper.acquireOrDelegate(
+                        portFile,
+                        logger,
+                        request = LaunchRequest(),
+                        onQuery = { id ->
+                            // The decision is read while undecided; then the window registers and the
+                            // caller's cutoff passes before that stale answer is returned.
+                            val stale = admission.statusOf(id)
+                            staleRead.countDown()
+                            registered.await(5, TimeUnit.SECONDS)
+                            while (System.currentTimeMillis() <= cutoff) Thread.sleep(10)
+                            stale
+                        },
+                    ) { _, _, _ -> true },
+                )
+            try {
+                val sender = thread(isDaemon = true) { admission.admit(LaunchRequest(), id = "launch-1") }
+                val pending = runBlocking { withTimeout(5_000) { admission.requests.receive() } }
+                val answers = CompletableDeferred<String?>()
+                thread(isDaemon = true) { answers.complete(query(server.localPort, "launch-1", cutoff)) }
+                assertTrue(staleRead.await(5, TimeUnit.SECONDS))
+                // The window registers after the stale read, before the launch's own cutoff.
+                assertTrue(admission.accept(pending) {})
+                registered.countDown()
+                // Answering "NO" here would have used a decision read before that registration.
+                assertEquals("PENDING", runBlocking { withTimeout(10_000) { answers.await() } })
+                // Observed after the cutoff, the decision is final: the window already exists.
+                assertEquals("OK", query(server.localPort, "launch-1", cutoff))
+                sender.join(5_000)
+                assertFalse(sender.isAlive)
+            } finally {
+                registered.countDown()
+                server.close()
+            }
+        }
+    }
+
+    private fun query(
+        port: Int,
+        id: String,
+        cutoff: Long,
+    ): String? =
+        Socket().use { client ->
+            client.connect(InetSocketAddress("127.0.0.1", port), 2_000)
+            client.soTimeout = 5_000
+            client
+                .getOutputStream()
+                .bufferedWriter(Charsets.UTF_8)
+                .apply {
+                    write("_query=$id&deadline=$cutoff\n")
+                }.flush()
+            client.getInputStream().bufferedReader(Charsets.UTF_8).readLine()
+        }
 
     private fun withTempDir(block: (File) -> Unit) {
         val dir = Files.createTempDirectory("warlock-single-instance").toFile()
