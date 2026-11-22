@@ -7,6 +7,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.core.prefs.SettingsProblems
 import warlockfe.warlock3.core.prefs.config.ClientConfigStore
@@ -20,11 +21,10 @@ import warlockfe.warlock3.wrayth.network.WraythClient
 import java.io.File
 import java.nio.file.Files
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
-// The pre-login lines wait in a bounded buffer, the character logger is shut by close(), and both
-// happen even when an assertion fails half way through.
 class WraythLogBufferTests {
     private val opened = mutableListOf<FileLogger>()
     private val clients = mutableListOf<WraythClient>()
@@ -40,34 +40,42 @@ class WraythLogBufferTests {
                 val client = newClient(dir, scope, listOf("<mode id='GAME'/>") + nav + app)
                 client.awaitDisconnect()
                 withTimeout(10.seconds) { while (logFile(dir).lastOrNull() != app) delay(10) }
-                assertTrue(logFile(dir).let { it.size == WraythClient.MAX_LOG_BUFFER_SIZE && it.first() == "<nav rm='2'/>" })
+                val logged = logFile(dir)
+                assertTrue(logged.size == WraythClient.MAX_LOG_BUFFER_SIZE && logged.first() == "<nav rm='2'/>")
+                // Capture the writer under the log lock; the rejection below must not be a map lookup.
+                val writer = writers(client).single()
                 client.close()
                 // The cleanup holds logMutex across the writer close, so this waits it out.
                 awaitClosed(client)
-                opened.single().write("<nav rm='dropped'/>", false, LogType.COMPLETE)
-                delay(100)
-                assertTrue(logFile(dir).none { it.contains("dropped") })
+                assertEquals(0, logState(client).second)
+                writer.write("<nav rm='dropped'/>", false, LogType.COMPLETE)
+                // The closed writer drops the line without touching the file.
+                assertEquals(logged, logFile(dir))
                 // A session closed before <app> names a character drops only the pending lines.
                 val pending = newClient(dir, scope, listOf("<nav rm='1'/>"))
                 pending.awaitDisconnect()
-                assertTrue((value(pending, "logBuffer") as ArrayDeque<*>).isNotEmpty())
+                assertTrue(logState(pending).second > 0)
                 pending.close()
                 awaitClosed(pending)
-                assertTrue((value(pending, "logBuffer") as ArrayDeque<*>).isEmpty())
+                assertEquals(0, logState(pending).second)
             } finally {
                 clients.forEach { it.close() }
                 scope.cancel()
-                opened.forEach { it.close() }
+                withTimeoutOrNull(10.seconds) { clients.forEach { awaitClosed(it) } }
+                opened.toList().forEach { it.close() }
                 File(dir).deleteRecursively()
             }
         }
 
     private suspend fun WraythClient.awaitDisconnect() = withTimeout(10.seconds) { disconnected.first { it } }
 
-    private suspend fun awaitClosed(client: WraythClient) =
-        withTimeout(10.seconds) {
-            val mutex = value(client, "logMutex") as Mutex
-            while (!mutex.withLock { value(client, "logClosed") as Boolean }) delay(1)
+    private suspend fun awaitClosed(client: WraythClient) = withTimeout(10.seconds) { while (!logState(client).first) delay(1) }
+
+    private suspend fun writers(client: WraythClient): List<FileLogger> = (value(client, "logMutex") as Mutex).withLock { opened.toList() }
+
+    private suspend fun logState(client: WraythClient): Pair<Boolean, Int> =
+        (value(client, "logMutex") as Mutex).withLock {
+            (value(client, "logClosed") as Boolean) to (value(client, "logBuffer") as ArrayDeque<*>).size
         }
 
     private fun value(
