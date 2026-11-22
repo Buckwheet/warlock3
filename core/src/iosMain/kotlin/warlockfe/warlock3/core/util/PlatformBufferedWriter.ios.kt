@@ -11,6 +11,7 @@ import platform.Foundation.closeFile
 import platform.Foundation.create
 import platform.Foundation.dataUsingEncoding
 import platform.Foundation.fileHandleForWritingAtPath
+import platform.Foundation.seekToEndOfFile
 import platform.Foundation.synchronizeFile
 import platform.Foundation.writeData
 
@@ -28,7 +29,7 @@ actual class PlatformBufferedWriter(
             if (!NSFileManager.defaultManager.fileExistsAtPath(pathStr)) {
                 NSFileManager.defaultManager.createFileAtPath(pathStr, null, null)
             }
-            fileHandle = NSFileHandle.fileHandleForWritingAtPath(pathStr)
+            fileHandle = NSFileHandle.fileHandleForWritingAtPath(pathStr)?.apply { seekToEndOfFile() }
         } catch (_: Exception) {
             // ignore exceptions
         }

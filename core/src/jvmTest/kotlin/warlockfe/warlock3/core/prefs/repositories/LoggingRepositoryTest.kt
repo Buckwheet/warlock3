@@ -114,8 +114,9 @@ class LoggingRepositoryTest {
                 repository.logSimple("other") { "another" }
                 repository.closeLogger("tholan")
                 assertWriterClosed(opened[0])
+                repository.logSimple("other") { "still open" }
                 repository.logSimple("tholan") { "recovered" }
-                assertTrue(opened.size == 3, "closeLogger opened a fresh logger")
+                assertTrue(opened.size == 3, "closeLogger only closed tholan")
                 repository.close()
                 assertWriterClosed(opened[1])
                 assertWriterClosed(opened[2])
@@ -123,10 +124,8 @@ class LoggingRepositoryTest {
                 repository.logSimple("other") { "another line" }
                 assertTrue(opened.size == 5, "closed loggers are replaced")
                 repository.close()
-                assertLogged("tholan", "stunned")
-                assertLogged("tholan", "recovered")
-                assertLogged("tholan", "after close")
-                assertLogged("other", "another line")
+                listOf("stunned", "recovered", "after close").forEach { assertLogged("tholan", it) }
+                listOf("another", "still open", "another line").forEach { assertLogged("other", it) }
             }
         } finally {
             scope.cancel()
@@ -137,8 +136,7 @@ class LoggingRepositoryTest {
     private fun assertWriterClosed(logger: FileLogger) {
         val writer = FileLogger::class.java.getDeclaredField("writer").apply { isAccessible = true }
         val platformWriter = writer.get(logger) as PlatformBufferedWriter
-        val jvmWriter =
-            PlatformBufferedWriter::class.java.getDeclaredField("writer").apply { isAccessible = true }
+        val jvmWriter = PlatformBufferedWriter::class.java.getDeclaredField("writer").apply { isAccessible = true }
         assertFailsWith<IOException> { (jvmWriter.get(platformWriter) as BufferedWriter).write("closed") }
     }
 
@@ -161,8 +159,7 @@ class LoggingRepositoryTest {
         name: String,
         message: String,
     ) {
-        val found = awaitLoggedLine(name)?.lines()?.any { it.endsWith(message) } == true
-        assertTrue(found, "expected a line ending in \"$message\"")
+        assertTrue(awaitLoggedLine(name)?.lines()?.any { it.endsWith(message) } == true, "expected a line ending in \"$message\"")
     }
 
     /** [FileLogger] writes on a thread of its own, so the line lands a moment after logging it. */
