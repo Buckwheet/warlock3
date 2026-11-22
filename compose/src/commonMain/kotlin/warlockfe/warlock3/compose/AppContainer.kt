@@ -123,8 +123,12 @@ class AppContainer(
      * native file descriptors, so creating one per login/connect leaked both; the sockets are
      * handed this one instead, and [close] is the only place that closes it. Only a selector that
      * something asked for is built, so closing a container that never connected touches nothing.
+     * Ktor's JVM selector exposes no job of its own, so the actor runs under [selectorJob]: closing
+     * the selector drains it, and completing that job is what lets [close] await the teardown
+     * instead of exiting with the NIO thread still winding down.
      */
-    private val lazySelectorManager = lazy { SelectorManager(ioDispatcher) }
+    private val selectorJob = SupervisorJob()
+    private val lazySelectorManager = lazy { SelectorManager(selectorJob + ioDispatcher) }
 
     val selectorManager: SelectorManager get() = lazySelectorManager.value
 
@@ -568,11 +572,15 @@ class AppContainer(
     suspend fun close() {
         if (lazySelectorManager.isInitialized()) {
             selectorManager.close()
-            withTimeoutOrNull(closeTimeout) { selectorManager.coroutineContext[Job]?.join() }
+            selectorJob.complete()
+            withTimeoutOrNull(closeTimeout) { selectorJob.join() }
         }
         if (lazyMudMobileHttpClient.isInitialized()) {
             mudMobileHttpClient.close()
-            withTimeoutOrNull(closeTimeout) { mudMobileHttpClient.coroutineContext[Job]?.join() }
+            // The client's own job can finish while CIO's separate cleanup coroutine is still
+            // closing the engine's selector, so wait on the engine's job instead of the client's.
+            val engineJob = mudMobileHttpClient.engine.coroutineContext[Job]
+            withTimeoutOrNull(closeTimeout) { engineJob?.join() }
         }
     }
 
