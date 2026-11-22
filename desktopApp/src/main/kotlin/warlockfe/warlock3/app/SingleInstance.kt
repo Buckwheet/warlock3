@@ -5,6 +5,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
+import warlockfe.warlock3.core.sge.SgeSettings
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -13,6 +14,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.channels.FileChannel
@@ -20,6 +22,9 @@ import java.nio.file.StandardOpenOption
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -40,10 +45,14 @@ data class LaunchRequest(
 ) {
     val hasLoginTarget: Boolean get() = autoConnectName != null || salFile != null || (host != null && port != null && key != null)
 
+    fun sgeSettings(defaults: SgeSettings) =
+        SgeSettings(sgeHost ?: defaults.host, sgePort ?: defaults.port, defaults.certificate, sgeSecure ?: defaults.secure)
+
     fun toPayload(): String =
-        listOf(autoConnectName, width, height, positionX, positionY, host, port, key)
-            .plus(listOf(salFile, sgeHost, sgePort, sgeSecure, exitOnDisconnect))
-            .joinToString("|") { value -> value?.let { URLEncoder.encode(it.toString(), Charsets.UTF_8) } ?: "" }
+        (
+            listOf(autoConnectName, width, height, positionX, positionY, host, port, key) +
+                listOf(salFile, sgeHost, sgePort, sgeSecure, exitOnDisconnect)
+        ).joinToString("|") { value -> value?.let { URLEncoder.encode(it.toString(), Charsets.UTF_8) } ?: "" }
 
     companion object {
         private const val FIELD_COUNT = 13
@@ -98,7 +107,6 @@ class LaunchAdmission(
     private val settled = mutableMapOf<String, Boolean>()
     val requests = Channel<PendingLaunch>(Channel.UNLIMITED)
 
-    /** Settle no later than the absolute epoch [cutoffMillis]: waiting for the lock counts against it. */
     fun admit(
         request: LaunchRequest,
         cutoffMillis: Long = System.currentTimeMillis() + timeoutMillis,
@@ -124,7 +132,6 @@ class LaunchAdmission(
 
     fun statusOf(id: String): Boolean? = synchronized(lock) { settled[id] }
 
-    /** Register the window and acknowledge it under one claim on the admission. */
     fun accept(
         launch: PendingLaunch,
         register: () -> Unit,
@@ -156,7 +163,6 @@ class LaunchAdmission(
 
 private typealias Endpoint = Pair<Int, String>
 
-/** Read a complete line no later than [deadline]: EOF frames nothing and trickled bytes extend nothing. */
 private fun readLine(
     socket: Socket,
     input: InputStream,
@@ -177,6 +183,25 @@ private fun readLine(
 private fun Socket.reply(text: String) {
     getOutputStream().write("$text\n".toByteArray(Charsets.UTF_8))
     getOutputStream().flush()
+}
+
+private val writeTimer: ScheduledExecutorService by lazy {
+    Executors.newSingleThreadScheduledExecutor { Thread(it, "Warlock-SingleInstance-WriteTimer").apply { isDaemon = true } }
+}
+
+/** Write under [deadline]: a verified peer that stops reading must not hold the caller past it. */
+private fun Socket.replyBefore(
+    deadline: Long,
+    text: String,
+) {
+    val remaining = deadline - System.currentTimeMillis()
+    if (remaining <= 0) throw SocketTimeoutException("deadline passed")
+    val abort = writeTimer.schedule({ runCatching { close() } }, remaining, TimeUnit.MILLISECONDS)
+    try {
+        reply(text)
+    } finally {
+        abort.cancel(false)
+    }
 }
 
 object SingleInstanceHelper {
@@ -208,33 +233,27 @@ object SingleInstanceHelper {
 
     private enum class Delegation { Delegated, Refused, Absent }
 
-    /**
-     * Prove the endpoint's ownership, then deliver [request]. A failure before delivery may prove the
-     * endpoint stale; afterwards a lost or unrecognized reply is unknown until the peer confirms.
-     */
+    /** Prove ownership, then deliver [request]; once [confirming], lost replies stay unknown. */
     private fun exchange(
         port: Int,
         token: String,
         request: String,
         deadline: Long,
+        confirming: Boolean = false,
     ): Reply =
         Socket().use { socket ->
             var verified = false
             var submitted = false
             try {
                 val budget = deadline - System.currentTimeMillis()
-                // Nothing sent, nothing answered: no ownership proof, so the port is stale.
                 if (budget <= 0) return@use Reply.Unreachable
                 socket.connect(InetSocketAddress(HOST, port), budget.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
                 val input = socket.getInputStream()
-                socket.reply("_hello=$token")
-                // Anything but the token (EOF included) means something else owns the port now.
-                if (readLine(socket, input, deadline) != "WARLOCK:$token") return@use Reply.Stale
+                socket.replyBefore(deadline, "_hello=$token")
+                if (readLine(socket, input, deadline) != "WARLOCK:$token") return@use if (confirming) Reply.Ambiguous else Reply.Stale
                 verified = true
-                socket.reply(request)
-                // Confirmation may only follow a complete delivery: the window may already exist.
+                socket.replyBefore(deadline, request)
                 submitted = true
-                // A live primary's unrecognized answer cannot prove the launch was not admitted.
                 when (readLine(socket, input, deadline)) {
                     "OK" -> Reply.Ok
                     "NO" -> Reply.Refused
@@ -242,10 +261,9 @@ object SingleInstanceHelper {
                     else -> Reply.Ambiguous
                 }
             } catch (e: IOException) {
-                // The peer proved ownership but never got a launch: a live refusal, not stale.
                 when {
                     e is ConnectException -> Reply.Unreachable
-                    submitted -> Reply.Ambiguous
+                    confirming || submitted -> Reply.Ambiguous
                     verified -> Reply.Refused
                     else -> Reply.Stale
                 }
@@ -266,23 +284,20 @@ object SingleInstanceHelper {
         val id = UUID.randomUUID().toString()
         val deadline = System.currentTimeMillis() + replyTimeoutMillis
         var reply = exchange(port, token, "_deadline=$deadline&id=$id\n${request.toPayload()}", deadline)
-        // Only an explicit decision or a refused connection ends confirmation; anything else may be live.
         while (true) {
-            when (reply) {
-                Reply.Ok -> return Delegation.Delegated
-                Reply.Refused -> return Delegation.Refused
-                Reply.Stale, Reply.Unreachable -> break
-                Reply.Pending, Reply.Ambiguous -> Thread.sleep(50)
-            }
-            reply = exchange(port, token, "_query=$id&deadline=$deadline", System.currentTimeMillis() + QUERY_TIMEOUT_MILLIS)
+            if (reply == Reply.Ok) return Delegation.Delegated
+            if (reply == Reply.Refused) return Delegation.Refused
+            // Only the delivery probe can prove staleness; confirmation maps it to ambiguous.
+            if (reply == Reply.Stale || reply == Reply.Unreachable) break
+            Thread.sleep(50)
+            reply =
+                exchange(port, token, "_query=$id&deadline=$deadline", System.currentTimeMillis() + QUERY_TIMEOUT_MILLIS, confirming = true)
         }
-        // Only an endpoint that proved stale is retired here; a refusal belongs to a live primary.
         onProbeFailedBeforeCleanup()
         removePortFile(portFile, port, token, logger)
         return Delegation.Absent
     }
 
-    /** Become the primary, or delegate to the owner of [portFile] and return null. */
     fun acquireOrDelegate(
         portFile: File,
         logger: Logger,
@@ -303,9 +318,8 @@ object SingleInstanceHelper {
                 portFile.withPortFileLock {
                     if (readEndpoint(portFile) != null) return@withPortFileLock null
                     val server =
-                        runCatching { ServerSocket(0, 50, InetAddress.getByName(HOST)) }
-                            .onFailure { logger.e(it) { "Could not start the single-instance listener" } }
-                            .getOrNull() ?: throw IOException("Could not start the single-instance listener")
+                        runCatching { ServerSocket(0, 50, InetAddress.getByName(HOST)) }.getOrNull()
+                            ?: throw IOException("Could not start the single-instance listener")
                     val token = UUID.randomUUID().toString().replace("-", "")
                     runCatching { portFile.writeText("${server.localPort}:$token") }
                         .onFailure {
@@ -448,20 +462,14 @@ class SingleInstanceListener internal constructor(
                         // Observe expiry before the decision: accept() checks the same cutoff under the lock.
                         val expired = queryCutoff == null || System.currentTimeMillis() > queryCutoff
                         val status = onQuery(parts.first().trim())
-                        val answer =
-                            when {
-                                status != null -> if (status) "OK" else "NO"
-                                expired -> "NO"
-                                else -> "PENDING"
-                            }
-                        socket.reply(answer)
+                        socket.reply(status?.let { if (it) "OK" else "NO" } ?: if (expired) "NO" else "PENDING")
                         return@use
                     }
                     val header = first.removePrefix("_deadline=").split('&')
                     val deadline = header.firstOrNull()?.toLongOrNull() ?: return@use
                     val launchId = header.drop(1).firstOrNull { it.startsWith("id=") }?.removePrefix("id=")
-                    // A complete frame within the caller's deadline, and never past our own window:
-                    // EOF or a late line is no launch, and a claimed deadline cannot pin the worker.
+                    // A complete frame before the caller's deadline: EOF, a late line, or a claimed
+                    // deadline that outlives our own window is no launch.
                     val line = readLine(socket, input, minOf(deadline, cutoff)) ?: return@use socket.reply("NO")
                     afterPayloadRead?.invoke()
                     if (!synchronized(stateLock) { !closed && reading.remove(socket) }) return@use socket.reply("NO")

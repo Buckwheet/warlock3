@@ -200,6 +200,8 @@ class SingleInstanceTest {
                         input.readLine()
                         output.write("NOPE\n")
                         output.flush()
+                        // A delivered launch stays unknown until the port itself is gone.
+                        other.close()
                     }
                 }
                 assertFalse(SingleInstanceHelper.tryDelegateToExisting(portFile, LaunchRequest(), logger))
@@ -1106,6 +1108,98 @@ class SingleInstanceTest {
             } finally {
                 launchReplyHeld.countDown()
                 server.close()
+            }
+        }
+    }
+
+    @Test
+    fun `a confirmation handshake failure keeps a committed launch's endpoint`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { primary ->
+                val token = "primary"
+                val published = "${primary.localPort}:$token"
+                portFile.writeText(published)
+                val connections = AtomicInteger()
+                thread(isDaemon = true) {
+                    while (true) {
+                        val client = runCatching { primary.accept() }.getOrNull() ?: break
+                        thread(isDaemon = true) {
+                            client.use {
+                                val input = it.getInputStream().bufferedReader(Charsets.UTF_8)
+                                val output = it.getOutputStream()
+                                val connection = connections.incrementAndGet()
+                                // The first confirmation dies during its handshake.
+                                if (connection == 2) return@use
+                                if (input.readLine() != "_hello=$token") return@use
+                                output.write("WARLOCK:$token\n".toByteArray(Charsets.UTF_8))
+                                output.flush()
+                                if (connection == 1) {
+                                    // The launch is delivered, but its reply is lost.
+                                    input.readLine()
+                                    return@use
+                                }
+                                if (input.readLine()?.startsWith("_query=") != true) return@use
+                                output.write("OK\n".toByteArray(Charsets.UTF_8))
+                                output.flush()
+                            }
+                        }
+                    }
+                }
+                assertTrue(
+                    SingleInstanceHelper.tryDelegateToExisting(
+                        portFile,
+                        LaunchRequest(autoConnectName = "Alice"),
+                        logger,
+                        replyTimeoutMillis = 300,
+                    ),
+                )
+                // A transient handshake failure is not proof that the primary is gone.
+                assertEquals(published, portFile.readText())
+                assertEquals(3, connections.get())
+            }
+        }
+    }
+
+    @Test
+    fun `a verified peer that stops reading cannot hold a launch past its deadline`() {
+        withTempDir { dir ->
+            val portFile = File(dir, "single_instance.port")
+            ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { primary ->
+                val token = "primary"
+                val published = "${primary.localPort}:$token"
+                portFile.writeText(published)
+                // Fails the test's timing bound instead of hanging if the write never blocks.
+                thread(isDaemon = true) {
+                    Thread.sleep(3_000)
+                    runCatching { primary.close() }
+                }
+                thread(isDaemon = true) {
+                    while (true) {
+                        val client = runCatching { primary.accept() }.getOrNull() ?: break
+                        thread(isDaemon = true) {
+                            client.use {
+                                val input = it.getInputStream().bufferedReader(Charsets.UTF_8)
+                                val output = it.getOutputStream()
+                                if (input.readLine() != "_hello=$token") return@use
+                                output.write("WARLOCK:$token\n".toByteArray(Charsets.UTF_8))
+                                output.flush()
+                                // Ownership is proven, then reading stops: a payload past the socket
+                                // buffers would block its sender forever without a write deadline.
+                                Thread.sleep(5_000)
+                            }
+                        }
+                    }
+                }
+                val request = LaunchRequest(autoConnectName = "A".repeat(8 * 1024 * 1024))
+                val started = System.nanoTime()
+                assertFalse(
+                    SingleInstanceHelper.tryDelegateToExisting(portFile, request, logger, replyTimeoutMillis = 300),
+                )
+                val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                assertTrue(elapsed < 2_000, "delegation took ${elapsed}ms")
+                // The verified primary was never proven stale, so its endpoint stays published.
+                assertEquals(published, portFile.readText())
             }
         }
     }

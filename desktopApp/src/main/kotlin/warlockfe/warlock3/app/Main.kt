@@ -248,7 +248,7 @@ private class WarlockCommand : CliktCommand() {
         val initialWidth = runBlocking { clientSettings.getWidth() }?.takeIf { it >= 240 } ?: 640
         val initialHeight = runBlocking { clientSettings.getHeight() }?.takeIf { it >= 240 } ?: 480
 
-        val sgeSettings =
+        val defaultSgeSettings =
             SgeSettings(
                 host = sgeHost ?: "eaccess.play.net",
                 port = sgePort ?: 7910,
@@ -258,10 +258,11 @@ private class WarlockCommand : CliktCommand() {
 
         val games =
             mutableStateListOf<GameState>().apply {
-                addAll(createInitialGameStates(appContainer, credentials, sgeSettings, logger))
+                addAll(createInitialGameStates(appContainer, credentials, defaultSgeSettings, logger))
                 forEach {
                     it.initialBounds = WindowBounds(width, height, positionX, positionY)
                     it.exitOnDisconnect = exitOnDisconnect
+                    it.sgeSettings = defaultSgeSettings
                 }
             }
 
@@ -400,6 +401,7 @@ private class WarlockCommand : CliktCommand() {
                             GameState().apply {
                                 initialBounds = WindowBounds(request.width, request.height, request.positionX, request.positionY)
                                 exitOnDisconnect = request.exitOnDisconnect
+                                sgeSettings = request.sgeSettings(defaultSgeSettings)
                                 // Before composition: no auto-connect or manual login may race this.
                                 autoConnectAttempted = request.hasLoginTarget
                                 loginInProgress = request.hasLoginTarget
@@ -407,7 +409,7 @@ private class WarlockCommand : CliktCommand() {
                         if (!admission.accept(pending) { games.add(state) }) continue
                         loginJobs[state] =
                             launch(Dispatchers.IO) {
-                                connectDelegatedGameState(appContainer, request, sgeSettings, state, logger)
+                                connectDelegatedGameState(appContainer, request, state.sgeSettings ?: defaultSgeSettings, state, logger)
                             }.also { job -> job.invokeOnCompletion { state.loginInProgress = false } }
                     }
                 }
@@ -509,7 +511,7 @@ private class WarlockCommand : CliktCommand() {
                                         games.add(GameState().apply { autoConnectAttempted = true })
                                     },
                                     showUpdateDialog = { showUpdateDialog = true },
-                                    sgeSettings = sgeSettings,
+                                    sgeSettings = gameState.sgeSettings ?: defaultSgeSettings,
                                 )
                                 LaunchedEffect(windowState, bounds) {
                                     if ((bounds?.positionX == null) == (bounds?.positionY == null)) return@LaunchedEffect
@@ -897,13 +899,7 @@ private class WarlockCommand : CliktCommand() {
             return (appContainer.connectToTelnetUseCase(connection, gameState) as? TelnetConnectResult.Failure)
                 ?.let { LaunchFailure(it.message, fatal = true) }
         }
-        val sge =
-            SgeSettings(
-                request.sgeHost ?: sgeSettings.host,
-                request.sgePort ?: sgeSettings.port,
-                sgeSettings.certificate,
-                request.sgeSecure ?: sgeSettings.secure,
-            )
+        val sge = request.sgeSettings(sgeSettings)
         val sgeClient = appContainer.sgeClientFactory.create()
         val result =
             try {
