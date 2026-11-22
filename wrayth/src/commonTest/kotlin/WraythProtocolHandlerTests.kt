@@ -26,6 +26,8 @@ import kotlin.test.assertTrue
 class WraythProtocolHandlerTests {
     private fun parse(line: String): List<WraythEvent> = WraythProtocolHandler().parseLine(line)
 
+    private val link = listOf(WraythHandledEvent, WraythHandledEvent, WraythActionEvent("look", "look"))
+
     @Test
     fun plainTextLineProducesTheDataThenEolEvents() {
         // No '<' and no '&': the fast path skips the parser and emits what it used to.
@@ -133,18 +135,14 @@ class WraythProtocolHandlerTests {
     }
 
     @Test
-    fun whitespaceBeforeAClosingSlashStillClosesTheTag() {
-        // INSIDE mode skips S, so `< /d>` closes the tag: " outside" is separate text.
-        val link = listOf(WraythHandledEvent, WraythHandledEvent, WraythActionEvent("look", "look"))
-        val tail = listOf(WraythDataReceivedEvent(" outside"), WraythEolEvent(true))
-        assertEquals(link + tail, parse("<d>look< /d> outside"))
-    }
-
-    @Test
     fun closingTagsAreRecoveredLikeTheParserRecoveredThem() {
-        // The parser deleted the stray '=' and inserted a missing '>' at end of line.
-        val link = listOf(WraythHandledEvent, WraythHandledEvent, WraythActionEvent("look", "look"))
-        assertEquals(link + listOf(WraythDataReceivedEvent(" outside"), WraythEolEvent(true)), parse("<d>look</=d> outside"))
+        // INSIDE mode skips S and the parser deletes stray tokens before the name, so `< /d>`,
+        // `</=d>` and `</==d>` all close the tag; it also inserts a missing '>' at end of line.
+        val outside = listOf(WraythDataReceivedEvent(" outside"), WraythEolEvent(true))
+        assertEquals(link + outside, parse("<d>look< /d> outside"))
+        assertEquals(link + outside, parse("<d>look</=d> outside"))
+        assertEquals(link + outside, parse("<d>look</==d> outside"))
+        assertEquals(link + WraythEolEvent(true), parse("<d>look</==d>"))
         assertEquals(link + WraythEolEvent(true), parse("<d>look</d"))
         // A close with no name at all crashed the visitor, which the handler reports as a parse error.
         assertEquals(listOf(WraythParseErrorEvent("</")), parse("</"))
@@ -152,24 +150,32 @@ class WraythProtocolHandlerTests {
     }
 
     @Test
-    fun closingTagsWithNoNameAreRecoveredLikeTheParserRecoveredThem() {
+    fun unfinishedStringsAndNamelessClosesAreRecoveredLikeTheParserRecoveredThem() {
         // A close with no name before '>' gets a synthetic name, which matches nothing on the
         // stack; the line still counts as tagged, so its blank text is ignored.
         assertEquals(listOf(WraythEolEvent(true)), parse("</ >"))
-        // The unfinished string is dropped and the close for 'd' survives to end of line.
+        // Without a closing quote the lexer consumes the rest of the line: the name still closes the
+        // tag, but " outside" never becomes text.
         assertEquals(listOf(WraythEolEvent(true)), parse("</d \"unterminated"))
+        assertEquals(link + WraythEolEvent(true), parse("<d>look</d \"unterminated> outside"))
     }
 
     @Test
-    fun aRejectedLineDoesNotConsumeAnUnknownTagReport() {
-        // The old parser rejected the line before the visitor ran, so the tag it saw first was
-        // still a first sighting on the next line.
-        val handler = WraythProtocolHandler()
-        assertEquals(listOf(WraythParseErrorEvent("<newTag/></")), handler.parseLine("<newTag/></"))
-
+    fun unknownTagReportsFollowTheOldVisitorsReach() {
+        // A line the scanner rejects records nothing: the old parser never ran the visitor. A
+        // listener that throws keeps the sightings before it; <cli/> fails on its missing
+        // attributes after <newTag/> was recorded.
+        val rejected = WraythProtocolHandler()
+        assertEquals(listOf(WraythParseErrorEvent("<newTag/></")), rejected.parseLine("<newTag/></"))
         assertEquals(
             listOf(WraythUnhandledTagEvent(tag = "newTag", firstSighting = true), WraythEolEvent(true)),
-            handler.parseLine("<newTag/>"),
+            rejected.parseLine("<newTag/>"),
+        )
+        val listenerThrew = WraythProtocolHandler()
+        assertEquals(listOf(WraythParseErrorEvent("<newTag/><cli/>")), listenerThrew.parseLine("<newTag/><cli/>"))
+        assertEquals(
+            listOf(WraythUnhandledTagEvent(tag = "newTag", firstSighting = false), WraythEolEvent(true)),
+            listenerThrew.parseLine("<newTag/>"),
         )
     }
 
