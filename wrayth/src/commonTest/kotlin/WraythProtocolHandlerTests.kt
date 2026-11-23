@@ -175,6 +175,10 @@ class WraythProtocolHandlerTests {
         assertEquals(listOf(WraythNavEvent(roomId = "42"), WraythEolEvent(true)), parse("<nav rm=\"x\uDBFF\uE000 '42'/>"))
         // A failed quoted run before the first attribute emits no token: `rm` and the tag still parse.
         assertEquals(listOf(WraythNavEvent(roomId = "42"), WraythEolEvent(true)), parse("<nav \"x\uDBFF\uE000 rm=\"42\"/>"))
+        // The same failed match before the tag name or slash is skipped before either is chosen.
+        assertEquals(listOf(WraythNavEvent(roomId = "42"), WraythEolEvent(true)), parse("<\"x\uDBFF\uE000 nav rm='42'/>"))
+        // A failed match between an attribute name and its '=' is skipped before the '=' is looked for.
+        assertEquals(listOf(WraythNavEvent(roomId = "42"), WraythEolEvent(true)), parse("<nav rm \"x\uDBFF\uE000 = '42'/>"))
         // `.*?` cannot match that code point either, so the comment never forms and the opener lexes as a tag.
         val nav = listOf(WraythNavEvent(roomId = "rm"), WraythDataReceivedEvent("-->tail"), WraythEolEvent(true))
         assertEquals(nav, parse("<!--\uDBFF\uE000nav rm/>-->tail"))

@@ -108,32 +108,37 @@ internal class WraythMarkupScanner(
                 continue
             }
             if (line[i] != '"' && line[i] != '\'') return i
-            val close = stringEnd(i)
-            // An unfinished STRING swallows the line; a failed one emits nothing and resumes after it.
-            if (close == -1) return -1
-            junk = junk || close > 0
-            i = if (close < 0) -close else close + 1
+            // Skip left only a complete STRING here, and it is a deleted token either way.
+            junk = true
+            i = stringEnd(i) + 1
         }
     }
 
     private fun scanEndTag(start: Int): Int {
+        emit(EndElement(tagName)) // No CLOSE still closes: the parser inserts the token at end of line.
+        return scanToClose(start) ?: line.length
+    }
+
+    // A closed malformed tag becomes an error node with no content; an open quote swallows the line.
+    private fun malformedTag(start: Int): Int? = scanToClose(start)
+
+    // Scans to the '>' that closes the tag (or past SLASH_CLOSE's '/'), skipping over STRINGs; null when
+    // the line runs out, which closes an end tag but swallows a malformed one.
+    private fun scanToClose(start: Int): Int? {
         var i = start
         while (i < line.length) {
             val c = line[i]
-            if (c == '>' || (c == '/' && i + 1 < line.length && line[i + 1] == '>')) {
-                emit(EndElement(tagName))
-                return i + if (c == '>') 1 else 2
-            }
+            if (c == '>') return i + 1
+            if (c == '/' && i + 1 < line.length && line[i + 1] == '>') return i + 2
             if (c == '"' || c == '\'') {
                 val close = stringEnd(i)
-                if (close == -1) break // A failed STRING swallows the line; the name still closes.
+                if (close == -1) return null // An unfinished STRING swallows the line.
                 i = if (close < 0) -close else close + 1
             } else {
-                i++ // Anything else between the name and CLOSE is deleted by recovery.
+                i++ // Anything else before CLOSE is deleted by recovery.
             }
         }
-        emit(EndElement(tagName)) // No CLOSE still closes: the parser inserts the token at end of line.
-        return line.length
+        return null
     }
 
     private fun scanStartTag(start: Int): Int? {
@@ -150,15 +155,8 @@ internal class WraythMarkupScanner(
                 if (slashClose) emit(EndElement(tagName))
                 return i + if (slashClose) 2 else 1
             }
-            if (c == '=') return malformedTag(i)
-            // A failed STRING emits no token and resumes here; a real one is an error node.
-            if (c == '"' || c == '\'') {
-                val close = stringEnd(i)
-                if (close == -1) return null
-                if (close > 0) return malformedTag(i)
-                i = -close
-                continue
-            }
+            // Failed STRINGs were already skipped, so a quote here is a token the grammar cannot use.
+            if (c == '=' || c == '"' || c == '\'') return malformedTag(i)
             val attrStart = i
             while (i < line.length && isNameChar(line[i])) i++
             val attrName = line.substring(attrStart, i)
@@ -167,38 +165,13 @@ internal class WraythMarkupScanner(
                 attributes[attrName] = attrName
                 continue
             }
-            val valueStart = skipTagRemovable(equals + 1)
-            if (valueStart >= line.length || line[valueStart] !in "\"'") return malformedTag(equals)
-            var quote = valueStart
-            var close = stringEnd(quote)
-            // A failed STRING emits no token, so the lexer resumes after the voided code point and
-            // skips to the next token: a quoted run there still supplies the value (`rm="x\uDBFF\uE000 '42'/>` takes `42`).
-            while (close < -1) {
-                quote = skipTagRemovable(-close)
-                if (quote >= line.length || line[quote] !in "\"'") return malformedTag(quote)
-                close = stringEnd(quote)
-            }
-            // An unterminated STRING swallows the line; a failed one never gets here with no value.
-            if (close == -1) return null
+            // Failed STRINGs were skipped while looking for the value, so a quote here always closes.
+            val quote = skipTagRemovable(equals + 1)
+            if (quote >= line.length || line[quote] !in "\"'") return malformedTag(equals)
+            val close = stringEnd(quote)
             attributes[attrName] = line.substring(quote + 1, close)
             i = close + 1
         }
-    }
-
-    // A closed malformed tag becomes an error node with no content; an open quote swallows the line.
-    private fun malformedTag(start: Int): Int? {
-        var i = start
-        while (i < line.length) {
-            if (line[i] == '>') return i + 1
-            if (line[i] != '"' && line[i] != '\'') {
-                i++
-                continue
-            }
-            val close = stringEnd(i)
-            if (close == -1) return null
-            i = if (close < 0) -close else close + 1
-        }
-        return null
     }
 
     // STRING : '"' ~'"'* ('"' ~["=>]*)* '"' (same for '\''): past inner quotes, up to '=' or '>'. Returns
@@ -225,9 +198,22 @@ internal class WraythMarkupScanner(
     }
 
     // Whitespace (S) and characters no INSIDE-mode rule can start both vanish from the token stream.
+    // A failed STRING emits nothing either, so recognition resumes after its voided code point; a
+    // complete STRING is a token, so skipping stops on it.
     private fun skipTagRemovable(start: Int): Int {
         var i = start
-        while (i < line.length && !isNameStart(line[i]) && line[i] !in ">/=\"'") i++
+        while (i < line.length) {
+            val c = line[i]
+            if (isNameStart(c) || c in ">/=") return i
+            if (c == '"' || c == '\'') {
+                val close = stringEnd(i)
+                if (close == -1) return line.length // An unterminated STRING swallows the line.
+                if (close > 0) return i
+                i = -close
+                continue
+            }
+            i++
+        }
         return i
     }
 
