@@ -290,8 +290,7 @@ class WraythProtocolHandler {
             unknownTagEvents.clear()
         }
 
-        // The old pipeline accepted a whole line before running a listener, so a scan failure wins: hold
-        // the first listener exception, finish scanning, keep the earlier sightings, then rethrow it.
+        // A scan failure wins: hold the first listener exception, finish scanning (keeping sightings), then rethrow.
         var listenerFailure: Exception? = null
 
         fun callListener(block: () -> WraythEvent?): WraythEvent? {
@@ -306,7 +305,6 @@ class WraythProtocolHandler {
 
         fun close(tag: OpenTag): WraythEvent? =
             callListener { elementListeners[tag.name]?.endElement(tag.element.attributes, tag.chars.toString()) }
-
         WraythMarkupScanner(line) scan@{ content ->
             // The scan still has to finish to reject the line before any failure is reported.
             if (listenerFailure != null) return@scan

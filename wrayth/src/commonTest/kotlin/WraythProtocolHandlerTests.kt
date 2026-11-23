@@ -1,5 +1,7 @@
 import warlockfe.warlock3.core.client.PanelJustify
 import warlockfe.warlock3.core.client.PanelObject
+import warlockfe.warlock3.wrayth.protocol.EndElement
+import warlockfe.warlock3.wrayth.protocol.StartElement
 import warlockfe.warlock3.wrayth.protocol.WraythActionEvent
 import warlockfe.warlock3.wrayth.protocol.WraythClearDynaStreamEvent
 import warlockfe.warlock3.wrayth.protocol.WraythCloseDialogEvent
@@ -11,6 +13,7 @@ import warlockfe.warlock3.wrayth.protocol.WraythDynaStreamEvent
 import warlockfe.warlock3.wrayth.protocol.WraythEolEvent
 import warlockfe.warlock3.wrayth.protocol.WraythEvent
 import warlockfe.warlock3.wrayth.protocol.WraythHandledEvent
+import warlockfe.warlock3.wrayth.protocol.WraythMarkupScanner
 import warlockfe.warlock3.wrayth.protocol.WraythNavEvent
 import warlockfe.warlock3.wrayth.protocol.WraythOpenUrlEvent
 import warlockfe.warlock3.wrayth.protocol.WraythParseErrorEvent
@@ -187,6 +190,26 @@ class WraythProtocolHandlerTests {
         // A lone high surrogate is not a code point: only the surrogate is lost, not the text after it.
         assertEquals(listOf(WraythDataReceivedEvent("x"), WraythEolEvent(false)), parse("&\uD800x"))
         assertEquals(listOf(WraythDataReceivedEvent("\uE000x"), WraythEolEvent(false)), parse("&bad#\uDBFF\uE000x"))
+    }
+
+    @Test
+    fun attributeLookaheadDoesNotRescanAQuotedRun() {
+        // `rm` is valueless and the second line never reaches a value, so both paths must resume
+        // where the lookahead stopped; a rescan of the failed run is invisible in the events.
+        val nav = listOf(StartElement("nav", mapOf("rm" to "rm")), EndElement("nav"))
+        val cases = listOf("<nav rm \"x\uDBFF\uE000 />" to nav, "<nav rm= \"x\uDBFF\uE000 nav>" to emptyList<Any>())
+        for ((line, expected) in cases) {
+            val reads = IntArray(line.length)
+            val input =
+                object : CharSequence by line {
+                    override fun get(index: Int): Char = line[index].also { reads[index]++ }
+                }
+            val contents = mutableListOf<Any>()
+            WraythMarkupScanner(input) { contents += it }.scan()
+            assertEquals(expected, contents, line)
+            // A second pass over the failed run takes a character past four reads.
+            assertTrue(reads.all { it <= 4 }, "reread a quoted run in $line: ${reads.toList()}")
+        }
     }
 
     @Test
