@@ -11,6 +11,7 @@ internal class WraythMarkupScanner(
     private var tagName = ""
     private var afterText = false // `content` takes one TEXT in a row; a second ends the visit.
     private var commentFrom = 0 // Cursor for the comment search: no comment closes before it.
+    private var stringTokenEnd = -1 // Closing quote of the complete STRING skipTagRemovable stopped on.
 
     fun scan() {
         while (index < line.length) {
@@ -110,7 +111,7 @@ internal class WraythMarkupScanner(
             if (line[i] != '"' && line[i] != '\'') return i
             // Skip left only a complete STRING here, and it is a deleted token either way.
             junk = true
-            i = stringEnd(i) + 1
+            i = stringTokenEnd + 1
         }
     }
 
@@ -156,7 +157,7 @@ internal class WraythMarkupScanner(
                 return i + if (slashClose) 2 else 1
             }
             // Failed STRINGs were already skipped, so a quote here is a token the grammar cannot use.
-            if (c == '=' || c == '"' || c == '\'') return malformedTag(i)
+            if (c == '=' || c == '"' || c == '\'') return malformedTag(if (c == '=') i else stringTokenEnd + 1)
             val attrStart = i
             while (i < line.length && isNameChar(line[i])) i++
             val attrName = line.substring(attrStart, i)
@@ -168,9 +169,8 @@ internal class WraythMarkupScanner(
             // Failed STRINGs were skipped while looking for the value, so a quote here always closes.
             val quote = skipTagRemovable(equals + 1)
             if (quote >= line.length || line[quote] !in "\"'") return malformedTag(equals)
-            val close = stringEnd(quote)
-            attributes[attrName] = line.substring(quote + 1, close)
-            i = close + 1
+            attributes[attrName] = line.substring(quote + 1, stringTokenEnd)
+            i = stringTokenEnd + 1
         }
     }
 
@@ -199,7 +199,7 @@ internal class WraythMarkupScanner(
 
     // Whitespace (S) and characters no INSIDE-mode rule can start both vanish from the token stream.
     // A failed STRING emits nothing either, so recognition resumes after its voided code point; a
-    // complete STRING is a token, so skipping stops on it.
+    // complete STRING is a token, so skipping stops on it and leaves its end in [stringTokenEnd].
     private fun skipTagRemovable(start: Int): Int {
         var i = start
         while (i < line.length) {
@@ -208,7 +208,7 @@ internal class WraythMarkupScanner(
             if (c == '"' || c == '\'') {
                 val close = stringEnd(i)
                 if (close == -1) return line.length // An unterminated STRING swallows the line.
-                if (close > 0) return i
+                if (close > 0) return i.also { stringTokenEnd = close }
                 i = -close
                 continue
             }
