@@ -42,7 +42,8 @@ internal class WraythMarkupScanner(
         }
     }
 
-    // COMMENT : '<!--' .*? '-->' -> skip; '.' stops at U+10FFFF, so a later '-->' leaves the opener a tag.
+    // COMMENT : '<!--' .*? '-->' -> skip, but `.` matches no code point past U+10FFFF, so a '-->' beyond
+    // one leaves the comment unmatched and the opener parses as a tag instead.
     private fun commentEnd(start: Int): Int {
         if (!line.startsWith("<!--", start)) return -1
         var i = maxOf(start + 4, commentFrom)
@@ -54,7 +55,9 @@ internal class WraythMarkupScanner(
         return -1
     }
 
-    // EntityRef / CharRef; a failure returns the negated resume index, dropping the match and one more code point.
+    // EntityRef : '&' Name ';' | CharRef : '&#' DIGIT+ ';' | '&#x' HEXDIGIT+ ';'. Returns the end, or the
+    // negated resume index after a failure: recovery drops the match and one more code point (`&#X27;`
+    // loses `&#X`, `&bad#12;x` loses `&bad#`).
     private fun referenceEnd(start: Int): Int {
         var i = start + 1
         if (i < line.length && line[i] == '#') {
@@ -85,7 +88,8 @@ internal class WraythMarkupScanner(
             // A nameless close inserts a missing name, which matches nothing on the stack.
             if (line[i] == '>') return (i + 1).also { emit(EndElement("<missing Name>")) }
         }
-        if (i >= line.length || !isNameStart(line[i])) return malformedTag(i)
+        // A complete STRING before the name is skipped by scanToClose anyway, so resume past its close.
+        if (i >= line.length || !isNameStart(line[i])) return malformedTag(if (stringTokenEnd < 0) i else stringTokenEnd + 1)
         val nameStart = i++
         while (i < line.length && isNameChar(line[i])) i++
         tagName = line.substring(nameStart, i)
@@ -106,8 +110,9 @@ internal class WraythMarkupScanner(
                 continue
             }
             if (line[i] != '"' && line[i] != '\'') return i
+            // Skip left only a complete STRING here, and it is a deleted token either way.
             junk = true
-            i = stringTokenEnd + 1 // Skip left a complete STRING here, and it is a deleted token either way.
+            i = stringTokenEnd + 1
         }
     }
 
@@ -116,10 +121,11 @@ internal class WraythMarkupScanner(
         return scanToClose(start) ?: line.length
     }
 
-    private fun malformedTag(start: Int): Int? = scanToClose(start) // An error node emits no content.
+    // A closed malformed tag becomes an error node with no content; an open quote swallows the line.
+    private fun malformedTag(start: Int): Int? = scanToClose(start)
 
-    // Scans to the '>' that closes the tag (or past SLASH_CLOSE's '/'), skipping STRINGs; null runs off
-    // the line, which closes an end tag but swallows a malformed one.
+    // Scans to the '>' that closes the tag (or past SLASH_CLOSE's '/'), skipping over STRINGs; null when
+    // the line runs out, which closes an end tag but swallows a malformed one.
     private fun scanToClose(start: Int): Int? {
         var i = start
         while (i < line.length) {
@@ -150,7 +156,8 @@ internal class WraythMarkupScanner(
             if (c == '>' || c == '/') {
                 val slashClose = c == '/'
                 if (slashClose && (i + 1 >= line.length || line[i + 1] != '>')) return malformedTag(i)
-                emit(StartElement(tagName, attributes.mapValues { unescapeXml(it.value) })) // Decode on acceptance only.
+                // Decode on acceptance only: a discarded tag never pays for attribute values.
+                emit(StartElement(tagName, attributes.mapValues { unescapeXml(it.value) }))
                 if (slashClose) emit(EndElement(tagName))
                 return i + if (slashClose) 2 else 1
             }
@@ -166,7 +173,8 @@ internal class WraythMarkupScanner(
                 stringEnd = stringTokenEnd
                 continue
             }
-            val quote = skipTagRemovable(equals + 1) // Failed STRINGs were skipped, so a quote here always closes.
+            // Failed STRINGs were skipped while looking for the value, so a quote here always closes.
+            val quote = skipTagRemovable(equals + 1)
             val quoteEnd = stringTokenEnd
             // Recovery starts where lookahead stopped: scanToClose would skip exactly those characters.
             if (quote >= line.length || line[quote] !in "\"'") return malformedTag(quote)
@@ -176,8 +184,10 @@ internal class WraythMarkupScanner(
         }
     }
 
-    // STRING: past inner quotes, up to '=' or '>'. Returns the closing quote's index, or -1 at end of line.
-    // A code point past U+10FFFF voids the match; a later failure backtracks to the last quote.
+    // STRING : '"' ~'"'* ('"' ~["=>]*)* '"' (same for '\''): past inner quotes, up to '=' or '>'. Returns
+    // the closing quote's index, or -1 when the line runs out. `~` cannot match a code point past
+    // U+10FFFF, so the lexer drops the partial match and resumes after it; a later run that fails
+    // backtracks to the last quote, so only a failure before the first needs a new position.
     private fun stringEnd(quoteStart: Int): Int {
         val quote = line[quoteStart]
         var i = quoteStart + 1
@@ -197,8 +207,9 @@ internal class WraythMarkupScanner(
         return end
     }
 
-    // S and characters no INSIDE-mode rule starts vanish; a failed STRING resumes after its voided code
-    // point, a complete one is a token whose closing quote is left in [stringTokenEnd].
+    // Whitespace (S) and characters no INSIDE-mode rule can start both vanish from the token stream.
+    // A failed STRING emits nothing either, so recognition resumes after its voided code point; a
+    // complete STRING is a token, so skipping stops on it and leaves its end in [stringTokenEnd].
     private fun skipTagRemovable(start: Int): Int {
         stringTokenEnd = -1
         var i = start

@@ -1,5 +1,6 @@
 import warlockfe.warlock3.core.client.PanelJustify
 import warlockfe.warlock3.core.client.PanelObject
+import warlockfe.warlock3.wrayth.protocol.CharData
 import warlockfe.warlock3.wrayth.protocol.EndElement
 import warlockfe.warlock3.wrayth.protocol.StartElement
 import warlockfe.warlock3.wrayth.protocol.WraythActionEvent
@@ -197,8 +198,14 @@ class WraythProtocolHandlerTests {
         // `rm` is valueless and the second line never reaches a value, so both paths must resume
         // where the lookahead stopped; a rescan of the failed run is invisible in the events.
         val nav = listOf(StartElement("nav", mapOf("rm" to "rm")), EndElement("nav"))
-        val cases = listOf("<nav rm \"x\uDBFF\uE000 />" to nav, "<nav rm= \"x\uDBFF\uE000 nav>" to emptyList<Any>())
-        for ((line, expected) in cases) {
+        val cases =
+            listOf(
+                Triple("<nav rm \"x\uDBFF\uE000 />", nav, 4),
+                Triple("<nav rm= \"x\uDBFF\uE000 nav>", emptyList<Any>(), 4),
+                // A complete STRING before the name starts recovery too: the lexer reads it twice, never three times.
+                Triple("<\"quoted body\">tail", listOf(CharData("tail")), 5),
+            )
+        for ((line, expected, maxReads) in cases) {
             val reads = IntArray(line.length)
             val input =
                 object : CharSequence by line {
@@ -207,8 +214,8 @@ class WraythProtocolHandlerTests {
             val contents = mutableListOf<Any>()
             WraythMarkupScanner(input) { contents += it }.scan()
             assertEquals(expected, contents, line)
-            // A second pass over the failed run takes a character past four reads.
-            assertTrue(reads.all { it <= 4 }, "reread a quoted run in $line: ${reads.toList()}")
+            // A second pass over the quoted run takes a character past the single-pass read count.
+            assertTrue(reads.all { it <= maxReads }, "reread a quoted run in $line: ${reads.toList()}")
         }
     }
 
