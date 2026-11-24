@@ -588,4 +588,63 @@ class TabbedWindowStateTest {
             // The axis named at launch survives the identification, next to the platform's own one.
             assertEquals(WindowPosition(500.dp, 40.dp), windowState.position)
         }
+
+    @Test
+    fun `a tab identifying in the background returns to its own width, not the tab that replaced it`() =
+        runBlocking {
+            val first = GameState().apply { initialBounds = WindowBounds(width = 1000) }
+            val second = GameState().apply { initialBounds = WindowBounds(width = 700) }
+            val bounds = TabWindowBounds { _, _ -> }
+            val windowState = WindowState(size = DpSize(640.dp, 480.dp))
+            var active = first
+            // Both launch while selected, so the shared window ends up showing the second's width.
+            placeTabWindow(bounds, windowState, first, null, { null }, { active === first }, { null })
+            active = second
+            placeTabWindow(bounds, windowState, second, null, { null }, { active === second }, { null })
+            assertEquals(
+                700,
+                windowState.size.width.value
+                    .toInt(),
+            )
+            // The first identifies in the background; selecting it restores the width it actually
+            // had, which the second tab's 700 has since replaced in the shared window.
+            active = first
+            placeTabWindow(bounds, windowState, first, "char-1", { null }, { active === first }, { null })
+            assertEquals(
+                1000,
+                windowState.size.width.value
+                    .toInt(),
+            )
+        }
+
+    @Test
+    fun `a lone launch axis survives a switch away before its platform write lands`() =
+        runBlocking {
+            val first = GameState().apply { initialBounds = WindowBounds(positionX = 500) }
+            val second = GameState()
+            val bounds = TabWindowBounds { _, _ -> }
+            val windowState = WindowState(size = DpSize(640.dp, 480.dp))
+            var active = first
+            val placements = Channel<CompletableDeferred<WindowPosition>>(Channel.UNLIMITED)
+
+            suspend fun place(tab: GameState) =
+                placeTabWindow(bounds, windowState, tab, "char-1", { null }, { active === tab }) {
+                    CompletableDeferred<WindowPosition>().also { placements.send(it) }.await()
+                }
+            val placingFirst = launch { place(first) }
+            // Identified, waiting for the platform's other axis; bounded so a lost axis fails, not hangs.
+            val firstPlacement = withTimeout(5_000) { placements.receive() }
+            active = second
+            place(second) // the switch takes the window before the first tab's write lands
+            firstPlacement.complete(WindowPosition(30.dp, 40.dp)) // too late: the first tab no longer owns it
+            placingFirst.join()
+            assertEquals(WindowPosition.PlatformDefault, windowState.position) // the stale write did not land
+
+            active = first // selecting it again must still request the axis the launch named
+            val placingAgain = launch { place(first) }
+            val secondPlacement = withTimeout(5_000) { placements.receive() }
+            secondPlacement.complete(WindowPosition(30.dp, 40.dp))
+            placingAgain.join()
+            assertEquals(WindowPosition(500.dp, 40.dp), windowState.position)
+        }
 }

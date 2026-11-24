@@ -299,6 +299,8 @@ internal class RestoredBounds internal constructor(
     val launchBounds: WindowBounds?,
     /** Launch axes already on screen: the first character restore keeps their live values. */
     val pinnedBounds: WindowBounds? = null,
+    /** The geometry [tab] itself last showed, before another tab took the shared window. */
+    val liveBounds: MainWindowBounds? = null,
 )
 
 internal class TabWindowBounds(
@@ -320,6 +322,11 @@ internal class TabWindowBounds(
     // values, so the character's saved record can only fill the axes the launch left alone.
     private val appliedLaunch = mutableMapOf<GameState, WindowBounds>()
 
+    // What each tab last showed on the shared window, captured when another tab takes it: a tab
+    // that identifies in the background must return to its own geometry, not the new tab's.
+    private val liveBounds = mutableMapOf<GameState, MainWindowBounds>()
+    private var displaying: GameState? = null
+
     /** The tab and character the geometry on screen belongs to; null while restoring, or on the dashboard. */
     var owner: BoundsOwner? by mutableStateOf<BoundsOwner?>(null)
         private set
@@ -339,6 +346,8 @@ internal class TabWindowBounds(
         placed.remove(tab)
         pendingAxes.remove(tab)
         appliedLaunch.remove(tab)
+        liveBounds.remove(tab)
+        if (displaying === tab) displaying = null
         owner = owner?.takeUnless { it.first === tab }
     }
 
@@ -350,10 +359,14 @@ internal class TabWindowBounds(
     suspend fun restore(
         tab: GameState,
         characterId: String?,
+        geometry: () -> MainWindowBounds? = { null },
         load: suspend (String) -> MainWindowBounds?,
     ): RestoredBounds {
         val token = ++restoring
         restoringTab = tab
+        // Capture the outgoing tab's own live values before this tab's commit overwrites the shared
+        // window: a background identification returns to them, not to the geometry left here.
+        displaying?.let { shown -> geometry()?.let { liveBounds[shown] = it } }
         val outgoing = owner
         owner = null // stop sampling before the write can suspend
         outgoing?.let { withContext(NonCancellable) { saveLatest(it) } }
@@ -369,7 +382,7 @@ internal class TabWindowBounds(
         if (token != restoring) return RestoredBounds(null, token, null)
         // Its launch geometry is offered with the restore; the caller's commit consumes it, since
         // only then is the window actually placed (a later identification keeps the live geometry).
-        return RestoredBounds(restored, token, launchBoundsFor(tab), characterId?.let { appliedLaunch[tab] })
+        return RestoredBounds(restored, token, launchBoundsFor(tab), characterId?.let { appliedLaunch[tab] }, liveBounds[tab])
     }
 
     /** True while [restored] is the restore the window is still waiting for. */
@@ -399,21 +412,22 @@ internal class TabWindowBounds(
     ): Boolean {
         if (!isActive() || !isCurrent(restored) || restoringTab !== tab) return false
         change()
-        if (characterId != null) {
-            // The saved record has been reconciled against the window; later restores keep live geometry.
-            pendingAxes.remove(tab)
-            appliedLaunch.remove(tab)
-            placed += tab
+        // A lone CLI axis is not on screen yet: keep it, together with the launch's other axes,
+        // until the write that completes it from the platform's placement actually lands.
+        val unfinished = pendingAxis != null
+        if (pendingAxis != null) {
+            pendingAxes[tab] = pendingAxis.copy(width = null, height = null)
         } else {
-            if (pendingAxis != null) {
-                pendingAxes[tab] = pendingAxis.copy(width = null, height = null)
-            } else {
-                pendingAxes.remove(tab)
-                placed += tab
-            }
-            // Remember the launched axes still on screen, so the character's saved record cannot undo them.
-            restored.launchBounds?.let { appliedLaunch.putIfAbsent(tab, it) }
+            pendingAxes.remove(tab)
+            placed += tab
         }
+        if (unfinished || characterId == null) {
+            restored.launchBounds?.let { appliedLaunch.putIfAbsent(tab, it) }
+        } else {
+            // The saved record has been reconciled against the window; later restores keep live geometry.
+            appliedLaunch.remove(tab)
+        }
+        displaying = tab
         return true
     }
 

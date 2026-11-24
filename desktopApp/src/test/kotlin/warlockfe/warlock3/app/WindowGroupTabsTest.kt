@@ -132,6 +132,34 @@ private fun ActionBox(
     action: () -> Unit,
 ) = Box(modifier.testTag(tag).clickable { action() })
 
+/**
+ * Production's MainScreen with the content the tab tests observe: the dashboard's connect action and
+ * the wizard's view model. Everything else is the app's own wiring, so the scenes stay real.
+ */
+@Composable
+private fun GroupMainScreen(
+    container: AppContainer,
+    group: GameWindowGroup,
+    tab: GameState,
+    settings: SgeSettings,
+    factory: SgeViewModelFactory,
+    dashboardContent: @Composable (connectToSge: () -> Unit) -> Unit,
+    wizardContent: @Composable (viewModel: SgeViewModel) -> Unit = {},
+) {
+    MainScreen(
+        sgeViewModelFactory = factory,
+        dashboardViewModelFactory = container.dashboardViewModelFactory,
+        gameState = tab,
+        updateCurrentCharacter = {},
+        sgeSettings = settings,
+        dashboardContent = { _, connectToSge -> dashboardContent(connectToSge) },
+        wizardContent = { viewModel, _ -> wizardContent(viewModel) },
+        gameContent = { _, _ -> },
+        errorContent = { _, _ -> },
+        viewModelStoreProvider = group.navigationProvider(tab),
+    )
+}
+
 @OptIn(ExperimentalTestApi::class)
 class WindowGroupTabsTest {
     class TrackingViewModel : ViewModel() {
@@ -198,27 +226,13 @@ class WindowGroupTabsTest {
                 val clients = mutableListOf<GatedSgeClient>()
                 val closeJob = SupervisorJob()
                 try {
-                    val settings = SgeSettings("localhost", 1, ByteArray(0), secure = true)
-                    val factory =
-                        wizardFactory(container) {
-                            GatedSgeClient(SimuGameCredentials("127.0.0.1", 1, "key")).also { clients += it }
-                        }
+                    val settings = wizardSettings
+                    val factory = gatedWizardFactory(container, clients)
                     var openWizard: (() -> Unit)? = null
                     setContent {
                         TrackTabDestinations(group)
                         if (!tab.closing) { // the group's close takes the tab's UI with it
-                            MainScreen(
-                                sgeViewModelFactory = factory,
-                                dashboardViewModelFactory = container.dashboardViewModelFactory,
-                                gameState = tab,
-                                updateCurrentCharacter = {},
-                                sgeSettings = settings,
-                                dashboardContent = { _, connectToSge -> openWizard = connectToSge },
-                                wizardContent = { _, _ -> },
-                                gameContent = { _, _ -> },
-                                errorContent = { _, _ -> },
-                                viewModelStoreProvider = group.navigationProvider(tab),
-                            )
+                            GroupMainScreen(container, group, tab, settings, factory, { openWizard = it })
                         }
                     }
                     waitForIdle()
@@ -268,11 +282,8 @@ class WindowGroupTabsTest {
                 val group = GameWindowGroup(1, tab).apply { addTab(other, select = false) }
                 val clients = mutableListOf<GatedSgeClient>()
                 try {
-                    val settings = SgeSettings("localhost", 1, ByteArray(0), secure = true)
-                    val factory =
-                        wizardFactory(container) {
-                            GatedSgeClient(SimuGameCredentials("127.0.0.1", 1, "key")).also { clients += it }
-                        }
+                    val settings = wizardSettings
+                    val factory = gatedWizardFactory(container, clients)
                     var openWizard: (() -> Unit)? = null
                     var dashboardMounted = 0
                     var wizardMounted = 0
@@ -291,29 +302,26 @@ class WindowGroupTabsTest {
                             },
                         ) { shown ->
                             if (!shown.closing) {
-                                MainScreen(
-                                    sgeViewModelFactory = factory,
-                                    dashboardViewModelFactory = container.dashboardViewModelFactory,
-                                    gameState = shown,
-                                    updateCurrentCharacter = {},
-                                    sgeSettings = settings,
-                                    dashboardContent = { _, connectToSge ->
+                                GroupMainScreen(
+                                    container,
+                                    group,
+                                    shown,
+                                    settings,
+                                    factory,
+                                    dashboardContent = { connectToSge ->
                                         DisposableEffect(Unit) {
                                             dashboardMounted++
                                             onDispose { dashboardMounted-- }
                                         }
                                         openWizard = connectToSge
                                     },
-                                    wizardContent = { viewModel, _ ->
+                                    wizardContent = { viewModel ->
                                         if (wizards.lastOrNull() !== viewModel) wizards += viewModel
                                         DisposableEffect(Unit) {
                                             wizardMounted++
                                             onDispose { wizardMounted-- }
                                         }
                                     },
-                                    gameContent = { _, _ -> },
-                                    errorContent = { _, _ -> },
-                                    viewModelStoreProvider = group.navigationProvider(shown),
                                 )
                             }
                         }
@@ -512,28 +520,16 @@ class WindowGroupTabsTest {
                     val clients = mutableListOf<GatedSgeClient>()
                     val closeJob = SupervisorJob()
                     try {
-                        val settings = SgeSettings("localhost", 1, ByteArray(0), secure = true)
-                        val sgeFactory =
-                            wizardFactory(container) {
-                                GatedSgeClient(SimuGameCredentials("127.0.0.1", server.port, "key")).also { clients += it }
-                            }
+                        val settings = wizardSettings
+                        val sgeFactory = gatedWizardFactory(container, clients, server.port)
                         val wizards = mutableListOf<SgeViewModel>()
                         var openWizard: (() -> Unit)? = null
                         setContent {
                             TrackTabDestinations(group)
                             if (group.activeTab === tab && !tab.closing) {
-                                MainScreen(
-                                    sgeViewModelFactory = sgeFactory,
-                                    dashboardViewModelFactory = container.dashboardViewModelFactory,
-                                    gameState = tab,
-                                    updateCurrentCharacter = {},
-                                    sgeSettings = settings,
-                                    dashboardContent = { _, connectToSge -> openWizard = connectToSge },
-                                    wizardContent = { viewModel, _ -> if (wizards.lastOrNull() !== viewModel) wizards += viewModel },
-                                    gameContent = { _, _ -> },
-                                    errorContent = { _, _ -> },
-                                    viewModelStoreProvider = group.navigationProvider(tab),
-                                )
+                                GroupMainScreen(container, group, tab, settings, sgeFactory, { openWizard = it }) { viewModel ->
+                                    if (wizards.lastOrNull() !== viewModel) wizards += viewModel
+                                }
                             }
                         }
                         waitForIdle()
@@ -827,6 +823,18 @@ class WindowGroupTabsTest {
     fun `a tab switch while a menu disconnect is suspended still closes the game`() =
         androidx.compose.ui.test.v2.runComposeUiTest {
             gatedClose("warlock-tab-disconnect", "disconnect") { tab -> assertIs<GameScreen.ConnectedGameState>(tab.screen) }
+        }
+
+    private val wizardSettings = SgeSettings("localhost", 1, ByteArray(0), secure = true)
+
+    /** A wizard whose login client is held open, one per login, for the test to gate. */
+    private fun gatedWizardFactory(
+        container: AppContainer,
+        clients: MutableList<GatedSgeClient>,
+        port: Int = 1,
+    ): SgeViewModelFactory =
+        wizardFactory(container) {
+            GatedSgeClient(SimuGameCredentials("127.0.0.1", port, "key")).also { clients += it }
         }
 
     private fun wizardFactory(
