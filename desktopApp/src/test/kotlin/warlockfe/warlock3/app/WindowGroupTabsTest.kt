@@ -27,6 +27,14 @@ import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.rememberViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.room3.Room
+import com.seanproctor.docking.model.DockLayout
+import com.seanproctor.docking.model.DockNode
+import com.seanproctor.docking.model.DockWindow
+import com.seanproctor.docking.model.DockableId
+import com.seanproctor.docking.model.NodeId
+import com.seanproctor.docking.model.WindowId
+import com.seanproctor.docking.model.WindowKind
+import com.seanproctor.docking.state.DockState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -55,20 +63,29 @@ import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.openPrefsDatabase
 import warlockfe.warlock3.compose.ui.sge.SgeViewModel
 import warlockfe.warlock3.compose.ui.sge.SgeViewModelFactory
+import warlockfe.warlock3.compose.ui.sge.SgeViewState
 import warlockfe.warlock3.core.client.WarlockClient
 import warlockfe.warlock3.core.prefs.PrefsDatabase
+import warlockfe.warlock3.core.prefs.models.AccountEntity
 import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
 import warlockfe.warlock3.core.sge.AutoConnectResult
+import warlockfe.warlock3.core.sge.SgeCharacter
 import warlockfe.warlock3.core.sge.SgeClient
 import warlockfe.warlock3.core.sge.SgeClientFactory
 import warlockfe.warlock3.core.sge.SgeEvent
+import warlockfe.warlock3.core.sge.SgeGame
 import warlockfe.warlock3.core.sge.SgeSettings
+import warlockfe.warlock3.core.sge.SimuGameCredentials
 import warlockfe.warlock3.core.sge.StoredConnection
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.util.WarlockDirs
 import warlockfe.warlock3.wrayth.network.NetworkSocket
 import java.awt.EventQueue
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.nio.file.Files
+import kotlin.concurrent.thread
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -267,93 +284,91 @@ class WindowGroupTabsTest {
 
     /**
      * The wizard's store is the one the production navigation decorator creates, not a key this
-     * test guesses: the wizard is drawn by [MainScreen], the tab is then switched away, the login
-     * finishes in the background, and only then does the dashboard come back and open a new wizard.
+     * test guesses: a login the mounted wizard starts is still in flight when its tab leaves
+     * composition, and finishing it in the background is what makes the dashboard's next wizard a
+     * new one instead of the finished one brought back.
      */
     @Test
-    fun `a wizard finished while its tab was in the background is not revived by the dashboard`() =
+    fun `a login finished while its tab was in the background is not revived by the dashboard`() =
         androidx.compose.ui.test.v2.runComposeUiTest {
             Dispatchers.setMain(Edt) // lifecycle-aware navigation checks its host thread
             val dir = Files.createTempDirectory("warlock-wizard-tab")
             val database = openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
-            try {
-                val container = appContainer(database, Dispatchers.Default)
-                val registry = container.windowRegistryFactory.create()
-                val client =
-                    ConnectedClient(
-                        container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)),
-                    )
-                val settings = SgeSettings("localhost", 1, ByteArray(0), secure = true)
-                val sgeFactory =
-                    SgeViewModelFactory(
-                        clientSettingRepository = container.clientSettings,
-                        accountRepository = container.accountRepository,
-                        connectionRepository = container.connectionRepository,
-                        warlockClientFactory = container.warlockClientFactory,
-                        sgeClientFactory =
-                            object : SgeClientFactory {
-                                override fun create(): SgeClient = OfflineSgeClient()
-                            },
-                        gameViewModelFactory = container.gameViewModelFactory,
-                        windowRegistryFactory = container.windowRegistryFactory,
-                        ioDispatcher = Dispatchers.Unconfined,
-                        selectorManager = container.selectorManager,
-                    )
-                val tab = GameState()
-                val other = GameState()
-                val group = GameWindowGroup(1, tab).apply { addTab(other, select = false) }
-                val active = mutableStateOf(tab)
-                val login = mutableStateOf(false)
-                val screen = mutableStateOf<GameScreen?>(null)
-                val wizards = mutableListOf<SgeViewModel>()
-                var openWizard: (() -> Unit)? = null
-                setContent {
-                    TrackTabDestinations(group)
-                    // A login belongs to the tab, not to whatever UI it happens to have on screen.
-                    if (login.value) {
-                        LaunchedEffect(Unit) { container.gameViewModelFactory.connect(client, "key", registry, tab) }
-                    }
-                    LaunchedEffect(screen.value) { screen.value?.let { tab.setScreen(it) } }
-                    if (active.value === tab) {
-                        MainScreen(
-                            sgeViewModelFactory = sgeFactory,
-                            dashboardViewModelFactory = container.dashboardViewModelFactory,
-                            gameState = tab,
-                            updateCurrentCharacter = {},
-                            sgeSettings = settings,
-                            dashboardContent = { _, connectToSge -> openWizard = connectToSge },
-                            wizardContent = { viewModel, _ -> if (wizards.lastOrNull() !== viewModel) wizards += viewModel },
-                            gameContent = { _, _ -> },
-                            errorContent = { _, _ -> },
-                            viewModelStoreProvider = group.navigationProvider(tab),
+            StubGameServer().use { server ->
+                try {
+                    val container = appContainer(database, Dispatchers.Default)
+                    val settings = SgeSettings("localhost", 1, ByteArray(0), secure = true)
+                    val sgeClient = GatedSgeClient(SimuGameCredentials("127.0.0.1", server.port, "key"))
+                    val sgeFactory =
+                        SgeViewModelFactory(
+                            clientSettingRepository = container.clientSettings,
+                            accountRepository = container.accountRepository,
+                            connectionRepository = container.connectionRepository,
+                            warlockClientFactory = container.warlockClientFactory,
+                            sgeClientFactory =
+                                object : SgeClientFactory {
+                                    override fun create(): SgeClient = sgeClient
+                                },
+                            gameViewModelFactory = container.gameViewModelFactory,
+                            windowRegistryFactory = container.windowRegistryFactory,
+                            ioDispatcher = Dispatchers.Unconfined,
+                            selectorManager = container.selectorManager,
                         )
+                    val tab = GameState()
+                    val other = GameState()
+                    val group = GameWindowGroup(1, tab).apply { addTab(other, select = false) }
+                    val active = mutableStateOf(tab)
+                    val wizards = mutableListOf<SgeViewModel>()
+                    var openWizard: (() -> Unit)? = null
+                    setContent {
+                        TrackTabDestinations(group)
+                        if (active.value === tab) {
+                            MainScreen(
+                                sgeViewModelFactory = sgeFactory,
+                                dashboardViewModelFactory = container.dashboardViewModelFactory,
+                                gameState = tab,
+                                updateCurrentCharacter = {},
+                                sgeSettings = settings,
+                                dashboardContent = { _, connectToSge -> openWizard = connectToSge },
+                                wizardContent = { viewModel, _ -> if (wizards.lastOrNull() !== viewModel) wizards += viewModel },
+                                gameContent = { _, _ -> },
+                                errorContent = { _, _ -> },
+                                viewModelStoreProvider = group.navigationProvider(tab),
+                            )
+                        }
                     }
+                    waitForIdle()
+                    assertNotNull(openWizard)
+                    openWizard.invoke()
+                    waitForIdle()
+                    val wizard = wizards.single()
+                    // Log in through the mounted wizard itself, and hold its answer open.
+                    assertSame(SgeViewState.SgeAccountSelector, wizard.state.value)
+                    wizard.accountSelected(AccountEntity("user", "pass"))
+                    waitUntil(timeoutMillis = 5_000) { sgeClient.loggingIn.isCompleted }
+                    val game = SgeGame("Test", "TEST", null)
+                    wizard.gameSelected(game) // the wizard names the character while the login is held
+                    wizard.characterSelected(game, SgeCharacter("Hero", "hero"))
+
+                    active.value = other // the tab's navigation host leaves composition
+                    waitForIdle()
+                    sgeClient.release.complete(Unit) // the wizard's own coroutine finishes the login
+                    waitUntil(timeoutMillis = 5_000) { tab.screen is GameScreen.ConnectedGameState }
+                    val loggedIn = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
+                    runBlocking { loggedIn.close() }
+                    runBlocking { tab.setScreen(GameScreen.Dashboard) } // the user leaves the game
+                    waitForIdle()
+
+                    active.value = tab
+                    waitForIdle()
+                    openWizard.invoke()
+                    waitForIdle()
+                    assertEquals(2, wizards.size)
+                    assertNotSame(wizard, wizards.last()) // the finished wizard's store was cleared
+                } finally {
+                    database.close()
+                    dir.toFile().deleteRecursively()
                 }
-                waitForIdle()
-                assertNotNull(openWizard)
-                openWizard.invoke()
-                waitForIdle()
-                assertEquals(1, wizards.size)
-                val wizard = wizards.single()
-
-                active.value = other // the tab's navigation host leaves composition
-                waitForIdle()
-                login.value = true // and the login finishes while it is in the background
-                waitForIdle()
-                val loggedIn = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
-                screen.value = GameScreen.Dashboard // back to the dashboard, still unmounted
-                waitForIdle()
-
-                active.value = tab
-                waitForIdle()
-                openWizard.invoke()
-                waitForIdle()
-                assertEquals(2, wizards.size)
-                assertNotSame(wizard, wizards.last()) // the finished wizard's store was cleared
-                loggedIn.close()
-            } finally {
-                database.close()
-                dir.toFile().deleteRecursively()
             }
         }
 
@@ -432,16 +447,27 @@ class WindowGroupTabsTest {
         }
     }
 
-    /** An SGE server that is not reachable, so the wizard stays put instead of opening a game. */
-    private class OfflineSgeClient : SgeClient {
+    /**
+     * An SGE server whose login answer waits for the test, then names the game connection to open.
+     * The wizard itself runs the rest of the login, so its view-model scope must survive the wait.
+     */
+    private class GatedSgeClient(
+        private val game: SimuGameCredentials,
+    ) : SgeClient {
+        val loggingIn = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
         override val eventFlow = MutableSharedFlow<SgeEvent>()
 
-        override suspend fun connect(settings: SgeSettings) = false
+        override suspend fun connect(settings: SgeSettings) = true
 
         override suspend fun login(
             username: String,
             password: String,
-        ) = Unit
+        ) {
+            loggingIn.complete(Unit)
+            release.await()
+            eventFlow.emit(SgeEvent.SgeReadyToPlayEvent(game))
+        }
 
         override suspend fun requestGameList() = Unit
 
@@ -457,6 +483,30 @@ class WindowGroupTabsTest {
         ): AutoConnectResult = AutoConnectResult.Failure("offline")
 
         override fun close() = Unit
+    }
+
+    /** A game server the wizard can dial: accepting the socket and holding it open is all it needs. */
+    private class StubGameServer : AutoCloseable {
+        private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        private val accepted = mutableListOf<Socket>()
+        val port: Int = server.localPort
+
+        init {
+            thread(isDaemon = true, name = "stub-game-server") {
+                runCatching {
+                    while (true) {
+                        val socket = server.accept()
+                        synchronized(accepted) { accepted += socket }
+                        thread(isDaemon = true) { runCatching { socket.getInputStream().readBytes() } }
+                    }
+                }
+            }
+        }
+
+        override fun close() {
+            runCatching { server.close() }
+            synchronized(accepted) { accepted.forEach { runCatching { it.close() } } }
+        }
     }
 
     // The Dashboard action is group-scoped: it must finish after the tab's UI unmounts mid-close.
@@ -495,6 +545,91 @@ class WindowGroupTabsTest {
                 dir.toFile().deleteRecursively()
             }
         }
+
+    // The File menu's Disconnect is group-scoped as well: a tab switch must not cancel its close.
+    @Test
+    fun `a tab switch while a menu disconnect is suspended still closes the game`() =
+        androidx.compose.ui.test.v2.runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            val dir = Files.createTempDirectory("warlock-tab-disconnect")
+            val database = openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
+            try {
+                val container = appContainer(database, Dispatchers.Default)
+                val registry = container.windowRegistryFactory.create()
+                val client = QuitGatedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
+                val tab = GameState()
+                val group = GameWindowGroup(1, tab).apply { addTab(GameState(), select = false) }
+                val scope = CoroutineScope(SupervisorJob() + Edt)
+                val actions = WindowGroupActions(mutableListOf(group), Any(), scope, {}, {})
+                setContent {
+                    LaunchedEffect(Unit) { container.gameViewModelFactory.connect(client, "key", registry, tab) }
+                    if (group.activeTab === tab) {
+                        Box(Modifier.fillMaxSize().testTag("disconnect").clickable { actions.disconnect(tab) })
+                    }
+                }
+                waitUntil(timeoutMillis = 5_000) { tab.screen is GameScreen.ConnectedGameState }
+                onNodeWithTag("disconnect").performClick()
+                waitUntil(timeoutMillis = 5_000) { client.quitting.isCompleted }
+                group.selectTab(group.tabs.last()) // the tab's UI leaves composition while close is suspended
+                waitForIdle()
+                onNodeWithTag("disconnect").assertDoesNotExist()
+                assertFalse(client.disconnected.value)
+                client.release.complete(Unit)
+                waitUntil(timeoutMillis = 5_000) { client.disconnected.value }
+                assertIs<GameScreen.ConnectedGameState>(tab.screen) // the game closed, not its tab
+                scope.cancel()
+            } finally {
+                database.close()
+                dir.toFile().deleteRecursively()
+            }
+        }
+
+    /**
+     * A reconnect replaces the connection in place, so the tab stays on a game screen while its view
+     * model changes: the old panes must be released rather than handed to the new connection, and
+     * only the owner that published a state may draw it.
+     */
+    @Test
+    fun `a replaced connection's detached panes are released before the new one publishes`() =
+        androidx.compose.ui.test.v2.runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            val dir = Files.createTempDirectory("warlock-tab-dock")
+            val database = openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
+            try {
+                val container = appContainer(database, Dispatchers.Default)
+                val registry = container.windowRegistryFactory.create()
+
+                fun client() = ConnectedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
+                val tab = GameState()
+                val group = GameWindowGroup(1, tab)
+                val host = group.dockHost(tab)
+                runBlocking { container.gameViewModelFactory.connect(client(), "key", registry, tab) }
+                val first = assertIs<GameScreen.ConnectedGameState>(tab.screen)
+                val firstState = dockState("first")
+                runOnIdle { host.publish(first.viewModel, firstState) }
+                assertSame(firstState, host.stateFor(first.viewModel))
+
+                runBlocking { container.gameViewModelFactory.connect(client(), "key", registry, tab) }
+                runOnIdle { group.reconcileDestinations(tab, first) }
+                val second = assertIs<GameScreen.ConnectedGameState>(tab.screen)
+                assertNotSame(first.viewModel, second.viewModel)
+                assertNull(host.state) // the old panes went before ...
+                assertNull(host.stateFor(second.viewModel)) // ... the replacement published anything
+
+                val secondState = dockState("second")
+                runOnIdle { host.publish(second.viewModel, secondState) }
+                assertSame(secondState, host.stateFor(second.viewModel))
+                assertNull(host.stateFor(first.viewModel)) // the old connection never draws them again
+                runBlocking { second.viewModel.close() }
+                runBlocking { first.viewModel.close() }
+            } finally {
+                database.close()
+                dir.toFile().deleteRecursively()
+            }
+        }
+
+    private fun dockState(name: String): DockState =
+        DockState(DockLayout(listOf(DockWindow(WindowId("main"), WindowKind.Main, DockNode.Leaf(NodeId("node-1"), DockableId(name))))))
 
     @Test
     fun `a closing tab waits for the game factory to discard a login it can no longer reach`() =

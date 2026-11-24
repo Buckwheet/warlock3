@@ -42,6 +42,8 @@ fun DecoratedWindowScope.WarlockApp(
     openNewTab: () -> Unit,
     // Leaves the game for the dashboard on the window group's close path, not this tab's scope.
     goToDashboard: () -> Unit,
+    // Closes the connection on the window group's close path too: a tab switch must not cancel it.
+    disconnect: () -> Unit,
     showUpdateDialog: () -> Unit,
     sgeSettings: SgeSettings,
     tabStrip: @Composable () -> Unit = {},
@@ -140,12 +142,7 @@ fun DecoratedWindowScope.WarlockApp(
             settingsWindowTarget = null
             showSettings = true
         },
-        disconnect = {
-            val screen = gameState.screen
-            if (screen is GameScreen.ConnectedGameState) {
-                scope.launch { screen.viewModel.close() }
-            }
-        },
+        disconnect = disconnect,
         scriptDirectory = appContainer.scriptDirRepository.getDefaultDir(),
         runScript = {
             val screen = gameState.screen

@@ -45,6 +45,7 @@ dependencies {
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(compose.desktop.currentOs)
     testImplementation(libs.compose.ui.test)
+    testImplementation(libs.compose.docking.core) // the group's dock-host ownership regression
 }
 
 kotlin {

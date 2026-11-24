@@ -497,6 +497,7 @@ private class WarlockCommand : CliktCommand() {
                                             openNewWindow = { addGroup(newTabGameState()) },
                                             openNewTab = { group.addTab(newTabGameState()) },
                                             goToDashboard = { actions.goToDashboard(tab) },
+                                            disconnect = { actions.disconnect(tab) },
                                             tabStrip = {
                                                 if (group.tabs.size > 1) {
                                                     Row(
@@ -581,13 +582,18 @@ private class WarlockCommand : CliktCommand() {
                             }
                         }
                         // The windows torn off this window's dock, alongside it rather than inside
-                        // it. Draws nothing until the user detaches something.
-                        DetachedWindowsForTab(activeTab, connectedScreen?.viewModel) {
-                            DetachedGameWindows(
-                                dockHost = group.activeDockHost,
-                                viewModel = connectedScreen?.viewModel,
-                                skin = skin,
-                            )
+                        // it. Draws nothing until the user detaches something, and never the panes
+                        // of a connection this one replaced.
+                        val dockHost = group.activeDockHost
+                        val dockViewModel = connectedScreen?.viewModel
+                        if (dockViewModel != null && dockHost.hasStateFrom(dockViewModel)) {
+                            DetachedWindowsForTab(activeTab, dockViewModel) {
+                                DetachedGameWindows(
+                                    dockHost = dockHost,
+                                    viewModel = dockViewModel,
+                                    skin = skin,
+                                )
+                            }
                         }
                     }
                 }

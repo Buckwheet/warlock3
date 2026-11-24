@@ -214,7 +214,7 @@ fun DesktopGameView(
                         tabActions = tabActions,
                     )
                 val dockHost = LocalDesktopDockHost.current
-                SideEffect { dockHost?.state = dockState }
+                SideEffect { dockHost?.publish(viewModel, dockState) }
                 // The game's own pane frame, over Jewel's chrome for everything else. Provided
                 // inside JewelDocking, which installs the Jewel renderer this one delegates to.
                 val selectedWindow = viewModel.selectedWindow.collectAsState()

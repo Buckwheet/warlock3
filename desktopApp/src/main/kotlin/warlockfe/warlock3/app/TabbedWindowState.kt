@@ -63,8 +63,11 @@ internal class GameWindowGroup(
         previous: GameScreen,
     ) {
         navigationStores[tab]?.clearLeftDestinations(previous, tab.screen)
-        if (previous is GameScreen.ConnectedGameState && tab.screen !is GameScreen.ConnectedGameState) {
-            dockHosts[tab]?.release()
+        // A reconnect replaces the connection on the same tab: its predecessor's panes must go even
+        // though the tab is still on a game screen, before the replacement view publishes its own.
+        val replaced = (previous as? GameScreen.ConnectedGameState)?.viewModel
+        if (replaced != null && replaced !== (tab.screen as? GameScreen.ConnectedGameState)?.viewModel) {
+            dockHosts[tab]?.release(replaced)
         }
     }
 
@@ -141,6 +144,18 @@ internal class WindowGroupCloser(
         if (!tab.closing && tab.screen === screen) tab.setScreen(GameScreen.Dashboard)
     }
 
+    /**
+     * The File menu's Disconnect: closes the connection on the group's close path, not the tab's
+     * composition, so switching tabs cannot cancel a close that is still saving its arrangement.
+     */
+    suspend fun disconnect(
+        tab: GameState,
+        closeConnection: suspend (GameState) -> Unit,
+    ) {
+        if (tab.closing || tab.screen !is GameScreen.ConnectedGameState) return
+        closeConnection(tab)
+    }
+
     suspend fun closeTab(
         tab: GameState,
         closeConnection: suspend (GameState) -> Unit,
@@ -198,6 +213,8 @@ internal class WindowGroupActions(
     }
 
     fun closeTab(tab: GameState) = scope.launch { closeMutex.withLock { closer.closeTab(tab, ::closeConnection) } }
+
+    fun disconnect(tab: GameState) = scope.launch { closeMutex.withLock { closer.disconnect(tab, ::closeConnection) } }
 
     fun goToDashboard(tab: GameState) = scope.launch { closeMutex.withLock { closer.goToDashboard(tab, ::closeConnection) } }
 

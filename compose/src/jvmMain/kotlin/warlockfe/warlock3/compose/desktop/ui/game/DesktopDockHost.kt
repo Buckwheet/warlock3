@@ -78,16 +78,38 @@ import warlockfe.warlock3.core.window.WindowInfo
  * several composables below the window the game screen draws in. This carries it back up: the game
  * view publishes its state here, and `Main` reads it to host the detached windows.
  *
- * [state] is null whenever nothing is connected, which is also when there is nothing to detach.
+ * [state] belongs to the [owner] that published it: a reconnect replaces the game view, and the
+ * previous connection's panes must never be handed to its replacement. It is null whenever nothing
+ * is connected, which is also when there is nothing to detach.
  */
 @Stable
 class DesktopDockHost {
     var state: DockState? by mutableStateOf(null)
-        internal set
+        private set
+    var owner: GameViewModel? by mutableStateOf(null)
+        private set
 
-    fun release() {
-        state = null
+    /** Publishes [state] together with the connection it belongs to (state first, so no mix). */
+    fun publish(
+        owner: GameViewModel,
+        state: DockState,
+    ) {
+        this.state = state
+        this.owner = owner
     }
+
+    /** Clears the state when [owner] still owns it, or unconditionally when no owner is given. */
+    fun release(owner: GameViewModel? = null) {
+        if (owner != null && this.owner !== owner) return
+        state = null
+        this.owner = null
+    }
+
+    /** True while this host holds a state published by [owner]. */
+    fun hasStateFrom(owner: GameViewModel?): Boolean = state != null && owner != null && this.owner === owner
+
+    /** This host's state, but only while it belongs to [owner]. */
+    fun stateFor(owner: GameViewModel?): DockState? = state.takeIf { hasStateFrom(owner) }
 
     /** Escape cancels a drag whatever has focus in the window whose key events these are. */
     fun cancelDragOnEscape(event: KeyEvent): Boolean = state?.windowHost?.cancelOnEscape(event) == true
@@ -136,8 +158,9 @@ fun NucleusApplicationScope.DetachedGameWindows(
     viewModel: GameViewModel?,
     skin: Map<String, SkinObject>,
 ) {
-    val state = dockHost.state ?: return
     if (viewModel == null) return
+    // The state of a connection this one replaced is not ours to draw: wait for ours to publish.
+    val state = dockHost.stateFor(viewModel) ?: return
     CompositionLocalProvider(LocalSkin provides skin) {
         GameWindowStyles(viewModel) {
             JewelDocking {
