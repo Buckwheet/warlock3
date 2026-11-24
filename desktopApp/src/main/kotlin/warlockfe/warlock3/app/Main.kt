@@ -34,8 +34,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.WindowState
 import androidx.compose.ui.window.rememberWindowState
-import androidx.lifecycle.ViewModelStore
-import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.room3.Room
 import androidx.room3.RoomDatabase
@@ -1250,13 +1248,4 @@ private fun migrateLegacyWindowsPrefsDb(
     } catch (e: Exception) {
         logger.e(e) { "Failed to migrate legacy prefs database" }
     }
-}
-
-/**
- * One game window's view-model store. Held by the application composition, outside the window,
- * which has no host to take a store from, so it is a plain store rather than one remembered from a
- * parent.
- */
-private class GameWindowViewModelStoreOwner : ViewModelStoreOwner {
-    override val viewModelStore = ViewModelStore()
 }
