@@ -26,8 +26,7 @@ class TabbedWindowStateTest {
 
     @Test
     fun `adds and selects tabs`() {
-        val first = GameState()
-        val second = GameState()
+        val (first, second, third) = List(3) { GameState() }
         val group = GameWindowGroup(id = 1, initialTab = first)
         assertEquals(listOf(first), group.tabs.toList())
         assertSame(first, group.activeTab)
@@ -39,8 +38,9 @@ class TabbedWindowStateTest {
         group.selectTab(first)
         assertSame(first, group.activeTab)
 
-        group.addTab(second, select = false)
-        assertEquals(listOf(first, second), group.tabs.toList())
+        // Appending a fresh tab without selecting it leaves the active tab alone.
+        group.addTab(third, select = false)
+        assertEquals(listOf(first, second, third), group.tabs.toList())
         assertSame(first, group.activeTab)
     }
 
@@ -48,7 +48,8 @@ class TabbedWindowStateTest {
     fun `closing an inactive tab keeps the active tab`() {
         val (first, second, third) = List(3) { GameState() }
         val group = GameWindowGroup(id = 1, initialTab = first)
-        listOf(second, third).forEach { group.addTab(it) }
+        group.addTab(second)
+        group.addTab(third)
 
         assertFalse(group.closeTab(second))
         assertEquals(listOf(first, third), group.tabs.toList())
@@ -56,16 +57,21 @@ class TabbedWindowStateTest {
     }
 
     @Test
-    fun `closing the active tab selects its neighbour, and the last one empties the group`() {
-        val (first, second, third) = List(3) { GameState() }
+    fun `closing the active tab selects its immediate neighbour, and the last one empties the group`() {
+        val (first, second, third, fourth) = List(4) { GameState() }
         val group = GameWindowGroup(id = 1, initialTab = first)
-        listOf(second, third).forEach { group.addTab(it) }
+        listOf(second, third, fourth).forEach { group.addTab(it) }
         group.selectTab(second)
 
+        // The successor, not the group's last tab, which is not adjacent to the closed one.
         assertFalse(group.closeTab(second))
+        assertEquals(listOf(first, third, fourth), group.tabs.toList())
         assertSame(third, group.activeTab)
 
         assertFalse(group.closeTab(third))
+        assertSame(fourth, group.activeTab)
+
+        assertFalse(group.closeTab(fourth))
         assertSame(first, group.activeTab)
         assertTrue(group.closeTab(first))
         assertTrue(group.tabs.isEmpty())
@@ -73,8 +79,7 @@ class TabbedWindowStateTest {
 
     @Test
     fun `a view model lives until its own tab closes`() {
-        val first = GameState()
-        val second = GameState()
+        val (first, second) = List(2) { GameState() }
         val group = GameWindowGroup(id = 1, initialTab = first)
         group.addTab(second)
         val firstOwner = group.viewModelStoreOwner(first)
@@ -97,6 +102,14 @@ class TabbedWindowStateTest {
         assertFalse(firstModel.cleared)
         assertSame(firstOwner, group.viewModelStoreOwner(first))
 
+        // Reopening the closed tab gets a fresh store, not the one that was cleared.
+        group.addTab(second)
+        assertNotSame(secondOwner, group.viewModelStoreOwner(second))
+        val reopenedModel = group.trackingViewModel(second)
+        assertFalse(reopenedModel.cleared)
+
+        assertFalse(group.closeTab(second))
+        assertTrue(reopenedModel.cleared)
         assertTrue(group.closeTab(first))
         assertTrue(firstModel.cleared)
     }

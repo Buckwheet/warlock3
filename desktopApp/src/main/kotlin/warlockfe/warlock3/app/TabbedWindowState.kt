@@ -8,21 +8,12 @@ import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import warlockfe.warlock3.compose.model.GameState
 
-/**
- * One game window's view-model store. Held by the application composition, outside the window,
- * which has no host to take a store from, so it is a plain store rather than one remembered from a
- * parent.
- */
+/** One game window's view-model store, held outside the window, which has no host of its own. */
 internal class GameWindowViewModelStoreOwner : ViewModelStoreOwner {
     override val viewModelStore = ViewModelStore()
 }
 
-/**
- * The tabs of one window: the games it shows, at most one of them active.
- *
- * Each tab owns its view-model store, so switching tabs keeps the view models of the tab being left
- * alone and only closing a tab clears its store.
- */
+/** The games of one window as tabs, at most one active; each tab owns its view-model store. */
 internal class GameWindowGroup(
     val id: Long,
     initialTab: GameState,
@@ -48,10 +39,8 @@ internal class GameWindowGroup(
     }
 
     /**
-     * Removes [game]'s tab and clears its view-model store. Closing the active tab selects the
-     * neighbouring tab at the same position, or the preceding one when it was last.
-     *
-     * @return true when the group is empty, i.e. the last tab was closed.
+     * Removes [game]'s tab and clears its store; closing the active tab selects the neighbour at
+     * its position, or the preceding one when it was last. True when the group is empty.
      */
     fun closeTab(game: GameState): Boolean {
         val index = tabs.indexOf(game)
