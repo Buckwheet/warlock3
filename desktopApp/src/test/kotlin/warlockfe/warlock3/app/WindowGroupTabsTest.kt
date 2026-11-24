@@ -531,6 +531,7 @@ class WindowGroupTabsTest {
             assertEquals(listOf(first), group.tabs.toList())
             assertEquals(MainWindowBounds(10, 10, 900, 700), saved["A"]) // its last geometry was written
             assertNull(group.bounds.restore(second, "A") { null }.bounds) // and it is no longer retained
+            assertFalse(group.bounds.retains(second)) // bounds tracking holds no reference to it either
         }
 
     @Test

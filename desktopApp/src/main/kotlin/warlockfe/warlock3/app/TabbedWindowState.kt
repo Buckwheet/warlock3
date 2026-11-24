@@ -329,9 +329,6 @@ internal class TabWindowBounds(
     private val liveBounds = mutableMapOf<GameState, WindowBounds>()
     private var displaying: GameState? = null
 
-    // Tabs whose close has frozen the window's geometry: a restore still in flight must not take it.
-    private val frozen = mutableSetOf<GameState>()
-
     // The window's live geometry, read synchronously by a close before the tab switch can move it.
     private var geometry: (() -> MainWindowBounds?)? = null
 
@@ -347,6 +344,17 @@ internal class TabWindowBounds(
 
     private fun hasGeometry(tab: GameState): Boolean = latest.keys.any { it.first === tab }
 
+    /** Whether bounds tracking still holds anything of [tab]; a forgotten tab must leave none. */
+    fun retains(tab: GameState): Boolean =
+        tab === restoringTab ||
+            tab in placed ||
+            tab in pendingAxes ||
+            tab in appliedLaunch ||
+            tab in liveBounds ||
+            displaying === tab ||
+            owner?.first === tab ||
+            latest.keys.any { it.first === tab }
+
     /** Where a close reads the window's geometry when the observer has not sampled it yet. */
     fun bind(geometry: () -> MainWindowBounds?) {
         this.geometry = geometry
@@ -358,7 +366,9 @@ internal class TabWindowBounds(
      * Sampling stops here: after the switch the window no longer shows this tab.
      */
     fun capture(tab: GameState) {
-        frozen += tab // teardown owns this tab now: a restore it still owes must not reclaim the window
+        // Teardown owns this tab now: a restore it still owes must not reclaim the window. The close
+        // marks the tab closing before it can suspend, and `closing` refuses the commit from then on.
+        if (tab === restoringTab) restoring++
         val current = owner
         if (current != null && current.first === tab) {
             geometry?.invoke()?.let { sampled ->
@@ -370,7 +380,10 @@ internal class TabWindowBounds(
     }
 
     suspend fun forget(tab: GameState) {
-        if (tab === restoringTab) restoring++ // a close supersedes its own restore that has not taken the window
+        if (tab === restoringTab) {
+            restoring++ // a close supersedes its own restore that has not taken the window
+            restoringTab = null // and bounds tracking must not retain the closed tab
+        }
         latest.keys.filter { it.first === tab }.forEach { saveLatest(it) }
         latest.keys.removeAll { it.first === tab }
         placed.remove(tab)
@@ -392,6 +405,8 @@ internal class TabWindowBounds(
         geometry: () -> WindowBounds? = { null },
         load: suspend (String) -> MainWindowBounds?,
     ): RestoredBounds {
+        // A closing tab has no claim on the window, and keeping its restore current would retain it.
+        if (tab.closing) return RestoredBounds(null, restoring, null)
         val token = ++restoring
         restoringTab = tab
         val outgoing = owner
@@ -428,7 +443,7 @@ internal class TabWindowBounds(
     }
 
     /** True while [restored] is the restore the window is still waiting for, and its tab still may take it. */
-    fun isCurrent(restored: RestoredBounds): Boolean = restored.token == restoring && (restoringTab?.let { it !in frozen } ?: true)
+    fun isCurrent(restored: RestoredBounds): Boolean = restored.token == restoring && restoringTab?.closing != true
 
     /** The record a placed window's capture can form: both position axes known. */
     private fun WindowBounds.asSavedBounds(): MainWindowBounds? {
@@ -444,6 +459,7 @@ internal class TabWindowBounds(
         characterId: String?,
         restored: RestoredBounds? = null,
     ) {
+        if (tab.closing) return // teardown owns the tab, and sampling must not restart for it
         if (restored != null && !isCurrent(restored)) return // a later switch already owns the window
         owner = characterId?.let { tab to it }
     }
@@ -461,7 +477,7 @@ internal class TabWindowBounds(
         pendingAxis: WindowBounds? = null,
         change: () -> Unit,
     ): Boolean {
-        if (!isActive() || tab in frozen || !isCurrent(restored) || restoringTab !== tab) return false
+        if (!isActive() || tab.closing || !isCurrent(restored) || restoringTab !== tab) return false
         change()
         // A lone CLI axis is not on screen yet: keep it until the platform's placement write lands.
         val unfinished = pendingAxis != null

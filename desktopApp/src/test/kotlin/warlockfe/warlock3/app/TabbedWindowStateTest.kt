@@ -430,6 +430,7 @@ class TabbedWindowStateTest {
                 assertEquals(WindowPosition(50.dp, 60.dp), windowState.position)
                 cleanup.complete(Unit)
                 close.join()
+                assertFalse(bounds.retains(tab)) // and bounds tracking released the closed tab
             }
         }
 
