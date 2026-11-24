@@ -131,11 +131,7 @@ class GameDockingBridgeTest {
     private class ScriptedClient(
         private val delegate: WarlockClient,
         character: String? = "char-1",
-        windows: List<WindowInfo> =
-            listOf(
-                info("main", WindowLocation.CENTER),
-                info("thoughts", WindowLocation.LEFT),
-            ),
+        windows: List<WindowInfo> = announcedWindows,
     ) : WarlockClient by delegate {
         override val eventFlow = MutableSharedFlow<ClientEvent>(extraBufferCapacity = 16)
         override val characterId = MutableStateFlow<String?>(character)
@@ -924,8 +920,9 @@ class GameDockingBridgeTest {
         }
 
     /**
-     * Both tabs start before the character has a saved arrangement. The first tab's move creates
-     * the record; the untouched tab closing afterwards must not write its defaults over it.
+     * Both tabs start before the character has a saved arrangement. The first tab's move creates the
+     * record, and closing another window leaves it a spot as well; the untouched tab closing
+     * afterwards must not put its defaults or its empty spot set over either.
      */
     @Test
     fun `an untouched tab that started without a saved layout leaves another tab's first save alone`() =
@@ -940,12 +937,13 @@ class GameDockingBridgeTest {
             try {
                 container = appContainer(database)
                 val untouchedTab = connectTab(container)
-                val movedTab = connectTab(container)
+                val movedTab = connectTab(container, windows = announcedWindows + info("logons", WindowLocation.LEFT))
                 untouched = untouchedTab
                 moved = movedTab
                 untouchedTab.dockSession.saveDebounce = 20.milliseconds
                 movedTab.dockSession.saveDebounce = 20.milliseconds
                 movedTab.openWindow("thoughts")
+                movedTab.openWindow("logons")
 
                 val shown = mutableStateOf<GameViewModel?>(untouchedTab)
                 var dock: DockState? = null
@@ -969,18 +967,29 @@ class GameDockingBridgeTest {
                         !movedTab.dockSession.inProgrammaticLayout
                 }
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
+                waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("logons")) == true }
 
                 // The user's own move, which is the first arrangement this character ever had.
                 runOnIdle { assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East) }
                 waitForIdle()
-                var saved: String? = null
+                // Closing the other window leaves this tab a distinguishable spot as well as the
+                // arrangement, so both records are something the untouched tab must leave alone.
+                runOnIdle { movedTab.closeWindow("logons") }
+                waitForIdle()
+                var savedSpots: String? = null
                 waitUntil(timeoutMillis = 5_000) {
-                    saved = runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) }
-                    saved != null
+                    savedSpots = runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) }
+                    savedSpots != null && !movedTab.dockSession.hasPendingSave
                 }
+                assertTrue(
+                    assertNotNull(savedSpots).contains("logons"),
+                    "the closed window's spot must be the record this tab saved",
+                )
+                val saved = runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) }
+                assertNotNull(saved)
 
                 // The changed tab leaves first; the untouched one still shows the defaults and closes
-                // last, with nothing new to say about the record the move created.
+                // last, with nothing new to say about either record the move created.
                 shown.value = null
                 waitForIdle()
                 runBlocking { withTimeout(5_000) { movedTab.close() } }
@@ -992,6 +1001,11 @@ class GameDockingBridgeTest {
                     saved,
                     runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) },
                     "the untouched tab must not write its defaults over the first saved arrangement",
+                )
+                assertEquals(
+                    savedSpots,
+                    runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) },
+                    "the untouched tab must not put its empty spots back",
                 )
                 assertEquals(
                     WindowLocation.RIGHT.anchor,
@@ -1077,9 +1091,10 @@ class GameDockingBridgeTest {
     /**
      * The dock session is the only retry owner for the layout: a move whose write failed may be
      * retried while it is still the arrangement the user sees, but not after they have moved back to
-     * the stored layout. Closing used to flush a separate writer that still held the superseded move,
-     * putting it back over the undo. With no second owner, the close after storage recovers leaves
-     * the arrangement the user returned to intact.
+     * the stored layout. The failure happens in the debounced writer itself, as on a real disk, and
+     * closing used to flush a separate writer that still held that superseded move, putting it back
+     * over the undo. With no second owner, the close after storage recovers leaves the stored
+     * arrangement exactly as it was.
      */
     @Test
     fun `a failed move the user undid is not replayed when the tab closes after storage recovers`() =
@@ -1092,12 +1107,10 @@ class GameDockingBridgeTest {
             var model: GameViewModel? = null
             try {
                 container = appContainer(database)
-                val seeded = seededLayout()
-                runBlocking { container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, seeded) }
                 val gameModel = connectTab(container)
                 model = gameModel
-                // No debounced save at all: every write goes through the paths this test drives.
-                gameModel.dockSession.saveDebounce = 1.hours
+                // Short enough that the moves below are written by the debounced save itself.
+                gameModel.dockSession.saveDebounce = 20.milliseconds
                 gameModel.openWindow("thoughts")
 
                 var dock: DockState? = null
@@ -1112,7 +1125,17 @@ class GameDockingBridgeTest {
                 }
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
 
-                // The disk stops accepting settings writes: the move cannot be stored.
+                // The user's own move, stored: this exact arrangement is the one they return to.
+                runOnIdle { assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East) }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) { runBlocking { savedLayout(container) } != null }
+                waitUntil(timeoutMillis = 5_000) {
+                    runBlocking { savedAnchor(container, "thoughts") } == WindowLocation.RIGHT.anchor &&
+                        !gameModel.dockSession.hasPendingSave
+                }
+                val stored = assertNotNull(savedLayout(container), "the move must have been stored")
+
+                // The disk stops accepting settings writes: the next move cannot be stored.
                 runBlocking {
                     database.useWriterConnection { connection ->
                         connection.usePrepared(FAIL_SETTINGS_WRITES) { statement -> statement.step() }
@@ -1120,26 +1143,25 @@ class GameDockingBridgeTest {
                 }
                 runOnIdle { assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.West) }
                 waitForIdle()
-                waitUntil(timeoutMillis = 5_000) { gameModel.dockSession.hasPendingSave }
-                runBlocking {
-                    withTimeout(5_000) {
-                        gameModel.dockSession.flushPendingArrangement(
-                            gameModel::saveDockLayout,
-                            gameModel::saveDockSpots,
-                            gameModel::saveDefaultDockLayoutIfAbsent,
-                        )
-                    }
-                }
+                // The move's own debounced save fails, so the change stays pending for a retry.
                 waitUntil(timeoutMillis = 5_000) { assertNotNull(container).settingsProblems.current.value != null }
+                waitUntil(timeoutMillis = 5_000) { gameModel.dockSession.hasPendingSave }
                 val failedMove = DockingPersistence.encode(assertNotNull(dock).captureLayout())
+                assertTrue(failedMove != stored, "the failed move must be a different arrangement")
 
-                // Storage recovers, and the user undoes the move back to the stored arrangement.
+                // Storage recovers, and the user undoes the move, back to exactly the stored layout:
+                // restoring the stored payload is how this fixture guarantees "exactly".
                 runBlocking {
                     database.useWriterConnection { connection ->
                         connection.usePrepared("DROP TRIGGER fail_character_setting_writes") { statement -> statement.step() }
                     }
                 }
-                runOnIdle { assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East) }
+                runOnIdle {
+                    assertNotNull(dock).restoreLayout(
+                        DockingPersistence.decode(stored),
+                        mergeFloatingWindows = !platformDockCapabilities.floatingWindows,
+                    )
+                }
                 waitForIdle()
 
                 runBlocking { withTimeout(5_000) { gameModel.close() } }
@@ -1150,9 +1172,10 @@ class GameDockingBridgeTest {
                     savedAnchor(container, "thoughts"),
                     "closing must leave the arrangement the user returned to, not the failed move",
                 )
-                assertTrue(
-                    failedMove != savedLayout(container),
-                    "the failed move must not be replayed after the user undid it",
+                assertEquals(
+                    stored,
+                    savedLayout(container),
+                    "closing must leave the stored arrangement intact, not replay the failed move",
                 )
             } finally {
                 model?.let { runBlocking { it.close() } }
@@ -1166,12 +1189,14 @@ class GameDockingBridgeTest {
     private suspend fun connectTab(
         container: AppContainer,
         character: String? = "char-1",
+        windows: List<WindowInfo> = announcedWindows,
     ): GameViewModel {
         val registry = container.windowRegistryFactory.create()
         val client =
             ScriptedClient(
                 container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)),
                 character = character,
+                windows = windows,
             )
         val gameState = GameState()
         container.gameViewModelFactory.connect(client, "key", registry, gameState)
@@ -1251,6 +1276,13 @@ class GameDockingBridgeTest {
     }
 
     private companion object {
+        /** The windows the scripted game announces: main, and one the user can dock. */
+        val announcedWindows: List<WindowInfo> =
+            listOf(
+                info("main", WindowLocation.CENTER),
+                info("thoughts", WindowLocation.LEFT),
+            )
+
         /** Every settings insert fails the way a failing disk does: reported to the app, not thrown. */
         const val FAIL_SETTINGS_WRITES =
             "CREATE TRIGGER fail_character_setting_writes BEFORE INSERT ON charactersetting " +

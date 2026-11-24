@@ -31,6 +31,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.milliseconds
 
 class GameDockingTest {
     private fun uiState(
@@ -1342,8 +1343,10 @@ class GameDockingTest {
     /**
      * A layout capture taken while a spots write is suspended inherits that turn's pending spots. Once
      * the write lands, that set is stored, so a later capture must retire it rather than replay it
-     * over the newer spots another tab may have saved in the meantime. Failures stay pending, so the
-     * payload - not [DockSpotMemory.markDirty] - is what a retry writes.
+     * over the newer spots another tab may have saved in the meantime. The capture that inherits it
+     * waits out its own debounce with that payload in hand, so the writer has to recheck the version
+     * when it finally runs, not trust the capture it queued. Failures stay pending, so the payload -
+     * not [DockSpotMemory.markDirty] - is what a retry writes.
      */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
@@ -1353,8 +1356,8 @@ class GameDockingTest {
             val session =
                 GameDockSession().apply {
                     this.state = state
-                    // The capture below is driven by the close; the debounced writer must not race it.
-                    saveDebounce = 1.hours
+                    // Short enough that the capture queued during the write gets its own save below.
+                    saveDebounce = 20.milliseconds
                 }
             session.restoreFinished.complete(Unit)
             val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
@@ -1362,7 +1365,21 @@ class GameDockingTest {
             session.markProgrammaticLayout()
             session.recordStoredLayout()
 
-            backgroundScope.launch { session.saveArrangement({ true }, { true }, { true }) }
+            val layoutWrites = mutableListOf<String>()
+            val spotWrites = mutableListOf<String>()
+            backgroundScope.launch {
+                session.saveArrangement(
+                    {
+                        layoutWrites += it
+                        true
+                    },
+                    {
+                        spotWrites += it
+                        true
+                    },
+                    { true },
+                )
+            }
             testScheduler.runCurrent()
 
             // Closing a window changes the arrangement and records the spot to save.
@@ -1394,15 +1411,16 @@ class GameDockingTest {
             releaseSpots.complete(Unit)
             testScheduler.runCurrent()
 
-            // Another tab saves its own, newer spots; this tab's close must not put the confirmed
-            // set back over them.
-            val laterWrites = mutableListOf<String>()
-            session.flushPendingArrangement({ true }, {
-                laterWrites += it
-                true
-            }, { true })
-
-            assertEquals(emptyList(), laterWrites, "spots a write already confirmed must not be replayed")
+            // The queued capture now runs its own debounced save. The set it still carries was
+            // stored by the write that has just finished, so it must not be written again.
+            testScheduler.advanceTimeBy(2_000)
+            testScheduler.runCurrent()
+            assertTrue(layoutWrites.isNotEmpty(), "the queued capture must get its save after the write")
+            assertEquals(
+                emptyList<String>(),
+                spotWrites,
+                "spots a write already confirmed must not be replayed by a capture queued before it landed",
+            )
         }
 
     /**

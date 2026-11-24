@@ -415,7 +415,10 @@ internal class GameDockSession {
                     // recovers, rather than recording a write that never landed as saved. Both
                     // parts have to land before the capture counts as written.
                     if (!writeLayout(arrangement.layout, arrangement.onlyIfAbsent, saveLayout, saveLayoutIfAbsent)) return@collect
-                    val spots = arrangement.spots
+                    // Read now, not when the capture was taken: a write that finished while this one
+                    // waited out its debounce may already have stored the very set it carries, and
+                    // replaying it would put it over newer spots another tab has since saved.
+                    val spots = arrangement.spots?.takeIf { it.version > confirmedSpotsVersion }
                     if (spots != null && !saveSpots(spots.payload)) return@collect
                     if (!arrangement.onlyIfAbsent) storedLayout = arrangement.layout
                     if (pendingSave === arrangement) pendingSave = null
