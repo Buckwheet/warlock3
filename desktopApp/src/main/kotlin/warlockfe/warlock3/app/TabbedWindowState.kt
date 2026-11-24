@@ -58,6 +58,7 @@ internal class GameWindowGroup(
     private val stores = mutableMapOf<GameState, GameWindowViewModelStoreOwner>()
     private val navigationStores = mutableMapOf<GameState, ViewModelStoreProvider>()
     private val mountedKeys = mutableMapOf<GameState, MutableSet<Any>>()
+    private val mountedTabs = mutableSetOf<GameState>()
     private val dockHosts = mutableMapOf<GameState, DesktopDockHost>()
 
     fun viewModelStoreOwner(game: GameState): ViewModelStoreOwner = stores.getOrPut(game) { GameWindowViewModelStoreOwner() }
@@ -98,11 +99,12 @@ internal class GameWindowGroup(
     ) {
         // Navigation 3 retires the destinations a mounted tab leaves as their exit transitions end.
         // Clearing one here would arm its store's disposal, so a destination reopened before that
-        // transition ends would be reused and then cleared on a later tab switch. A tab that is not
-        // on screen has no composition to retire its stores, so it is reconciled here instead.
-        if (tab !== activeTab) {
+        // transition ends would be reused and then cleared on a later tab switch. A selected tab can
+        // still be mounted (the selection changes before composition applies it), so only a tab that
+        // composition has released is reconciled here. Its keys stay in the close wait set until the
+        // store actually clears, even when that clear is deferred by an exit transition.
+        if (tab !in mountedTabs) {
             navigationStores[tab]?.clearLeftDestinations(previous, tab.screen)
-            mountedKeys[tab]?.retainAll(tab.screen.storeKeys().toSet())
         }
         // A reconnect replaces the connection on the same tab: release its predecessor's panes first.
         val replaced = (previous as? GameScreen.ConnectedGameState)?.viewModel
@@ -111,17 +113,28 @@ internal class GameWindowGroup(
         }
     }
 
+    /** Composition has taken [tab] on screen, where its own navigation retires the destinations it leaves. */
+    fun tabMount(tab: GameState) {
+        mountedTabs += tab
+    }
+
+    /** Composition has released [tab]; retire what it left now that no transition of its own can. */
+    fun tabUnmount(tab: GameState) {
+        if (mountedTabs.remove(tab)) retireDestinations(tab)
+    }
+
     /**
      * Retires the destinations a tab left before it went off screen: composition would have cleared
      * their stores as their exit transitions ended, but it no longer runs while the tab is unmounted.
+     * The retired keys remain in the close wait set: a deferred clear still has to finish before the
+     * tab is removed.
      */
-    fun retireDestinations(tab: GameState) {
-        if (tab === activeTab) return
+    private fun retireDestinations(tab: GameState) {
+        if (tab in mountedTabs) return
         val provider = navigationStores[tab] ?: return
         val mounted = mountedKeys[tab] ?: return
         val kept = tab.screen.storeKeys().toSet()
         mounted.filterNot { it in kept }.forEach(provider::clearKey)
-        mounted.retainAll(kept)
     }
 
     fun addTab(
@@ -284,6 +297,8 @@ internal class RestoredBounds internal constructor(
     internal val token: Long,
     /** The launch overrides this restore offers; null once its tab has taken the window. */
     val launchBounds: WindowBounds?,
+    /** Launch axes already on screen: the first character restore keeps their live values. */
+    val pinnedBounds: WindowBounds? = null,
 )
 
 internal class TabWindowBounds(
@@ -300,6 +315,10 @@ internal class TabWindowBounds(
 
     // A lone CLI axis is applied after the platform places the window; keep it until that write lands.
     private val pendingAxes = mutableMapOf<GameState, WindowBounds>()
+
+    // Explicit launch axes the window already shows: the first character restore keeps their live
+    // values, so the character's saved record can only fill the axes the launch left alone.
+    private val appliedLaunch = mutableMapOf<GameState, WindowBounds>()
 
     /** The tab and character the geometry on screen belongs to; null while restoring, or on the dashboard. */
     var owner: BoundsOwner? by mutableStateOf<BoundsOwner?>(null)
@@ -319,6 +338,7 @@ internal class TabWindowBounds(
         latest.keys.removeAll { it.first === tab }
         placed.remove(tab)
         pendingAxes.remove(tab)
+        appliedLaunch.remove(tab)
         owner = owner?.takeUnless { it.first === tab }
     }
 
@@ -349,7 +369,7 @@ internal class TabWindowBounds(
         if (token != restoring) return RestoredBounds(null, token, null)
         // Its launch geometry is offered with the restore; the caller's commit consumes it, since
         // only then is the window actually placed (a later identification keeps the live geometry).
-        return RestoredBounds(restored, token, launchBoundsFor(tab))
+        return RestoredBounds(restored, token, launchBoundsFor(tab), characterId?.let { appliedLaunch[tab] })
     }
 
     /** True while [restored] is the restore the window is still waiting for. */
@@ -373,16 +393,26 @@ internal class TabWindowBounds(
         tab: GameState,
         restored: RestoredBounds,
         isActive: () -> Boolean,
+        characterId: String? = null,
         pendingAxis: WindowBounds? = null,
         change: () -> Unit,
     ): Boolean {
         if (!isActive() || !isCurrent(restored) || restoringTab !== tab) return false
         change()
-        if (pendingAxis != null) {
-            pendingAxes[tab] = pendingAxis.copy(width = null, height = null)
-        } else {
+        if (characterId != null) {
+            // The saved record has been reconciled against the window; later restores keep live geometry.
             pendingAxes.remove(tab)
-            placed += tab // the window is placed, so a later restore for it keeps the live geometry
+            appliedLaunch.remove(tab)
+            placed += tab
+        } else {
+            if (pendingAxis != null) {
+                pendingAxes[tab] = pendingAxis.copy(width = null, height = null)
+            } else {
+                pendingAxes.remove(tab)
+                placed += tab
+            }
+            // Remember the launched axes still on screen, so the character's saved record cannot undo them.
+            restored.launchBounds?.let { appliedLaunch.putIfAbsent(tab, it) }
         }
         return true
     }

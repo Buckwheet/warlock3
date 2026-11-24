@@ -2,8 +2,10 @@ package warlockfe.warlock3.app
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
@@ -18,10 +20,20 @@ internal fun TabbedContent(
     activeTab: GameState,
     storeOf: (GameState) -> ViewModelStoreOwner,
     dockHostOf: (GameState) -> DesktopDockHost? = { null },
+    onTabMount: (GameState) -> Unit = {},
+    onTabUnmount: (GameState) -> Unit = {},
     content: @Composable (GameState) -> Unit,
 ) {
     if (activeTab.closing) return // its store is already cleared; composing it would start it again
+    // Composition is what retires a selected tab's destinations; the group needs to know which tab
+    // it has actually released, not merely which one the group has selected.
+    val mount = rememberUpdatedState(onTabMount)
+    val unmount = rememberUpdatedState(onTabUnmount)
     key(activeTab) {
+        DisposableEffect(activeTab) {
+            mount.value(activeTab)
+            onDispose { unmount.value(activeTab) }
+        }
         CompositionLocalProvider(
             LocalViewModelStoreOwner provides storeOf(activeTab),
             LocalDesktopDockHost provides dockHostOf(activeTab),
@@ -33,16 +45,10 @@ internal fun TabbedContent(
 internal fun TrackTabDestinations(group: GameWindowGroup) {
     LaunchedEffect(group) {
         val screens = mutableMapOf<GameState, GameScreen>()
-        var active = group.activeTab
-        snapshotFlow { group.activeTab to group.tabs.map { it to it.screen } }.collect { (selected, tabs) ->
+        snapshotFlow { group.tabs.map { it to it.screen } }.collect { tabs ->
             screens.keys.retainAll(tabs.map { it.first }.toSet())
             tabs.filterNot { it.first.closing }.forEach { (tab, screen) ->
                 screens.put(tab, screen)?.let { group.reconcileDestinations(tab, it) }
-            }
-            if (selected !== active) {
-                // The tab that just left the screen: composition can no longer retire its stores.
-                group.retireDestinations(active)
-                active = selected
             }
         }
     }

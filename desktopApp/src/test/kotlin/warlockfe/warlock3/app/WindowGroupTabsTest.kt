@@ -255,10 +255,11 @@ class WindowGroupTabsTest {
             }
         }
 
-    // A destination reopened before its exit transition ends must keep its store: only composition
-    // retires it, so clearing it on the screen change would clear the reopened wizard on a later switch.
+    // A selected tab's UI can stay mounted while the group selects another; only composition can
+    // say the wizard has left. A premature clear there would arm the reopened wizard's store and
+    // close its SGE client as the tab goes off screen.
     @Test
-    fun `reopening the wizard mid-transition keeps it alive across a tab switch`() =
+    fun `a wizard reopened mid-exit keeps its store and client across a tab switch`() =
         androidx.compose.ui.test.v2.runComposeUiTest {
             Dispatchers.setMain(Edt)
             withGameApp("warlock-wizard-reopen") { container ->
@@ -273,9 +274,22 @@ class WindowGroupTabsTest {
                             GatedSgeClient(SimuGameCredentials("127.0.0.1", 1, "key")).also { clients += it }
                         }
                     var openWizard: (() -> Unit)? = null
+                    var dashboardMounted = 0
+                    var wizardMounted = 0
+                    val wizards = mutableListOf<SgeViewModel>()
+                    val leftScreens = mutableListOf<GameScreen>()
                     setContent {
                         TrackTabDestinations(group)
-                        TabbedContent(group.activeTab, group::viewModelStoreOwner, group::dockHost) { shown ->
+                        TabbedContent(
+                            group.activeTab,
+                            group::viewModelStoreOwner,
+                            group::dockHost,
+                            group::tabMount,
+                            { shown ->
+                                leftScreens += shown.screen
+                                group.tabUnmount(shown)
+                            },
+                        ) { shown ->
                             if (!shown.closing) {
                                 MainScreen(
                                     sgeViewModelFactory = factory,
@@ -283,8 +297,20 @@ class WindowGroupTabsTest {
                                     gameState = shown,
                                     updateCurrentCharacter = {},
                                     sgeSettings = settings,
-                                    dashboardContent = { _, connectToSge -> openWizard = connectToSge },
-                                    wizardContent = { _, _ -> },
+                                    dashboardContent = { _, connectToSge ->
+                                        DisposableEffect(Unit) {
+                                            dashboardMounted++
+                                            onDispose { dashboardMounted-- }
+                                        }
+                                        openWizard = connectToSge
+                                    },
+                                    wizardContent = { viewModel, _ ->
+                                        if (wizards.lastOrNull() !== viewModel) wizards += viewModel
+                                        DisposableEffect(Unit) {
+                                            wizardMounted++
+                                            onDispose { wizardMounted-- }
+                                        }
+                                    },
                                     gameContent = { _, _ -> },
                                     errorContent = { _, _ -> },
                                     viewModelStoreProvider = group.navigationProvider(shown),
@@ -298,21 +324,44 @@ class WindowGroupTabsTest {
                     waitUntil(timeoutMillis = 5_000) { clients.isNotEmpty() }
                     waitForIdle()
                     val wizardClient = clients.single()
-                    runBlocking { tab.setScreen(GameScreen.Dashboard) } // its exit transition starts
-                    mainClock.advanceTimeByFrame() // mid-transition: the wizard has not released its store
-                    runBlocking { tab.setScreen(GameScreen.NewGameState) } // reopen before the exit ends
-                    // The production transition handler, replayed where the reopen makes it decisive.
-                    runOnIdle { group.reconcileDestinations(tab, GameScreen.NewGameState) }
+                    assertEquals(1, wizards.size)
+                    // Stop the clock and back out: Dashboard enters while the wizard's exit
+                    // transition is still running, so composition has not released the wizard.
+                    mainClock.autoAdvance = false
+                    runBlocking { tab.setScreen(GameScreen.Dashboard) }
+                    mainClock.advanceTimeByFrame()
+                    mainClock.advanceTimeByFrame() // apply the new back stack and start its exit transition
+                    runOnIdle { }
+                    assertEquals(1, dashboardMounted, "the dashboard did not enter")
+                    assertEquals(1, wizardMounted, "the wizard left before its exit transition ended")
+                    assertFalse(wizardClient.closed, "the wizard's client closed before it was reopened")
+                    // Reopen before that exit ends, and let the production observer compose it: the
+                    // same wizard store and SGE client come back on the tab's navigation stack.
+                    runBlocking { tab.setScreen(GameScreen.NewGameState) }
+                    mainClock.advanceTimeByFrame()
+                    mainClock.advanceTimeByFrame()
+                    assertEquals(1, wizardMounted)
+                    assertFalse(wizardClient.closed, "the reopened wizard's client closed")
+                    assertEquals(1, clients.size)
+                    assertEquals(1, wizards.size) // the reopened wizard reused its own view model
+                    // Another tab is selected while the exit transition was still running: the
+                    // production observer must wait for composition to release the tab, and the
+                    // reopened wizard must keep its store and client as the tab leaves.
+                    group.selectTab(other)
+                    mainClock.advanceTimeBy(2_000) // the tab leaves composition
                     waitForIdle()
-                    assertEquals(1, clients.size) // the reopened wizard reused its own store
-                    group.selectTab(other) // the tab leaves composition with its transition still armed
-                    waitForIdle()
-                    assertFalse(wizardClient.closed) // the reopened wizard's store was not retired
+                    assertSame(GameScreen.NewGameState, leftScreens.single())
+                    assertFalse(wizardClient.closed, "the reopened wizard's client closed while its tab left")
+                    assertEquals(1, clients.size)
+                    mainClock.autoAdvance = true // let the tab's UI come back
                     group.selectTab(tab)
                     waitForIdle()
+                    assertEquals(1, wizardMounted)
+                    assertEquals(1, wizards.size)
                     assertFalse(wizardClient.closed)
                     assertEquals(1, clients.size)
                 } finally {
+                    mainClock.autoAdvance = true // let a failing assertion's teardown settle the scene
                     clients.forEach { it.release.complete(Unit) }
                     group.clearStore(tab)
                     group.clearStore(other)

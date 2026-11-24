@@ -21,9 +21,13 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
+import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.WindowBounds
+import warlockfe.warlock3.compose.storeKey
 import warlockfe.warlock3.core.client.GameCharacter
 import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
 import kotlin.test.Test
@@ -100,6 +104,31 @@ class TabbedWindowStateTest {
         assertTrue(group.closeTab(first))
         assertTrue(group.tabs.isEmpty())
     }
+
+    @Test
+    fun `a selected but still mounted tab keeps its destination stores until it is released`() =
+        runBlocking {
+            Dispatchers.setMain(Dispatchers.Unconfined) // GameState.setScreen hops to Main
+            try {
+                val tab = GameState()
+                val other = GameState()
+                val group = GameWindowGroup(1, tab).apply { addTab(other, select = false) }
+                tab.setScreen(GameScreen.NewGameState)
+                val provider = group.navigationProvider(tab) // the wizard's destination is mounted
+                val wizardStore = provider.getOrCreate(GameScreen.NewGameState.storeKey())
+                val wizard =
+                    ViewModelProvider.create(wizardStore, ViewModelProvider.NewInstanceFactory()).get(TrackingViewModel::class)
+                group.tabMount(tab)
+                tab.setScreen(GameScreen.Dashboard) // the exit transition starts
+                group.selectTab(other) // selected away before composition applies the switch
+                group.reconcileDestinations(tab, GameScreen.NewGameState)
+                assertFalse(wizard.cleared) // the still-mounted tab's own navigation retires the wizard
+                group.tabUnmount(tab) // composition releases it: only now may the left destination clear
+                assertTrue(wizard.cleared)
+            } finally {
+                Dispatchers.resetMain()
+            }
+        }
 
     @Test
     fun `a view model lives until its own tab closes`() {
@@ -485,6 +514,34 @@ class TabbedWindowStateTest {
             bounds.restore(second, null) { null }
             bounds.resume(second, null)
             assertNull(bounds.launchBoundsFor(first))
+        }
+
+    @Test
+    fun `a character's saved record fills only the axes the launch left alone`() =
+        runBlocking {
+            val tab = GameState().apply { initialBounds = WindowBounds(width = 1000) }
+            val bounds = TabWindowBounds { _, _ -> }
+            val windowState = WindowState(size = DpSize(640.dp, 480.dp))
+            // The dashboard is placed from the forwarded launch before a character names the window.
+            placeTabWindow(bounds, windowState, tab, null, { null }, { true }, { null })
+            assertEquals(
+                1000,
+                windowState.size.width.value
+                    .toInt(),
+            )
+            // Login identifies the character; its saved record conflicts with the launched width.
+            placeTabWindow(bounds, windowState, tab, "char-1", { MainWindowBounds(10, 10, 500, 400) }, { true }, { null })
+            assertEquals(
+                1000,
+                windowState.size.width.value
+                    .toInt(),
+            ) // the launch width stayed
+            assertEquals(
+                400,
+                windowState.size.height.value
+                    .toInt(),
+            ) // saved filled the height it omitted
+            assertEquals(WindowPosition(10.dp, 10.dp), windowState.position) // saved filled the position it omitted
         }
 
     @Test

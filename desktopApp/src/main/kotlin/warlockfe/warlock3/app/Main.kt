@@ -477,7 +477,13 @@ private class WarlockCommand : CliktCommand() {
                                     // A copy that cannot open the system clipboard must not crash us.
                                     LocalClipboard provides rememberSafeClipboard(),
                                 ) {
-                                    TabbedContent(activeTab, group::viewModelStoreOwner, group::dockHost) { tab ->
+                                    TabbedContent(
+                                        activeTab,
+                                        group::viewModelStoreOwner,
+                                        group::dockHost,
+                                        group::tabMount,
+                                        group::tabUnmount,
+                                    ) { tab ->
                                         if (crashReportingConsent == null && !crashNoticeClosed &&
                                             tab === allGames.firstOrNull()
                                         ) {
@@ -1001,18 +1007,35 @@ internal fun restoredWindowSize(
     launch: WindowBounds?,
     saved: MainWindowBounds?,
     current: DpSize,
-): DpSize =
-    DpSize(
-        width = launch?.width?.dp ?: saved?.width?.takeIf { it >= 240 }?.dp ?: current.width,
-        height = launch?.height?.dp ?: saved?.height?.takeIf { it >= 240 }?.dp ?: current.height,
+    pinned: WindowBounds? = null,
+): DpSize {
+    // A launched axis already on screen keeps the live value (the launch itself, or the user's
+    // edit); the saved record only fills the axes the launch did not name.
+    val width = launch?.width?.dp ?: pinned?.width?.let { current.width }
+    val height = launch?.height?.dp ?: pinned?.height?.let { current.height }
+    return DpSize(
+        width = width ?: saved?.width?.takeIf { it >= 240 }?.dp ?: current.width,
+        height = height ?: saved?.height?.takeIf { it >= 240 }?.dp ?: current.height,
     )
+}
 
 internal fun restoredWindowPosition(
     launch: WindowBounds?,
     saved: MainWindowBounds?,
+    pinned: WindowBounds? = null,
+    current: WindowPosition? = null,
 ): WindowPosition? {
-    val x = launch?.positionX ?: saved?.x ?: return null
-    val y = launch?.positionY ?: saved?.y ?: return null
+    val live = current as? WindowPosition.Absolute
+    val x =
+        launch?.positionX
+            ?: pinned?.positionX?.let { live?.x?.value?.toInt() ?: it }
+            ?: saved?.x
+            ?: return null
+    val y =
+        launch?.positionY
+            ?: pinned?.positionY?.let { live?.y?.value?.toInt() ?: it }
+            ?: saved?.y
+            ?: return null
     return WindowPosition(x.dp, y.dp)
 }
 
@@ -1032,17 +1055,18 @@ internal suspend fun placeTabWindow(
 ) {
     val restored = bounds.restore(tab, characterId, load)
     val launch = restored.launchBounds
+    val pinned = restored.pinnedBounds
     // A lone CLI axis waits for the platform's other one; that wait can outlive this effect.
     val pendingAxis = launch?.takeIf { (it.positionX == null) != (it.positionY == null) }
     val applied =
-        bounds.commit(tab, restored, isActive, pendingAxis) {
-            windowState.size = restoredWindowSize(launch, restored.bounds, windowState.size)
-            restoredWindowPosition(launch, restored.bounds)?.let { windowState.position = it }
+        bounds.commit(tab, restored, isActive, characterId, pendingAxis) {
+            windowState.size = restoredWindowSize(launch, restored.bounds, windowState.size, pinned)
+            restoredWindowPosition(launch, restored.bounds, pinned, windowState.position)?.let { windowState.position = it }
             bounds.resume(tab, characterId, restored) // nothing owns the window before this
         }
     if (!applied) return // a later switch already claimed the window
     val completed = platformAxisPosition(pendingAxis, { windowState.position }, platform) ?: return
-    bounds.commit(tab, restored, isActive) { windowState.position = completed }
+    bounds.commit(tab, restored, isActive, characterId) { windowState.position = completed }
 }
 
 /** A launch position whose omitted axis comes from [native], the platform's own placement; never
