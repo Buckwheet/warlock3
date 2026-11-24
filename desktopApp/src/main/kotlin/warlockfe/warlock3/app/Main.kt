@@ -549,10 +549,13 @@ private class WarlockCommand : CliktCommand() {
                                 }
                                 LaunchedEffect(windowState, activeTab, characterId, activeBounds) {
                                     val load = appContainer.characterSettingsRepository::getMainWindowBounds
-                                    val saved = bounds.restore(activeTab, characterId, load)
-                                    windowState.size = restoredWindowSize(activeBounds, saved, windowState.size)
-                                    restoredWindowPosition(activeBounds, saved)?.let { windowState.position = it }
-                                    bounds.resume(activeTab, characterId) // nothing owns the window before this
+                                    val restored = bounds.restore(activeTab, characterId, load)
+                                    // A later switch may have claimed the window while the outgoing save
+                                    // ran; its geometry is already on screen and must not be replaced.
+                                    if (!bounds.isCurrent(restored) || group.activeTab !== activeTab) return@LaunchedEffect
+                                    windowState.size = restoredWindowSize(activeBounds, restored.bounds, windowState.size)
+                                    restoredWindowPosition(activeBounds, restored.bounds)?.let { windowState.position = it }
+                                    bounds.resume(activeTab, characterId, restored) // nothing owns the window before this
                                 }
                                 LaunchedEffect(windowState) {
                                     snapshotFlow { windowState.size }

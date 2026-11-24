@@ -20,6 +20,8 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.WindowState
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -27,11 +29,13 @@ import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.rememberViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.room3.Room
+import com.seanproctor.docking.desktop.FloatingDockWindows
 import com.seanproctor.docking.model.DockLayout
 import com.seanproctor.docking.model.DockNode
 import com.seanproctor.docking.model.DockWindow
 import com.seanproctor.docking.model.DockableId
 import com.seanproctor.docking.model.NodeId
+import com.seanproctor.docking.model.WindowBounds
 import com.seanproctor.docking.model.WindowId
 import com.seanproctor.docking.model.WindowKind
 import com.seanproctor.docking.state.DockState
@@ -57,6 +61,7 @@ import warlockfe.warlock3.compose.crash.CrashReporter
 import warlockfe.warlock3.compose.crash.CrashReporting
 import warlockfe.warlock3.compose.desktop.shim.WarlockDialog
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
+import warlockfe.warlock3.compose.desktop.ui.game.DetachedWindowsForTab
 import warlockfe.warlock3.compose.desktop.ui.game.LocalDesktopDockHost
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
@@ -279,7 +284,7 @@ class WindowGroupTabsTest {
             job.join()
             assertEquals(listOf(first), group.tabs.toList())
             assertEquals(MainWindowBounds(10, 10, 900, 700), saved["A"]) // its last geometry was written
-            assertNull(group.bounds.restore(second, "A") { null }) // and it is no longer retained
+            assertNull(group.bounds.restore(second, "A") { null }.bounds) // and it is no longer retained
         }
 
     /** The wizard's store is the production one; its login finishes after the tab leaves composition. */
@@ -562,8 +567,23 @@ class WindowGroupTabsTest {
                     }
                 }
                 waitUntil(timeoutMillis = 5_000) { tab.screen is GameScreen.ConnectedGameState }
-                // The production File menu's own Disconnect item, wired to the group-scoped action.
-                disconnectMenuItem(isConnected = true, disconnected = false) { actions.disconnect(tab) }.onClick()
+                // The production File menu's own Disconnect item, exactly as the title bar builds it.
+                val disconnect =
+                    fileMenu(
+                        isConnected = true,
+                        disconnected = false,
+                        openNewWindow = {},
+                        openNewTab = {},
+                        runScript = {},
+                        exportSettings = {},
+                        exportCharacter = null,
+                        importSettings = {},
+                        importWraythSettings = {},
+                        showSettings = {},
+                        disconnect = { actions.disconnect(tab) },
+                    ).items.filterIsInstance<AppMenuItem>().first { it.label == "Disconnect" }
+                assertTrue(disconnect.enabled) // the connected tab's Disconnect is live in the menu
+                disconnect.onClick()
                 waitUntil(timeoutMillis = 5_000) { client.quitting.isCompleted }
                 group.selectTab(group.tabs.last()) // the tab's UI leaves composition while close is suspended
                 waitForIdle()
@@ -594,22 +614,42 @@ class WindowGroupTabsTest {
                 val tab = GameState()
                 val group = GameWindowGroup(1, tab)
                 val host = group.dockHost(tab)
+                val windows = mutableMapOf<Any, WindowState>()
+                // Main's detached-window gate: only the connection that published the panes draws them.
+                setContent {
+                    val viewModel = (tab.screen as? GameScreen.ConnectedGameState)?.viewModel
+                    val state = viewModel?.let(host::stateFor)
+                    if (viewModel != null && state != null) {
+                        DetachedWindowsForTab(tab, viewModel) {
+                            FloatingDockWindows(state) { model -> windows[viewModel] = model.state }
+                        }
+                    }
+                }
                 runBlocking { container.gameViewModelFactory.connect(client(), "key", registry, tab) }
                 val first = assertIs<GameScreen.ConnectedGameState>(tab.screen)
-                val firstState = dockState("first")
-                runOnIdle { host.publish(first.viewModel, firstState) }
-                assertSame(firstState, host.stateFor(first.viewModel))
+                runOnIdle { host.publish(first.viewModel, dockState("first", WindowBounds(20f, 30f, 320f, 240f))) }
+                waitForIdle()
+                assertEquals(320.dp, assertNotNull(windows[first.viewModel]).size.width) // its floating pane drew
+                assertEquals(1, assertNotNull(host.stateFor(first.viewModel)).layout.floatingWindows.size)
 
+                // The replacement is the current connection while the host still holds the old pane.
                 runBlocking { container.gameViewModelFactory.connect(client(), "key", registry, tab) }
-                runOnIdle { group.reconcileDestinations(tab, first) }
                 val second = assertIs<GameScreen.ConnectedGameState>(tab.screen)
                 assertNotSame(first.viewModel, second.viewModel)
-                assertNull(host.state) // the old panes went before ...
-                assertNull(host.stateFor(second.viewModel)) // ... the replacement published anything
+                waitForIdle()
+                assertNull(host.stateFor(second.viewModel)) // the old pane is not eligible for the new connection
+                assertNull(windows[second.viewModel])
+                assertEquals(320.dp, assertNotNull(windows[first.viewModel]).size.width) // and is still its owner's
+                assertEquals(1, assertNotNull(host.stateFor(first.viewModel)).layout.floatingWindows.size)
 
-                val secondState = dockState("second")
-                runOnIdle { host.publish(second.viewModel, secondState) }
-                assertSame(secondState, host.stateFor(second.viewModel))
+                runOnIdle { group.reconcileDestinations(tab, first) }
+                waitForIdle()
+                assertNull(host.state) // reconciliation released the old connection's panes ...
+                assertNull(host.stateFor(second.viewModel)) // ... before the replacement published anything
+
+                runOnIdle { host.publish(second.viewModel, dockState("second", WindowBounds(60f, 70f, 480f, 360f))) }
+                waitForIdle()
+                assertEquals(480.dp, assertNotNull(windows[second.viewModel]).size.width) // its own pane renders
                 assertNull(host.stateFor(first.viewModel)) // the old connection never draws them again
                 runBlocking { second.viewModel.close() }
                 runBlocking { first.viewModel.close() }
@@ -619,8 +659,20 @@ class WindowGroupTabsTest {
             }
         }
 
-    private fun dockState(name: String): DockState =
-        DockState(DockLayout(listOf(DockWindow(WindowId("main"), WindowKind.Main, DockNode.Leaf(NodeId("node-1"), DockableId(name))))))
+    private fun dockState(
+        name: String,
+        bounds: WindowBounds,
+    ): DockState {
+        val leaf = DockNode.Leaf(NodeId("node-1"), DockableId(name))
+        return DockState(
+            DockLayout(
+                listOf(
+                    DockWindow(WindowId("main"), WindowKind.Main, leaf),
+                    DockWindow(WindowId("float-1"), WindowKind.Floating, leaf, bounds = bounds),
+                ),
+            ),
+        )
+    }
 
     @Test
     fun `a closing tab waits for the game factory to discard a login it can no longer reach`() =

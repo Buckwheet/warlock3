@@ -166,18 +166,18 @@ class TabbedWindowStateTest {
             assertEquals(a, saved["A"]) // the incoming tab cannot claim the outgoing tab's window
 
             reading.cancelAndJoin()
-            assertEquals(a, bounds.restore(first, "A") { null })
+            assertEquals(a, bounds.restore(first, "A") { null }.bounds)
             bounds.resume(first, "A")
             apply()
             assertEquals(a, saved["A"])
             geometry = b
-            assertEquals(b, bounds.restore(second, "A") { b })
+            assertEquals(b, bounds.restore(second, "A") { b }.bounds)
             bounds.resume(second, "A")
             apply()
             bounds.sample((second to "A") to b)
             bounds.flush((second to "A") to b)
             assertEquals(b, saved["A"])
-            assertEquals(a, bounds.restore(first, "A") { null }) // the first tab still gets its own bounds
+            assertEquals(a, bounds.restore(first, "A") { null }.bounds) // the first tab still gets its own bounds
             assertEquals(1000, restoredWindowSize(WindowBounds(width = 1000), b, DpSize(640.dp, 480.dp)).width.value.toInt())
             assertNull(bounds.launchBoundsFor(first)) // but a tab with live geometry keeps it when reselected
             observer.cancelAndJoin()
@@ -206,7 +206,79 @@ class TabbedWindowStateTest {
             held.complete(Unit)
             switching.join()
             assertEquals(listOf(old), writes)
-            assertEquals(old, bounds.restore(first, "A") { null }) // its retained geometry is still its own
+            assertEquals(old, bounds.restore(first, "A") { null }.bounds) // its retained geometry is still its own
+        }
+
+    @Test
+    fun `a save held across a second switch lands and its cancelled restore never takes the window`() =
+        runBlocking {
+            val (first, second, third) = List(3) { GameState() }
+            val writing = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val saved = mutableMapOf<String, MainWindowBounds>()
+            val bounds =
+                TabWindowBounds { id, value ->
+                    writing.complete(Unit)
+                    release.await() // A's outgoing save, held while the user switches again
+                    saved[id] = value
+                }
+            val a = MainWindowBounds(10, 10, 900, 700)
+            bounds.resume(first, "A")
+            bounds.sample((first to "A") to a)
+
+            // B saves A's geometry; the user switches on to C before that write finishes.
+            val restoringSecond = launch(Dispatchers.Default) { bounds.restore(second, "B") { null } }
+            writing.await()
+            restoringSecond.cancel()
+            val restoringThird = bounds.restore(third, "C") { MainWindowBounds(30, 30, 600, 500) }
+            release.complete(Unit)
+            restoringSecond.join()
+            assertEquals(a, saved["A"]) // the outgoing write landed even though its restore was cancelled
+            assertTrue(bounds.isCurrent(restoringThird))
+            bounds.resume(third, "C", restoringThird)
+            assertEquals(third to "C", bounds.owner)
+        }
+
+    @Test
+    fun `a restore superseded while it loads neither applies its bounds nor takes the window`() =
+        runBlocking {
+            val (first, second, third) = List(3) { GameState() }
+            val loaded = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val bounds = TabWindowBounds { _, _ -> }
+            val a = MainWindowBounds(10, 10, 900, 700)
+            val b = MainWindowBounds(20, 20, 500, 400)
+            val c = MainWindowBounds(30, 30, 600, 500)
+            second.initialBounds = WindowBounds(width = 1000)
+            bounds.resume(first, "A")
+            bounds.sample((first to "A") to a)
+
+            // B reads its own geometry while the user switches to C; its answer arrives too late.
+            val restoredSecond = CompletableDeferred<RestoredBounds>()
+            val restoringSecond =
+                launch(Dispatchers.Default) {
+                    restoredSecond.complete(
+                        bounds.restore(second, "B") {
+                            loaded.complete(Unit)
+                            release.await()
+                            b
+                        },
+                    )
+                }
+            loaded.await()
+            val restoredThird = bounds.restore(third, "C") { c }
+            release.complete(Unit)
+            restoringSecond.join()
+            val stale = restoredSecond.await()
+            assertFalse(bounds.isCurrent(stale))
+            assertNull(stale.bounds) // the superseded geometry never reached the window
+            bounds.resume(second, "B", stale)
+            assertNull(bounds.owner) // and B did not take the window from C
+            assertEquals(1000, bounds.launchBoundsFor(second)?.width) // its launch geometry is still unapplied
+            assertTrue(bounds.isCurrent(restoredThird))
+            assertEquals(c, restoredThird.bounds)
+            bounds.resume(third, "C", restoredThird)
+            assertEquals(third to "C", bounds.owner)
         }
 
     @OptIn(ExperimentalTestApi::class)
@@ -234,19 +306,20 @@ class TabbedWindowStateTest {
             bounds.resume(first, "A") // A owned the window while it was on screen
             bounds.sample((first to "A") to firstBounds)
             val secondLaunch = bounds.launchBoundsFor(second)
-            assertNull(bounds.restore(second, collected) { null })
+            assertNull(bounds.restore(second, collected) { null }.bounds)
             assertNull(bounds.owner)
             assertEquals(firstBounds, saved["A"])
             assertEquals(1000, restoredWindowSize(secondLaunch, firstBounds, DpSize(640.dp, 480.dp)).width.value.toInt())
             secondCharacter.value = GameCharacter("A", "TEST", "A") // the same character as the first tab
             waitForIdle()
             assertEquals("A", collected)
-            val secondBounds = bounds.restore(second, collected) { MainWindowBounds(20, 20, 500, 400) }
+            val secondBounds =
+                bounds.restore(second, collected) { MainWindowBounds(20, 20, 500, 400) }.bounds
             assertEquals(1000, restoredWindowSize(secondLaunch, secondBounds, DpSize(640.dp, 480.dp)).width.value.toInt())
             bounds.resume(second, "A")
             bounds.sample((second to "A") to MainWindowBounds(30, 30, 600, 500))
             assertNull(bounds.launchBoundsFor(second)) // now that it has live geometry, a reselect keeps it
-            assertEquals(firstBounds, bounds.restore(first, "A") { null })
+            assertEquals(firstBounds, bounds.restore(first, "A") { null }.bounds)
         }
 
     @Test

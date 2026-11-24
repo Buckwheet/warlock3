@@ -137,36 +137,21 @@ internal fun DecoratedWindowScope.TitleBarView(
             }
             val menus =
                 listOf(
-                    AppMenu(
-                        title = "File",
-                        items =
-                            listOf(
-                                AppMenuItem("New window", onClick = openNewWindow),
-                                AppMenuItem("New tab", onClick = openNewTab),
-                                AppMenuItem("Run script...", enabled = isConnected, onClick = { scriptFilePickerLauncher.launch() }),
-                                null,
-                                AppMenuItem(
-                                    label = "Export all settings...",
-                                    onClick = {
-                                        exportFileSaveLauncher.launch(suggestedName = "settings", defaultExtension = "json")
-                                    },
-                                ),
-                                AppMenuItem(
-                                    label = "Export current character...",
-                                    enabled = currentCharacterName != null,
-                                    onClick = {
-                                        exportCharacterFileSaveLauncher.launch(
-                                            suggestedName = currentCharacterName ?: "character",
-                                            defaultExtension = "json",
-                                        )
-                                    },
-                                ),
-                                AppMenuItem("Import settings...", onClick = { importFilePickerLauncher.launch() }),
-                                AppMenuItem("Import wrayth settings...", onClick = importWraythSettings),
-                                AppMenuItem("Settings...", onClick = showSettingsDialog),
-                                null,
-                                disconnectMenuItem(isConnected, disconnected, disconnect),
-                            ),
+                    fileMenu(
+                        isConnected = isConnected,
+                        disconnected = disconnected,
+                        openNewWindow = openNewWindow,
+                        openNewTab = openNewTab,
+                        runScript = { scriptFilePickerLauncher.launch() },
+                        exportSettings = { exportFileSaveLauncher.launch(suggestedName = "settings", defaultExtension = "json") },
+                        exportCharacter =
+                            currentCharacterName?.let { name ->
+                                { exportCharacterFileSaveLauncher.launch(suggestedName = name, defaultExtension = "json") }
+                            },
+                        importSettings = { importFilePickerLauncher.launch() },
+                        importWraythSettings = importWraythSettings,
+                        showSettings = showSettingsDialog,
+                        disconnect = disconnect,
                     ),
                     AppMenu(
                         title = "Help",

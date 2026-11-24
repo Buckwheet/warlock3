@@ -10,11 +10,15 @@ import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.viewmodel.ViewModelStoreProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import warlockfe.warlock3.compose.clearLeftDestinations
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
 import warlockfe.warlock3.compose.model.GameScreen
@@ -218,10 +222,22 @@ internal fun newTabGameState(): GameState = GameState().apply { autoConnectAttem
 /** A window's geometry belongs to one tab of one character: two tabs on the same character are distinct. */
 internal typealias BoundsOwner = Pair<GameState, String>
 
+/**
+ * A restore's outcome and its claim on the window. The geometry is applied, and its owner assigned,
+ * only while [token] is still the latest: a switch that starts another restore, or a close, supersedes
+ * an older one, including one suspended in the outgoing tab's save.
+ */
+internal class RestoredBounds internal constructor(
+    val bounds: MainWindowBounds?,
+    internal val token: Long,
+)
+
 internal class TabWindowBounds(
     private val save: suspend (String, MainWindowBounds) -> Unit,
 ) {
     private var sequence = 0L
+    private var restoring = 0L
+    private var restoringTab: GameState? = null
     private val latest = mutableMapOf<BoundsOwner, Pair<MainWindowBounds, Long>>()
     private val saveLocks = mutableMapOf<String, Mutex>()
     private val lastSaved = mutableMapOf<String, Long>()
@@ -240,30 +256,47 @@ internal class TabWindowBounds(
     private fun hasGeometry(tab: GameState): Boolean = latest.keys.any { it.first === tab }
 
     suspend fun forget(tab: GameState) {
+        if (tab === restoringTab) restoring++ // a close supersedes its own restore that has not taken the window
         latest.keys.filter { it.first === tab }.forEach { saveLatest(it) }
         latest.keys.removeAll { it.first === tab }
         placed.remove(tab)
         owner = owner?.takeUnless { it.first === tab }
     }
 
+    /**
+     * Gives the window to [tab], saving what the outgoing tab last showed. The save outlives
+     * cancellation: a switch away while it writes still stores the outgoing geometry, and the
+     * caller checks [isCurrent] before applying anything, since that later switch has superseded it.
+     */
     suspend fun restore(
         tab: GameState,
         characterId: String?,
         load: suspend (String) -> MainWindowBounds?,
-    ): MainWindowBounds? {
+    ): RestoredBounds {
+        val token = ++restoring
+        restoringTab = tab
         val outgoing = owner
         owner = null // stop sampling before the write can suspend
-        outgoing?.let { saveLatest(it) }
+        outgoing?.let { withContext(NonCancellable) { saveLatest(it) } }
+        currentCoroutineContext().ensureActive()
+        if (token != restoring) return RestoredBounds(null, token) // a later restore claimed the window
+        val restored = characterId?.let { id -> latest[tab to id]?.first ?: load(id) }
+        currentCoroutineContext().ensureActive()
+        if (token != restoring) return RestoredBounds(null, token)
         // Its launch geometry is applied now, even if no character can name the window yet.
         placed += tab
-        val id = characterId ?: return null
-        return latest[tab to id]?.first ?: load(id)
+        return RestoredBounds(restored, token)
     }
+
+    /** True while [restored] is the restore the window is still waiting for. */
+    fun isCurrent(restored: RestoredBounds): Boolean = restored.token == restoring
 
     fun resume(
         tab: GameState,
         characterId: String?,
+        restored: RestoredBounds? = null,
     ) {
+        if (restored != null && !isCurrent(restored)) return // a later switch already owns the window
         owner = characterId?.let { tab to it }
     }
 
