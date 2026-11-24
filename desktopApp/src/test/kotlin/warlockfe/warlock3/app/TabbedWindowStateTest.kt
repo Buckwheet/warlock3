@@ -8,6 +8,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.WindowPosition
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import kotlinx.coroutines.CompletableDeferred
@@ -23,6 +24,7 @@ import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNotSame
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -279,6 +281,46 @@ class TabbedWindowStateTest {
             assertEquals(c, restoredThird.bounds)
             bounds.resume(third, "C", restoredThird)
             assertEquals(third to "C", bounds.owner)
+        }
+
+    @Test
+    fun `a platform axis that resolves after a tab switch never moves the window`() =
+        runBlocking {
+            val (first, second) = List(2) { GameState() }
+            first.initialBounds = WindowBounds(width = 800, height = 600, positionX = 40) // only one axis
+            val bounds = TabWindowBounds { _, _ -> }
+            var active by mutableStateOf(first)
+            var applied: WindowPosition? = null
+            val restored = bounds.restore(first, null) { null }
+            bounds.resume(first, null, restored)
+            val waiting = CompletableDeferred<Unit>()
+            val placed = CompletableDeferred<WindowPosition?>()
+            // The production effect and its wait, held where the platform has not placed the window.
+            val effect =
+                launch {
+                    val position =
+                        platformAxisPosition(first.initialBounds, { null }, {
+                            waiting.complete(Unit)
+                            placed.await()
+                        })
+                    if (position != null) bounds.commit(first, restored, { active === first }) { applied = position }
+                }
+            waiting.await()
+            active = second // the tab switch, before the next tab's restore or recomposition runs
+            placed.complete(WindowPosition(10.dp, 20.dp))
+            effect.join()
+            // The restore token still names the first tab, so only the selection guard can refuse.
+            assertNull(applied) // the pending effect did not take the window from the selected tab
+            assertSame(second, active)
+
+            // The same fallback still lands while its tab owns the window.
+            active = first
+            val restoredAgain = bounds.restore(first, null) { null }
+            bounds.resume(first, null, restoredAgain)
+            val position = platformAxisPosition(first.initialBounds, { null }, { WindowPosition(10.dp, 20.dp) })
+            assertNotNull(position)
+            assertTrue(bounds.commit(first, restoredAgain, { active === first }) { applied = position })
+            assertEquals(position, applied)
         }
 
     @OptIn(ExperimentalTestApi::class)

@@ -535,27 +535,29 @@ private class WarlockCommand : CliktCommand() {
                                         )
                                     }
                                 }
-                                LaunchedEffect(windowState, activeBounds) {
-                                    if ((activeBounds?.positionX == null) == (activeBounds?.positionY == null)) return@LaunchedEffect
-                                    var platform: WindowPosition? = null
-                                    withTimeoutOrNull(2.seconds) {
-                                        while (platform == null) {
-                                            platform = windowState.position as? WindowPosition.Absolute
-                                                ?: nucleusWindow.boundsOnScreen()?.let { WindowPosition(it.x.dp, it.y.dp) }
-                                            if (platform == null) delay(50)
-                                        }
-                                    }
-                                    activeBounds?.withPlatformAxis(platform ?: return@LaunchedEffect)?.let { windowState.position = it }
-                                }
                                 LaunchedEffect(windowState, activeTab, characterId, activeBounds) {
                                     val load = appContainer.characterSettingsRepository::getMainWindowBounds
                                     val restored = bounds.restore(activeTab, characterId, load)
+                                    val isActive = { group.activeTab === activeTab }
                                     // A later switch may have claimed the window while the outgoing save
                                     // ran; its geometry is already on screen and must not be replaced.
-                                    if (!bounds.isCurrent(restored) || group.activeTab !== activeTab) return@LaunchedEffect
-                                    windowState.size = restoredWindowSize(activeBounds, restored.bounds, windowState.size)
-                                    restoredWindowPosition(activeBounds, restored.bounds)?.let { windowState.position = it }
-                                    bounds.resume(activeTab, characterId, restored) // nothing owns the window before this
+                                    val applied =
+                                        bounds.commit(activeTab, restored, isActive) {
+                                            windowState.size =
+                                                restoredWindowSize(activeBounds, restored.bounds, windowState.size)
+                                            restoredWindowPosition(activeBounds, restored.bounds)?.let { windowState.position = it }
+                                            bounds.resume(activeTab, characterId, restored) // nothing owns the window before this
+                                        }
+                                    if (!applied) return@LaunchedEffect
+                                    // A lone CLI axis waits for the platform's other one; that wait can
+                                    // outlive the tab's selection, so its write goes through the same guard.
+                                    val fallback =
+                                        platformAxisPosition(
+                                            activeBounds,
+                                            { windowState.position },
+                                            { nucleusWindow.boundsOnScreen()?.let { WindowPosition(it.x.dp, it.y.dp) } },
+                                        ) ?: return@LaunchedEffect
+                                    bounds.commit(activeTab, restored, isActive) { windowState.position = fallback }
                                 }
                                 LaunchedEffect(windowState) {
                                     snapshotFlow { windowState.size }
@@ -1032,6 +1034,28 @@ internal fun restoredWindowPosition(
 internal fun WindowBounds.withPlatformAxis(native: WindowPosition): WindowPosition? {
     val base = native as? WindowPosition.Absolute ?: return null
     return WindowPosition(positionX?.dp ?: base.x, positionY?.dp ?: base.y)
+}
+
+/**
+ * The launch position with its omitted axis filled from the platform's placement. A lone CLI axis
+ * waits up to two seconds for the window to be placed; null means there is no axis to complete.
+ * The wait can outrun the caller's ownership of the window, so the caller commits the result
+ * through [TabWindowBounds.commit].
+ */
+internal suspend fun platformAxisPosition(
+    launch: WindowBounds?,
+    current: () -> WindowPosition?,
+    platform: suspend () -> WindowPosition?,
+): WindowPosition? {
+    if ((launch?.positionX == null) == (launch?.positionY == null)) return null
+    var native: WindowPosition? = null
+    withTimeoutOrNull(2.seconds) {
+        while (native == null) {
+            native = current() as? WindowPosition.Absolute ?: platform()
+            if (native == null) delay(50)
+        }
+    }
+    return launch?.withPlatformAxis(native ?: return null)
 }
 
 fun main(args: Array<String>) =

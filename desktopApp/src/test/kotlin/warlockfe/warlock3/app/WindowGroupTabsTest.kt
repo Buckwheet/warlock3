@@ -39,6 +39,8 @@ import com.seanproctor.docking.model.WindowBounds
 import com.seanproctor.docking.model.WindowId
 import com.seanproctor.docking.model.WindowKind
 import com.seanproctor.docking.state.DockState
+import dev.nucleusframework.window.DecoratedWindowScope
+import dev.nucleusframework.window.DecoratedWindowState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -66,6 +68,7 @@ import warlockfe.warlock3.compose.desktop.ui.game.LocalDesktopDockHost
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.openPrefsDatabase
+import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.compose.ui.sge.SgeViewModel
 import warlockfe.warlock3.compose.ui.sge.SgeViewModelFactory
 import warlockfe.warlock3.compose.ui.sge.SgeViewState
@@ -545,7 +548,8 @@ class WindowGroupTabsTest {
             }
         }
 
-    // The File menu's Disconnect is group-scoped as well: a tab switch must not cancel its close.
+    // The File menu's Disconnect is group-scoped: mounting the production app, clicking the menu
+    // item, and switching tabs while its close is suspended still finishes the close.
     @Test
     fun `a tab switch while a menu disconnect is suspended still closes the game`() =
         androidx.compose.ui.test.v2.runComposeUiTest {
@@ -557,37 +561,63 @@ class WindowGroupTabsTest {
                 val registry = container.windowRegistryFactory.create()
                 val client = QuitGatedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
                 val tab = GameState()
-                val group = GameWindowGroup(1, tab).apply { addTab(GameState(), select = false) }
+                val other = GameState()
+                val group = GameWindowGroup(1, tab).apply { addTab(other, select = false) }
                 val scope = CoroutineScope(SupervisorJob() + Edt)
                 val actions = WindowGroupActions(mutableListOf(group), Any(), scope, {}, {})
+                runBlocking { container.gameViewModelFactory.connect(client, "key", registry, tab) }
+                assertIs<GameScreen.ConnectedGameState>(tab.screen)
+                val windowScope =
+                    object : DecoratedWindowScope {
+                        override val state = DecoratedWindowState.of()
+                    }
+                var fileDisconnect: AppMenuItem? = null
                 setContent {
-                    LaunchedEffect(Unit) { container.gameViewModelFactory.connect(client, "key", registry, tab) }
                     if (group.activeTab === tab) {
-                        Box(Modifier.fillMaxSize().testTag("game"))
+                        windowScope.WarlockApp(
+                            title = "Warlock - test",
+                            warlockVersion = "test",
+                            appContainer = container,
+                            gameState = tab,
+                            games = group.tabs,
+                            openNewWindow = {},
+                            openNewTab = {},
+                            goToDashboard = {},
+                            disconnect = { actions.disconnect(tab) },
+                            showUpdateDialog = {},
+                            sgeSettings = SgeSettings("localhost", 1, ByteArray(0), secure = false),
+                            viewModelStoreProvider = group.navigationProvider(tab),
+                            titleBar = { titleBar ->
+                                // The production File menu item, carrying the actions the app itself
+                                // mapped. Jewel's widgets ship class file 69, which this test JVM
+                                // cannot load, so its item is clicked through a plain surface.
+                                val disconnect =
+                                    fileMenu(
+                                        isConnected = true,
+                                        disconnected = false,
+                                        openNewWindow = titleBar.openNewWindow,
+                                        openNewTab = titleBar.openNewTab,
+                                        runScript = {},
+                                        exportSettings = {},
+                                        exportCharacter = null,
+                                        importSettings = {},
+                                        importWraythSettings = {},
+                                        showSettings = {},
+                                        disconnect = titleBar.disconnect,
+                                    ).items.filterIsInstance<AppMenuItem>().first { it.label == "Disconnect" }
+                                fileDisconnect = disconnect
+                                Box(Modifier.fillMaxSize().testTag("disconnect").clickable { disconnect.onClick() })
+                            },
+                            content = {},
+                        )
                     }
                 }
-                waitUntil(timeoutMillis = 5_000) { tab.screen is GameScreen.ConnectedGameState }
-                // The production File menu's own Disconnect item, exactly as the title bar builds it.
-                val disconnect =
-                    fileMenu(
-                        isConnected = true,
-                        disconnected = false,
-                        openNewWindow = {},
-                        openNewTab = {},
-                        runScript = {},
-                        exportSettings = {},
-                        exportCharacter = null,
-                        importSettings = {},
-                        importWraythSettings = {},
-                        showSettings = {},
-                        disconnect = { actions.disconnect(tab) },
-                    ).items.filterIsInstance<AppMenuItem>().first { it.label == "Disconnect" }
-                assertTrue(disconnect.enabled) // the connected tab's Disconnect is live in the menu
-                disconnect.onClick()
-                waitUntil(timeoutMillis = 5_000) { client.quitting.isCompleted }
-                group.selectTab(group.tabs.last()) // the tab's UI leaves composition while close is suspended
                 waitForIdle()
-                onNodeWithTag("game").assertDoesNotExist()
+                assertTrue(assertNotNull(fileDisconnect).enabled) // the connected tab's Disconnect is live
+                onNodeWithTag("disconnect").performClick()
+                waitUntil(timeoutMillis = 5_000) { client.quitting.isCompleted }
+                group.selectTab(other) // the tab's UI leaves composition while close is suspended
+                waitForIdle()
                 assertFalse(client.disconnected.value)
                 client.release.complete(Unit)
                 waitUntil(timeoutMillis = 5_000) { client.disconnected.value }
@@ -606,12 +636,14 @@ class WindowGroupTabsTest {
             Dispatchers.setMain(Edt)
             val dir = Files.createTempDirectory("warlock-tab-dock")
             val database = openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
+            var firstModel: GameViewModel? = null
+            var secondModel: GameViewModel? = null
+            val tab = GameState()
             try {
                 val container = appContainer(database, Dispatchers.Default)
                 val registry = container.windowRegistryFactory.create()
 
                 fun client() = ConnectedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
-                val tab = GameState()
                 val group = GameWindowGroup(1, tab)
                 val host = group.dockHost(tab)
                 val windows = mutableMapOf<Any, WindowState>()
@@ -627,6 +659,7 @@ class WindowGroupTabsTest {
                 }
                 runBlocking { container.gameViewModelFactory.connect(client(), "key", registry, tab) }
                 val first = assertIs<GameScreen.ConnectedGameState>(tab.screen)
+                firstModel = first.viewModel
                 runOnIdle { host.publish(first.viewModel, dockState("first", WindowBounds(20f, 30f, 320f, 240f))) }
                 waitForIdle()
                 assertEquals(320.dp, assertNotNull(windows[first.viewModel]).size.width) // its floating pane drew
@@ -635,6 +668,7 @@ class WindowGroupTabsTest {
                 // The replacement is the current connection while the host still holds the old pane.
                 runBlocking { container.gameViewModelFactory.connect(client(), "key", registry, tab) }
                 val second = assertIs<GameScreen.ConnectedGameState>(tab.screen)
+                secondModel = second.viewModel
                 assertNotSame(first.viewModel, second.viewModel)
                 waitForIdle()
                 assertNull(host.stateFor(second.viewModel)) // the old pane is not eligible for the new connection
@@ -651,9 +685,10 @@ class WindowGroupTabsTest {
                 waitForIdle()
                 assertEquals(480.dp, assertNotNull(windows[second.viewModel]).size.width) // its own pane renders
                 assertNull(host.stateFor(first.viewModel)) // the old connection never draws them again
-                runBlocking { second.viewModel.close() }
-                runBlocking { first.viewModel.close() }
             } finally {
+                // Close every connection the test made, even when an assertion stopped it early.
+                val current = (tab.screen as? GameScreen.ConnectedGameState)?.viewModel
+                listOfNotNull(firstModel, secondModel, current).distinct().forEach { model -> runBlocking { model.close() } }
                 database.close()
                 dir.toFile().deleteRecursively()
             }

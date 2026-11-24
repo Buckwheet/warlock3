@@ -30,8 +30,16 @@ import warlockfe.warlock3.core.client.GameCharacter
 import warlockfe.warlock3.core.prefs.export.WarlockExportFile
 import warlockfe.warlock3.core.sge.SgeSettings
 
+/** The group-scoped actions the title bar carries, mapped once so every path uses the same ones. */
+internal class TitleBarActions(
+    val goToDashboard: () -> Unit,
+    val openNewWindow: () -> Unit,
+    val openNewTab: () -> Unit,
+    val disconnect: () -> Unit,
+)
+
 @Composable
-fun DecoratedWindowScope.WarlockApp(
+internal fun DecoratedWindowScope.WarlockApp(
     title: String,
     warlockVersion: String,
     appContainer: AppContainer,
@@ -49,6 +57,10 @@ fun DecoratedWindowScope.WarlockApp(
     tabStrip: @Composable () -> Unit = {},
     // The tab's navigation stores; they outlive this UI leaving composition for another tab.
     viewModelStoreProvider: ViewModelStoreProvider? = null,
+    // Mounts the title bar's menus instead of the native window chrome, which needs a real window.
+    titleBar: (@Composable (TitleBarActions) -> Unit)? = null,
+    // Mounts the app's wiring with plain content: the navigation host also needs the desktop UI stack.
+    content: (@Composable () -> Unit)? = null,
 ) {
     var showSettings by remember { mutableStateOf(false) }
     // Which page the settings dialog opens to, plus the window whose editor to focus. Set by a game
@@ -126,57 +138,70 @@ fun DecoratedWindowScope.WarlockApp(
     val disconnected by disconnectedFlow.collectAsState()
     val reconnectingFlow = remember(gameViewModel) { gameViewModel?.reconnecting ?: MutableStateFlow(false) }
     val reconnecting by reconnectingFlow.collectAsState()
-    TitleBarView(
-        title = title,
-        sideBarVisible = sideBarVisible,
-        showSideBar = { sideBarVisible = it },
-        isConnected = gameState.screen is GameScreen.ConnectedGameState,
-        disconnected = disconnected,
-        canReconnect = gameViewModel?.canReconnect == true,
-        reconnect = { (gameState.screen as? GameScreen.ConnectedGameState)?.viewModel?.reconnect() },
-        goToDashboard = goToDashboard,
-        openNewWindow = openNewWindow,
-        openNewTab = openNewTab,
-        showSettingsDialog = {
-            settingsInitialPage = SettingsPage.General
-            settingsWindowTarget = null
-            showSettings = true
-        },
-        disconnect = disconnect,
-        scriptDirectory = appContainer.scriptDirRepository.getDefaultDir(),
-        runScript = {
-            val screen = gameState.screen
-            if (screen is GameScreen.ConnectedGameState) {
-                screen.viewModel.runScript(it)
-            }
-        },
-        showUpdateDialog = showUpdateDialog,
-        showAboutDialog = { showAboutDialog = !showAboutDialog },
-        exportSettings = { file ->
-            runTransfer("Failed to export settings") {
-                file.writeText(transfer.exportAll())
-                "Settings exported successfully"
-            }
-        },
-        exportCharacterSettings = { file ->
-            runTransfer("Failed to export character") {
-                val character = currentCharacter ?: return@runTransfer "No character selected to export"
-                file.writeText(transfer.exportCharacter(character.id))
-                "Character exported successfully"
-            }
-        },
-        importSettings = { file ->
-            scope.launch {
-                try {
-                    pendingImport = transfer.parse(file.readText())
-                } catch (e: Exception) {
-                    transferMessage = "Failed to read import file: ${e.message}"
+    // The window group's actions, mapped once: the native title bar and a mounted menu bar must not
+    // disagree about which disconnect a tab uses.
+    val titleBarActions =
+        TitleBarActions(
+            goToDashboard = goToDashboard,
+            openNewWindow = openNewWindow,
+            openNewTab = openNewTab,
+            disconnect = disconnect,
+        )
+    if (titleBar != null) {
+        titleBar(titleBarActions)
+    } else {
+        TitleBarView(
+            title = title,
+            sideBarVisible = sideBarVisible,
+            showSideBar = { sideBarVisible = it },
+            isConnected = gameState.screen is GameScreen.ConnectedGameState,
+            disconnected = disconnected,
+            canReconnect = gameViewModel?.canReconnect == true,
+            reconnect = { (gameState.screen as? GameScreen.ConnectedGameState)?.viewModel?.reconnect() },
+            goToDashboard = titleBarActions.goToDashboard,
+            openNewWindow = titleBarActions.openNewWindow,
+            openNewTab = titleBarActions.openNewTab,
+            showSettingsDialog = {
+                settingsInitialPage = SettingsPage.General
+                settingsWindowTarget = null
+                showSettings = true
+            },
+            disconnect = titleBarActions.disconnect,
+            scriptDirectory = appContainer.scriptDirRepository.getDefaultDir(),
+            runScript = {
+                val screen = gameState.screen
+                if (screen is GameScreen.ConnectedGameState) {
+                    screen.viewModel.runScript(it)
                 }
-            }
-        },
-        importWraythSettings = { showWraythCharacterSelect = true },
-        currentCharacterName = currentCharacter?.name,
-    )
+            },
+            showUpdateDialog = showUpdateDialog,
+            showAboutDialog = { showAboutDialog = !showAboutDialog },
+            exportSettings = { file ->
+                runTransfer("Failed to export settings") {
+                    file.writeText(transfer.exportAll())
+                    "Settings exported successfully"
+                }
+            },
+            exportCharacterSettings = { file ->
+                runTransfer("Failed to export character") {
+                    val character = currentCharacter ?: return@runTransfer "No character selected to export"
+                    file.writeText(transfer.exportCharacter(character.id))
+                    "Character exported successfully"
+                }
+            },
+            importSettings = { file ->
+                scope.launch {
+                    try {
+                        pendingImport = transfer.parse(file.readText())
+                    } catch (e: Exception) {
+                        transferMessage = "Failed to read import file: ${e.message}"
+                    }
+                }
+            },
+            importWraythSettings = { showWraythCharacterSelect = true },
+            currentCharacterName = currentCharacter?.name,
+        )
+    }
     // Between the title bar and the screen, so the strip never covers the menu.
     tabStrip()
 
@@ -249,15 +274,19 @@ fun DecoratedWindowScope.WarlockApp(
         DesktopReconnectingDialog(onGoToDashboard = goToDashboard)
     }
 
-    DesktopMainScreen(
-        sgeViewModelFactory = appContainer.sgeViewModelFactory,
-        dashboardViewModelFactory = appContainer.dashboardViewModelFactory,
-        gameState = gameState,
-        updateCurrentCharacter = { currentCharacter = it },
-        sgeSettings = sgeSettings,
-        sideBarVisible = sideBarVisible,
-        viewModelStoreProvider = viewModelStoreProvider,
-    )
+    if (content != null) {
+        content()
+    } else {
+        DesktopMainScreen(
+            sgeViewModelFactory = appContainer.sgeViewModelFactory,
+            dashboardViewModelFactory = appContainer.dashboardViewModelFactory,
+            gameState = gameState,
+            updateCurrentCharacter = { currentCharacter = it },
+            sgeSettings = sgeSettings,
+            sideBarVisible = sideBarVisible,
+            viewModelStoreProvider = viewModelStoreProvider,
+        )
+    }
 
     if (showSettings) {
         SettingsDialog(

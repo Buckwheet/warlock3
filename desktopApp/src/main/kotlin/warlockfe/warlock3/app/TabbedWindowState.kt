@@ -300,6 +300,22 @@ internal class TabWindowBounds(
         owner = characterId?.let { tab to it }
     }
 
+    /**
+     * Applies [change] to the window only while [tab] still owns it. A tab switch can land between a
+     * restore's wait and its write, before recomposition cancels the effect, so [isActive] is checked
+     * here as part of the same decision rather than left to the caller.
+     */
+    fun commit(
+        tab: GameState,
+        restored: RestoredBounds,
+        isActive: () -> Boolean,
+        change: () -> Unit,
+    ): Boolean {
+        if (!isActive() || !isCurrent(restored) || restoringTab !== tab) return false
+        change()
+        return true
+    }
+
     fun sample(sampled: Pair<BoundsOwner, MainWindowBounds>?) {
         if (sampled == null || sampled.first != owner) return
         latest[sampled.first] = sampled.second to ++sequence
