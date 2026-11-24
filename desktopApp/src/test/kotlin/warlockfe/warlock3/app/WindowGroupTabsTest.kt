@@ -60,6 +60,8 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.compose.AppContainer
@@ -98,6 +100,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.AfterTest
@@ -213,6 +216,46 @@ class WindowGroupTabsTest {
             release.complete(Unit)
             job.join()
             assertTrue(group.tabs.isEmpty())
+        }
+
+    @Test
+    fun `closing the window waits for a bounds save a tab switch started`() =
+        runBlocking {
+            val (first, second) = List(2) { GameState() }
+            val writing = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val saved = mutableListOf<MainWindowBounds>()
+            val bounds =
+                TabWindowBounds { _, value ->
+                    writing.complete(Unit)
+                    release.await() // the switch's outgoing write, held across the window's close
+                    saved += value
+                }
+            val group = GameWindowGroup(1, first, bounds).apply { addTab(second, select = false) }
+            val a = MainWindowBounds(10, 10, 900, 700)
+            bounds.resume(first, "A")
+            bounds.sample((first to "A") to a)
+            val switching = launch(Dispatchers.Default) { bounds.restore(second, "B") { null } }
+            withTimeout(5_000) { writing.await() }
+            val groups = mutableListOf(group)
+            val exited = AtomicBoolean(false)
+            val closing =
+                launch(Dispatchers.Default) {
+                    WindowGroupCloser(groups, Any(), {}, { exited.set(true) }).closeGroup(group) {}
+                }
+            try {
+                // The group must finalize its tabs' bounds before it is removed and the app exits.
+                assertNull(withTimeoutOrNull(1_000) { closing.join() })
+                assertEquals(listOf(group), groups)
+                assertFalse(exited.get())
+            } finally {
+                release.complete(Unit)
+            }
+            switching.join()
+            closing.join()
+            assertEquals(listOf(a), saved)
+            assertTrue(groups.isEmpty())
+            assertTrue(exited.get())
         }
 
     // The screen can leave a destination before Compose applies the change; its store is still mounted.

@@ -181,6 +181,9 @@ internal class GameWindowGroup(
         toClose.forEach { it.closeLogins() }
         toClose.forEach { it.awaitConnects() }
         released.forEach { it.await() }
+        // Finalize every tab's bounds as a single close does, waiting out a save a switch started:
+        // the window may leave and the app exit only once each character's record is written.
+        toClose.forEach { bounds.forget(it) }
         tabs.toList().forEach { closeTab(it) }
     }
 }
@@ -358,9 +361,20 @@ internal class TabWindowBounds(
     ): RestoredBounds {
         val token = ++restoring
         restoringTab = tab
-        // Capture the outgoing tab's live values before this tab's commit overwrites the shared window.
-        displaying?.let { shown -> geometry()?.let { liveBounds[shown] = it } }
         val outgoing = owner
+        // Capture the outgoing tab's live values before this tab's commit overwrites the shared window.
+        displaying?.let { shown ->
+            geometry()?.let { live ->
+                liveBounds[shown] = live
+                // The observer may not have sampled a resize this capture already reflects: the
+                // outgoing character's record must keep the geometry its tab returns to.
+                if (outgoing != null && outgoing.first === shown) {
+                    live.asSavedBounds()?.let { sampled ->
+                        if (latest[outgoing]?.first != sampled) latest[outgoing] = sampled to ++sequence
+                    }
+                }
+            }
+        }
         owner = null // stop sampling before the write can suspend
         outgoing?.let { withContext(NonCancellable) { saveLatest(it) } }
         currentCoroutineContext().ensureActive()
@@ -378,6 +392,15 @@ internal class TabWindowBounds(
 
     /** True while [restored] is the restore the window is still waiting for. */
     fun isCurrent(restored: RestoredBounds): Boolean = restored.token == restoring
+
+    /** The record a placed window's capture can form: both position axes known. */
+    private fun WindowBounds.asSavedBounds(): MainWindowBounds? {
+        val x = positionX ?: return null
+        val y = positionY ?: return null
+        val width = width ?: return null
+        val height = height ?: return null
+        return MainWindowBounds(x, y, width, height)
+    }
 
     fun resume(
         tab: GameState,

@@ -245,6 +245,36 @@ class TabbedWindowStateTest {
         }
 
     @Test
+    fun `a resize the observer has not sampled returns with its tab`() =
+        runBlocking {
+            val (first, second) = List(2) { GameState() }
+            val saved = mutableMapOf<String, MainWindowBounds>()
+            val bounds = TabWindowBounds { id, value -> saved[id] = value }
+            val old = MainWindowBounds(10, 10, 900, 700)
+            val resized = MainWindowBounds(20, 20, 1100, 800)
+            val geometry = WindowBounds(width = 900, height = 700, positionX = 10, positionY = 10)
+            val placed = bounds.restore(first, "A", { geometry }, { old })
+            assertTrue(bounds.commit(first, placed, { true }, "A") {})
+            bounds.resume(first, "A", placed)
+            bounds.sample((first to "A") to old) // the last geometry the observer saw
+            // The user resizes and switches before the observer's sample of the resize lands.
+            val resizedGeometry = WindowBounds(width = 1100, height = 800, positionX = 20, positionY = 20)
+            val restoringSecond = bounds.restore(second, "B", { resizedGeometry }, { null })
+            // The switch's synchronous capture refreshes the outgoing character's record.
+            assertEquals(resized, saved["A"])
+            bounds.resume(second, "B", restoringSecond)
+            // Returning to the first tab shows the geometry it actually had, not the older sample.
+            val returning = bounds.restore(first, "A", { null }, { old })
+            assertEquals(resized, returning.bounds)
+            assertEquals(
+                1100,
+                restoredWindowSize(null, returning.bounds, DpSize(640.dp, 480.dp), null, returning.liveBounds)
+                    .width.value
+                    .toInt(),
+            )
+        }
+
+    @Test
     fun `a save held across a second switch lands and its cancelled restore never takes the window`() =
         runBlocking {
             val (first, second, third) = List(3) { GameState() }
