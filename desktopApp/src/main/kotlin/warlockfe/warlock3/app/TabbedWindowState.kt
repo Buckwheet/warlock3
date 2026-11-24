@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
+import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
 import warlockfe.warlock3.compose.model.GameState
 
 /** One game window's view-model store, held outside the window, which has no host of its own. */
@@ -24,9 +25,19 @@ internal class GameWindowGroup(
     var closing by mutableStateOf(false)
         private set
     private val stores = mutableMapOf<GameState, GameWindowViewModelStoreOwner>()
+    private val dockHosts = mutableMapOf<GameState, DesktopDockHost>()
 
     /** The store of [game]'s tab, created the first time the tab's content asks for it. */
     fun viewModelStoreOwner(game: GameState): ViewModelStoreOwner = stores.getOrPut(game) { GameWindowViewModelStoreOwner() }
+
+    /** [game]'s dock host, so one tab's detached panes never mix with another's. */
+    fun dockHost(game: GameState): DesktopDockHost = dockHosts.getOrPut(game) { DesktopDockHost() }
+
+    /** The host of the tab on screen, for detached windows and drag cancellation. */
+    val activeDockHost: DesktopDockHost get() = dockHost(activeTab)
+
+    /** Clears [game]'s store, stopping any login it runs, and keeps the tab. */
+    fun clearStore(game: GameState) = stores.remove(game)?.viewModelStore?.clear()
 
     /** Adds a tab unless the window is closing, when a tab nobody will tear down must not appear. */
     fun addTab(
@@ -47,7 +58,8 @@ internal class GameWindowGroup(
         val index = tabs.indexOf(game)
         if (index < 0) return tabs.isEmpty()
         tabs.removeAt(index)
-        stores.remove(game)?.viewModelStore?.clear()
+        clearStore(game)
+        dockHosts.remove(game)
         if (game === activeTab && tabs.isNotEmpty()) {
             activeTab = tabs[index.coerceAtMost(tabs.lastIndex)]
         }
@@ -55,14 +67,15 @@ internal class GameWindowGroup(
     }
 
     /** Closes every tab and clears each tab's store, as closing the window does. */
-    fun closeAll() {
-        tabs.toList().forEach { closeTab(it) }
-    }
+    fun closeAll() = tabs.toList().forEach { closeTab(it) }
 
-    /** Closes the tabs held when closing began; a tab added while [close] suspends is refused. */
+    // Closes the tabs held when closing began; one added while close suspends is refused. Stores are
+    // cleared before any connection closes, and a second pass catches what a login publishes meanwhile.
     suspend fun closeTabs(close: suspend (GameState) -> Unit) {
         closing = true
-        tabs.toList().forEach { close(it) }
+        val toClose = tabs.toList()
+        toClose.forEach { clearStore(it) }
+        repeat(2) { toClose.forEach { close(it) } }
         closeAll()
     }
 }

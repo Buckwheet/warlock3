@@ -3,6 +3,8 @@ package warlockfe.warlock3.app
 import androidx.compose.foundation.ComposeFoundationFlags
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -86,6 +88,7 @@ import kotlinx.io.IOException
 import kotlinx.io.files.SystemFileSystem
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.jewel.foundation.theme.JewelTheme
+import org.jetbrains.jewel.foundation.theme.LocalContentColor
 import org.jetbrains.jewel.ui.component.HorizontalProgressBar
 import org.jetbrains.jewel.ui.component.Text
 import warlockfe.warlock3.app.updater.ChannelUpdater
@@ -99,9 +102,7 @@ import warlockfe.warlock3.compose.desktop.shim.WarlockDialog
 import warlockfe.warlock3.compose.desktop.shim.WarlockOutlinedButton
 import warlockfe.warlock3.compose.desktop.theme.WarlockDesktopTheme
 import warlockfe.warlock3.compose.desktop.theme.WarlockTitleBar
-import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
 import warlockfe.warlock3.compose.desktop.ui.game.DetachedGameWindows
-import warlockfe.warlock3.compose.desktop.ui.game.LocalDesktopDockHost
 import warlockfe.warlock3.compose.desktop.ui.settings.DesktopCrashReportingNotice
 import warlockfe.warlock3.compose.generated.resources.Res
 import warlockfe.warlock3.compose.generated.resources.app_icon
@@ -271,7 +272,6 @@ private class WarlockCommand : CliktCommand() {
                     add(GameWindowGroup(id = nextGroupId++, initialTab = state))
                 }
             }
-        // Every tab of every window, for memory reporting and the crash notice.
         val allGames by derivedStateOf { windowGroups.flatMap { it.tabs } }
 
         val updater = buildUpdater(clientSettings)
@@ -298,18 +298,23 @@ private class WarlockCommand : CliktCommand() {
                 val closeMutex = remember { Mutex() }
                 val loginJobs = remember { mutableMapOf<GameState, Job>() }
 
-                // A manually opened tab or window shows the dashboard; never auto-connect into it.
                 fun addGroup(tab: GameState) {
                     windowGroups.add(GameWindowGroup(id = nextGroupId++, initialTab = tab))
                 }
 
                 suspend fun closeConnection(tab: GameState) {
                     loginJobs.remove(tab)?.cancelAndJoin()
-                    (tab.screen as? GameScreen.ConnectedGameState)?.let { runCatching { it.viewModel.close() } }
+                    val current = (tab.screen as? GameScreen.ConnectedGameState)?.viewModel ?: return
+                    runCatching { current.close() }
+                    (tab.screen as? GameScreen.ConnectedGameState)
+                        ?.viewModel
+                        ?.takeIf { it !== current }
+                        ?.let { runCatching { it.close() } }
                 }
 
                 suspend fun closeTabNow(tab: GameState) {
                     val group = windowGroups.firstOrNull { tab in it.tabs } ?: return
+                    group.clearStore(tab) // stop a wizard before deciding what connection it left
                     closeConnection(tab)
                     val exit =
                         synchronized(admissionLock) {
@@ -319,8 +324,7 @@ private class WarlockCommand : CliktCommand() {
                     if (exit) exitApplication()
                 }
 
-                // Closing a window closes every tab it holds, background ones included, before the
-                // group (and with it each tab's store) goes away. Tabs added meanwhile are refused.
+                // Closing a window closes every tab it holds, background ones too, before its stores go.
                 suspend fun closeGroupNow(group: GameWindowGroup) {
                     group.closeTabs { closeConnection(it) }
                     val exit =
@@ -331,13 +335,9 @@ private class WarlockCommand : CliktCommand() {
                     if (exit) exitApplication()
                 }
 
-                fun closeTab(tab: GameState) {
-                    scope.launch { closeMutex.withLock { closeTabNow(tab) } }
-                }
+                fun closeTab(tab: GameState) = scope.launch { closeMutex.withLock { closeTabNow(tab) } }
 
-                fun closeGroup(group: GameWindowGroup) {
-                    scope.launch { closeMutex.withLock { closeGroupNow(group) } }
-                }
+                fun closeGroup(group: GameWindowGroup) = scope.launch { closeMutex.withLock { closeGroupNow(group) } }
 
                 suspend fun checkUpdate() {
                     when (val result = updater.checkForUpdates()) {
@@ -481,8 +481,6 @@ private class WarlockCommand : CliktCommand() {
                                         },
                                 )
                             }
-                        // Where this window's game screen publishes its dock state.
-                        val dockHost = remember { DesktopDockHost() }
                         val subtitle by activeTab.getTitle().collectAsState("loading")
                         val title = "Warlock - $subtitle"
                         val connectedScreen = activeTab.screen as? GameScreen.ConnectedGameState
@@ -513,18 +511,17 @@ private class WarlockCommand : CliktCommand() {
                             icon = appIcon,
                             onCloseRequest = { closeGroup(group) },
                             minimumSize = DpSize(240.dp, 240.dp),
-                            onPreviewKeyEvent = dockHost::cancelDragOnEscape,
+                            onPreviewKeyEvent = group.activeDockHost::cancelDragOnEscape,
                         ) {
                             val safeClipboard = rememberSafeClipboard()
                             Column(Modifier.fillMaxSize()) {
                                 CompositionLocalProvider(
                                     LocalSkin provides skin,
-                                    LocalDesktopDockHost provides dockHost,
                                     // A copy that cannot open the system clipboard must not take
                                     // the app down with it; see [SafeClipboard].
                                     LocalClipboard provides safeClipboard,
                                 ) {
-                                    TabbedContent(group.tabs, activeTab, group::viewModelStoreOwner) { tab ->
+                                    TabbedContent(group.tabs, activeTab, group::viewModelStoreOwner, group::dockHost) { tab ->
                                         if (crashReportingConsent == null && !crashNoticeClosed &&
                                             tab === activeTab && tab === allGames.firstOrNull()
                                         ) {
@@ -543,13 +540,31 @@ private class WarlockCommand : CliktCommand() {
                                             openNewTab = { group.addTab(newTabGameState()) },
                                             tabStrip = {
                                                 if (group.tabs.size > 1) {
-                                                    GameTabStrip(
-                                                        group.tabs,
-                                                        activeTab,
-                                                        { group.selectTab(it) },
-                                                        { closeTab(it) },
-                                                        { group.addTab(newTabGameState()) },
-                                                    )
+                                                    val color = LocalContentColor.current
+                                                    Row(
+                                                        Modifier
+                                                            .fillMaxWidth()
+                                                            .background(JewelTheme.globalColors.panelBackground)
+                                                            .horizontalScroll(rememberScrollState())
+                                                            .padding(4.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                    ) {
+                                                        group.tabs.forEach { tab ->
+                                                            val tabTitle by tab.getTitle().collectAsState("loading")
+                                                            val alpha = if (tab === activeTab) 0.12f else 0f
+                                                            Row(
+                                                                Modifier
+                                                                    .background(color.copy(alpha = alpha))
+                                                                    .clickable { group.selectTab(tab) }
+                                                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                            ) {
+                                                                Text(tabTitle, maxLines = 1)
+                                                                Text("×", Modifier.padding(start = 6.dp).clickable { closeTab(tab) })
+                                                            }
+                                                        }
+                                                        Text("+", Modifier.padding(4.dp).clickable { group.addTab(newTabGameState()) })
+                                                    }
                                                 }
                                             },
                                             showUpdateDialog = { showUpdateDialog = true },
@@ -629,7 +644,7 @@ private class WarlockCommand : CliktCommand() {
                         // The windows torn off this window's dock, alongside it rather than inside
                         // it. Draws nothing until the user detaches something.
                         DetachedGameWindows(
-                            dockHost = dockHost,
+                            dockHost = group.activeDockHost,
                             viewModel = connectedScreen?.viewModel,
                             skin = skin,
                         )
