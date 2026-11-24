@@ -130,5 +130,18 @@ class TabbedWindowStateTest {
         assertEquals(1000, group.launchBounds?.width) // the window keeps its launch size
         val savedTab = restoredWindowSize(group.activeTab.initialBounds, saved, DpSize(1000.dp, 700.dp))
         assertEquals(500, savedTab.width.value.toInt())
+
+        // Back to the launch tab: its own width still wins over the saved one and the live size.
+        group.selectTab(launched)
+        val backToLaunch = restoredWindowSize(group.activeTab.initialBounds, saved, savedTab)
+        assertEquals(1000, backToLaunch.width.value.toInt())
+
+        // Without saved bounds the plain tab keeps its live size; the launch tab still restores its width.
+        group.selectTab(later)
+        val unsavedTab = restoredWindowSize(group.activeTab.initialBounds, null, DpSize(500.dp, 400.dp))
+        assertEquals(500, unsavedTab.width.value.toInt())
+        group.selectTab(launched)
+        val backWithoutSaved = restoredWindowSize(group.activeTab.initialBounds, null, unsavedTab)
+        assertEquals(1000, backWithoutSaved.width.value.toInt())
     }
 }

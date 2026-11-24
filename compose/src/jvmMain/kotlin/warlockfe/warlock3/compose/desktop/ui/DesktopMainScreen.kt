@@ -9,8 +9,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import org.jetbrains.jewel.foundation.theme.JewelTheme
 import org.jetbrains.jewel.ui.component.Text
-import warlockfe.warlock3.compose.MainScreen
 import warlockfe.warlock3.compose.LocalTabVisible
+import warlockfe.warlock3.compose.MainScreen
 import warlockfe.warlock3.compose.desktop.shim.WarlockButton
 import warlockfe.warlock3.compose.desktop.ui.dashboard.DesktopDashboardView
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopGameView

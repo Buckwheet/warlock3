@@ -25,8 +25,12 @@ import androidx.lifecycle.viewmodel.compose.rememberViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.rememberViewModelStoreProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import warlockfe.warlock3.compose.desktop.shim.LocalWindowActive
 import warlockfe.warlock3.compose.desktop.shim.WarlockDialog
 import warlockfe.warlock3.compose.model.GameScreen
@@ -35,6 +39,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotSame
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -174,6 +179,62 @@ class WindowGroupTabsTest {
             }
             waitForIdle()
             assertFalse(composed)
+        }
+
+    @Test
+    fun `a dialog requested by a hidden tab opens once that tab is selected`() =
+        runComposeUiTest {
+            val (group, tabs) = twoTabs()
+            val active = mutableStateOf(tabs[0])
+            val requestedBy = mutableStateOf<GameState?>(null)
+            var openedFor: GameState? = null
+            setContent {
+                TabbedContent(group.tabs, active.value, group::viewModelStoreOwner) { tab ->
+                    // The request outlives hiding; the guard WarlockDialog checks defers it until selection.
+                    if (requestedBy.value === tab && LocalWindowActive.current) openedFor = tab
+                }
+            }
+            requestedBy.value = tabs[1]
+            waitForIdle()
+            assertNull(openedFor)
+            active.value = tabs[1]
+            waitForIdle()
+            assertSame(tabs[1], openedFor)
+        }
+
+    @Test
+    fun `closing a tab waits for a login that is still publishing before it removes the window`() =
+        runBlocking {
+            val tab = GameState()
+            val groups = mutableListOf(GameWindowGroup(1, tab))
+            var exited = false
+            val closer = WindowGroupCloser(groups, Any(), {}, { exited = true })
+            val events = mutableListOf<String>()
+            val loginStarted = CompletableDeferred<Unit>()
+            // Clearing the tab's store stops this login; the connection it already opened closes
+            // in an uncancelled tail, so teardown must wait for that before removing the window.
+            val login =
+                launch(Dispatchers.Default) {
+                    assertTrue(tab.beginConnect())
+                    try {
+                        loginStarted.complete(Unit)
+                        withContext(NonCancellable) {
+                            delay(100)
+                            events += "client closed"
+                        }
+                    } finally {
+                        tab.endConnect()
+                    }
+                }
+            loginStarted.await()
+            closer.closeTab(tab) {
+                assertFalse(groups.isEmpty()) // still there: the connection closes before removal
+                events += "connection closed"
+            }
+            login.join()
+            assertEquals(listOf("client closed", "connection closed"), events)
+            assertTrue(groups.isEmpty())
+            assertTrue(exited)
         }
 
     @Test

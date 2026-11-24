@@ -297,6 +297,7 @@ private class WarlockCommand : CliktCommand() {
                 val scope = rememberCoroutineScope()
                 val closeMutex = remember { Mutex() }
                 val loginJobs = remember { mutableMapOf<GameState, Job>() }
+                val closer = remember { WindowGroupCloser(windowGroups, admissionLock, admission::refuseAll) { exitApplication() } }
 
                 fun addGroup(tab: GameState) {
                     windowGroups.add(GameWindowGroup(id = nextGroupId++, initialTab = tab))
@@ -312,33 +313,10 @@ private class WarlockCommand : CliktCommand() {
                         ?.let { runCatching { it.close() } }
                 }
 
-                suspend fun closeTabNow(tab: GameState) {
-                    val group = windowGroups.firstOrNull { tab in it.tabs } ?: return
-                    group.clearStore(tab) // stop a wizard before deciding what connection it left
-                    tab.awaitConnects() // and let a login that is already connecting finish closing
-                    closeConnection(tab)
-                    val exit =
-                        synchronized(admissionLock) {
-                            if (group.closeTab(tab)) windowGroups.remove(group)
-                            windowGroups.isEmpty().also { if (it) admission.refuseAll() }
-                        }
-                    if (exit) exitApplication()
-                }
+                fun closeTab(tab: GameState) = scope.launch { closeMutex.withLock { closer.closeTab(tab, ::closeConnection) } }
 
-                // Closing a window closes every tab it holds, background ones too, before its stores go.
-                suspend fun closeGroupNow(group: GameWindowGroup) {
-                    group.closeTabs { closeConnection(it) }
-                    val exit =
-                        synchronized(admissionLock) {
-                            windowGroups.remove(group)
-                            windowGroups.isEmpty().also { if (it) admission.refuseAll() }
-                        }
-                    if (exit) exitApplication()
-                }
-
-                fun closeTab(tab: GameState) = scope.launch { closeMutex.withLock { closeTabNow(tab) } }
-
-                fun closeGroup(group: GameWindowGroup) = scope.launch { closeMutex.withLock { closeGroupNow(group) } }
+                fun closeGroup(group: GameWindowGroup) =
+                    scope.launch { closeMutex.withLock { closer.closeGroup(group, ::closeConnection) } }
 
                 suspend fun checkUpdate() {
                     when (val result = updater.checkForUpdates()) {
@@ -590,7 +568,8 @@ private class WarlockCommand : CliktCommand() {
                                 }
                                 LaunchedEffect(windowState, connectedCharacter?.id, activeBounds) {
                                     val saved =
-                                        connectedCharacter?.id
+                                        connectedCharacter
+                                            ?.id
                                             ?.let { appContainer.characterSettingsRepository.getMainWindowBounds(it) }
                                     // The selected tab's own overrides win field by field, even when no
                                     // character bounds were saved; a partial one leaves the rest alone.

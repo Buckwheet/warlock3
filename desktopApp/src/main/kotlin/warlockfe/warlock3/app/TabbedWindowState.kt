@@ -88,5 +88,46 @@ internal class GameWindowGroup(
     }
 }
 
+/**
+ * Closes a tab or window: stop its login, wait for any connection it is already publishing, close
+ * that connection, and only then remove it — exiting when nothing is left.
+ */
+internal class WindowGroupCloser(
+    private val groups: MutableList<GameWindowGroup>,
+    private val lock: Any,
+    private val refuseAdmission: () -> Unit,
+    private val exitApplication: () -> Unit,
+) {
+    suspend fun closeTab(
+        tab: GameState,
+        closeConnection: suspend (GameState) -> Unit,
+    ) {
+        val group = groups.firstOrNull { tab in it.tabs } ?: return
+        group.clearStore(tab) // stop a wizard before deciding what connection it left
+        tab.awaitConnects() // and let a login that is already connecting finish closing
+        closeConnection(tab)
+        val empty =
+            synchronized(lock) {
+                if (group.closeTab(tab)) groups.remove(group)
+                groups.isEmpty().also { if (it) refuseAdmission() }
+            }
+        if (empty) exitApplication()
+    }
+
+    /** Closing a window closes every tab it holds, background ones too, before its stores go. */
+    suspend fun closeGroup(
+        group: GameWindowGroup,
+        closeConnection: suspend (GameState) -> Unit,
+    ) {
+        group.closeTabs(closeConnection)
+        val empty =
+            synchronized(lock) {
+                groups.remove(group)
+                groups.isEmpty().also { if (it) refuseAdmission() }
+            }
+        if (empty) exitApplication()
+    }
+}
+
 /** A tab that opens on the dashboard and never auto-connects, for "New tab" and "New window". */
 internal fun newTabGameState(): GameState = GameState().apply { autoConnectAttempted = true }
