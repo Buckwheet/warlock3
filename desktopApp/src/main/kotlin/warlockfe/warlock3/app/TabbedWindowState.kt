@@ -96,12 +96,32 @@ internal class GameWindowGroup(
         tab: GameState,
         previous: GameScreen,
     ) {
-        navigationStores[tab]?.clearLeftDestinations(previous, tab.screen)
+        // Navigation 3 retires the destinations a mounted tab leaves as their exit transitions end.
+        // Clearing one here would arm its store's disposal, so a destination reopened before that
+        // transition ends would be reused and then cleared on a later tab switch. A tab that is not
+        // on screen has no composition to retire its stores, so it is reconciled here instead.
+        if (tab !== activeTab) {
+            navigationStores[tab]?.clearLeftDestinations(previous, tab.screen)
+            mountedKeys[tab]?.retainAll(tab.screen.storeKeys().toSet())
+        }
         // A reconnect replaces the connection on the same tab: release its predecessor's panes first.
         val replaced = (previous as? GameScreen.ConnectedGameState)?.viewModel
         if (replaced != null && replaced !== (tab.screen as? GameScreen.ConnectedGameState)?.viewModel) {
             dockHosts[tab]?.release(replaced)
         }
+    }
+
+    /**
+     * Retires the destinations a tab left before it went off screen: composition would have cleared
+     * their stores as their exit transitions ended, but it no longer runs while the tab is unmounted.
+     */
+    fun retireDestinations(tab: GameState) {
+        if (tab === activeTab) return
+        val provider = navigationStores[tab] ?: return
+        val mounted = mountedKeys[tab] ?: return
+        val kept = tab.screen.storeKeys().toSet()
+        mounted.filterNot { it in kept }.forEach(provider::clearKey)
+        mounted.retainAll(kept)
     }
 
     fun addTab(

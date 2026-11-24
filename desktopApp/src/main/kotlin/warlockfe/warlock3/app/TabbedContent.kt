@@ -33,10 +33,16 @@ internal fun TabbedContent(
 internal fun TrackTabDestinations(group: GameWindowGroup) {
     LaunchedEffect(group) {
         val screens = mutableMapOf<GameState, GameScreen>()
-        snapshotFlow { group.tabs.map { it to it.screen } }.collect { tabs ->
+        var active = group.activeTab
+        snapshotFlow { group.activeTab to group.tabs.map { it to it.screen } }.collect { (selected, tabs) ->
             screens.keys.retainAll(tabs.map { it.first }.toSet())
             tabs.filterNot { it.first.closing }.forEach { (tab, screen) ->
                 screens.put(tab, screen)?.let { group.reconcileDestinations(tab, it) }
+            }
+            if (selected !== active) {
+                // The tab that just left the screen: composition can no longer retire its stores.
+                group.retireDestinations(active)
+                active = selected
             }
         }
     }

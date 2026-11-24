@@ -225,18 +225,97 @@ class WindowGroupTabsTest {
                     assertNotNull(openWizard)
                     openWizard.invoke() // mounts the production wizard and its SGE client
                     waitUntil(timeoutMillis = 5_000) { clients.isNotEmpty() }
+                    waitForIdle() // settle the entry transition: only the wizard's store is mounted now
                     val wizardClient = clients.single()
                     assertFalse(wizardClient.closed)
-                    runBlocking { tab.setScreen(GameScreen.Dashboard) } // the user backs out
+                    // Back out and start the close before a frame applies either: the still-mounted
+                    // wizard's store can only be released by composition, so the group must wait for it.
+                    mainClock.autoAdvance = false
+                    runBlocking { tab.setScreen(GameScreen.Dashboard) }
                     assertFalse(wizardClient.closed) // composition has not applied it: it is still mounted
                     val groups = checkingGroups { assertTrue(wizardClient.closed, "the wizard's client closed before removal") }
                     groups += group
-                    CoroutineScope(closeJob + Edt).launch { WindowGroupCloser(groups, Any(), {}, {}).closeTab(tab) {} }
+                    val closing = CompletableDeferred<Unit>()
+                    CoroutineScope(
+                        closeJob + Edt,
+                    ).launch { WindowGroupCloser(groups, Any(), {}, {}).closeTab(tab) { closing.complete(Unit) } }
+                    waitUntil(timeoutMillis = 5_000) { closing.isCompleted }
+                    assertFalse(wizardClient.closed, "the mounted wizard's client closed before its store was released")
+                    assertTrue(groups.isNotEmpty()) // the close is still waiting for the wizard's store
+                    mainClock.advanceTimeBy(2_000) // the exit transition ends, releasing the wizard's store
                     waitUntil(timeoutMillis = 5_000) { groups.isEmpty() }
+                    assertTrue(wizardClient.closed)
                 } finally {
+                    mainClock.autoAdvance = true // let a failing assertion's teardown settle the scene
                     clients.forEach { it.release.complete(Unit) }
                     closeJob.cancelAndJoin()
                     group.clearStore(tab)
+                    runBlocking { container.close() }
+                }
+            }
+        }
+
+    // A destination reopened before its exit transition ends must keep its store: only composition
+    // retires it, so clearing it on the screen change would clear the reopened wizard on a later switch.
+    @Test
+    fun `reopening the wizard mid-transition keeps it alive across a tab switch`() =
+        androidx.compose.ui.test.v2.runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-wizard-reopen") { container ->
+                val tab = GameState()
+                val other = GameState()
+                val group = GameWindowGroup(1, tab).apply { addTab(other, select = false) }
+                val clients = mutableListOf<GatedSgeClient>()
+                try {
+                    val settings = SgeSettings("localhost", 1, ByteArray(0), secure = true)
+                    val factory =
+                        wizardFactory(container) {
+                            GatedSgeClient(SimuGameCredentials("127.0.0.1", 1, "key")).also { clients += it }
+                        }
+                    var openWizard: (() -> Unit)? = null
+                    setContent {
+                        TrackTabDestinations(group)
+                        TabbedContent(group.activeTab, group::viewModelStoreOwner, group::dockHost) { shown ->
+                            if (!shown.closing) {
+                                MainScreen(
+                                    sgeViewModelFactory = factory,
+                                    dashboardViewModelFactory = container.dashboardViewModelFactory,
+                                    gameState = shown,
+                                    updateCurrentCharacter = {},
+                                    sgeSettings = settings,
+                                    dashboardContent = { _, connectToSge -> openWizard = connectToSge },
+                                    wizardContent = { _, _ -> },
+                                    gameContent = { _, _ -> },
+                                    errorContent = { _, _ -> },
+                                    viewModelStoreProvider = group.navigationProvider(shown),
+                                )
+                            }
+                        }
+                    }
+                    waitForIdle()
+                    assertNotNull(openWizard)
+                    openWizard.invoke() // the wizard's own store and SGE client
+                    waitUntil(timeoutMillis = 5_000) { clients.isNotEmpty() }
+                    waitForIdle()
+                    val wizardClient = clients.single()
+                    runBlocking { tab.setScreen(GameScreen.Dashboard) } // its exit transition starts
+                    mainClock.advanceTimeByFrame() // mid-transition: the wizard has not released its store
+                    runBlocking { tab.setScreen(GameScreen.NewGameState) } // reopen before the exit ends
+                    // The production transition handler, replayed where the reopen makes it decisive.
+                    runOnIdle { group.reconcileDestinations(tab, GameScreen.NewGameState) }
+                    waitForIdle()
+                    assertEquals(1, clients.size) // the reopened wizard reused its own store
+                    group.selectTab(other) // the tab leaves composition with its transition still armed
+                    waitForIdle()
+                    assertFalse(wizardClient.closed) // the reopened wizard's store was not retired
+                    group.selectTab(tab)
+                    waitForIdle()
+                    assertFalse(wizardClient.closed)
+                    assertEquals(1, clients.size)
+                } finally {
+                    clients.forEach { it.release.complete(Unit) }
+                    group.clearStore(tab)
+                    group.clearStore(other)
                     runBlocking { container.close() }
                 }
             }
@@ -389,12 +468,11 @@ class WindowGroupTabsTest {
                             wizardFactory(container) {
                                 GatedSgeClient(SimuGameCredentials("127.0.0.1", server.port, "key")).also { clients += it }
                             }
-                        val active = mutableStateOf(tab)
                         val wizards = mutableListOf<SgeViewModel>()
                         var openWizard: (() -> Unit)? = null
                         setContent {
                             TrackTabDestinations(group)
-                            if (active.value === tab && !tab.closing) {
+                            if (group.activeTab === tab && !tab.closing) {
                                 MainScreen(
                                     sgeViewModelFactory = sgeFactory,
                                     dashboardViewModelFactory = container.dashboardViewModelFactory,
@@ -422,15 +500,17 @@ class WindowGroupTabsTest {
                         val game = SgeGame("Test", "TEST", null)
                         wizard.gameSelected(game) // the wizard names the character while the login is held
                         wizard.characterSelected(game, SgeCharacter("Hero", "hero"))
-                        active.value = other // the tab's navigation host leaves composition
+                        group.selectTab(other) // the tab's navigation host leaves composition
                         waitForIdle()
                         sgeClient.release.complete(Unit) // the wizard's own coroutine finishes the login
                         waitUntil(timeoutMillis = 5_000) { tab.screen is GameScreen.ConnectedGameState }
+                        // Wait for the handshake's writes to land, so closing cannot race them.
+                        waitUntil(timeoutMillis = 5_000) { server.handshakeReceived.isCompleted }
                         val loggedIn = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
                         runBlocking { loggedIn.close() }
                         runBlocking { tab.setScreen(GameScreen.Dashboard) } // the user leaves the game
                         waitForIdle()
-                        active.value = tab
+                        group.selectTab(tab)
                         waitForIdle()
                         openWizard.invoke()
                         waitForIdle()
@@ -590,13 +670,29 @@ class WindowGroupTabsTest {
         private val accepted = mutableListOf<Socket>()
         val port: Int = server.localPort
 
+        /** Completes once the client's handshake lines have landed, so a close cannot race their write. */
+        val handshakeReceived = CompletableDeferred<Unit>()
+
         init {
             thread(isDaemon = true, name = "stub-game-server") {
                 runCatching {
                     while (true) {
                         val socket = server.accept()
                         synchronized(accepted) { accepted += socket }
-                        thread(isDaemon = true) { runCatching { socket.getInputStream().readBytes() } }
+                        thread(isDaemon = true) {
+                            runCatching {
+                                val input = socket.getInputStream()
+                                val buffer = ByteArray(256)
+                                var lines = 0
+                                while (lines < 2) { // the key and the client's feature line
+                                    val read = input.read(buffer)
+                                    if (read < 0) break
+                                    for (i in 0 until read) if (buffer[i] == '\n'.code.toByte()) lines++
+                                }
+                                handshakeReceived.complete(Unit)
+                                input.readBytes() // keep the socket open for the game session
+                            }
+                        }
                     }
                 }
             }
