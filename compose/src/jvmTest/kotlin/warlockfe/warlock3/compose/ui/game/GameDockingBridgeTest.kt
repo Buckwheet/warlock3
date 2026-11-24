@@ -1149,13 +1149,8 @@ class GameDockingBridgeTest {
                 val failedMove = DockingPersistence.encode(assertNotNull(dock).captureLayout())
                 assertTrue(failedMove != stored, "the failed move must be a different arrangement")
 
-                // Storage recovers, and the user undoes the move, back to exactly the stored layout:
-                // restoring the stored payload is how this fixture guarantees "exactly".
-                runBlocking {
-                    database.useWriterConnection { connection ->
-                        connection.usePrepared("DROP TRIGGER fail_character_setting_writes") { statement -> statement.step() }
-                    }
-                }
+                // The user undoes the move, back to exactly the stored layout: restoring the stored
+                // payload is how this fixture guarantees "exactly".
                 runOnIdle {
                     val current = assertNotNull(dock)
                     current.restoreLayout(
@@ -1170,6 +1165,13 @@ class GameDockingBridgeTest {
                     edt.hold()
                 }
                 waitForIdle()
+                // Storage recovers only once the undo can no longer write itself, so the interval
+                // between recovery and the close is the same gate the close's flush is under.
+                runBlocking {
+                    database.useWriterConnection { connection ->
+                        connection.usePrepared("DROP TRIGGER fail_character_setting_writes") { statement -> statement.step() }
+                    }
+                }
 
                 val closing = CompletableDeferred<Unit>()
                 CoroutineScope(Dispatchers.Default).launch {
@@ -1260,12 +1262,7 @@ class GameDockingBridgeTest {
                 val moved = assertNotNull(savedLayout(container), "the layout beside the failed spots must have been stored")
                 assertTrue(moved != seeded, "the orphaned move must be a different arrangement")
 
-                // Storage recovers, and the user returns to the arrangement it held before.
-                runBlocking {
-                    database.useWriterConnection { connection ->
-                        connection.usePrepared("DROP TRIGGER fail_dock_spots_writes") { statement -> statement.step() }
-                    }
-                }
+                // The user returns to the arrangement it held before.
                 runOnIdle {
                     val current = assertNotNull(dock)
                     current.restoreLayout(
@@ -1279,6 +1276,13 @@ class GameDockingBridgeTest {
                     edt.hold()
                 }
                 waitForIdle()
+                // Storage recovers only once the undo can no longer write itself: the close's flush
+                // is then the first writer allowed through.
+                runBlocking {
+                    database.useWriterConnection { connection ->
+                        connection.usePrepared("DROP TRIGGER fail_dock_spots_writes") { statement -> statement.step() }
+                    }
+                }
 
                 val closing = CompletableDeferred<Unit>()
                 CoroutineScope(Dispatchers.Default).launch {

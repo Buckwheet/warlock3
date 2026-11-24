@@ -413,8 +413,15 @@ internal class GameDockSession {
                     if (arrangement.change <= flushedChanges) return@collect
                     // A failed save keeps the change pending, so closing retries it once storage
                     // recovers, rather than recording a write that never landed as saved. Both
-                    // parts have to land before the capture counts as written.
-                    if (!writeLayout(arrangement.layout, arrangement.onlyIfAbsent, saveLayout, saveLayoutIfAbsent)) return@collect
+                    // parts have to land before the capture counts as written. A layout a close
+                    // already wrote is confirmed here: skip its write and retry only the spots, or
+                    // a capture queued before that close would put its arrangement back over a
+                    // newer one another tab has saved since.
+                    if (arrangement.layout != storedLayout &&
+                        !writeLayout(arrangement.layout, arrangement.onlyIfAbsent, saveLayout, saveLayoutIfAbsent)
+                    ) {
+                        return@collect
+                    }
                     // The layout reached storage, so record it now, before the spots write: a failed
                     // spots write must leave only them pending, or a user undoing back to the earlier
                     // arrangement would compare equal to what this session still calls stored and the

@@ -1424,6 +1424,89 @@ class GameDockingTest {
         }
 
     /**
+     * A close writes the arrangement it flushed but its spots fail, so the capture queued before it
+     * still carries that arrangement when its debounce expires. By then another tab may have saved a
+     * newer arrangement for the same character: the retry must write only the spots it still owes,
+     * not put the superseded layout back over the newer one.
+     */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun aSpotsRetryAfterAFlushLeavesANewerLayoutAnotherTabSaved() =
+        runTest {
+            val state = newState()
+            val session =
+                GameDockSession().apply {
+                    this.state = state
+                    // Short enough that the capture below gets its own save while the test drives.
+                    saveDebounce = 20.milliseconds
+                }
+            session.restoreFinished.complete(Unit)
+            val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
+            reconcile(state, open, register(state), session.spots)
+            session.markProgrammaticLayout()
+            session.recordStoredLayout()
+
+            var stored: String? = DockingPersistence.encode(state.captureLayout())
+            val layoutWrites = mutableListOf<String>()
+            val spotWrites = mutableListOf<String>()
+            backgroundScope.launch {
+                session.saveArrangement(
+                    {
+                        layoutWrites += it
+                        stored = it
+                        true
+                    },
+                    {
+                        spotWrites += it
+                        true
+                    },
+                    { true },
+                )
+            }
+            testScheduler.runCurrent()
+
+            // The user closes a pane: one capture, queued behind its debounce.
+            reconcile(state, open - "thoughts", register(state), session.spots)
+            Snapshot.sendApplyNotifications()
+            testScheduler.runCurrent()
+            val moved = DockingPersistence.encode(state.captureLayout())
+
+            // The close writes that arrangement, but the spots beside it fail.
+            session.flushPendingArrangement(
+                {
+                    layoutWrites += it
+                    stored = it
+                    true
+                },
+                { false },
+                { true },
+            )
+            assertEquals(listOf(moved), layoutWrites, "the flush must write the move")
+            assertTrue(session.hasPendingSave, "the failed spots must stay pending for the retry")
+
+            // Another tab saves a newer arrangement for the same character.
+            val newer =
+                DockingPersistence.encode(
+                    newState()
+                        .also {
+                            reconcile(it, open, register(it), DockSpotMemory())
+                            it.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East)
+                        }.captureLayout(),
+                )
+            assertNotEquals(moved, newer, "the newer arrangement must differ from the flushed one")
+            stored = newer
+
+            // The queued capture finally runs: only the spots it still owes may be written.
+            testScheduler.advanceTimeBy(1_000)
+            testScheduler.runCurrent()
+
+            assertEquals(newer, stored, "the retry must not put the flushed layout back over the newer one")
+            assertEquals(listOf(moved), layoutWrites, "the capture already flushed must not write its layout again")
+            assertEquals(1, spotWrites.size, "the retry must still write the spots the flush dropped")
+            assertNotNull(DockSpotMemory().apply { restore(spotWrites.single()) }.peek("thoughts"))
+        }
+
+    /**
      * Two tabs can restore the same character's arrangement. Closing both must leave the layout the
      * first one wrote: the untouched tab has nothing of its own to save, and replaying what it
      * restored would undo the move.
