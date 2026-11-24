@@ -280,7 +280,12 @@ internal class TabWindowBounds(
         outgoing?.let { withContext(NonCancellable) { saveLatest(it) } }
         currentCoroutineContext().ensureActive()
         if (token != restoring) return RestoredBounds(null, token) // a later restore claimed the window
-        val restored = characterId?.let { id -> latest[tab to id]?.first ?: load(id) }
+        // A retired tab's save can still be writing this character's record; read behind that lock so
+        // a cold restore never loads geometry that write has not stored yet.
+        val restored =
+            characterId?.let { id ->
+                latest[tab to id]?.first ?: saveLock(id).withLock { load(id) }
+            }
         currentCoroutineContext().ensureActive()
         if (token != restoring) return RestoredBounds(null, token)
         // Its launch geometry is applied now, even if no character can name the window yet.
@@ -327,10 +332,11 @@ internal class TabWindowBounds(
         }
     }
 
+    private fun saveLock(characterId: String): Mutex = synchronized(saveLocks) { saveLocks.getOrPut(characterId) { Mutex() } }
+
     /** Serializes saves per character and drops a sample another tab has superseded. */
     private suspend fun saveLatest(owner: BoundsOwner) {
-        val lock = synchronized(saveLocks) { saveLocks.getOrPut(owner.second) { Mutex() } }
-        lock.withLock {
+        saveLock(owner.second).withLock {
             val (bounds, seq) = latest[owner] ?: return
             if (seq <= (lastSaved[owner.second] ?: 0L)) return
             if (bounds.width >= 240 && bounds.height >= 240) {

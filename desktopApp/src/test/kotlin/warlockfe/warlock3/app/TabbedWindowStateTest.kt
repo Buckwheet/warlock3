@@ -12,11 +12,14 @@ import androidx.compose.ui.window.WindowPosition
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.WindowBounds
 import warlockfe.warlock3.core.client.GameCharacter
@@ -239,6 +242,47 @@ class TabbedWindowStateTest {
             assertTrue(bounds.isCurrent(restoringThird))
             bounds.resume(third, "C", restoringThird)
             assertEquals(third to "C", bounds.owner)
+        }
+
+    @Test
+    fun `a cold restore waits for an in-flight save of its character`() =
+        runBlocking {
+            withTimeout(5_000) {
+                val (first, second, third) = List(3) { GameState() }
+                val writing = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                val saved = mutableMapOf<String, MainWindowBounds>()
+                val bounds =
+                    TabWindowBounds { id, value ->
+                        writing.complete(Unit)
+                        release.await() // A's outgoing write is still in flight when C restores
+                        saved[id] = value
+                    }
+                val a = MainWindowBounds(10, 10, 900, 700)
+                bounds.resume(first, "A")
+                bounds.sample((first to "A") to a)
+
+                // B takes the window and writes A's geometry under A's character, held open.
+                val restoringSecond = launch(Dispatchers.Default) { bounds.restore(second, "B") { null } }
+                writing.await()
+                // C shares A's character and starts cold while that write is held: it must wait, not load.
+                var loaded = false
+                val restoredThird =
+                    async(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                        bounds.restore(third, "A") {
+                            loaded = true
+                            saved["A"] ?: MainWindowBounds(0, 0, 100, 100) // stale pre-write geometry
+                        }
+                    }
+                try {
+                    assertFalse(loaded) // it is queued behind the write rather than reading stale data
+                } finally {
+                    release.complete(Unit) // the save outlives cancellation; let it finish either way
+                }
+                restoringSecond.join()
+                assertEquals(a, restoredThird.await().bounds)
+                assertTrue(loaded)
+            }
         }
 
     @Test

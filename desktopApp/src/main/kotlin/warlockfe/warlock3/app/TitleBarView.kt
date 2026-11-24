@@ -27,12 +27,6 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.nucleusframework.window.DecoratedWindowScope
-import io.github.vinceglb.filekit.PlatformFile
-import io.github.vinceglb.filekit.dialogs.FileKitDialogSettings
-import io.github.vinceglb.filekit.dialogs.compose.rememberFilePickerLauncher
-import io.github.vinceglb.filekit.dialogs.compose.rememberFileSaverLauncher
-import io.github.vinceglb.filekit.utils.toKotlinxIoPath
-import kotlinx.io.files.Path
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.jewel.foundation.modifier.onHover
 import org.jetbrains.jewel.foundation.theme.LocalContentColor
@@ -43,8 +37,6 @@ import warlockfe.warlock3.compose.desktop.theme.WarlockTitleBar
 import warlockfe.warlock3.compose.generated.resources.Res
 import warlockfe.warlock3.compose.generated.resources.space_dashboard
 import warlockfe.warlock3.compose.generated.resources.space_dashboard_filled
-import warlockfe.warlock3.compose.util.createPlatformDialogSettings
-import java.io.File
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -57,49 +49,8 @@ internal fun DecoratedWindowScope.TitleBarView(
     canReconnect: Boolean,
     reconnect: () -> Unit,
     goToDashboard: () -> Unit,
-    openNewWindow: () -> Unit,
-    openNewTab: () -> Unit,
-    showSettingsDialog: () -> Unit,
-    disconnect: () -> Unit,
-    scriptDirectory: String?,
-    runScript: (Path) -> Unit,
-    showUpdateDialog: () -> Unit,
-    showAboutDialog: () -> Unit,
-    exportSettings: (File) -> Unit,
-    exportCharacterSettings: (File) -> Unit,
-    importSettings: (File) -> Unit,
-    importWraythSettings: () -> Unit,
-    currentCharacterName: String?,
+    menus: List<AppMenu>,
 ) {
-    val scriptFilePickerLauncher =
-        rememberFilePickerLauncher(
-            dialogSettings = FileKitDialogSettings.createPlatformDialogSettings("Run script"),
-            directory = scriptDirectory?.let { PlatformFile(it) },
-        ) { file ->
-            if (file != null) {
-                runScript(file.file.toKotlinxIoPath())
-            }
-        }
-    val exportFileSaveLauncher =
-        rememberFileSaverLauncher(dialogSettings = FileKitDialogSettings.createDefault()) { file ->
-            if (file != null) {
-                exportSettings(file.file)
-            }
-        }
-    val exportCharacterFileSaveLauncher =
-        rememberFileSaverLauncher(dialogSettings = FileKitDialogSettings.createDefault()) { file ->
-            if (file != null) {
-                exportCharacterSettings(file.file)
-            }
-        }
-    val importFilePickerLauncher =
-        rememberFilePickerLauncher(
-            dialogSettings = FileKitDialogSettings.createPlatformDialogSettings("Import settings"),
-        ) { file ->
-            if (file != null) {
-                importSettings(file.file)
-            }
-        }
     WarlockTitleBar {
         Row(Modifier.align(Alignment.Start).padding(start = 8.dp)) {
             if (isConnected) {
@@ -135,33 +86,6 @@ internal fun DecoratedWindowScope.TitleBarView(
                     Text("Windows")
                 }
             }
-            val menus =
-                listOf(
-                    fileMenu(
-                        isConnected = isConnected,
-                        disconnected = disconnected,
-                        openNewWindow = openNewWindow,
-                        openNewTab = openNewTab,
-                        runScript = { scriptFilePickerLauncher.launch() },
-                        exportSettings = { exportFileSaveLauncher.launch(suggestedName = "settings", defaultExtension = "json") },
-                        exportCharacter =
-                            currentCharacterName?.let { name ->
-                                { exportCharacterFileSaveLauncher.launch(suggestedName = name, defaultExtension = "json") }
-                            },
-                        importSettings = { importFilePickerLauncher.launch() },
-                        importWraythSettings = importWraythSettings,
-                        showSettings = showSettingsDialog,
-                        disconnect = disconnect,
-                    ),
-                    AppMenu(
-                        title = "Help",
-                        items =
-                            listOf(
-                                AppMenuItem("Updates", onClick = showUpdateDialog),
-                                AppMenuItem("About", onClick = showAboutDialog),
-                            ),
-                    ),
-                )
             // Compose's native MenuBar is AWT, which a Tao window does not have, so every OS gets
             // the menus as popups in the title bar.
             var openMenu by remember { mutableStateOf<String?>(null) }
