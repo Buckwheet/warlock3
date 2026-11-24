@@ -29,6 +29,8 @@ internal fun TabbedContent(
 ) {
     Column(Modifier.fillMaxSize()) {
         tabs.forEach { tab ->
+            // Closing tabs leave composition before their store is cleared, so a switch cannot recreate it.
+            if (tab.closing) return@forEach
             key(tab) {
                 val active = tab === activeTab
                 Column(

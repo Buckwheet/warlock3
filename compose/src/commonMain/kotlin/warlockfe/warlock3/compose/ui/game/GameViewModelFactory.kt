@@ -63,21 +63,34 @@ class GameViewModelFactory(
                     ?.viewModel
                     ?.reportScriptsStoppedByReconnect(stoppedScripts)
             }
-        // A tab that began closing while this login set up owns no game: drop it before it can publish.
-        if (!gameState.beginConnect()) return viewModel.discard()
-        var shown = false
-        try {
-            client.connect(key)
-            // Once the client is reading, the game goes on screen even if we are cancelled now:
-            // showing it clears the dashboard's view model, which is what cancels most callers.
-            withContext(NonCancellable) {
-                gameState.setScreen(GameScreen.ConnectedGameState(viewModel))
-                shown = true
+        publish(gameState, { client.connect(key) }, { gameState.setScreen(GameScreen.ConnectedGameState(viewModel)) }) {
+            viewModel.discard()
+        }
+    }
+
+    companion object {
+        /** Registers a login before [start] and releases it only after [show]/[discard] cleanup, so
+         *  teardown awaiting [GameState.awaitConnects] cannot remove the tab first. */
+        suspend fun publish(
+            gameState: GameState,
+            start: suspend () -> Unit,
+            show: suspend () -> Unit,
+            discard: () -> Unit,
+        ) {
+            if (!gameState.beginConnect()) return discard()
+            var shown = false
+            try {
+                start()
+                withContext(NonCancellable) {
+                    if (!gameState.closing) {
+                        show()
+                        shown = true
+                    }
+                }
+            } finally {
+                if (!shown) discard()
+                gameState.endConnect()
             }
-        } finally {
-            if (!shown) viewModel.discard()
-            // Teardown of the tab awaits this, so the client above is closed before it returns.
-            gameState.endConnect()
         }
     }
 

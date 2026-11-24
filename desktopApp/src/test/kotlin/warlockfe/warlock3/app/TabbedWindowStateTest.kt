@@ -4,6 +4,7 @@ import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import kotlinx.coroutines.runBlocking
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.WindowBounds
 import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
@@ -118,30 +119,26 @@ class TabbedWindowStateTest {
     }
 
     @Test
-    fun `each selected tab restores its own bounds, not the window's launch bounds`() {
-        val launched = GameState().apply { initialBounds = WindowBounds(width = 1000) }
-        val later = GameState()
-        val group = GameWindowGroup(id = 1, initialTab = launched).apply { addTab(later, select = false) }
-        val saved = MainWindowBounds(0, 0, 500, 400)
+    fun `each tab restores its own bounds, and a switch keeps the outgoing character's pending ones`() =
+        runBlocking {
+            val launched = GameState().apply { initialBounds = WindowBounds(width = 1000) }
+            val later = GameState()
+            val group = GameWindowGroup(id = 1, initialTab = launched).apply { addTab(later, select = false) }
+            val saved = mutableMapOf<String, MainWindowBounds>()
+            val pending = PendingWindowBounds { id, bounds -> saved[id] = bounds }
+            val resized = MainWindowBounds(0, 0, 900, 700)
+            pending.sample("A" to resized)
+            pending.sample("B" to MainWindowBounds(0, 0, 500, 400)) // switching writes A at once
+            assertEquals(resized, saved["A"])
+            // Back to A before its debounce fired: its pending sample, not an old saved size, restores it.
+            assertEquals(900, restoredWindowSize(null, pending.pending("A"), DpSize(640.dp, 480.dp)).width.value.toInt())
+            pending.flush("B" to MainWindowBounds(0, 0, 500, 400))
+            assertEquals(500, saved["B"]?.width)
 
-        val firstTab = restoredWindowSize(group.activeTab.initialBounds, saved, DpSize(640.dp, 480.dp))
-        assertEquals(1000, firstTab.width.value.toInt())
-        group.selectTab(later)
-        assertEquals(1000, group.launchBounds?.width) // the window keeps its launch size
-        val savedTab = restoredWindowSize(group.activeTab.initialBounds, saved, DpSize(1000.dp, 700.dp))
-        assertEquals(500, savedTab.width.value.toInt())
-
-        // Back to the launch tab: its own width still wins over the saved one and the live size.
-        group.selectTab(launched)
-        val backToLaunch = restoredWindowSize(group.activeTab.initialBounds, saved, savedTab)
-        assertEquals(1000, backToLaunch.width.value.toInt())
-
-        // Without saved bounds the plain tab keeps its live size; the launch tab still restores its width.
-        group.selectTab(later)
-        val unsavedTab = restoredWindowSize(group.activeTab.initialBounds, null, DpSize(500.dp, 400.dp))
-        assertEquals(500, unsavedTab.width.value.toInt())
-        group.selectTab(launched)
-        val backWithoutSaved = restoredWindowSize(group.activeTab.initialBounds, null, unsavedTab)
-        assertEquals(1000, backWithoutSaved.width.value.toInt())
-    }
+            // A tab's own launch overrides still win over anything saved for its character.
+            assertEquals(1000, restoredWindowSize(group.launchBounds, saved["A"], DpSize(640.dp, 480.dp)).width.value.toInt())
+            group.selectTab(later)
+            assertEquals(1000, group.launchBounds?.width) // the window keeps its launch size
+            assertEquals(500, restoredWindowSize(null, saved["B"], DpSize(1000.dp, 700.dp)).width.value.toInt())
+        }
 }

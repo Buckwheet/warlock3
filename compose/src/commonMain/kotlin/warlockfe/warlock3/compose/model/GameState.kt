@@ -6,11 +6,10 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.core.sge.SgeSettings
-import kotlin.time.Duration.Companion.seconds
 
 data class WindowBounds(
     val width: Int? = null,
@@ -28,24 +27,31 @@ class GameState {
     var loginInProgress by mutableStateOf(false)
 
     /** Set while this tab is closing; a game that connects after that is torn down, not shown. */
-    var closing: Boolean = false
+    var closing by mutableStateOf(false)
         private set
+
+    // Admitted logins, or -(pending + 1) once closing: registration and close share this value, so
+    // teardown cannot see an idle tab between a login's check and its increment, nor reopen it later.
+    private val connects = MutableStateFlow(0)
 
     fun beginClose() {
         closing = true
+        connects.update { if (it < 0) it else -(it + 1) }
     }
-
-    private val pendingConnects = MutableStateFlow(0)
 
     /** Registers a login that is still connecting; false once the tab is closing. */
-    fun beginConnect(): Boolean = if (closing) false else true.also { pendingConnects.value++ }
-
-    fun endConnect() {
-        pendingConnects.value--
+    fun beginConnect(): Boolean {
+        while (true) {
+            val current = connects.value
+            if (current < 0) return false
+            if (connects.compareAndSet(current, current + 1)) return true
+        }
     }
 
-    /** Waits for connections registered by [beginConnect] to publish or be refused before teardown. */
-    suspend fun awaitConnects() = withTimeoutOrNull(2.seconds) { pendingConnects.first { it == 0 } }
+    fun endConnect() = connects.update { if (it >= 0) (it - 1).coerceAtLeast(0) else (it + 1).coerceAtMost(-1) }
+
+    /** Waits for admitted logins to finish their cleanup before teardown; none is abandoned. */
+    suspend fun awaitConnects() = connects.first { it == -1 }
 
     /** This window's SGE settings, including any overrides forwarded with its launch. */
     var sgeSettings: SgeSettings? = null

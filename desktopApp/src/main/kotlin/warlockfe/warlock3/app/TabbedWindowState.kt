@@ -77,13 +77,13 @@ internal class GameWindowGroup(
     fun closeAll() = tabs.toList().forEach { closeTab(it) }
 
     // Closes the tabs held when closing began; one added while close suspends is refused. Stores are
-    // cleared before any connection closes, and a second pass catches what a login publishes meanwhile.
+    // cleared before any connection closes, then each connection closes, then admitted logins finish.
     suspend fun closeTabs(close: suspend (GameState) -> Unit) {
         closing = true
         val toClose = tabs.toList()
         toClose.forEach { clearStore(it) }
+        toClose.forEach { close(it) }
         toClose.forEach { it.awaitConnects() }
-        repeat(2) { toClose.forEach { close(it) } }
         closeAll()
     }
 }
@@ -104,8 +104,8 @@ internal class WindowGroupCloser(
     ) {
         val group = groups.firstOrNull { tab in it.tabs } ?: return
         group.clearStore(tab) // stop a wizard before deciding what connection it left
-        tab.awaitConnects() // and let a login that is already connecting finish closing
-        closeConnection(tab)
+        closeConnection(tab) // cancel any login job and close what it published
+        tab.awaitConnects() // and let an admitted login finish discarding its client
         val empty =
             synchronized(lock) {
                 if (group.closeTab(tab)) groups.remove(group)

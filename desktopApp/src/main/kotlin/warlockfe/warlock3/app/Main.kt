@@ -26,6 +26,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -307,10 +308,6 @@ private class WarlockCommand : CliktCommand() {
                     loginJobs.remove(tab)?.cancelAndJoin()
                     val current = (tab.screen as? GameScreen.ConnectedGameState)?.viewModel ?: return
                     runCatching { current.close() }
-                    (tab.screen as? GameScreen.ConnectedGameState)
-                        ?.viewModel
-                        ?.takeIf { it !== current }
-                        ?.let { runCatching { it.close() } }
                 }
 
                 fun closeTab(tab: GameState) = scope.launch { closeMutex.withLock { closer.closeTab(tab, ::closeConnection) } }
@@ -443,8 +440,7 @@ private class WarlockCommand : CliktCommand() {
                 windowGroups.forEach { group ->
                     key(group.id) {
                         val activeTab = group.activeTab
-                        // The native window opens at the bounds of the tab that created the group;
-                        // each tab's own overrides only apply while that tab is selected.
+                        // The window opens at the first tab's launch bounds; each tab's own apply when selected.
                         val launchBounds = group.launchBounds
                         val activeBounds = activeTab.initialBounds
                         val windowState =
@@ -468,21 +464,21 @@ private class WarlockCommand : CliktCommand() {
                         val connectedScreen = activeTab.screen as? GameScreen.ConnectedGameState
                         val characterFlow = connectedScreen?.viewModel?.character ?: flowOf(null)
                         val connectedCharacter by characterFlow.collectAsState(null)
+                        val currentCharacterId by rememberUpdatedState(connectedCharacter?.id)
+                        val pendingBounds =
+                            remember {
+                                PendingWindowBounds(appContainer.characterSettingsRepository::saveMainWindowBounds)
+                            }
 
-                        // Close a tab as soon as its connection drops (e.g. a replayed input file),
-                        // and watch background tabs too: their connection can drop while hidden.
+                        // Close a tab when its connection drops, including a background tab's.
                         group.tabs.forEach { tab ->
                             key(tab) {
-                                if (tab.exitOnDisconnect) {
-                                    val disconnected by (
-                                        (tab.screen as? GameScreen.ConnectedGameState)?.viewModel?.disconnected
-                                            ?: flowOf(false)
-                                    ).collectAsState(false)
-                                    LaunchedEffect(disconnected) {
-                                        if (disconnected) {
-                                            println("App ran for ${started.elapsedNow()}")
-                                            closeTab(tab)
-                                        }
+                                val vm = (tab.screen as? GameScreen.ConnectedGameState)?.viewModel
+                                val disconnected by (vm?.disconnected ?: flowOf(false)).collectAsState(false)
+                                LaunchedEffect(disconnected) {
+                                    if (disconnected && tab.exitOnDisconnect) {
+                                        println("App ran for ${started.elapsedNow()}")
+                                        closeTab(tab)
                                     }
                                 }
                             }
@@ -522,7 +518,6 @@ private class WarlockCommand : CliktCommand() {
                                             openNewTab = { group.addTab(newTabGameState()) },
                                             tabStrip = {
                                                 if (group.tabs.size > 1) {
-                                                    val color = LocalContentColor.current
                                                     Row(
                                                         Modifier
                                                             .fillMaxWidth()
@@ -536,7 +531,7 @@ private class WarlockCommand : CliktCommand() {
                                                             val alpha = if (tab === activeTab) 0.12f else 0f
                                                             Row(
                                                                 Modifier
-                                                                    .background(color.copy(alpha = alpha))
+                                                                    .background(LocalContentColor.current.copy(alpha = alpha))
                                                                     .clickable { group.selectTab(tab) }
                                                                     .padding(horizontal = 6.dp, vertical = 4.dp),
                                                                 verticalAlignment = Alignment.CenterVertically,
@@ -570,9 +565,11 @@ private class WarlockCommand : CliktCommand() {
                                     val saved =
                                         connectedCharacter
                                             ?.id
-                                            ?.let { appContainer.characterSettingsRepository.getMainWindowBounds(it) }
-                                    // The selected tab's own overrides win field by field, even when no
-                                    // character bounds were saved; a partial one leaves the rest alone.
+                                            ?.let {
+                                                pendingBounds.pending(it)
+                                                    ?: appContainer.characterSettingsRepository.getMainWindowBounds(it)
+                                            }
+                                    // The selected tab's overrides win field by field; a partial saved one leaves the rest.
                                     windowState.size = restoredWindowSize(activeBounds, saved, windowState.size)
                                     restoredWindowPosition(activeBounds, saved)?.let { windowState.position = it }
                                 }
@@ -591,7 +588,7 @@ private class WarlockCommand : CliktCommand() {
                                         }.launchIn(this)
 
                                     snapshotFlow {
-                                        val characterId = connectedCharacter?.id
+                                        val characterId = currentCharacterId
                                         val position = windowState.position
                                         val size = windowState.size
                                         if (characterId != null) {
@@ -605,13 +602,10 @@ private class WarlockCommand : CliktCommand() {
                                         } else {
                                             null
                                         }
-                                    }.debounce(2.seconds)
-                                        .onEach { characterBounds ->
-                                            val (characterId, bounds) = characterBounds ?: return@onEach
-                                            if (bounds.width >= 240 && bounds.height >= 240) {
-                                                appContainer.characterSettingsRepository.saveMainWindowBounds(characterId, bounds)
-                                            }
-                                        }.launchIn(this)
+                                    }.onEach { pendingBounds.sample(it) }
+                                        .debounce(2.seconds)
+                                        .onEach { pendingBounds.flush(it) }
+                                        .launchIn(this)
                                 }
                             }
                         }
@@ -1016,6 +1010,33 @@ internal class SgeLaunchSettings(
             autoConnectAttempted = request.hasLoginTarget
             loginInProgress = request.hasLoginTarget
         }
+}
+
+/** The newest bounds of each character this window has shown, kept across tab switches for restore. */
+internal class PendingWindowBounds(
+    private val save: suspend (String, MainWindowBounds) -> Unit,
+) {
+    private val latest = mutableMapOf<String, MainWindowBounds>()
+    private var current: String? = null
+
+    fun pending(characterId: String) = latest[characterId]
+
+    suspend fun sample(next: Pair<String, MainWindowBounds>?) {
+        if (current != next?.first) current?.let { id -> latest[id]?.let { write(id, it) } }
+        current = next?.first
+        if (next != null && next.second.width >= 240 && next.second.height >= 240) latest[next.first] = next.second
+    }
+
+    suspend fun flush(next: Pair<String, MainWindowBounds>?) {
+        if (next != null && latest[next.first] == next.second) write(next.first, next.second)
+    }
+
+    private suspend fun write(
+        characterId: String,
+        bounds: MainWindowBounds,
+    ) {
+        if (bounds.width >= 240 && bounds.height >= 240) save(characterId, bounds)
+    }
 }
 
 internal fun restoredWindowSize(
