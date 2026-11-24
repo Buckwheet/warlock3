@@ -278,6 +278,77 @@ class GameDockingBridgeTest {
             }
         }
 
+    /**
+     * File -> Disconnect closes the connection and leaves the tab open with its dock. That first
+     * close is a final write for the arrangement as it stood, and the user can still rearrange the
+     * disconnected tab before closing it. The tab close is a second close of the same view model,
+     * and must write the arrangement it finds then rather than treat the first close as the end.
+     */
+    @Test
+    fun `a tab closed after a disconnect stores the pane it moved while disconnected`() =
+        runComposeUiTest {
+            Dispatchers.setMain(edt)
+            val dir = Files.createTempDirectory("warlock-dock-disconnect")
+            val database =
+                openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
+            var container: AppContainer? = null
+            var model: GameViewModel? = null
+            try {
+                container = appContainer(database)
+                val registry = container.windowRegistryFactory.create()
+                val client = ScriptedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
+                val gameState = GameState()
+                runBlocking { container.gameViewModelFactory.connect(client, "key", registry, gameState) }
+                val gameModel = assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel
+                model = gameModel
+                gameModel.dockSession.saveDebounce = 1.hours
+                gameModel.openWindow("thoughts")
+
+                var dock: DockState? = null
+                setContent {
+                    val state = rememberGameDockState(gameModel, trailingActions = { _, _ -> }, windowContent = { })
+                    SideEffect { dock = state }
+                }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
+                val initial = assertNotNull(dock)
+                assertEquals(WindowLocation.LEFT.anchor, currentAnchorOf(initial.layout.mainWindow.root!!, "thoughts"))
+
+                // Read where the stored arrangement puts the window, without consuming the write.
+                fun savedAnchor() =
+                    anchorOf(
+                        DockState(initialLayout = gameDockLayout())
+                            .apply {
+                                restoreLayout(
+                                    DockingPersistence.decode(
+                                        assertNotNull(
+                                            runBlocking { container.characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) },
+                                        ),
+                                    ),
+                                    mergeFloatingWindows = !platformDockCapabilities.floatingWindows,
+                                )
+                            }.layout,
+                        "thoughts",
+                    )
+
+                // Disconnect: the connection is closed but the tab and its dock stay up.
+                runBlocking { gameModel.close() }
+                assertEquals(WindowLocation.LEFT.anchor, savedAnchor())
+
+                // Rearrange the disconnected tab, then close it: this second close must save it.
+                runOnIdle { initial.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East) }
+                runBlocking { gameModel.close() }
+                model = null
+
+                assertEquals(WindowLocation.RIGHT.anchor, savedAnchor(), "the post-disconnect move must survive the tab close")
+            } finally {
+                model?.let { runBlocking { it.close() } }
+                container?.let { runBlocking { it.close() } }
+                database.close()
+                dir.toFile().deleteRecursively()
+            }
+        }
+
     // Both dock sessions number their first floating window `float-1`; the tab must scope it.
     @Test
     fun `switching tabs with the same floating window id keeps their geometry apart`() =

@@ -218,14 +218,18 @@ internal class GameDockSession {
     // interleave and leave the older arrangement stored.
     private val saveMutex = Mutex()
 
-    // Set once a close has written the final arrangement. The debounced writer can still be holding
-    // a capture taken before that write - snapshotFlow delivers asynchronously - and must not put it
-    // back on top of it.
-    private var flushedOnClose = false
+    // Numbers the captures the debounced writer takes. A close records the number it wrote, so a
+    // capture taken before that write - snapshotFlow delivers asynchronously - is not put back on
+    // top of it, while a later close still captures the live arrangement: a tab can be disconnected,
+    // rearranged with its dock still open, and closed.
+    @Volatile
+    private var observedChanges = 0L
+    private var flushedChanges = 0L
 
     private data class PendingArrangement(
         val layout: String,
         val spots: String?,
+        val change: Long,
     )
 
     /** Whether a change is waiting out its debounce; a close captures the live state anyway. */
@@ -240,12 +244,16 @@ internal class GameDockSession {
         snapshotFlow { state.layout }
             .drop(1)
             .map {
-                PendingArrangement(DockingPersistence.encode(state.captureLayout()), dockSpotsToSave(spots) ?: pendingSave?.spots)
-                    .also { pendingSave = it }
+                PendingArrangement(
+                    DockingPersistence.encode(state.captureLayout()),
+                    dockSpotsToSave(spots) ?: pendingSave?.spots,
+                    ++observedChanges,
+                ).also { pendingSave = it }
             }.debounce(saveDebounce)
             .collect { arrangement ->
                 saveMutex.withLock {
-                    if (flushedOnClose) return@collect
+                    // A close wrote this change, or a newer one, already.
+                    if (arrangement.change <= flushedChanges) return@collect
                     saveLayout(arrangement.layout)
                     arrangement.spots?.let { saveSpots(it) }
                     if (pendingSave === arrangement) pendingSave = null
@@ -264,17 +272,18 @@ internal class GameDockSession {
         saveSpots: suspend (String) -> Unit,
     ) {
         saveMutex.withLock {
-            if (flushedOnClose) return
             val dock = state
             if (restoreFinished.isCompleted && dock != null) {
                 // Captured inside the lock, so a write the debounced collector already started
-                // cannot land after this newer one.
+                // cannot land after this newer one. The change count is read before the capture: a
+                // change the observer records after it is left for the debounced writer.
+                val written = observedChanges
                 val layout = DockingPersistence.encode(dock.captureLayout())
                 val spotsToSave = dockSpotsToSave(spots) ?: pendingSave?.spots
                 saveLayout(layout)
                 spotsToSave?.let { saveSpots(it) }
                 pendingSave = null
-                flushedOnClose = true
+                flushedChanges = written
                 return
             }
             // Not restored yet: the live layout is still the defaults, so only a change the bridge
@@ -283,7 +292,7 @@ internal class GameDockSession {
             saveLayout(arrangement.layout)
             arrangement.spots?.let { saveSpots(it) }
             pendingSave = null
-            flushedOnClose = true
+            flushedChanges = arrangement.change
         }
     }
 }
