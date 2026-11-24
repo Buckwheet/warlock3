@@ -47,12 +47,11 @@ class TabbedWindowStateTest {
     fun `closing an inactive tab keeps the active tab`() {
         val (first, second, third) = List(3) { GameState() }
         val group = GameWindowGroup(id = 1, initialTab = first)
-        group.addTab(second)
-        group.addTab(third)
+        listOf(second, third).forEach { group.addTab(it, select = false) }
 
-        assertFalse(group.closeTab(second))
-        assertEquals(listOf(first, third), group.tabs.toList())
-        assertSame(third, group.activeTab)
+        assertFalse(group.closeTab(third))
+        assertEquals(listOf(first, second), group.tabs.toList())
+        assertSame(first, group.activeTab)
     }
 
     @Test
