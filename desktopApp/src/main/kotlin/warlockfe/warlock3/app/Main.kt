@@ -67,8 +67,6 @@ import io.github.vinceglb.filekit.FileKit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -80,8 +78,6 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.IOException
@@ -103,6 +99,7 @@ import warlockfe.warlock3.compose.desktop.shim.WarlockOutlinedButton
 import warlockfe.warlock3.compose.desktop.theme.WarlockDesktopTheme
 import warlockfe.warlock3.compose.desktop.theme.WarlockTitleBar
 import warlockfe.warlock3.compose.desktop.ui.game.DetachedGameWindows
+import warlockfe.warlock3.compose.desktop.ui.game.DetachedWindowsForTab
 import warlockfe.warlock3.compose.desktop.ui.settings.DesktopCrashReportingNotice
 import warlockfe.warlock3.compose.generated.resources.Res
 import warlockfe.warlock3.compose.generated.resources.app_icon
@@ -299,25 +296,14 @@ private class WarlockCommand : CliktCommand() {
                 var showUpdateDialog by remember { mutableStateOf(false) }
                 var availableUpdate: UpdateInfo? by remember { mutableStateOf(null) }
                 val scope = rememberCoroutineScope()
-                val closeMutex = remember { Mutex() }
-                val loginJobs = remember { mutableMapOf<GameState, Job>() }
-                val closer = remember { WindowGroupCloser(windowGroups, admissionLock, admission::refuseAll) { exitApplication() } }
+                val actions =
+                    remember {
+                        WindowGroupActions(windowGroups, admissionLock, scope, admission::refuseAll) { exitApplication() }
+                    }
 
                 fun addGroup(tab: GameState) {
                     windowGroups.add(newWindowGroup(tab))
                 }
-
-                suspend fun closeConnection(tab: GameState) {
-                    loginJobs.remove(tab)?.cancelAndJoin()
-                    (tab.screen as? GameScreen.ConnectedGameState)?.let { runCatching { it.viewModel.close() } }
-                }
-
-                fun closeTab(tab: GameState) = scope.launch { closeMutex.withLock { closer.closeTab(tab, ::closeConnection) } }
-
-                fun goToDashboard(tab: GameState) = scope.launch { closeMutex.withLock { closer.goToDashboard(tab, ::closeConnection) } }
-
-                fun closeGroup(group: GameWindowGroup) =
-                    scope.launch { closeMutex.withLock { closer.closeGroup(group, ::closeConnection) } }
 
                 suspend fun checkUpdate() {
                     when (val result = updater.checkForUpdates()) {
@@ -428,7 +414,8 @@ private class WarlockCommand : CliktCommand() {
                         val request = pending.request
                         val state = sgeLaunchSettings.forwardedGameState(request)
                         if (!admission.accept(pending) { addGroup(state) }) continue
-                        loginJobs[state] =
+                        actions.trackLogin(
+                            state,
                             launch(Dispatchers.IO) {
                                 try {
                                     launchGame(appContainer, request, state, state.sgeSettings ?: standardSgeDefaults, logger)
@@ -438,7 +425,8 @@ private class WarlockCommand : CliktCommand() {
                                 } catch (e: Exception) {
                                     logger.e(e) { "Failed to open the forwarded window" }
                                 }
-                            }.also { job -> job.invokeOnCompletion { state.loginInProgress = false } }
+                            }.also { job -> job.invokeOnCompletion { state.loginInProgress = false } },
+                        )
                     }
                 }
                 windowGroups.forEach { group ->
@@ -471,7 +459,7 @@ private class WarlockCommand : CliktCommand() {
                                 LaunchedEffect(disconnected) {
                                     if (disconnected && tab.exitOnDisconnect) {
                                         println("App ran for ${started.elapsedNow()}")
-                                        closeTab(tab)
+                                        actions.closeTab(tab)
                                     }
                                 }
                             }
@@ -481,7 +469,7 @@ private class WarlockCommand : CliktCommand() {
                             title = title,
                             state = windowState,
                             icon = appIcon,
-                            onCloseRequest = { closeGroup(group) },
+                            onCloseRequest = { actions.closeGroup(group) },
                             minimumSize = DpSize(240.dp, 240.dp),
                             onPreviewKeyEvent = group.activeDockHost::cancelDragOnEscape,
                         ) {
@@ -508,7 +496,7 @@ private class WarlockCommand : CliktCommand() {
                                             games = allGames,
                                             openNewWindow = { addGroup(newTabGameState()) },
                                             openNewTab = { group.addTab(newTabGameState()) },
-                                            goToDashboard = { goToDashboard(tab) },
+                                            goToDashboard = { actions.goToDashboard(tab) },
                                             tabStrip = {
                                                 if (group.tabs.size > 1) {
                                                     Row(
@@ -530,7 +518,10 @@ private class WarlockCommand : CliktCommand() {
                                                                 verticalAlignment = Alignment.CenterVertically,
                                                             ) {
                                                                 Text(tabTitle, maxLines = 1)
-                                                                Text("×", Modifier.padding(start = 6.dp).clickable { closeTab(tab) })
+                                                                Text(
+                                                                    "×",
+                                                                    Modifier.padding(start = 6.dp).clickable { actions.closeTab(tab) },
+                                                                )
                                                             }
                                                         }
                                                         Text("+", Modifier.padding(4.dp).clickable { group.addTab(newTabGameState()) })
@@ -591,11 +582,13 @@ private class WarlockCommand : CliktCommand() {
                         }
                         // The windows torn off this window's dock, alongside it rather than inside
                         // it. Draws nothing until the user detaches something.
-                        DetachedGameWindows(
-                            dockHost = group.activeDockHost,
-                            viewModel = connectedScreen?.viewModel,
-                            skin = skin,
-                        )
+                        DetachedWindowsForTab(activeTab, connectedScreen?.viewModel) {
+                            DetachedGameWindows(
+                                dockHost = group.activeDockHost,
+                                viewModel = connectedScreen?.viewModel,
+                                skin = skin,
+                            )
+                        }
                     }
                 }
             }

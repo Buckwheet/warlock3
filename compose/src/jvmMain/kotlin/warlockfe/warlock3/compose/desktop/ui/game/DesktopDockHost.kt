@@ -25,6 +25,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -102,6 +103,16 @@ class DesktopDockHost {
  * and simply get no detaching.
  */
 val LocalDesktopDockHost = staticCompositionLocalOf<DesktopDockHost?> { null }
+
+/** Scopes a detached window's remembered state to its tab: ids are unique only inside one dock session. */
+@Composable
+fun DetachedWindowsForTab(
+    tab: Any,
+    viewModel: GameViewModel?,
+    content: @Composable () -> Unit,
+) {
+    key(tab, viewModel) { content() }
+}
 
 /**
  * The game windows the user has torn off the dock, each as a real OS window.

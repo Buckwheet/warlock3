@@ -8,7 +8,11 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.viewmodel.ViewModelStoreProvider
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import warlockfe.warlock3.compose.clearLeftDestinations
@@ -169,6 +173,37 @@ internal class WindowGroupCloser(
     }
 }
 
+// Group-scoped tab actions: a close must finish after its tab's UI leaves composition.
+internal class WindowGroupActions(
+    groups: MutableList<GameWindowGroup>,
+    admissionLock: Any,
+    private val scope: CoroutineScope,
+    refuseAdmission: () -> Unit,
+    exitApplication: () -> Unit,
+) {
+    private val closeMutex = Mutex()
+    private val loginJobs = mutableMapOf<GameState, Job>()
+    private val closer = WindowGroupCloser(groups, admissionLock, refuseAdmission, exitApplication)
+
+    fun trackLogin(
+        tab: GameState,
+        job: Job,
+    ) {
+        loginJobs[tab] = job
+    }
+
+    private suspend fun closeConnection(tab: GameState) {
+        loginJobs.remove(tab)?.cancelAndJoin()
+        (tab.screen as? GameScreen.ConnectedGameState)?.let { runCatching { it.viewModel.close() } }
+    }
+
+    fun closeTab(tab: GameState) = scope.launch { closeMutex.withLock { closer.closeTab(tab, ::closeConnection) } }
+
+    fun goToDashboard(tab: GameState) = scope.launch { closeMutex.withLock { closer.goToDashboard(tab, ::closeConnection) } }
+
+    fun closeGroup(group: GameWindowGroup) = scope.launch { closeMutex.withLock { closer.closeGroup(group, ::closeConnection) } }
+}
+
 internal fun newTabGameState(): GameState = GameState().apply { autoConnectAttempted = true }
 
 /** A window's geometry belongs to one tab of one character: two tabs on the same character are distinct. */
@@ -177,8 +212,10 @@ internal typealias BoundsOwner = Pair<GameState, String>
 internal class TabWindowBounds(
     private val save: suspend (String, MainWindowBounds) -> Unit,
 ) {
-    private val latest = mutableMapOf<BoundsOwner, MainWindowBounds>()
+    private var sequence = 0L
+    private val latest = mutableMapOf<BoundsOwner, Pair<MainWindowBounds, Long>>()
     private val saveLocks = mutableMapOf<String, Mutex>()
+    private val lastSaved = mutableMapOf<String, Long>()
 
     private val placed = mutableSetOf<GameState>()
 
@@ -210,7 +247,7 @@ internal class TabWindowBounds(
         // Its launch geometry is applied now, even if no character can name the window yet.
         placed += tab
         val id = characterId ?: return null
-        return latest[tab to id] ?: load(id)
+        return latest[tab to id]?.first ?: load(id)
     }
 
     fun resume(
@@ -221,23 +258,29 @@ internal class TabWindowBounds(
     }
 
     fun sample(sampled: Pair<BoundsOwner, MainWindowBounds>?) {
-        if (sampled != null && sampled.first == owner) latest[sampled.first] = sampled.second
+        if (sampled == null || sampled.first != owner) return
+        latest[sampled.first] = sampled.second to ++sequence
     }
 
     suspend fun flush(sampled: Pair<BoundsOwner, MainWindowBounds>?) {
-        if (sampled != null && latest[sampled.first] == sampled.second) saveLatest(sampled.first)
+        if (sampled != null && latest[sampled.first]?.first == sampled.second) {
+            saveLatest(sampled.first)
+        }
     }
 
     /**
-     * Saves [owner]'s newest sample, serialized per character: the repository writes one field at a
-     * time, so a save that started earlier must not commit after - and overwrite - a newer one. The
-     * sample is re-read under the lock, since a switch can store a newer one while a save waits.
+     * Serializes saves per character and drops a sample another tab has superseded: a close can
+     * suspend long enough for a neighbour on the same character to save newer geometry first.
      */
     private suspend fun saveLatest(owner: BoundsOwner) {
         val lock = synchronized(saveLocks) { saveLocks.getOrPut(owner.second) { Mutex() } }
         lock.withLock {
-            val bounds = latest[owner] ?: return
-            if (bounds.width >= 240 && bounds.height >= 240) save(owner.second, bounds)
+            val (bounds, seq) = latest[owner] ?: return
+            if (seq <= (lastSaved[owner.second] ?: 0L)) return
+            if (bounds.width >= 240 && bounds.height >= 240) {
+                save(owner.second, bounds)
+                lastSaved[owner.second] = seq
+            }
         }
     }
 }

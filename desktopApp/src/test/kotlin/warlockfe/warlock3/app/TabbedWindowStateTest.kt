@@ -262,6 +262,36 @@ class TabbedWindowStateTest {
         }
 
     @Test
+    fun `a closing tab's older sample does not overwrite a neighbour's newer save`() =
+        runBlocking {
+            val (first, second) = List(2) { GameState() }
+            val saved = mutableListOf<MainWindowBounds>()
+            val bounds = TabWindowBounds { _, value -> saved += value }
+            val group = GameWindowGroup(1, second, bounds).apply { addTab(first, select = false) }
+            val stale = MainWindowBounds(10, 10, 900, 700)
+            val fresh = MainWindowBounds(20, 20, 500, 400)
+            bounds.resume(second, "A")
+            bounds.sample((second to "A") to stale)
+            val closing = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val job =
+                launch {
+                    WindowGroupCloser(mutableListOf(group), Any(), {}, {}).closeTab(second) {
+                        closing.complete(Unit)
+                        release.await()
+                    }
+                }
+            closing.await()
+            group.selectTab(first) // the neighbour takes the window and saves while the close waits
+            bounds.resume(first, "A")
+            bounds.sample((first to "A") to fresh)
+            bounds.flush((first to "A") to fresh)
+            release.complete(Unit)
+            job.join()
+            assertEquals(listOf(fresh), saved) // the stale sample was dropped under the lock
+        }
+
+    @Test
     fun `launch geometry is applied only when a tab first takes the window`() =
         runBlocking {
             val first = GameState().apply { initialBounds = WindowBounds(width = 1000) }

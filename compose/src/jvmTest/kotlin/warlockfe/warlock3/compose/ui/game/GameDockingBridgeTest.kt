@@ -4,10 +4,19 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.WindowState
 import androidx.room3.Room
+import com.seanproctor.docking.desktop.FloatingDockWindows
 import com.seanproctor.docking.model.DockLayout
+import com.seanproctor.docking.model.DockNode
 import com.seanproctor.docking.model.DockRegion
+import com.seanproctor.docking.model.DockWindow
 import com.seanproctor.docking.model.DockableId
+import com.seanproctor.docking.model.NodeId
+import com.seanproctor.docking.model.WindowBounds
+import com.seanproctor.docking.model.WindowId
+import com.seanproctor.docking.model.WindowKind
 import com.seanproctor.docking.persistence.DockingPersistence
 import com.seanproctor.docking.persistence.restoreLayout
 import com.seanproctor.docking.state.DockState
@@ -25,6 +34,7 @@ import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.compose.AppContainer
 import warlockfe.warlock3.compose.crash.CrashReporter
 import warlockfe.warlock3.compose.crash.CrashReporting
+import warlockfe.warlock3.compose.desktop.ui.game.DetachedWindowsForTab
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.openPrefsDatabase
@@ -45,6 +55,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNotSame
 import kotlin.test.assertSame
 
 /**
@@ -153,8 +164,57 @@ class GameDockingBridgeTest {
             }
         }
 
+    // Both dock sessions number their first floating window `float-1`; the tab must scope it.
+    @Test
+    fun `switching tabs with the same floating window id keeps their geometry apart`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            val first = GameState()
+            val second = GameState()
+            val firstState = dockStateWithFloating(WindowBounds(20f, 30f, 320f, 240f))
+            val secondState = dockStateWithFloating(WindowBounds(60f, 70f, 480f, 360f))
+            assertEquals(
+                firstState.layout.floatingWindows
+                    .single()
+                    .id,
+                secondState.layout.floatingWindows
+                    .single()
+                    .id,
+            )
+            val active = mutableStateOf(first)
+            val states = mapOf(first to firstState, second to secondState)
+            val windows = mutableMapOf<GameState, WindowState>()
+            setContent {
+                DetachedWindowsForTab(active.value, null) {
+                    FloatingDockWindows(states.getValue(active.value)) { model ->
+                        windows[active.value] = model.state
+                    }
+                }
+            }
+            waitForIdle()
+            val firstWindow = assertNotNull(windows[first])
+            assertEquals(320.dp, firstWindow.size.width)
+            active.value = second
+            waitForIdle()
+            val secondWindow = assertNotNull(windows[second])
+            assertNotSame(firstWindow, secondWindow)
+            assertEquals(480.dp, secondWindow.size.width)
+        }
+
     @AfterTest
     fun tearDown() = Dispatchers.resetMain()
+
+    private fun dockStateWithFloating(bounds: WindowBounds): DockState {
+        val leaf = DockNode.Leaf(NodeId("node-1"), DockableId("thoughts"))
+        return DockState(
+            DockLayout(
+                listOf(
+                    DockWindow(WindowId("main"), WindowKind.Main, leaf),
+                    DockWindow(WindowId("float-1"), WindowKind.Floating, leaf, bounds = bounds),
+                ),
+            ),
+        )
+    }
 
     private fun appContainer(db: PrefsDatabase): AppContainer {
         val tmp = System.getProperty("java.io.tmpdir")

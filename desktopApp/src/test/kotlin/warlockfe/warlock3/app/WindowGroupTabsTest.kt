@@ -1,6 +1,8 @@
 package warlockfe.warlock3.app
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.CompositionLocalProvider
@@ -15,6 +17,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.lifecycle.ViewModel
@@ -30,6 +33,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -413,6 +417,21 @@ class WindowGroupTabsTest {
         override suspend fun connect(key: String) = Unit
     }
 
+    /** A connected client whose parting quit suspends, so a real close can be held open. */
+    private class QuitGatedClient(
+        delegate: WarlockClient,
+    ) : WarlockClient by delegate {
+        val quitting = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+
+        override suspend fun connect(key: String) = Unit
+
+        override suspend fun sendCommandDirect(command: String) {
+            quitting.complete(Unit)
+            release.await()
+        }
+    }
+
     /** An SGE server that is not reachable, so the wizard stays put instead of opening a game. */
     private class OfflineSgeClient : SgeClient {
         override val eventFlow = MutableSharedFlow<SgeEvent>()
@@ -440,37 +459,37 @@ class WindowGroupTabsTest {
         override fun close() = Unit
     }
 
+    // The Dashboard action is group-scoped: it must finish after the tab's UI unmounts mid-close.
     @Test
     fun `a tab switch while the dashboard close is suspended still leaves the game`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-            val io = StandardTestDispatcher(testScheduler)
+        androidx.compose.ui.test.v2.runComposeUiTest {
+            Dispatchers.setMain(Edt)
             val dir = Files.createTempDirectory("warlock-tab-dashboard")
             val database = openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
             try {
-                val container = appContainer(database, io)
+                val container = appContainer(database, Dispatchers.Default)
                 val registry = container.windowRegistryFactory.create()
-                val client = ConnectedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(io)))
+                val client = QuitGatedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
                 val tab = GameState()
-                val other = GameState()
-                val group = GameWindowGroup(1, tab).apply { addTab(other, select = false) }
-                container.gameViewModelFactory.connect(client, "key", registry, tab)
-                val connected = assertIs<GameScreen.ConnectedGameState>(tab.screen)
-
-                val closing = CompletableDeferred<Unit>()
-                val release = CompletableDeferred<Unit>()
-                val job =
-                    launch {
-                        WindowGroupCloser(mutableListOf(group), Any(), {}, {})
-                            .goToDashboard(tab) { closing.complete(Unit).also { release.await() } }
+                val group = GameWindowGroup(1, tab).apply { addTab(GameState(), select = false) }
+                val scope = CoroutineScope(SupervisorJob() + Edt)
+                val actions = WindowGroupActions(mutableListOf(group), Any(), scope, {}, {})
+                setContent {
+                    LaunchedEffect(Unit) { container.gameViewModelFactory.connect(client, "key", registry, tab) }
+                    if (group.activeTab === tab) {
+                        Box(Modifier.fillMaxSize().testTag("dashboard").clickable { actions.goToDashboard(tab) })
                     }
-                closing.await()
-                group.selectTab(other) // the closing tab's UI leaves composition while close is suspended
-                release.complete(Unit)
-                job.join()
-
-                assertSame(GameScreen.Dashboard, tab.screen) // the app-level close still finished
-                connected.viewModel.close()
+                }
+                waitUntil(timeoutMillis = 5_000) { tab.screen is GameScreen.ConnectedGameState }
+                onNodeWithTag("dashboard").performClick()
+                waitUntil(timeoutMillis = 5_000) { client.quitting.isCompleted }
+                group.selectTab(group.tabs.last()) // the tab's UI leaves composition while close is suspended
+                waitForIdle()
+                onNodeWithTag("dashboard").assertDoesNotExist()
+                assertFalse(client.disconnected.value)
+                client.release.complete(Unit)
+                waitUntil(timeoutMillis = 5_000) { tab.screen === GameScreen.Dashboard && client.disconnected.value }
+                scope.cancel()
             } finally {
                 database.close()
                 dir.toFile().deleteRecursively()
