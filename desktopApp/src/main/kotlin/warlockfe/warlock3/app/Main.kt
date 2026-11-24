@@ -264,13 +264,16 @@ private class WarlockCommand : CliktCommand() {
         val sgeLaunchSettings = SgeLaunchSettings(standardSgeDefaults, sgeHost, sgePort, sgeSecure)
 
         var nextGroupId = 0L
+
+        fun newWindowGroup(tab: GameState) =
+            GameWindowGroup(nextGroupId++, tab, TabWindowBounds(appContainer.characterSettingsRepository::saveMainWindowBounds))
         val windowGroups =
             mutableStateListOf<GameWindowGroup>().apply {
                 createInitialGameStates(appContainer, credentials, sgeLaunchSettings.primary, logger).forEach { state ->
                     state.initialBounds = WindowBounds(width, height, positionX, positionY)
                     state.exitOnDisconnect = exitOnDisconnect
                     state.sgeSettings = sgeLaunchSettings.primary
-                    add(GameWindowGroup(id = nextGroupId++, initialTab = state))
+                    add(newWindowGroup(state))
                 }
             }
         val allGames by derivedStateOf { windowGroups.flatMap { it.tabs } }
@@ -301,7 +304,7 @@ private class WarlockCommand : CliktCommand() {
                 val closer = remember { WindowGroupCloser(windowGroups, admissionLock, admission::refuseAll) { exitApplication() } }
 
                 fun addGroup(tab: GameState) {
-                    windowGroups.add(GameWindowGroup(id = nextGroupId++, initialTab = tab))
+                    windowGroups.add(newWindowGroup(tab))
                 }
 
                 suspend fun closeConnection(tab: GameState) {
@@ -439,30 +442,25 @@ private class WarlockCommand : CliktCommand() {
                 windowGroups.forEach { group ->
                     key(group.id) {
                         val activeTab = group.activeTab
+                        val bounds = group.bounds
                         val launchBounds = group.launchBounds
-                        val activeBounds = activeTab.initialBounds
+                        // CLI geometry belongs to a tab's first placement; a switch keeps its live geometry.
+                        val activeBounds = remember(activeTab) { bounds.launchBoundsFor(activeTab) }
                         val windowState =
                             remember {
                                 val x = launchBounds?.positionX
                                 val y = launchBounds?.positionY
+                                // A lone axis waits for the platform's other one; Unspecified is NaN to Tao.
                                 WindowState(
                                     width = (launchBounds?.width ?: initialWidth).dp,
                                     height = (launchBounds?.height ?: initialHeight).dp,
-                                    // A lone axis waits for the platform's other one; Unspecified is NaN to Tao.
-                                    position =
-                                        if (x != null && y != null) {
-                                            WindowPosition(x.dp, y.dp)
-                                        } else {
-                                            WindowPosition.PlatformDefault
-                                        },
+                                    position = if (x != null && y != null) WindowPosition(x.dp, y.dp) else WindowPosition.PlatformDefault,
                                 )
                             }
                         val subtitle by activeTab.getTitle().collectAsState("loading")
                         val title = "Warlock - $subtitle"
                         val connectedScreen = activeTab.screen as? GameScreen.ConnectedGameState
                         val characterId = rememberCharacterId(activeTab, connectedScreen?.viewModel?.character ?: flowOf(null))
-                        val bounds = remember { TabWindowBounds(appContainer.characterSettingsRepository::saveMainWindowBounds) }
-
                         // Close a tab when its connection drops, including a background tab's.
                         group.tabs.forEach { tab ->
                             key(tab) {
@@ -519,24 +517,12 @@ private class WarlockCommand : CliktCommand() {
                                                     ) {
                                                         group.tabs.forEach { tab ->
                                                             val tabTitle by tab.getTitle().collectAsState("loading")
+                                                            val alpha = if (tab === activeTab) 0.12f else 0f
                                                             Row(
                                                                 Modifier
-                                                                    .background(
-                                                                        LocalContentColor.current.copy(
-                                                                            alpha =
-                                                                                if (tab ===
-                                                                                    activeTab
-                                                                                ) {
-                                                                                    0.12f
-                                                                                } else {
-                                                                                    0f
-                                                                                },
-                                                                        ),
-                                                                    ).clickable {
-                                                                        group.selectTab(
-                                                                            tab,
-                                                                        )
-                                                                    }.padding(horizontal = 6.dp, vertical = 4.dp),
+                                                                    .background(LocalContentColor.current.copy(alpha = alpha))
+                                                                    .clickable { group.selectTab(tab) }
+                                                                    .padding(horizontal = 6.dp, vertical = 4.dp),
                                                                 verticalAlignment = Alignment.CenterVertically,
                                                             ) {
                                                                 Text(tabTitle, maxLines = 1)
@@ -576,24 +562,20 @@ private class WarlockCommand : CliktCommand() {
                                         .debounce(2.seconds)
                                         .onEach { size ->
                                             val width = size.width.value.toInt()
-                                            if (width >= 240) {
-                                                clientSettings.putWidth(width)
-                                            }
+                                            if (width >= 240) clientSettings.putWidth(width)
                                             val height = size.height.value.toInt()
-                                            if (height >= 240) {
-                                                clientSettings.putHeight(height)
-                                            }
+                                            if (height >= 240) clientSettings.putHeight(height)
                                         }.launchIn(this)
 
                                     bounds
                                         .observe {
-                                            val position = windowState.position
                                             val size = windowState.size
+                                            val position = windowState.position
                                             MainWindowBounds(
-                                                x = position.x.value.toInt(),
-                                                y = position.y.value.toInt(),
-                                                width = size.width.value.toInt(),
-                                                height = size.height.value.toInt(),
+                                                position.x.value.toInt(),
+                                                position.y.value.toInt(),
+                                                size.width.value.toInt(),
+                                                size.height.value.toInt(),
                                             )
                                         }.onEach { bounds.sample(it) }
                                         .debounce(2.seconds)

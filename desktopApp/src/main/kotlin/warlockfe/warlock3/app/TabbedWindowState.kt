@@ -10,6 +10,7 @@ import androidx.lifecycle.ViewModelStoreOwner
 import kotlinx.coroutines.flow.Flow
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
 import warlockfe.warlock3.compose.model.GameState
+import warlockfe.warlock3.compose.model.WindowBounds
 import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
 
 /** One game window's view-model store, held outside the window, which has no host of its own. */
@@ -21,15 +22,14 @@ internal class GameWindowViewModelStoreOwner : ViewModelStoreOwner {
 internal class GameWindowGroup(
     val id: Long,
     initialTab: GameState,
+    val bounds: TabWindowBounds = TabWindowBounds { _, _ -> },
 ) {
     val tabs = mutableStateListOf(initialTab)
     var activeTab by mutableStateOf(initialTab)
         private set
     var closing by mutableStateOf(false)
         private set
-
     val launchBounds = initialTab.initialBounds
-
     private val stores = mutableMapOf<GameState, GameWindowViewModelStoreOwner>()
     private val dockHosts = mutableMapOf<GameState, DesktopDockHost>()
 
@@ -112,6 +112,7 @@ internal class WindowGroupCloser(
         closeConnection(tab) // cancel any login job and close what it published
         tab.closeLogins() // and let a destination's login release the socket it still holds
         tab.awaitConnects() // and let an admitted login finish discarding its client
+        group.bounds.forget(tab) // save its last geometry, then stop retaining the closed tab
         finish { if (group.closeTab(tab)) groups.remove(group) }
     }
 
@@ -149,6 +150,18 @@ internal class TabWindowBounds(
 
     fun observe(geometry: () -> MainWindowBounds): Flow<Pair<BoundsOwner, MainWindowBounds>?> =
         snapshotFlow { owner?.let { it to geometry() } }
+
+    /** The CLI geometry [tab] applies when it first takes the window; later switches keep its live geometry. */
+    fun launchBoundsFor(tab: GameState): WindowBounds? = tab.initialBounds.takeUnless { hasGeometry(tab) }
+
+    private fun hasGeometry(tab: GameState): Boolean = latest.keys.any { it.first === tab }
+
+    /** Writes any geometry still pending for [tab], then forgets it so the closed tab is not retained. */
+    suspend fun forget(tab: GameState) {
+        latest.filterKeys { it.first === tab }.forEach { (owner, geometry) -> write(owner.second, geometry) }
+        latest.keys.removeAll { it.first === tab }
+        owner = owner?.takeUnless { it.first === tab }
+    }
 
     /** Writes the outgoing tab's last geometry and returns [tab]'s remembered bounds for [characterId]. */
     suspend fun restore(

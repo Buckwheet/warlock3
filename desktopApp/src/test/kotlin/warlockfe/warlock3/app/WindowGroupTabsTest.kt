@@ -3,6 +3,8 @@ package warlockfe.warlock3.app
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -15,7 +17,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotFocused
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
@@ -42,15 +46,18 @@ import kotlinx.coroutines.test.setMain
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.compose.AppContainer
+import warlockfe.warlock3.compose.LocalTabVisible
 import warlockfe.warlock3.compose.crash.CrashReporter
 import warlockfe.warlock3.compose.crash.CrashReporting
 import warlockfe.warlock3.compose.desktop.shim.WarlockDialog
 import warlockfe.warlock3.compose.desktop.ui.TabGameContent
+import warlockfe.warlock3.compose.desktop.ui.game.RequestEntryFocusOnSelection
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.openPrefsDatabase
 import warlockfe.warlock3.core.client.WarlockClient
 import warlockfe.warlock3.core.prefs.PrefsDatabase
+import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.util.WarlockDirs
 import warlockfe.warlock3.wrayth.network.NetworkSocket
@@ -106,10 +113,7 @@ class WindowGroupTabsTest {
                 launch {
                     group.closeTabs { tab ->
                         assertTrue(models.getValue(tab).cleared)
-                        if (tab === second) {
-                            closingSecond.complete(Unit)
-                            release.await()
-                        }
+                        if (tab === second) closingSecond.complete(Unit).also { release.await() }
                         live.remove(tab)
                     }
                 }
@@ -139,7 +143,9 @@ class WindowGroupTabsTest {
                     CompositionLocalProvider(LocalViewModelStoreOwner provides rememberViewModelStoreOwner(provider)) {
                         models[tab] = viewModel { TrackingViewModel() }
                     }
-                    if (requestedBy.value === tab) {
+                    if (requestedBy.value ===
+                        tab
+                    ) {
                         WarlockDialog(title = "Request", onCloseRequest = {}, host = { openedFor = tab }) { error("hidden") }
                     }
                     val requester = remember { FocusRequester() }
@@ -199,11 +205,25 @@ class WindowGroupTabsTest {
         }
 
     @Test
-    fun `a suspended close selects a live neighbour and keeps the strip usable`() =
+    fun `a suspended close selects a live neighbour, saves its bounds, and stops retaining it`() =
         runBlocking {
-            val (group, tabs) = twoTabs()
+            val tabs = List(2) { GameState() }
+            val saved = mutableMapOf<String, MainWindowBounds>()
+            val group =
+                GameWindowGroup(
+                    1,
+                    tabs[0],
+                    TabWindowBounds {
+                        id,
+                        value,
+                        ->
+                        saved[id] = value
+                    },
+                ).apply { addTab(tabs[1], select = false) }
             val (first, second) = tabs
             group.selectTab(second)
+            group.bounds.resume(second, "A")
+            group.bounds.sample((second to "A") to MainWindowBounds(10, 10, 900, 700))
             val closing = CompletableDeferred<Unit>()
             val release = CompletableDeferred<Unit>()
             val groups = mutableListOf(group)
@@ -218,6 +238,8 @@ class WindowGroupTabsTest {
             release.complete(Unit)
             job.join()
             assertEquals(listOf(first), group.tabs.toList())
+            assertEquals(MainWindowBounds(10, 10, 900, 700), saved["A"]) // its last geometry was written
+            assertNull(group.bounds.restore(second, "A") { null }) // and it is no longer retained
         }
 
     @AfterTest
@@ -277,9 +299,7 @@ class WindowGroupTabsTest {
                 val tab = GameState()
                 // Its store clear cancels the login without joining it; the factory says when it is done.
                 val login =
-                    CoroutineScope(
-                        SupervisorJob() + io,
-                    ).launch { container.gameViewModelFactory.connect(client, "key", registry, tab) }
+                    CoroutineScope(SupervisorJob() + io).launch { container.gameViewModelFactory.connect(client, "key", registry, tab) }
                 client.connecting.await()
                 login.cancel()
                 val groups = checkingGroups { assertTrue(client.closed, "the factory released the client before removal") }
@@ -332,5 +352,26 @@ class WindowGroupTabsTest {
             waitForIdle()
             assertEquals(1, created) // the live dock arrangement and its debounced save survive
             assertEquals(0, disposed)
+        }
+
+    @Test
+    fun `a hidden entry takes focus and typing when its tab is selected`() =
+        runComposeUiTest {
+            val visible = mutableStateOf(false)
+            val focus = FocusRequester()
+            val state = TextFieldState()
+            setContent {
+                CompositionLocalProvider(LocalTabVisible provides visible.value) {
+                    BasicTextField(state = state, modifier = Modifier.focusRequester(focus))
+                    RequestEntryFocusOnSelection(focus, visible.value)
+                }
+            }
+            waitForIdle()
+            onNode(hasSetTextAction()).assertIsNotFocused() // the background tab's request was denied
+            visible.value = true
+            waitForIdle()
+            onNode(hasSetTextAction()).assertIsFocused() // selecting the tab asked again
+            onNode(hasSetTextAction()).performTextInput("look")
+            assertEquals("look", state.text.toString())
         }
 }
