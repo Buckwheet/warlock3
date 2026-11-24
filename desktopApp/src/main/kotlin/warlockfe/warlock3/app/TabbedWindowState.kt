@@ -38,10 +38,7 @@ internal class GameWindowGroup(
         if (game in tabs) activeTab = game
     }
 
-    /**
-     * Removes [game]'s tab and clears its store; closing the active tab selects the neighbour at
-     * its position, or the preceding one when it was last. True when the group is empty.
-     */
+    /** Removes [game]'s tab and clears its store; its neighbour takes over. True when the group is empty. */
     fun closeTab(game: GameState): Boolean {
         val index = tabs.indexOf(game)
         if (index < 0) return tabs.isEmpty()
