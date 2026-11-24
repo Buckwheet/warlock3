@@ -314,6 +314,8 @@ private class WarlockCommand : CliktCommand() {
 
                 fun closeTab(tab: GameState) = scope.launch { closeMutex.withLock { closer.closeTab(tab, ::closeConnection) } }
 
+                fun goToDashboard(tab: GameState) = scope.launch { closeMutex.withLock { closer.goToDashboard(tab, ::closeConnection) } }
+
                 fun closeGroup(group: GameWindowGroup) =
                     scope.launch { closeMutex.withLock { closer.closeGroup(group, ::closeConnection) } }
 
@@ -506,6 +508,7 @@ private class WarlockCommand : CliktCommand() {
                                             games = allGames,
                                             openNewWindow = { addGroup(newTabGameState()) },
                                             openNewTab = { group.addTab(newTabGameState()) },
+                                            goToDashboard = { goToDashboard(tab) },
                                             tabStrip = {
                                                 if (group.tabs.size > 1) {
                                                     Row(

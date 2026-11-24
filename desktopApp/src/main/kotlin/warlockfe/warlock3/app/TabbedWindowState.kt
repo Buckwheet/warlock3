@@ -121,6 +121,22 @@ internal class WindowGroupCloser(
     private val refuseAdmission: () -> Unit,
     private val exitApplication: () -> Unit,
 ) {
+    /**
+     * Leaves a connected game for the dashboard on the group's close path, not the tab's
+     * composition: switching to another tab unmounts that composition, and a close still saving
+     * its arrangement must finish before the game screen can go.
+     */
+    suspend fun goToDashboard(
+        tab: GameState,
+        closeConnection: suspend (GameState) -> Unit,
+    ) {
+        if (tab.closing) return // a close owns it already; do not close its connection twice
+        val screen = tab.screen as? GameScreen.ConnectedGameState ?: return
+        closeConnection(tab)
+        // Closed, or moved on, while the close suspended: leave the newer state alone.
+        if (!tab.closing && tab.screen === screen) tab.setScreen(GameScreen.Dashboard)
+    }
+
     suspend fun closeTab(
         tab: GameState,
         closeConnection: suspend (GameState) -> Unit,

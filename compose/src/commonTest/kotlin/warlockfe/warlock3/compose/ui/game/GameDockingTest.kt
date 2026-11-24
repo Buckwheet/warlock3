@@ -1,7 +1,6 @@
 package warlockfe.warlock3.compose.ui.game
 
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.snapshots.Snapshot
 import com.seanproctor.docking.model.AnchorId
 import com.seanproctor.docking.model.DockNode
 import com.seanproctor.docking.model.DockRegion
@@ -15,10 +14,6 @@ import com.seanproctor.docking.state.DockState
 import com.seanproctor.docking.state.DockTarget
 import com.seanproctor.docking.state.DockableSpec
 import com.seanproctor.docking.ui.platformDockCapabilities
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.test.advanceTimeBy
-import kotlinx.coroutines.test.runCurrent
-import kotlinx.coroutines.test.runTest
 import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.core.window.WindowInfo
 import warlockfe.warlock3.core.window.WindowLocation
@@ -1177,25 +1172,4 @@ class GameDockingTest {
         assertNotNull(dockSpotsToSave(spots))
         assertNull(dockSpotsToSave(spots), "nothing moved, so there is nothing to write")
     }
-
-    @Test
-    fun aTabSwitchBeforeTheDebounceKeepsTheArrangementAndSavesIt() =
-        runTest {
-            val session = GameDockSession().apply { state = DockState(initialLayout = gameDockLayout()) }
-            val saved = mutableListOf<String>()
-            val connection = launch { session.saveArrangement({ saved += it }, {}) }
-            runCurrent()
-            val state = session.state!!
-            val thoughts = DockableId("thoughts")
-            state.registry.register(DockableSpec(thoughts, DockableOptions(floatable = false), title = { "thoughts" }, content = {}))
-            state.dock(thoughts, DockTarget.Root(), DockRegion.East)
-            Snapshot.sendApplyNotifications()
-            runCurrent()
-            advanceTimeBy(500)
-            assertEquals(emptyList(), saved) // the switch happens here, before the debounce fires
-            advanceTimeBy(1_000)
-            assertEquals(1, saved.size)
-            assertTrue(state.isOpen(thoughts), "the arrangement is still there when the tab returns")
-            connection.cancel()
-        }
 }

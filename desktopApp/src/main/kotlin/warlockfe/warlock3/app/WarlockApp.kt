@@ -40,6 +40,8 @@ fun DecoratedWindowScope.WarlockApp(
     games: List<GameState>,
     openNewWindow: () -> Unit,
     openNewTab: () -> Unit,
+    // Leaves the game for the dashboard on the window group's close path, not this tab's scope.
+    goToDashboard: () -> Unit,
     showUpdateDialog: () -> Unit,
     sgeSettings: SgeSettings,
     tabStrip: @Composable () -> Unit = {},
@@ -122,17 +124,6 @@ fun DecoratedWindowScope.WarlockApp(
     val disconnected by disconnectedFlow.collectAsState()
     val reconnectingFlow = remember(gameViewModel) { gameViewModel?.reconnecting ?: MutableStateFlow(false) }
     val reconnecting by reconnectingFlow.collectAsState()
-    // Leaving the game for the dashboard: close the game client and cancel any in-flight reconnect
-    // (which also closes the SGE client it opened). Shared by the title bar and the reconnect dialog.
-    val goToDashboard: () -> Unit = {
-        val screen = gameState.screen
-        if (screen is GameScreen.ConnectedGameState) {
-            scope.launch {
-                screen.viewModel.close()
-                gameState.setScreen(GameScreen.Dashboard)
-            }
-        }
-    }
     TitleBarView(
         title = title,
         sideBarVisible = sideBarVisible,
