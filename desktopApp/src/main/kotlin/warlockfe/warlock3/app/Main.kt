@@ -488,9 +488,9 @@ private class WarlockCommand : CliktCommand() {
                                     // A copy that cannot open the system clipboard must not crash us.
                                     LocalClipboard provides rememberSafeClipboard(),
                                 ) {
-                                    TabbedContent(group.tabs, activeTab, group::viewModelStoreOwner, group::dockHost) { tab ->
+                                    TabbedContent(activeTab, group::viewModelStoreOwner, group::dockHost) { tab ->
                                         if (crashReportingConsent == null && !crashNoticeClosed &&
-                                            tab === activeTab && tab === allGames.firstOrNull()
+                                            tab === allGames.firstOrNull()
                                         ) {
                                             DesktopCrashReportingNotice(
                                                 crashReporting = appContainer.crashReporting,
@@ -535,6 +535,7 @@ private class WarlockCommand : CliktCommand() {
                                             },
                                             showUpdateDialog = { showUpdateDialog = true },
                                             sgeSettings = tab.sgeSettings ?: standardSgeDefaults,
+                                            viewModelStoreProvider = group.navigationProvider(tab),
                                         )
                                     }
                                 }

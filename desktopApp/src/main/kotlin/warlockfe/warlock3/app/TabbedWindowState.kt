@@ -7,7 +7,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.viewmodel.ViewModelStoreProvider
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.WindowBounds
@@ -31,9 +34,14 @@ internal class GameWindowGroup(
         private set
     val launchBounds = initialTab.initialBounds
     private val stores = mutableMapOf<GameState, GameWindowViewModelStoreOwner>()
+    private val navigationStores = mutableMapOf<GameState, ViewModelStoreProvider>()
     private val dockHosts = mutableMapOf<GameState, DesktopDockHost>()
 
     fun viewModelStoreOwner(game: GameState): ViewModelStoreOwner = stores.getOrPut(game) { GameWindowViewModelStoreOwner() }
+
+    /** The navigation destination stores of [game], held here so they survive its UI leaving composition. */
+    fun navigationProvider(game: GameState): ViewModelStoreProvider =
+        navigationStores.getOrPut(game) { ViewModelStoreProvider(viewModelStoreOwner(game)) }
 
     fun dockHost(game: GameState): DesktopDockHost = dockHosts.getOrPut(game) { DesktopDockHost() }
 
@@ -41,6 +49,7 @@ internal class GameWindowGroup(
 
     fun clearStore(game: GameState) {
         game.beginClose() // before the clear can let a cancelled login publish a game
+        navigationStores.remove(game)?.clearAllKeys()
         stores.remove(game)?.viewModelStore?.clear()
     }
 
@@ -143,6 +152,10 @@ internal class TabWindowBounds(
     private val save: suspend (String, MainWindowBounds) -> Unit,
 ) {
     private val latest = mutableMapOf<BoundsOwner, MainWindowBounds>()
+    private val saveLocks = mutableMapOf<String, Mutex>()
+
+    /** Tabs that have already taken the window once; their launch geometry must not be applied again. */
+    private val placed = mutableSetOf<GameState>()
 
     /** The tab and character the geometry on screen belongs to; null while restoring, or on the dashboard. */
     var owner: BoundsOwner? by mutableStateOf<BoundsOwner?>(null)
@@ -152,14 +165,15 @@ internal class TabWindowBounds(
         snapshotFlow { owner?.let { it to geometry() } }
 
     /** The CLI geometry [tab] applies when it first takes the window; later switches keep its live geometry. */
-    fun launchBoundsFor(tab: GameState): WindowBounds? = tab.initialBounds.takeUnless { hasGeometry(tab) }
+    fun launchBoundsFor(tab: GameState): WindowBounds? = tab.initialBounds.takeUnless { tab in placed || hasGeometry(tab) }
 
     private fun hasGeometry(tab: GameState): Boolean = latest.keys.any { it.first === tab }
 
     /** Writes any geometry still pending for [tab], then forgets it so the closed tab is not retained. */
     suspend fun forget(tab: GameState) {
-        latest.filterKeys { it.first === tab }.forEach { (owner, geometry) -> write(owner.second, geometry) }
+        latest.keys.filter { it.first === tab }.forEach { saveLatest(it) }
         latest.keys.removeAll { it.first === tab }
+        placed.remove(tab)
         owner = owner?.takeUnless { it.first === tab }
     }
 
@@ -169,8 +183,10 @@ internal class TabWindowBounds(
         characterId: String?,
         load: suspend (String) -> MainWindowBounds?,
     ): MainWindowBounds? {
-        owner?.let { o -> latest[o]?.let { write(o.second, it) } }
+        owner?.let { saveLatest(it) }
         owner = null
+        // Its launch geometry is applied now, even if no character can name the window yet.
+        placed += tab
         val id = characterId ?: return null
         return latest[tab to id] ?: load(id)
     }
@@ -187,13 +203,19 @@ internal class TabWindowBounds(
     }
 
     suspend fun flush(sampled: Pair<BoundsOwner, MainWindowBounds>?) {
-        if (sampled != null && latest[sampled.first] == sampled.second) write(sampled.first.second, sampled.second)
+        if (sampled != null && latest[sampled.first] == sampled.second) saveLatest(sampled.first)
     }
 
-    private suspend fun write(
-        characterId: String,
-        bounds: MainWindowBounds,
-    ) {
-        if (bounds.width >= 240 && bounds.height >= 240) save(characterId, bounds)
+    /**
+     * Saves [owner]'s newest sample, serialized per character: the repository writes one field at a
+     * time, so a save that started earlier must not commit after - and overwrite - a newer one. The
+     * sample is re-read under the lock, since a switch can store a newer one while a save waits.
+     */
+    private suspend fun saveLatest(owner: BoundsOwner) {
+        val lock = synchronized(saveLocks) { saveLocks.getOrPut(owner.second) { Mutex() } }
+        lock.withLock {
+            val bounds = latest[owner] ?: return
+            if (bounds.width >= 240 && bounds.height >= 240) save(owner.second, bounds)
+        }
     }
 }

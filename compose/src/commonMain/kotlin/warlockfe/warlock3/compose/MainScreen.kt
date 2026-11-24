@@ -3,11 +3,11 @@ package warlockfe.warlock3.compose
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.ViewModelStoreProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
 import androidx.navigation3.runtime.NavKey
@@ -25,9 +25,6 @@ import warlockfe.warlock3.compose.ui.sge.SgeViewModelFactory
 import warlockfe.warlock3.compose.util.SafeUriHandler
 import warlockfe.warlock3.core.client.GameCharacter
 import warlockfe.warlock3.core.sge.SgeSettings
-
-/** False in a desktop tab hidden behind another: its destinations keep their stores but draw nothing. */
-val LocalTabVisible = compositionLocalOf { true }
 
 /**
  * The shared app navigation host for both desktop and mobile. The current [GameState.screen] is
@@ -52,6 +49,8 @@ fun MainScreen(
     gameContent: @Composable (viewModel: GameViewModel, navigateToDashboard: () -> Unit) -> Unit,
     errorContent: @Composable (message: String, onDismiss: () -> Unit) -> Unit,
     modifier: Modifier = Modifier,
+    // Supplied by a desktop tab so its destination stores outlive the tab's UI leaving composition.
+    viewModelStoreProvider: ViewModelStoreProvider? = null,
 ) {
     val scope = rememberCoroutineScope()
     val uriHandler = LocalUriHandler.current
@@ -74,7 +73,11 @@ fun MainScreen(
             entryDecorators =
                 listOf(
                     rememberSaveableStateHolderNavEntryDecorator(),
-                    rememberViewModelStoreNavEntryDecorator(),
+                    if (viewModelStoreProvider != null) {
+                        rememberViewModelStoreNavEntryDecorator<NavKey>(viewModelStoreProvider)
+                    } else {
+                        rememberViewModelStoreNavEntryDecorator()
+                    },
                 ),
             onBack = {
                 scope.launch {

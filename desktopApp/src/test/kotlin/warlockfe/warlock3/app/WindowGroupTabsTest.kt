@@ -3,10 +3,7 @@ package warlockfe.warlock3.app
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -16,11 +13,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsFocused
-import androidx.compose.ui.test.assertIsNotFocused
-import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.performTextInput
-import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
@@ -28,7 +21,6 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.rememberViewModelStoreOwner
-import androidx.lifecycle.viewmodel.compose.rememberViewModelStoreProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.room3.Room
 import kotlinx.coroutines.CompletableDeferred
@@ -46,12 +38,10 @@ import kotlinx.coroutines.test.setMain
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.compose.AppContainer
-import warlockfe.warlock3.compose.LocalTabVisible
 import warlockfe.warlock3.compose.crash.CrashReporter
 import warlockfe.warlock3.compose.crash.CrashReporting
-import warlockfe.warlock3.compose.desktop.shim.WarlockDialog
-import warlockfe.warlock3.compose.desktop.ui.TabGameContent
-import warlockfe.warlock3.compose.desktop.ui.game.RequestEntryFocusOnSelection
+import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
+import warlockfe.warlock3.compose.desktop.ui.game.LocalDesktopDockHost
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.openPrefsDatabase
@@ -127,26 +117,22 @@ class WindowGroupTabsTest {
         }
 
     @Test
-    fun `a hidden tab keeps its store, cannot take focus, and defers its dialog until selected`() =
+    fun `a switch removes the inactive UI but keeps its navigation store, dock host, and entry focus`() =
         runComposeUiTest {
             val (group, tabs) = twoTabs()
             val (first, second) = tabs
             val active = mutableStateOf(first)
-            val connected = mutableStateOf(false)
-            val requestedBy = mutableStateOf<GameState?>(null)
             val models = mutableMapOf<GameState, TrackingViewModel>()
-            var backgroundGranted: Boolean? = null
-            var openedFor: GameState? = null
+            val dockHosts = mutableMapOf<GameState, DesktopDockHost?>()
+            var created = 0
             setContent {
-                TabbedContent(group.tabs, active.value, group::viewModelStoreOwner) { tab ->
-                    val provider = rememberViewModelStoreProvider(LocalViewModelStoreOwner.current)
-                    CompositionLocalProvider(LocalViewModelStoreOwner provides rememberViewModelStoreOwner(provider)) {
-                        models[tab] = viewModel { TrackingViewModel() }
-                    }
-                    if (requestedBy.value ===
-                        tab
+                TabbedContent(active.value, group::viewModelStoreOwner, group::dockHost) { tab ->
+                    dockHosts[tab] = LocalDesktopDockHost.current
+                    CompositionLocalProvider(
+                        LocalViewModelStoreOwner provides
+                            rememberViewModelStoreOwner(group.navigationProvider(tab)),
                     ) {
-                        WarlockDialog(title = "Request", onCloseRequest = {}, host = { openedFor = tab }) { error("hidden") }
+                        models[tab] = viewModel { TrackingViewModel().also { created++ } }
                     }
                     val requester = remember { FocusRequester() }
                     Box(
@@ -156,31 +142,25 @@ class WindowGroupTabsTest {
                             .focusRequester(requester)
                             .focusable(),
                     )
-                    LaunchedEffect(tab, connected.value) {
-                        if (tab === second && connected.value) backgroundGranted = requester.requestFocus()
-                    }
+                    LaunchedEffect(Unit) { requester.requestFocus() }
                 }
             }
             waitForIdle()
-            onNodeWithTag("first").requestFocus()
-            val wizard = models.getValue(first)
-            connected.value = true
-            requestedBy.value = second
-            waitForIdle()
-            assertEquals(false, backgroundGranted)
-            assertNull(openedFor)
             onNodeWithTag("first").assertIsFocused()
-            onNodeWithTag("second").assertIsNotFocused()
+            val firstModel = models.getValue(first)
             active.value = second
             waitForIdle()
-            assertFalse(wizard.cleared)
-            assertSame(second, openedFor)
+            onNodeWithTag("first").assertDoesNotExist() // its UI, and its semantics, left composition
+            assertSame(group.dockHost(first), dockHosts[first]) // its dock host is still the group's
+            assertFalse(firstModel.cleared)
             active.value = first
             waitForIdle()
-            assertSame(wizard, models[first])
+            assertSame(firstModel, models[first]) // the navigation store was reused, not recreated
+            assertEquals(2, created)
+            onNodeWithTag("first").assertIsFocused() // the fresh composition takes entry focus again
             group.closeTab(first)
             waitForIdle()
-            assertTrue(wizard.cleared)
+            assertTrue(firstModel.cleared)
         }
 
     @Test
@@ -191,10 +171,14 @@ class WindowGroupTabsTest {
             val models = mutableMapOf<GameState, TrackingViewModel>()
             var created = 0
             setContent {
-                TabbedContent(group.tabs, active.value, group::viewModelStoreOwner) { tab ->
+                TabbedContent(active.value, group::viewModelStoreOwner) { tab ->
                     models[tab] = viewModel { TrackingViewModel().also { created++ } }
                 }
             }
+            waitForIdle()
+            active.value = tabs[1] // compose the second tab once, so it has a store to clear
+            waitForIdle()
+            active.value = tabs[0]
             waitForIdle()
             assertEquals(2, created)
             group.clearStore(tabs[1]) // clearing stops its login; removal waits for that cleanup
@@ -330,48 +314,5 @@ class WindowGroupTabsTest {
                 database.close()
                 dir.toFile().deleteRecursively()
             }
-        }
-
-    @Test
-    fun `a hidden tab keeps its game view composed so its dock state survives a switch`() =
-        runComposeUiTest {
-            val visible = mutableStateOf(true)
-            var created = 0
-            var disposed = 0
-            setContent {
-                TabGameContent(visible.value) {
-                    remember { created++ }
-                    DisposableEffect(Unit) { onDispose { disposed++ } }
-                }
-            }
-            waitForIdle()
-            assertEquals(1, created)
-            visible.value = false
-            waitForIdle()
-            visible.value = true
-            waitForIdle()
-            assertEquals(1, created) // the live dock arrangement and its debounced save survive
-            assertEquals(0, disposed)
-        }
-
-    @Test
-    fun `a hidden entry takes focus and typing when its tab is selected`() =
-        runComposeUiTest {
-            val visible = mutableStateOf(false)
-            val focus = FocusRequester()
-            val state = TextFieldState()
-            setContent {
-                CompositionLocalProvider(LocalTabVisible provides visible.value) {
-                    BasicTextField(state = state, modifier = Modifier.focusRequester(focus))
-                    RequestEntryFocusOnSelection(focus, visible.value)
-                }
-            }
-            waitForIdle()
-            onNode(hasSetTextAction()).assertIsNotFocused() // the background tab's request was denied
-            visible.value = true
-            waitForIdle()
-            onNode(hasSetTextAction()).assertIsFocused() // selecting the tab asked again
-            onNode(hasSetTextAction()).performTextInput("look")
-            assertEquals("look", state.text.toString())
         }
 }

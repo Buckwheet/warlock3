@@ -9,6 +9,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.viewmodel.ViewModelStoreProvider
 import dev.nucleusframework.window.DecoratedWindowScope
 import io.github.vinceglb.filekit.dialogs.FileKitDialogSettings
 import io.github.vinceglb.filekit.dialogs.compose.rememberFilePickerLauncher
@@ -16,7 +17,6 @@ import io.github.vinceglb.filekit.utils.toKotlinxIoPath
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import warlockfe.warlock3.compose.AppContainer
-import warlockfe.warlock3.compose.desktop.shim.LocalWindowActive
 import warlockfe.warlock3.compose.desktop.shim.WarlockAlertDialog
 import warlockfe.warlock3.compose.desktop.shim.WarlockButton
 import warlockfe.warlock3.compose.desktop.ui.DesktopMainScreen
@@ -43,6 +43,8 @@ fun DecoratedWindowScope.WarlockApp(
     showUpdateDialog: () -> Unit,
     sgeSettings: SgeSettings,
     tabStrip: @Composable () -> Unit = {},
+    // The tab's navigation stores; they outlive this UI leaving composition for another tab.
+    viewModelStoreProvider: ViewModelStoreProvider? = null,
 ) {
     var showSettings by remember { mutableStateOf(false) }
     // Which page the settings dialog opens to, plus the window whose editor to focus. Set by a game
@@ -188,7 +190,7 @@ fun DecoratedWindowScope.WarlockApp(
         currentCharacterName = currentCharacter?.name,
     )
     // Between the title bar and the screen, so the strip never covers the menu.
-    if (LocalWindowActive.current) tabStrip()
+    tabStrip()
 
     if (showWraythCharacterSelect) {
         SelectCharacterDialog(
@@ -266,6 +268,7 @@ fun DecoratedWindowScope.WarlockApp(
         updateCurrentCharacter = { currentCharacter = it },
         sgeSettings = sgeSettings,
         sideBarVisible = sideBarVisible,
+        viewModelStoreProvider = viewModelStoreProvider,
     )
 
     if (showSettings) {

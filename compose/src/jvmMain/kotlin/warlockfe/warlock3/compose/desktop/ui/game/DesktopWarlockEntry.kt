@@ -43,7 +43,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.jetbrains.jewel.foundation.theme.JewelTheme
 import org.jetbrains.jewel.ui.component.Text
-import warlockfe.warlock3.compose.LocalTabVisible
 import warlockfe.warlock3.compose.desktop.ui.settings.DesktopWindowSettingsDialog
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.compose.ui.game.HistorySearchState
@@ -214,7 +213,9 @@ fun DesktopWarlockEntryContent(
                     },
             )
 
-            RequestEntryFocusOnSelection(entryFocusRequester, LocalTabVisible.current)
+            LaunchedEffect(Unit) {
+                entryFocusRequester.requestFocus()
+            }
         }
     }
     if (showSettingsDialog) {

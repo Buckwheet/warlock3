@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -26,9 +25,6 @@ import warlockfe.warlock3.compose.generated.resources.Res
 import warlockfe.warlock3.compose.generated.resources.app_icon
 import warlockfe.warlock3.compose.util.ProvideSafeClipboard
 
-/** False in a tab hidden behind another, whose native dialogs must not open until it is selected. */
-val LocalWindowActive = compositionLocalOf { true }
-
 @Suppress("ktlint:compose:modifier-missing-check")
 @Composable
 fun WarlockDialog(
@@ -36,22 +32,6 @@ fun WarlockDialog(
     onCloseRequest: () -> Unit,
     width: Dp = 400.dp,
     height: Dp = 300.dp,
-    // The native dialog; a test replaces it to see whether the guard below released a request.
-    host: @Composable (content: @Composable () -> Unit) -> Unit = { content ->
-        NucleusDialog(title, onCloseRequest, width, height, content)
-    },
-    content: @Composable () -> Unit,
-) {
-    if (!LocalWindowActive.current) return
-    host(content)
-}
-
-@Composable
-private fun NucleusDialog(
-    title: String,
-    onCloseRequest: () -> Unit,
-    width: Dp,
-    height: Dp,
     content: @Composable () -> Unit,
 ) {
     // A Tao dialog, opened through the application scope so any composable can show one.

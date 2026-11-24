@@ -215,21 +215,72 @@ class TabbedWindowStateTest {
             val firstBounds = MainWindowBounds(10, 10, 900, 700)
             bounds.resume(first, "A") // A owned the window while it was on screen
             bounds.sample((first to "A") to firstBounds)
+            // The incoming tab's explicit launch width wins even while its character is unknown,
+            // remembered for the activation as Main.kt's effect does.
+            val secondLaunch = bounds.launchBoundsFor(second)
             assertNull(bounds.restore(second, collected) { null })
             assertNull(bounds.owner)
             assertEquals(firstBounds, saved["A"])
-            // The incoming tab's explicit launch width wins even while its character is unknown.
-            assertEquals(1000, restoredWindowSize(bounds.launchBoundsFor(second), firstBounds, DpSize(640.dp, 480.dp)).width.value.toInt())
+            assertEquals(1000, restoredWindowSize(secondLaunch, firstBounds, DpSize(640.dp, 480.dp)).width.value.toInt())
 
             secondCharacter.value = GameCharacter("A", "TEST", "A") // the same character as the first tab
             waitForIdle()
             assertEquals("A", collected)
             val secondBounds = bounds.restore(second, collected) { MainWindowBounds(20, 20, 500, 400) }
-            assertEquals(1000, restoredWindowSize(bounds.launchBoundsFor(second), secondBounds, DpSize(640.dp, 480.dp)).width.value.toInt())
+            assertEquals(1000, restoredWindowSize(secondLaunch, secondBounds, DpSize(640.dp, 480.dp)).width.value.toInt())
             bounds.resume(second, "A")
             bounds.sample((second to "A") to MainWindowBounds(30, 30, 600, 500))
             assertNull(bounds.launchBoundsFor(second)) // now that it has live geometry, a reselect keeps it
             // Switching back restores the first tab's own geometry, not the second tab's.
             assertEquals(firstBounds, bounds.restore(first, "A") { null })
+        }
+
+    @Test
+    fun `a newer save waits for an older one to the same character and commits last`() =
+        runBlocking {
+            val (first, second) = List(2) { GameState() }
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val saved = mutableListOf<MainWindowBounds>()
+            var calls = 0
+            val bounds =
+                TabWindowBounds { _, value ->
+                    if (calls++ == 0) {
+                        started.complete(Unit)
+                        release.await() // an older save still writing its fields
+                    }
+                    saved += value
+                }
+            val older = MainWindowBounds(10, 10, 900, 700)
+            val newer = MainWindowBounds(20, 20, 500, 400)
+            bounds.resume(first, "A")
+            bounds.sample((first to "A") to older)
+            val olderSave = launch { bounds.flush((first to "A") to older) }
+            started.await()
+
+            // A switch while that save is suspended stores and saves the newer geometry.
+            bounds.resume(second, "A")
+            bounds.sample((second to "A") to newer)
+            val newerSave = launch { bounds.flush((second to "A") to newer) }
+            release.complete(Unit)
+            olderSave.join()
+            newerSave.join()
+            // Serialized per character, the newer save commits last and its fields win.
+            assertEquals(listOf(older, newer), saved)
+        }
+
+    @Test
+    fun `launch geometry is applied only when a tab first takes the window`() =
+        runBlocking {
+            val first = GameState().apply { initialBounds = WindowBounds(width = 1000) }
+            val second = GameState()
+            val bounds = TabWindowBounds { _, _ -> }
+            assertEquals(1000, bounds.launchBoundsFor(first)?.width)
+            bounds.restore(first, null) { null } // the dashboard has no character to save geometry against
+            bounds.resume(first, null)
+            bounds.restore(second, null) { null }
+            bounds.resume(second, null)
+            // Returning to the first tab keeps the live, resized window instead of the CLI width.
+            assertNull(bounds.launchBoundsFor(first))
         }
 }

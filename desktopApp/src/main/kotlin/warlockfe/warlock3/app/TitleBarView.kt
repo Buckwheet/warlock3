@@ -39,7 +39,6 @@ import org.jetbrains.jewel.foundation.theme.LocalContentColor
 import org.jetbrains.jewel.ui.component.PopupMenu
 import org.jetbrains.jewel.ui.component.Text
 import org.jetbrains.jewel.ui.component.separator
-import warlockfe.warlock3.compose.desktop.shim.LocalWindowActive
 import warlockfe.warlock3.compose.desktop.theme.WarlockTitleBar
 import warlockfe.warlock3.compose.generated.resources.Res
 import warlockfe.warlock3.compose.generated.resources.space_dashboard
@@ -72,8 +71,6 @@ internal fun DecoratedWindowScope.TitleBarView(
     importWraythSettings: () -> Unit,
     currentCharacterName: String?,
 ) {
-    // A hidden tab's menu popups are their own layer, outside the tab's (invisible) layout.
-    if (!LocalWindowActive.current) return
     val scriptFilePickerLauncher =
         rememberFilePickerLauncher(
             dialogSettings = FileKitDialogSettings.createPlatformDialogSettings("Run script"),

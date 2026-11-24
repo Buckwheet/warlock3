@@ -34,7 +34,6 @@ import org.jetbrains.jewel.ui.Orientation
 import org.jetbrains.jewel.ui.component.Divider
 import org.jetbrains.jewel.ui.component.Text
 import warlockfe.warlock3.compose.crash.CrashReporting
-import warlockfe.warlock3.compose.desktop.shim.LocalWindowActive
 import warlockfe.warlock3.compose.desktop.theme.WarlockDialogTitleBar
 import warlockfe.warlock3.compose.generated.resources.Res
 import warlockfe.warlock3.compose.generated.resources.app_icon
@@ -56,8 +55,6 @@ fun DesktopSettingsDialog(
     initialWindowTarget: String? = null,
     windowLiveContext: WindowSettingsLiveContext? = null,
 ) {
-    // Settings belongs to the window that opened it; a tab behind another must not raise it.
-    if (!LocalWindowActive.current) return
     LocalNucleusApplicationScope.current.DecoratedDialog(
         title = "Settings",
         onCloseRequest = closeDialog,
