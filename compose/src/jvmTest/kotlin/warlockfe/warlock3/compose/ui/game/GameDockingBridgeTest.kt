@@ -894,9 +894,13 @@ class GameDockingBridgeTest {
                 assertTrue(savedLayout != seededLayout, "the changed tab must have stored its arrangement")
                 assertTrue(savedSpots.contains("thoughts"), "the closed window's spot must be in the saved spots")
 
-                // The untouched tab leaves last, and has nothing new to say about either record.
+                // The changed tab leaves first: what it stored is the state both assertions must see.
                 shown.value = null
                 waitForIdle()
+                runBlocking { withTimeout(5_000) { movedTab.close() } }
+                moved = null
+
+                // The untouched tab closes afterwards, with nothing new to say about either record.
                 runBlocking { withTimeout(5_000) { untouchedTab.close() } }
                 untouched = null
 
@@ -975,9 +979,12 @@ class GameDockingBridgeTest {
                     saved != null
                 }
 
-                // The untouched tab still shows the defaults, and closes last.
+                // The changed tab leaves first; the untouched one still shows the defaults and closes
+                // last, with nothing new to say about the record the move created.
                 shown.value = null
                 waitForIdle()
+                runBlocking { withTimeout(5_000) { movedTab.close() } }
+                moved = null
                 runBlocking { withTimeout(5_000) { untouchedTab.close() } }
                 untouched = null
 
@@ -1058,6 +1065,94 @@ class GameDockingBridgeTest {
                     WindowLocation.RIGHT.anchor,
                     savedAnchor(container, "thoughts"),
                     "the close must write the move the failed debounce dropped",
+                )
+            } finally {
+                model?.let { runBlocking { it.close() } }
+                container?.let { runBlocking { it.close() } }
+                database.close()
+                dir.toFile().deleteRecursively()
+            }
+        }
+
+    /**
+     * The dock session is the only retry owner for the layout: a move whose write failed may be
+     * retried while it is still the arrangement the user sees, but not after they have moved back to
+     * the stored layout. Closing used to flush a separate writer that still held the superseded move,
+     * putting it back over the undo. With no second owner, the close after storage recovers leaves
+     * the arrangement the user returned to intact.
+     */
+    @Test
+    fun `a failed move the user undid is not replayed when the tab closes after storage recovers`() =
+        runComposeUiTest {
+            Dispatchers.setMain(edt)
+            val dir = Files.createTempDirectory("warlock-dock-failed-undo")
+            val database =
+                openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
+            var container: AppContainer? = null
+            var model: GameViewModel? = null
+            try {
+                container = appContainer(database)
+                val seeded = seededLayout()
+                runBlocking { container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, seeded) }
+                val gameModel = connectTab(container)
+                model = gameModel
+                // No debounced save at all: every write goes through the paths this test drives.
+                gameModel.dockSession.saveDebounce = 1.hours
+                gameModel.openWindow("thoughts")
+
+                var dock: DockState? = null
+                setContent {
+                    val state = rememberGameDockState(gameModel, trailingActions = { _, _ -> }, windowContent = { })
+                    SideEffect { dock = state }
+                }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) {
+                    gameModel.dockSession.restoreFinished.isCompleted &&
+                        !gameModel.dockSession.inProgrammaticLayout
+                }
+                waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
+
+                // The disk stops accepting settings writes: the move cannot be stored.
+                runBlocking {
+                    database.useWriterConnection { connection ->
+                        connection.usePrepared(FAIL_SETTINGS_WRITES) { statement -> statement.step() }
+                    }
+                }
+                runOnIdle { assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.West) }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) { gameModel.dockSession.hasPendingSave }
+                runBlocking {
+                    withTimeout(5_000) {
+                        gameModel.dockSession.flushPendingArrangement(
+                            gameModel::saveDockLayout,
+                            gameModel::saveDockSpots,
+                            gameModel::saveDefaultDockLayoutIfAbsent,
+                        )
+                    }
+                }
+                waitUntil(timeoutMillis = 5_000) { assertNotNull(container).settingsProblems.current.value != null }
+                val failedMove = DockingPersistence.encode(assertNotNull(dock).captureLayout())
+
+                // Storage recovers, and the user undoes the move back to the stored arrangement.
+                runBlocking {
+                    database.useWriterConnection { connection ->
+                        connection.usePrepared("DROP TRIGGER fail_character_setting_writes") { statement -> statement.step() }
+                    }
+                }
+                runOnIdle { assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East) }
+                waitForIdle()
+
+                runBlocking { withTimeout(5_000) { gameModel.close() } }
+                model = null
+
+                assertEquals(
+                    WindowLocation.RIGHT.anchor,
+                    savedAnchor(container, "thoughts"),
+                    "closing must leave the arrangement the user returned to, not the failed move",
+                )
+                assertTrue(
+                    failedMove != savedLayout(container),
+                    "the failed move must not be replayed after the user undid it",
                 )
             } finally {
                 model?.let { runBlocking { it.close() } }

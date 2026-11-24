@@ -327,14 +327,62 @@ internal class GameDockSession {
     private var observedChanges = 0L
     private var flushedChanges = 0L
 
+    // Numbers the spot sets this session encodes. A set stays pending until a write confirms its
+    // version, so a capture taken while that write is in flight can tell whether the set it carries
+    // was already stored and must be retired instead of replayed over a newer set another tab saved.
+    @Volatile
+    private var spotsVersion = 0L
+
+    @Volatile
+    private var confirmedSpotsVersion = 0L
+
+    private data class PendingSpots(
+        val payload: String,
+        val version: Long,
+    )
+
     private data class PendingArrangement(
         val layout: String,
-        val spots: String?,
+        val spots: PendingSpots?,
         val change: Long,
         // The policy it was captured with: a retry after a failed write must not turn an untouched
         // default into a replacing write just because an observer has since latched an edit.
         val onlyIfAbsent: Boolean,
     )
+
+    /**
+     * The spots a new capture carries: a newly dirty set is encoded once at a fresh version, and
+     * otherwise an unconfirmed pending set is carried forward. One storage has already confirmed is
+     * dropped, so a capture taken during its write cannot replay it over a newer set.
+     */
+    private fun capturedSpots(): PendingSpots? {
+        dockSpotsToSave(spots)?.let { return PendingSpots(it, ++spotsVersion) }
+        return pendingSave?.spots?.takeIf { it.version > confirmedSpotsVersion }
+    }
+
+    /**
+     * Records that [written] reached storage. Its version, and any older set still attached to a
+     * newer capture, are retired: replaying them would overwrite what another tab may have saved.
+     */
+    private fun confirmSpots(written: PendingSpots) {
+        confirmedSpotsVersion = maxOf(confirmedSpotsVersion, written.version)
+        pendingSave =
+            pendingSave?.let { pending ->
+                val spots = pending.spots
+                if (spots != null && spots.version <= confirmedSpotsVersion) pending.copy(spots = null) else pending
+            }
+    }
+
+    /** The higher-versioned of two spot sets, for a capture that raced the close's own capture. */
+    private fun newerSpots(
+        first: PendingSpots?,
+        second: PendingSpots?,
+    ): PendingSpots? =
+        when {
+            first == null -> second
+            second == null -> first
+            else -> if (second.version >= first.version) second else first
+        }
 
     /** Whether a change is waiting out its debounce; a close captures the live state anyway. */
     internal val hasPendingSave: Boolean get() = pendingSave != null
@@ -352,7 +400,7 @@ internal class GameDockSession {
                 val captured = state.captureLayout()
                 PendingArrangement(
                     DockingPersistence.encode(captured),
-                    dockSpotsToSave(spots) ?: pendingSave?.spots,
+                    capturedSpots(),
                     ++observedChanges,
                     // The live edit decision now, not whatever an observer has had time to latch:
                     // a move beats both, and a default must stay conditional while nothing moved.
@@ -367,12 +415,12 @@ internal class GameDockSession {
                     // recovers, rather than recording a write that never landed as saved. Both
                     // parts have to land before the capture counts as written.
                     if (!writeLayout(arrangement.layout, arrangement.onlyIfAbsent, saveLayout, saveLayoutIfAbsent)) return@collect
-                    if (arrangement.spots != null && !saveSpots(arrangement.spots)) {
-                        spots.markDirty()
-                        return@collect
-                    }
+                    val spots = arrangement.spots
+                    if (spots != null && !saveSpots(spots.payload)) return@collect
                     if (!arrangement.onlyIfAbsent) storedLayout = arrangement.layout
                     if (pendingSave === arrangement) pendingSave = null
+                    // After the pending set is cleared, so confirmation only scrubs a newer capture.
+                    if (spots != null) confirmSpots(spots)
                     flushedChanges = arrangement.change
                 }
             }
@@ -420,22 +468,24 @@ internal class GameDockSession {
                 // after the capture is left to the debounced writer.
                 val written = observedChanges
                 val layout = DockingPersistence.encode(live)
-                val spotsToSave = dockSpotsToSave(spots) ?: pendingSave?.spots
+                val spotsToSave = capturedSpots()
                 val onlyIfAbsent = storedLayout == null && !edited
                 // Retain the whole arrangement before writing: encoding spends the spot change, so
                 // a write that fails must leave both parts pending rather than losing the spots it
-                // just took with its return. A newer capture recorded meanwhile keeps its place.
+                // just took with its return. A newer capture recorded meanwhile keeps its place,
+                // carrying whichever spot set has the higher version.
                 pendingSave =
                     pendingSave
                         ?.takeIf { it.change > written }
-                        ?.let { if (it.spots == null) it.copy(spots = spotsToSave) else it }
+                        ?.let { it.copy(spots = newerSpots(it.spots, spotsToSave)) }
                         ?: PendingArrangement(layout, spotsToSave, written, onlyIfAbsent)
                 if (layout != storedLayout) {
                     if (!writeLayout(layout, onlyIfAbsent, saveLayout, saveLayoutIfAbsent)) return
                 }
-                if (spotsToSave != null && !saveSpots(spotsToSave)) return
+                if (spotsToSave != null && !saveSpots(spotsToSave.payload)) return
                 if (!onlyIfAbsent) storedLayout = layout
                 pendingSave = pendingSave?.takeIf { it.change > written }
+                if (spotsToSave != null) confirmSpots(spotsToSave)
                 flushedChanges = written
                 return
             }
@@ -443,12 +493,12 @@ internal class GameDockSession {
             if (arrangement.layout != storedLayout) {
                 if (!writeLayout(arrangement.layout, arrangement.onlyIfAbsent, saveLayout, saveLayoutIfAbsent)) return
             }
-            if (arrangement.spots != null && !saveSpots(arrangement.spots)) {
-                spots.markDirty()
-                return
-            }
+            val spots = arrangement.spots
+            if (spots != null && !saveSpots(spots.payload)) return
             if (!arrangement.onlyIfAbsent) storedLayout = arrangement.layout
             if (pendingSave === arrangement) pendingSave = null
+            // After the pending set is cleared, so confirmation only scrubs a newer capture.
+            if (spots != null) confirmSpots(spots)
             flushedChanges = arrangement.change
         }
     }

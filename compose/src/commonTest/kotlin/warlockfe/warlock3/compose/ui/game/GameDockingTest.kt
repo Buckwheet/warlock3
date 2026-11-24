@@ -30,6 +30,7 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.hours
 
 class GameDockingTest {
     private fun uiState(
@@ -1280,6 +1281,9 @@ class GameDockingTest {
             reconcile(state, open - "thoughts", register(state), session.spots)
             Snapshot.sendApplyNotifications()
             testScheduler.advanceTimeBy(1_001)
+            // The tab records another spot while the older write is still in flight, so the capture
+            // that follows carries a newer set than the one that write is about to confirm.
+            session.spots.remember("room", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f))
             state.setSplitProportion((state.layout.mainWindow.root as DockNode.Split).id, 0.4f)
             Snapshot.sendApplyNotifications()
             testScheduler.runCurrent()
@@ -1291,7 +1295,9 @@ class GameDockingTest {
                 savedSpots = it
                 true
             }, { true })
-            assertNotNull(DockSpotMemory().apply { restore(savedSpots) }.peek("thoughts"))
+            val restored = DockSpotMemory().apply { restore(savedSpots) }
+            assertNotNull(restored.peek("thoughts"))
+            assertNotNull(restored.peek("room"), "a spot recorded during the older write must survive it")
         }
 
     /** A spot the tab's close records while its write is suspended must survive for the tab's own close. */
@@ -1331,6 +1337,72 @@ class GameDockingTest {
                 true
             }, { true })
             assertNotNull(DockSpotMemory().apply { restore(savedSpots) }.peek("thoughts"))
+        }
+
+    /**
+     * A layout capture taken while a spots write is suspended inherits that turn's pending spots. Once
+     * the write lands, that set is stored, so a later capture must retire it rather than replay it
+     * over the newer spots another tab may have saved in the meantime. Failures stay pending, so the
+     * payload - not [DockSpotMemory.markDirty] - is what a retry writes.
+     */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun aCaptureDuringASpotsWriteDoesNotReplayTheSpotsItConfirms() =
+        runTest {
+            val state = newState()
+            val session =
+                GameDockSession().apply {
+                    this.state = state
+                    // The capture below is driven by the close; the debounced writer must not race it.
+                    saveDebounce = 1.hours
+                }
+            session.restoreFinished.complete(Unit)
+            val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
+            reconcile(state, open, register(state), session.spots)
+            session.markProgrammaticLayout()
+            session.recordStoredLayout()
+
+            backgroundScope.launch { session.saveArrangement({ true }, { true }, { true }) }
+            testScheduler.runCurrent()
+
+            // Closing a window changes the arrangement and records the spot to save.
+            reconcile(state, open - "thoughts", register(state), session.spots)
+            Snapshot.sendApplyNotifications()
+            testScheduler.runCurrent()
+
+            val writingSpots = CompletableDeferred<Unit>()
+            val releaseSpots = CompletableDeferred<Unit>()
+            var confirmedSpots: String? = null
+            backgroundScope.launch {
+                session.flushPendingArrangement({ true }, {
+                    confirmedSpots = it
+                    writingSpots.complete(Unit)
+                    releaseSpots.await()
+                    true
+                }, { true })
+            }
+            testScheduler.runCurrent()
+            assertTrue(writingSpots.isCompleted, "the close must be suspended in its spots write")
+            assertNotNull(confirmedSpots, "the close must be writing a recorded spot")
+
+            // A layout change lands while the spots write is in flight: this capture inherits the
+            // same pending set, and only confirmation can tell it that the set is now stored.
+            state.setSplitProportion((state.layout.mainWindow.root as DockNode.Split).id, 0.4f)
+            Snapshot.sendApplyNotifications()
+            testScheduler.runCurrent()
+
+            releaseSpots.complete(Unit)
+            testScheduler.runCurrent()
+
+            // Another tab saves its own, newer spots; this tab's close must not put the confirmed
+            // set back over them.
+            val laterWrites = mutableListOf<String>()
+            session.flushPendingArrangement({ true }, {
+                laterWrites += it
+                true
+            }, { true })
+
+            assertEquals(emptyList(), laterWrites, "spots a write already confirmed must not be replayed")
         }
 
     /**

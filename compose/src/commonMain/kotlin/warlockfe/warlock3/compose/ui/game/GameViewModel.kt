@@ -1713,36 +1713,26 @@ class GameViewModel(
             characterSettingsRepository.saveResult(characterId, PHONE_TAB_ORDER_KEY, order)
         } ?: false
 
-    // The dock layout is auto-saved, so two writes that finished out of order would leave the older
-    // arrangement stored with nothing to correct it. Both writers - the bridge's debounced save and
-    // the flush in [close] - go through one [LatestValueWriter], which keeps the newest layout the
-    // last one written. It lives here rather than in the composition so [close] can flush a layout
-    // the debounce has not gotten to: an arrangement changed within a second of quitting would
-    // otherwise never reach the database, the composition being torn down first.
-    private val dockLayoutWriter = LatestValueWriter(::writeDockLayout)
-
+    // The dock layout is auto-saved, and the bridge's [GameDockSession] is its only retry owner:
+    // its debounced save and the flush in [close] are serialized by the session's own lock, and a
+    // failed write stays pending there. A separate writer here would replay a superseded move after
+    // the user undid it, because it would not know the session had already moved on.
     private suspend fun writeDockLayout(layout: String): Boolean =
         client.characterId.value?.let { characterId ->
             characterSettingsRepository.saveResult(characterId, DOCK_LAYOUT_KEY, layout)
-        } ?: false
-
-    // Saved on the same beat as the arrangement, and for the same reason: out-of-order writes would
-    // leave the older set stored with nothing to correct it.
-    private val dockSpotsWriter = LatestValueWriter(::writeDockSpots)
-
-    private suspend fun writeDockSpots(spots: String): Boolean =
-        client.characterId.value?.let { characterId ->
-            characterSettingsRepository.saveResult(characterId, DOCK_SPOTS_KEY, spots)
         } ?: false
 
     /**
      * Persists the docking-layout JSON. Layout churn is debounced by the caller, which collects
      * sequentially and awaits this, so saves never pile up behind one another. True once stored.
      */
-    suspend fun saveDockLayout(layout: String): Boolean = dockLayoutWriter.write(layout)
+    suspend fun saveDockLayout(layout: String): Boolean = writeDockLayout(layout)
 
     /** Persists where closed windows were, so reopening puts them back in a later session too. */
-    suspend fun saveDockSpots(spots: String): Boolean = dockSpotsWriter.write(spots)
+    suspend fun saveDockSpots(spots: String): Boolean =
+        client.characterId.value?.let { characterId ->
+            characterSettingsRepository.saveResult(characterId, DOCK_SPOTS_KEY, spots)
+        } ?: false
 
     /**
      * Writes the default arrangement for a character that has none yet, without replacing one
@@ -1751,13 +1741,7 @@ class GameViewModel(
      */
     suspend fun saveDefaultDockLayoutIfAbsent(layout: String): Boolean {
         val characterId = client.characterId.value ?: return false
-        val saved = characterSettingsRepository.saveIfAbsent(characterId, DOCK_LAYOUT_KEY, layout)
-        if (saved) {
-            // Whatever the debounced writer still held is this same unedited default. Replaying it
-            // with a replacing write would undo the record the if-absent decision just preserved.
-            dockLayoutWriter.forgetPending()
-        }
-        return saved
+        return characterSettingsRepository.saveIfAbsent(characterId, DOCK_LAYOUT_KEY, layout)
     }
 
     /** Shared handling for a clickable game-text action (command link or menu). */
@@ -1909,8 +1893,6 @@ class GameViewModel(
         // because callers await close() before tearing the window down (and, on the last window,
         // before exiting the process), so the write is ordered ahead of both.
         dockSession.flushPendingArrangement(::saveDockLayout, ::saveDockSpots, ::saveDefaultDockLayoutIfAbsent)
-        dockLayoutWriter.flush()
-        dockSpotsWriter.flush()
         phoneTabOrderWriter.flush()
         // If a reconnect is still in flight (e.g. the user returned to the dashboard while it was
         // running), cancel it first so the in-progress attempt is unwound: cancellation runs the
