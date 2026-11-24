@@ -36,6 +36,7 @@ import com.seanproctor.docking.model.TabPreference
 import com.seanproctor.docking.model.WindowBounds
 import com.seanproctor.docking.model.WindowId
 import com.seanproctor.docking.persistence.DockingPersistence
+import com.seanproctor.docking.persistence.PersistedApplicationLayout
 import com.seanproctor.docking.persistence.captureLayout
 import com.seanproctor.docking.persistence.restoreLayout
 import com.seanproctor.docking.state.DockState
@@ -51,6 +52,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -225,11 +227,38 @@ internal class GameDockSession {
     private val sessionJob = SupervisorJob()
     val scope: CoroutineScope by lazy { CoroutineScope(sessionJob + Dispatchers.Main.immediate) }
 
-    // Set by a close that leaves the tab open; the dock on screen is then what a later close saves.
+    // The arrangement programmatic work - the builder, a restore, a reconcile - last produced. A live
+    // layout that differs from it is the user's own move, which a close must save even while the
+    // restore is still pending; otherwise closing then would write the untouched defaults over the
+    // character's saved arrangement.
+    private var lastProgrammaticLayout: PersistedApplicationLayout? = null
+
+    // Whether the user has moved anything since the programmatic work last wrote the arrangement.
     @Volatile
-    internal var keptAlive = false
+    internal var hasUserEdit = false
+        private set
+
+    /** Records the arrangement the dock is in as programmatic, for the builder's initial layout. */
+    fun markProgrammaticLayout() {
+        lastProgrammaticLayout = state?.captureLayout()
+    }
+
+    /** Runs a layout pass and records its result only when it changed the arrangement. */
+    fun programmaticLayout(block: () -> Unit) {
+        val before = state?.captureLayout()
+        block()
+        val after = state?.captureLayout()
+        if (after != before) lastProgrammaticLayout = after
+    }
+
+    /** Marks [captured] as the user's own arrangement when programmatic work did not leave it. */
+    fun noteLayout(captured: PersistedApplicationLayout) {
+        if (captured != lastProgrammaticLayout) hasUserEdit = true
+    }
 
     fun release() = sessionJob.cancel()
+
+    suspend fun releaseAndJoin() = sessionJob.cancelAndJoin()
 
     // Serializes the debounced writer against the final write a close makes, so they cannot interleave.
     private val saveMutex = Mutex()
@@ -259,8 +288,10 @@ internal class GameDockSession {
         snapshotFlow { state.layout }
             .drop(1)
             .map {
+                val captured = state.captureLayout()
+                noteLayout(captured)
                 PendingArrangement(
-                    DockingPersistence.encode(state.captureLayout()),
+                    DockingPersistence.encode(captured),
                     dockSpotsToSave(spots) ?: pendingSave?.spots,
                     ++observedChanges,
                 ).also { pendingSave = it }
@@ -278,9 +309,11 @@ internal class GameDockSession {
 
     /**
      * Writes the arrangement a close would otherwise take with it. Once the restore has finished, or
-     * a Disconnect kept the dock on screen, that is read from the live dock state rather than from
-     * the change the collector recorded: a move made on the way out can still be waiting for
-     * snapshotFlow to deliver it, and the close stops that collection before it ever would.
+     * a user edit shows the live dock is no longer the untouched defaults, that is read from the live
+     * dock state rather than from the change the collector recorded: a move made on the way out can
+     * still be waiting for snapshotFlow to deliver it, and the close stops that collection before it
+     * ever would. A close while the restore is still pending and nothing was moved writes only a
+     * recorded change, so it cannot replace the character's saved arrangement with the defaults.
      */
     suspend fun flushPendingArrangement(
         saveLayout: suspend (String) -> Unit,
@@ -288,7 +321,7 @@ internal class GameDockSession {
     ) {
         saveMutex.withLock {
             val dock = state
-            if ((restoreFinished.isCompleted || keptAlive) && dock != null) {
+            if ((restoreFinished.isCompleted || hasUserEdit) && dock != null) {
                 // Captured inside the lock, so a write the debounced collector already started
                 // cannot land after this newer one. The change count is read before the capture: a
                 // change the observer records after it is left for the debounced writer.
@@ -394,8 +427,13 @@ internal fun rememberGameDockState(
                         defaultTabPreference = TabPreference.Top,
                     ),
                 initialLayout = gameDockLayout(),
-            )
-        }.also { dock.state = it }
+            ).also {
+                // The layout the builder made is programmatic, not a user edit: a close while the
+                // restore is still pending must not save it over the character's arrangement.
+                dock.state = it
+                dock.markProgrammaticLayout()
+            }
+        }
 
     // Re-registers when the anchor changes, which is how a window that moved between areas takes its
     // new one: the registry is where the library reads a dockable's anchor from, so overwriting the
@@ -479,6 +517,15 @@ internal fun rememberGameDockState(
             .collect { viewModel.selectWindow(it.value) }
     }
 
+    // A layout programmatic work did not leave behind is the user's own. Watched from the first
+    // composition rather than from the end of the restore, so a move made while the restore is
+    // still pending is still one a close saves.
+    LaunchedEffect(state, dock) {
+        launch(dock.scope.coroutineContext) {
+            snapshotFlow { state.layout }.collect { dock.noteLayout(state.captureLayout()) }
+        }
+    }
+
     LaunchedEffect(state, viewModel) {
         val restoreFinished = dock.restoreFinished
         coroutineScope {
@@ -501,6 +548,8 @@ internal fun rememberGameDockState(
                 // character closed in an earlier session back where they left it.
                 spots.restore(runCatching { viewModel.loadDockSpots() }.getOrNull())
                 applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots)
+                // The arrangement is the character's now: a later user move is what differs from it.
+                dock.markProgrammaticLayout()
                 restoreFinished.complete(Unit)
                 dock.saveArrangement(viewModel::saveDockLayout, viewModel::saveDockSpots)
             }
@@ -509,7 +558,9 @@ internal fun rememberGameDockState(
             // whose character is identified slowly (or never) still lays out.
             launch {
                 withTimeoutOrNull(dock.characterWait) { restoreFinished.await() }
-                reconcile(state, liveOpenWindows(), ::registerWindow, spots)
+                // A pass here only rearranges what the programmatic code owns; a layout that differs
+                // from it afterwards is the user's own move.
+                dock.programmaticLayout { reconcile(state, liveOpenWindows(), ::registerWindow, spots) }
                 merge(
                     snapshotFlow { currentOpenWindows.value }.map { },
                     // A drop can re-dock a window the game closed mid-drag; a Docked event is the
@@ -519,7 +570,7 @@ internal fun rememberGameDockState(
                         .filter { !it.isTemporary }
                         .map { },
                 ).collect {
-                    reconcile(state, liveOpenWindows(), ::registerWindow, spots)
+                    dock.programmaticLayout { reconcile(state, liveOpenWindows(), ::registerWindow, spots) }
                 }
             }
             // A detached window's own close button is the OS one, which drops the window's contents

@@ -30,6 +30,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.BufferOverflow
@@ -58,6 +59,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
 import warlockfe.warlock3.compose.components.DEFAULT_PANEL_SCALE
@@ -1882,9 +1884,8 @@ class GameViewModel(
         // for us: without this, every collector it started would outlive the game.
         viewModelScope.cancel()
         // A Disconnect leaves the tab and its dock on screen, editable: its own scope keeps restoring
-        // and saving until the tab closes.
-        dockSession.keptAlive = keepDockSession
-        if (!keepDockSession) dockSession.release()
+        // and saving until the tab closes, so the close waits for it to stop before returning.
+        if (!keepDockSession) dockSession.releaseAndJoin()
     }
 
     /**
@@ -1956,7 +1957,13 @@ class GameViewModel(
                     closeClient()
                     if (stoppedScripts.isNotEmpty()) onReconnectStoppedScripts(stoppedScripts)
                 } finally {
-                    viewModelScope.cancel()
+                    // The dock's observer and saves live on a scope of their own, which cancelling
+                    // viewModelScope does not reach: finish them here so a replaced model leaves no
+                    // restore or save running behind the screen that took its place.
+                    withContext(NonCancellable) {
+                        dockSession.releaseAndJoin()
+                        viewModelScope.cancel()
+                    }
                 }
             }
     }
