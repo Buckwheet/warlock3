@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.ViewModelStoreProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
+import androidx.navigation3.runtime.NavEntry
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
@@ -57,13 +58,7 @@ fun MainScreen(
     CompositionLocalProvider(
         LocalUriHandler provides SafeUriHandler(uriHandler),
     ) {
-        val backStack: List<NavKey> =
-            when (val screen = gameState.screen) {
-                GameScreen.Dashboard -> listOf(DashboardKey)
-                GameScreen.NewGameState -> listOf(DashboardKey, WizardKey)
-                is GameScreen.ConnectedGameState -> listOf(GameKey)
-                is GameScreen.ErrorState -> listOf(DashboardKey, ErrorKey(screen.message))
-            }
+        val backStack: List<NavKey> = gameState.screen.navigationKeys()
         NavDisplay(
             backStack = backStack,
             modifier = modifier,
@@ -144,3 +139,28 @@ fun MainScreen(
         )
     }
 }
+
+fun GameScreen.navigationKeys(): List<NavKey> =
+    when (this) {
+        GameScreen.Dashboard -> listOf(DashboardKey)
+        GameScreen.NewGameState -> listOf(DashboardKey, WizardKey)
+        is GameScreen.ConnectedGameState -> listOf(GameKey)
+        is GameScreen.ErrorState -> listOf(DashboardKey, ErrorKey(message))
+    }
+
+fun NavKey.storeKey(): Any = NavEntry(this) { _ -> }.contentKey
+
+/** Clears the destination stores [previous] had and [current] no longer does; see [storeKey]. */
+fun ViewModelStoreProvider.clearLeftDestinations(
+    previous: GameScreen,
+    current: GameScreen,
+) {
+    val kept = current.navigationKeys().map { it.storeKey() }.toSet()
+    previous
+        .navigationKeys()
+        .map { it.storeKey() }
+        .filterNot { it in kept }
+        .forEach(::clearKey)
+}
+
+fun GameScreen.storeKey(): Any = navigationKeys().last().storeKey()

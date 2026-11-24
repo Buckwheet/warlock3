@@ -175,7 +175,6 @@ class TabbedWindowStateTest {
             apply()
             assertEquals(a, saved["A"])
 
-            // The second tab's geometry is kept for the second tab, though it shares A's character.
             geometry = b
             assertEquals(b, bounds.restore(second, "A") { b })
             bounds.resume(second, "A")
@@ -184,7 +183,6 @@ class TabbedWindowStateTest {
             bounds.flush((second to "A") to b)
             assertEquals(b, saved["A"])
             assertEquals(a, bounds.restore(first, "A") { null }) // the first tab still gets its own bounds
-            // A tab's launch bounds still win over anything saved for its character...
             assertEquals(1000, restoredWindowSize(WindowBounds(width = 1000), b, DpSize(640.dp, 480.dp)).width.value.toInt())
             assertNull(bounds.launchBoundsFor(first)) // but a tab with live geometry keeps it when reselected
             observer.cancelAndJoin()
@@ -209,14 +207,11 @@ class TabbedWindowStateTest {
             active.value = second // its character has not arrived yet
             waitForIdle()
             assertNull(collected) // the outgoing tab's id must not name the window now
-            // The geometry follows the collected id, as Main.kt's restore effect does.
             val saved = mutableMapOf<String, MainWindowBounds>()
             val bounds = TabWindowBounds { id, value -> saved[id] = value }
             val firstBounds = MainWindowBounds(10, 10, 900, 700)
             bounds.resume(first, "A") // A owned the window while it was on screen
             bounds.sample((first to "A") to firstBounds)
-            // The incoming tab's explicit launch width wins even while its character is unknown,
-            // remembered for the activation as Main.kt's effect does.
             val secondLaunch = bounds.launchBoundsFor(second)
             assertNull(bounds.restore(second, collected) { null })
             assertNull(bounds.owner)
@@ -231,7 +226,6 @@ class TabbedWindowStateTest {
             bounds.resume(second, "A")
             bounds.sample((second to "A") to MainWindowBounds(30, 30, 600, 500))
             assertNull(bounds.launchBoundsFor(second)) // now that it has live geometry, a reselect keeps it
-            // Switching back restores the first tab's own geometry, not the second tab's.
             assertEquals(firstBounds, bounds.restore(first, "A") { null })
         }
 
@@ -258,14 +252,12 @@ class TabbedWindowStateTest {
             val olderSave = launch { bounds.flush((first to "A") to older) }
             started.await()
 
-            // A switch while that save is suspended stores and saves the newer geometry.
             bounds.resume(second, "A")
             bounds.sample((second to "A") to newer)
             val newerSave = launch { bounds.flush((second to "A") to newer) }
             release.complete(Unit)
             olderSave.join()
             newerSave.join()
-            // Serialized per character, the newer save commits last and its fields win.
             assertEquals(listOf(older, newer), saved)
         }
 
@@ -280,7 +272,6 @@ class TabbedWindowStateTest {
             bounds.resume(first, null)
             bounds.restore(second, null) { null }
             bounds.resume(second, null)
-            // Returning to the first tab keeps the live, resized window instead of the CLI width.
             assertNull(bounds.launchBoundsFor(first))
         }
 }

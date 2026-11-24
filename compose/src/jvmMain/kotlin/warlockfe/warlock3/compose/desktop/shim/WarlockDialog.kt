@@ -32,6 +32,20 @@ fun WarlockDialog(
     onCloseRequest: () -> Unit,
     width: Dp = 400.dp,
     height: Dp = 300.dp,
+    host: @Composable (content: @Composable () -> Unit) -> Unit = { content ->
+        NucleusDialog(title, onCloseRequest, width, height, content)
+    },
+    content: @Composable () -> Unit,
+) {
+    host(content)
+}
+
+@Composable
+private fun NucleusDialog(
+    title: String,
+    onCloseRequest: () -> Unit,
+    width: Dp,
+    height: Dp,
     content: @Composable () -> Unit,
 ) {
     // A Tao dialog, opened through the application scope so any composable can show one.

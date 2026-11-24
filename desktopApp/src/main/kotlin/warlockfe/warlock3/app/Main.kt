@@ -474,6 +474,7 @@ private class WarlockCommand : CliktCommand() {
                                 }
                             }
                         }
+                        TrackTabDestinations(group)
                         DecoratedWindow(
                             title = title,
                             state = windowState,

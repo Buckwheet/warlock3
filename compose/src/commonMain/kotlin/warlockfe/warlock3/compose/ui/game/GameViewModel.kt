@@ -1858,6 +1858,8 @@ class GameViewModel(
         }
     }
 
+    internal val dockSession by lazy { GameDockSession() }
+
     suspend fun close() {
         // Write any arrangement the bridge's debounce has not saved yet. This runs here rather than
         // from the composition because callers await close() before tearing the window down (and,

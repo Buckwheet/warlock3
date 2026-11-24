@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewModelScope
 import co.touchlab.kermit.Logger
 import com.seanproctor.docking.layout.dockLayout
 import com.seanproctor.docking.model.AnchorId
@@ -188,6 +189,35 @@ data class OpenGameWindow(
                 ?: WindowLocation.CENTER
 }
 
+/** One connection's dock state, held outside the composition so a tab switch keeps it and its save. */
+internal class GameDockSession {
+    var state: DockState? = null
+    val spots = DockSpotMemory()
+    val windowsByName = mutableStateMapOf<String, OpenGameWindow>()
+    var trailingActions: @Composable (DockState, OpenGameWindow) -> Unit = { _, _ -> }
+    var windowContent: @Composable (OpenGameWindow) -> Unit = { _ -> }
+    var tabActions: @Composable (OpenGameWindow, Boolean) -> Unit = { _, _ -> }
+    val restoreFinished = CompletableDeferred<Unit>()
+
+    // The restore runs once per connection, not once per composition.
+    var restoreStarted = false
+
+    @OptIn(FlowPreview::class)
+    suspend fun saveArrangement(
+        saveLayout: suspend (String) -> Unit,
+        saveSpots: suspend (String) -> Unit,
+    ) {
+        val state = state ?: return
+        snapshotFlow { state.layout }
+            .drop(1)
+            .debounce(1.seconds)
+            .collect {
+                saveLayout(DockingPersistence.encode(state.captureLayout()))
+                dockSpotsToSave(spots)?.let { saveSpots(it) }
+            }
+    }
+}
+
 /**
  * The docking layout for a game connection, bridging [GameViewModel]'s window state into a
  * compose-docking [DockState].
@@ -207,13 +237,15 @@ data class OpenGameWindow(
  * its own); [windowContent] renders the window body, headerless, with the platform's window view.
  */
 @OptIn(FlowPreview::class)
+@Suppress("ktlint:compose:content-slot-reused")
 @Composable
-fun rememberGameDockState(
+internal fun rememberGameDockState(
     viewModel: GameViewModel,
     trailingActions: @Composable (state: DockState, window: OpenGameWindow) -> Unit,
     windowContent: @Composable (window: OpenGameWindow) -> Unit,
     tabActions: @Composable (window: OpenGameWindow, hasUnreadText: Boolean) -> Unit = { _, _ -> },
 ): DockState {
+    val dock = viewModel.dockSession
     val main by viewModel.mainWindowUiState.collectAsState()
     val windows by viewModel.windowUiStates.collectAsState()
 
@@ -228,11 +260,11 @@ fun rememberGameDockState(
 
     // Snapshot-state mirror read by the dockable specs' lambdas (title, actions, content), so a
     // registered dockable keeps rendering the live ui state without re-registration.
-    val windowsByName = remember { mutableStateMapOf<String, OpenGameWindow>() }
+    val windowsByName = dock.windowsByName
 
     // Where windows were when they were closed, so reopening puts them back. Held here rather than
     // inside reconcile so it outlives the pass that filled it.
-    val spots = remember { DockSpotMemory() }
+    val spots = dock.spots
     SideEffect {
         windowsByName.keys.retainAll(openWindows.keys)
         openWindows.forEach { (name, window) ->
@@ -242,13 +274,14 @@ fun rememberGameDockState(
         }
     }
 
-    val currentTrailingActions by rememberUpdatedState(trailingActions)
-    val currentWindowContent by rememberUpdatedState(windowContent)
-    val currentTabActions by rememberUpdatedState(tabActions)
+    // The specs outlive this composition, so they read the callbacks from the session.
+    dock.trailingActions = trailingActions
+    dock.windowContent = windowContent
+    dock.tabActions = tabActions
 
     val state =
-        remember {
-            DockState(
+        remember(dock) {
+            dock.state ?: DockState(
                 // An emptied area holds its slot open so the next window lands back in it, but a
                 // game screen should not carry a visible reminder of a column the user just
                 // cleared. Hidden until a drag, the area costs nothing at all; picking up any
@@ -267,7 +300,7 @@ fun rememberGameDockState(
                     ),
                 initialLayout = gameDockLayout(),
             )
-        }
+        }.also { dock.state = it }
 
     // Re-registers when the anchor changes, which is how a window that moved between areas takes its
     // new one: the registry is where the library reads a dockable's anchor from, so overwriting the
@@ -312,23 +345,23 @@ fun rememberGameDockState(
                     true
                 },
                 trailingActions = {
-                    windowsByName[name]?.let { currentTrailingActions(state, it) }
+                    windowsByName[name]?.let { dock.trailingActions(state, it) }
                 },
                 // A tabbed window has no title bar to carry them (the strip replaces it), so the
                 // strip carries the same buttons instead - drawn at its trailing edge for whichever
                 // tab is selected, which is the window they would have acted on anyway.
                 tabStripActions = {
-                    windowsByName[name]?.let { currentTrailingActions(state, it) }
+                    windowsByName[name]?.let { dock.trailingActions(state, it) }
                 },
                 // Drawn inside the tab itself, for every tab rather than just the selected one:
                 // this is where a window that is out of sight says it has something to show.
                 tabActions = {
                     windowsByName[name]?.let { window ->
-                        currentTabActions(window, rememberHasUnreadText(state, window))
+                        dock.tabActions(window, rememberHasUnreadText(state, window))
                     }
                 },
                 content = {
-                    windowsByName[name]?.let { currentWindowContent(it) }
+                    windowsByName[name]?.let { dock.windowContent(it) }
                 },
             ),
         )
@@ -352,12 +385,12 @@ fun rememberGameDockState(
     }
 
     LaunchedEffect(state, viewModel) {
-        val restoreFinished = CompletableDeferred<Unit>()
+        val restoreFinished = dock.restoreFinished
         coroutineScope {
-            // Restore the saved arrangement once the character is known, however long
-            // identification takes, and keep every later change saved. A session that never
-            // identifies a character has nothing to restore from or save under.
-            launch {
+            // On the connection's scope: a switch must not reload an old arrangement or drop a save.
+            launch(viewModel.viewModelScope.coroutineContext) {
+                if (dock.restoreStarted) return@launch
+                dock.restoreStarted = true
                 viewModel.connectedCharacterId.filterNotNull().first()
                 // The view model restores the character's open windows off that same emission, and
                 // nothing orders the two. Wait for its list before reconciling: the reconcile below
@@ -374,13 +407,7 @@ fun rememberGameDockState(
                 spots.restore(runCatching { viewModel.loadDockSpots() }.getOrNull())
                 applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots)
                 restoreFinished.complete(Unit)
-                snapshotFlow { state.layout }
-                    .drop(1)
-                    .debounce(1.seconds)
-                    .collect {
-                        viewModel.saveDockLayout(DockingPersistence.encode(state.captureLayout()))
-                        dockSpotsToSave(spots)?.let { viewModel.saveDockSpots(it) }
-                    }
+                dock.saveArrangement(viewModel::saveDockLayout, viewModel::saveDockSpots)
             }
             // Hold the first layout pass for the restore, so early windows do not flash into
             // default spots only to be replaced - but only for a bounded moment, so a session

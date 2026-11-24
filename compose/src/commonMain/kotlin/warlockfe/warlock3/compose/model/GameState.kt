@@ -45,8 +45,6 @@ class GameState {
 
     fun endConnect() = connects.update { if (it >= 0) (it - 1).coerceAtLeast(0) else (it + 1).coerceAtMost(-1) }
 
-    // Destination scopes that can be logging in: teardown cancels them and waits for the socket or
-    // proxy their login still owns, which the game factory does not hold yet.
     private val logins = mutableSetOf<Job>()
 
     fun trackLogin(scope: CoroutineScope) {
@@ -55,7 +53,6 @@ class GameState {
         logins += job
     }
 
-    /** Cancels the tracked logins and joins them, so the resources they release go before the tab. */
     suspend fun closeLogins() = logins.toList().forEach { it.cancelAndJoin() }
 
     suspend fun awaitConnects() = connects.first { it == -1 }

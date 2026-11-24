@@ -84,6 +84,10 @@ class DesktopDockHost {
     var state: DockState? by mutableStateOf(null)
         internal set
 
+    fun release() {
+        state = null
+    }
+
     /** Escape cancels a drag whatever has focus in the window whose key events these are. */
     fun cancelDragOnEscape(event: KeyEvent): Boolean = state?.windowHost?.cancelOnEscape(event) == true
 }

@@ -2,18 +2,17 @@ package warlockfe.warlock3.app
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
+import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
 import warlockfe.warlock3.compose.desktop.ui.game.LocalDesktopDockHost
+import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 
-/**
- * Draws only the selected tab, so a background tab contributes nothing to the layout or its
- * semantics. What the hidden UI was using - its view-model stores, navigation stores, connection
- * and dock host - stays with the [GameWindowGroup] that owns the tab.
- */
+/** Draws only the selected tab; its stores, connection and dock host stay with the owning group. */
 @Composable
 internal fun TabbedContent(
     activeTab: GameState,
@@ -27,5 +26,18 @@ internal fun TabbedContent(
             LocalViewModelStoreOwner provides storeOf(activeTab),
             LocalDesktopDockHost provides dockHostOf(activeTab),
         ) { content(activeTab) }
+    }
+}
+
+@Composable
+internal fun TrackTabDestinations(group: GameWindowGroup) {
+    LaunchedEffect(group) {
+        val screens = mutableMapOf<GameState, GameScreen>()
+        snapshotFlow { group.tabs.map { it to it.screen } }.collect { tabs ->
+            screens.keys.retainAll(tabs.map { it.first }.toSet())
+            tabs.filterNot { it.first.closing }.forEach { (tab, screen) ->
+                screens.put(tab, screen)?.let { group.reconcileDestinations(tab, it) }
+            }
+        }
     }
 }

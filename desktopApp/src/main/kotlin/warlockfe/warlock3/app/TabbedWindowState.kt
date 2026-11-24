@@ -11,7 +11,9 @@ import androidx.lifecycle.viewmodel.ViewModelStoreProvider
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import warlockfe.warlock3.compose.clearLeftDestinations
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
+import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.WindowBounds
 import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
@@ -39,7 +41,6 @@ internal class GameWindowGroup(
 
     fun viewModelStoreOwner(game: GameState): ViewModelStoreOwner = stores.getOrPut(game) { GameWindowViewModelStoreOwner() }
 
-    /** The navigation destination stores of [game], held here so they survive its UI leaving composition. */
     fun navigationProvider(game: GameState): ViewModelStoreProvider =
         navigationStores.getOrPut(game) { ViewModelStoreProvider(viewModelStoreOwner(game)) }
 
@@ -51,6 +52,16 @@ internal class GameWindowGroup(
         game.beginClose() // before the clear can let a cancelled login publish a game
         navigationStores.remove(game)?.clearAllKeys()
         stores.remove(game)?.viewModelStore?.clear()
+    }
+
+    fun reconcileDestinations(
+        tab: GameState,
+        previous: GameScreen,
+    ) {
+        navigationStores[tab]?.clearLeftDestinations(previous, tab.screen)
+        if (previous is GameScreen.ConnectedGameState && tab.screen !is GameScreen.ConnectedGameState) {
+            dockHosts[tab]?.release()
+        }
     }
 
     fun addTab(
@@ -104,7 +115,6 @@ internal class GameWindowGroup(
     }
 }
 
-/** Closes a tab: stop its login, close what it published, and only then remove it, exiting last. */
 internal class WindowGroupCloser(
     private val groups: MutableList<GameWindowGroup>,
     private val lock: Any,
@@ -154,7 +164,6 @@ internal class TabWindowBounds(
     private val latest = mutableMapOf<BoundsOwner, MainWindowBounds>()
     private val saveLocks = mutableMapOf<String, Mutex>()
 
-    /** Tabs that have already taken the window once; their launch geometry must not be applied again. */
     private val placed = mutableSetOf<GameState>()
 
     /** The tab and character the geometry on screen belongs to; null while restoring, or on the dashboard. */
@@ -164,12 +173,10 @@ internal class TabWindowBounds(
     fun observe(geometry: () -> MainWindowBounds): Flow<Pair<BoundsOwner, MainWindowBounds>?> =
         snapshotFlow { owner?.let { it to geometry() } }
 
-    /** The CLI geometry [tab] applies when it first takes the window; later switches keep its live geometry. */
     fun launchBoundsFor(tab: GameState): WindowBounds? = tab.initialBounds.takeUnless { tab in placed || hasGeometry(tab) }
 
     private fun hasGeometry(tab: GameState): Boolean = latest.keys.any { it.first === tab }
 
-    /** Writes any geometry still pending for [tab], then forgets it so the closed tab is not retained. */
     suspend fun forget(tab: GameState) {
         latest.keys.filter { it.first === tab }.forEach { saveLatest(it) }
         latest.keys.removeAll { it.first === tab }
@@ -177,7 +184,6 @@ internal class TabWindowBounds(
         owner = owner?.takeUnless { it.first === tab }
     }
 
-    /** Writes the outgoing tab's last geometry and returns [tab]'s remembered bounds for [characterId]. */
     suspend fun restore(
         tab: GameState,
         characterId: String?,

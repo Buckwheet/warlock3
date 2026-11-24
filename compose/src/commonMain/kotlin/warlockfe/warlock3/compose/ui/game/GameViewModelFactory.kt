@@ -59,7 +59,6 @@ class GameViewModelFactory(
         // Register before building the view model: a tab closing during construction must wait for
         // this login's cleanup rather than see no login at all.
         if (!gameState.beginConnect()) {
-            // Closed before this login registered; the client and registry are ours to release.
             client.close()
             windowRegistry.close()
             return

@@ -1,9 +1,10 @@
 package warlockfe.warlock3.app
 
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -14,8 +15,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.runComposeUiTest
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -40,11 +41,13 @@ import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.compose.AppContainer
 import warlockfe.warlock3.compose.crash.CrashReporter
 import warlockfe.warlock3.compose.crash.CrashReporting
+import warlockfe.warlock3.compose.desktop.shim.WarlockDialog
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
 import warlockfe.warlock3.compose.desktop.ui.game.LocalDesktopDockHost
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.openPrefsDatabase
+import warlockfe.warlock3.compose.storeKey
 import warlockfe.warlock3.core.client.WarlockClient
 import warlockfe.warlock3.core.prefs.PrefsDatabase
 import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
@@ -117,47 +120,85 @@ class WindowGroupTabsTest {
         }
 
     @Test
-    fun `a switch removes the inactive UI but keeps its navigation store, dock host, and entry focus`() =
+    fun `a switch keeps the inactive tab and defers its dialog and wizard cleanup`() =
         runComposeUiTest {
             val (group, tabs) = twoTabs()
             val (first, second) = tabs
             val active = mutableStateOf(first)
+            val screen = mutableStateOf<GameScreen?>(null)
+            val requestedBy = mutableStateOf<GameState?>(null)
+            val entries = mutableMapOf<GameState, TextFieldState>()
             val models = mutableMapOf<GameState, TrackingViewModel>()
             val dockHosts = mutableMapOf<GameState, DesktopDockHost?>()
-            var created = 0
+            var openedFor: GameState? = null
             setContent {
+                TrackTabDestinations(group)
                 TabbedContent(active.value, group::viewModelStoreOwner, group::dockHost) { tab ->
                     dockHosts[tab] = LocalDesktopDockHost.current
-                    CompositionLocalProvider(
-                        LocalViewModelStoreOwner provides
-                            rememberViewModelStoreOwner(group.navigationProvider(tab)),
-                    ) {
-                        models[tab] = viewModel { TrackingViewModel().also { created++ } }
+                    CompositionLocalProvider(LocalViewModelStoreOwner provides rememberViewModelStoreOwner(group.navigationProvider(tab))) {
+                        models[tab] =
+                            viewModel { TrackingViewModel() }
+                    }
+                    if (requestedBy.value === tab) {
+                        WarlockDialog(
+                            title = "Request",
+                            onCloseRequest = {},
+                            host = { content ->
+                                openedFor = tab
+                                DisposableEffect(tab) { onDispose { if (openedFor === tab) openedFor = null } }
+                                content()
+                            },
+                        ) { Box(Modifier.testTag("dialog")) }
                     }
                     val requester = remember { FocusRequester() }
-                    Box(
-                        Modifier
-                            .testTag(if (tab === first) "first" else "second")
-                            .size(8.dp)
-                            .focusRequester(requester)
-                            .focusable(),
+                    BasicTextField(
+                        state = entries.getOrPut(tab) { TextFieldState() },
+                        modifier = Modifier.testTag(if (tab === first) "first" else "second").focusRequester(requester),
                     )
-                    LaunchedEffect(Unit) { requester.requestFocus() }
+                    LaunchedEffect(tab) { requester.requestFocus() }
                 }
+                LaunchedEffect(screen.value) { screen.value?.let { second.setScreen(it) } }
             }
             waitForIdle()
             onNodeWithTag("first").assertIsFocused()
+            onNodeWithTag("first").performTextInput("look")
+            assertEquals("look", entries.getValue(first).text.toString())
             val firstModel = models.getValue(first)
+            val provider = group.navigationProvider(second)
+            screen.value = GameScreen.NewGameState // its login opens the wizard while it is in the background
+            waitForIdle()
+            val wizardStore = provider.getOrCreate(GameScreen.NewGameState.storeKey())
+            val wizard = ViewModelProvider.create(wizardStore, ViewModelProvider.NewInstanceFactory()).get(TrackingViewModel::class)
+            requestedBy.value = second
+            screen.value = GameScreen.Dashboard // the login finished with no NavDisplay composed to clean up
+            waitForIdle()
+            assertNull(openedFor) // the dialog waits for selection
+            onNodeWithTag("dialog").assertDoesNotExist()
+            assertTrue(wizard.cleared)
             active.value = second
             waitForIdle()
-            onNodeWithTag("first").assertDoesNotExist() // its UI, and its semantics, left composition
-            assertSame(group.dockHost(first), dockHosts[first]) // its dock host is still the group's
+            assertSame(second, openedFor)
+            onNodeWithTag("dialog").assertExists()
+            assertSame(group.dockHost(first), dockHosts[first]) // the inactive tab keeps its dock host
             assertFalse(firstModel.cleared)
+            onNodeWithTag("second").performTextInput("wave")
+            assertEquals("wave", entries.getValue(second).text.toString())
             active.value = first
             waitForIdle()
-            assertSame(firstModel, models[first]) // the navigation store was reused, not recreated
-            assertEquals(2, created)
-            onNodeWithTag("first").assertIsFocused() // the fresh composition takes entry focus again
+            assertNull(openedFor)
+            assertSame(firstModel, models[first])
+            onNodeWithTag("first").performTextInput(" again")
+            assertEquals("look again", entries.getValue(first).text.toString())
+            screen.value = GameScreen.NewGameState // reopening the wizard must not revive the finished one
+            waitForIdle()
+            assertNotSame(wizardStore, provider.getOrCreate(GameScreen.NewGameState.storeKey()))
+            val reopened =
+                ViewModelProvider
+                    .create(
+                        provider.getOrCreate(GameScreen.NewGameState.storeKey()),
+                        ViewModelProvider.NewInstanceFactory(),
+                    ).get(TrackingViewModel::class)
+            assertFalse(reopened.cleared)
             group.closeTab(first)
             waitForIdle()
             assertTrue(firstModel.cleared)
@@ -291,8 +332,6 @@ class WindowGroupTabsTest {
                 WindowGroupCloser(groups, Any(), {}, {}).closeTab(tab) {}
                 assertTrue(groups.isEmpty())
 
-                // A destination login tracked on its view model scope, held before it registers with
-                // the factory: only closeLogins can stop it, and its client must close before removal.
                 val tracked = GameState()
                 val live =
                     GatedClient(container.warlockClientFactory.createClient(container.windowRegistryFactory.create(), NetworkSocket(io)))

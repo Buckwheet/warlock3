@@ -19,7 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -213,16 +213,8 @@ fun DesktopGameView(
                         windowContent = windowContent,
                         tabActions = tabActions,
                     )
-                // Detached windows are opened from the application scope, which is above everything
-                // here; hand the state up so Main can host them. Cleared on the way out so a game
-                // screen that has gone away cannot leave its windows on screen.
                 val dockHost = LocalDesktopDockHost.current
-                DisposableEffect(dockHost, dockState) {
-                    dockHost?.state = dockState
-                    onDispose {
-                        if (dockHost?.state === dockState) dockHost.state = null
-                    }
-                }
+                SideEffect { dockHost?.state = dockState }
                 // The game's own pane frame, over Jewel's chrome for everything else. Provided
                 // inside JewelDocking, which installs the Jewel renderer this one delegates to.
                 val selectedWindow = viewModel.selectedWindow.collectAsState()
