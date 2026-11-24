@@ -464,14 +464,17 @@ private class WarlockCommand : CliktCommand() {
                 windowGroups.forEach { group ->
                     key(group.id) {
                         val activeTab = group.activeTab
-                        val bounds = remember(group) { group.activeTab.initialBounds }
+                        // The native window opens at the bounds of the tab that created the group;
+                        // each tab's own overrides only apply while that tab is selected.
+                        val launchBounds = group.launchBounds
+                        val activeBounds = activeTab.initialBounds
                         val windowState =
                             remember {
-                                val x = bounds?.positionX
-                                val y = bounds?.positionY
+                                val x = launchBounds?.positionX
+                                val y = launchBounds?.positionY
                                 WindowState(
-                                    width = (bounds?.width ?: initialWidth).dp,
-                                    height = (bounds?.height ?: initialHeight).dp,
+                                    width = (launchBounds?.width ?: initialWidth).dp,
+                                    height = (launchBounds?.height ?: initialHeight).dp,
                                     // A lone axis waits for the platform's other one; Unspecified is NaN to Tao.
                                     position =
                                         if (x != null && y != null) {
@@ -572,8 +575,8 @@ private class WarlockCommand : CliktCommand() {
                                         )
                                     }
                                 }
-                                LaunchedEffect(windowState, bounds) {
-                                    if ((bounds?.positionX == null) == (bounds?.positionY == null)) return@LaunchedEffect
+                                LaunchedEffect(windowState, activeBounds) {
+                                    if ((activeBounds?.positionX == null) == (activeBounds?.positionY == null)) return@LaunchedEffect
                                     var platform: WindowPosition? = null
                                     withTimeoutOrNull(2.seconds) {
                                         while (platform == null) {
@@ -582,25 +585,16 @@ private class WarlockCommand : CliktCommand() {
                                             if (platform == null) delay(50)
                                         }
                                     }
-                                    bounds?.withPlatformAxis(platform ?: return@LaunchedEffect)?.let { windowState.position = it }
+                                    activeBounds?.withPlatformAxis(platform ?: return@LaunchedEffect)?.let { windowState.position = it }
                                 }
-                                LaunchedEffect(windowState, connectedCharacter?.id) {
+                                LaunchedEffect(windowState, connectedCharacter?.id, activeBounds) {
                                     val characterId = connectedCharacter?.id ?: return@LaunchedEffect
                                     val saved =
                                         appContainer.characterSettingsRepository.getMainWindowBounds(characterId) ?: return@LaunchedEffect
-                                    // Explicit overrides win field by field; a partial one leaves the rest saved.
-                                    val savedWidth = saved.width.takeIf { it >= 240 }?.dp
-                                    val savedHeight = saved.height.takeIf { it >= 240 }?.dp
-                                    windowState.size =
-                                        DpSize(
-                                            width = bounds?.width?.dp ?: savedWidth ?: windowState.size.width,
-                                            height = bounds?.height?.dp ?: savedHeight ?: windowState.size.height,
-                                        )
-                                    windowState.position =
-                                        WindowPosition(
-                                            x = bounds?.positionX?.dp ?: saved.x.dp,
-                                            y = bounds?.positionY?.dp ?: saved.y.dp,
-                                        )
+                                    // The selected tab's own overrides win field by field; a partial
+                                    // one leaves the rest of the character's saved bounds in place.
+                                    windowState.size = restoredWindowSize(activeBounds, saved, windowState.size)
+                                    windowState.position = restoredWindowPosition(activeBounds, saved)
                                 }
                                 LaunchedEffect(windowState) {
                                     snapshotFlow { windowState.size }
@@ -1043,6 +1037,21 @@ internal class SgeLaunchSettings(
             loginInProgress = request.hasLoginTarget
         }
 }
+
+internal fun restoredWindowSize(
+    launch: WindowBounds?,
+    saved: MainWindowBounds?,
+    current: DpSize,
+): DpSize =
+    DpSize(
+        width = launch?.width?.dp ?: saved?.width?.takeIf { it >= 240 }?.dp ?: current.width,
+        height = launch?.height?.dp ?: saved?.height?.takeIf { it >= 240 }?.dp ?: current.height,
+    )
+
+internal fun restoredWindowPosition(
+    launch: WindowBounds?,
+    saved: MainWindowBounds,
+): WindowPosition = WindowPosition(launch?.positionX?.dp ?: saved.x.dp, launch?.positionY?.dp ?: saved.y.dp)
 
 /** A launch position whose omitted axis comes from [native], the platform's own placement; never
  *  Dp.Unspecified, which the Tao runtime passes to setOuterPosition as NaN. */

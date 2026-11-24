@@ -1,8 +1,12 @@
 package warlockfe.warlock3.app
 
+import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import warlockfe.warlock3.compose.model.GameState
+import warlockfe.warlock3.compose.model.WindowBounds
+import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -111,5 +115,20 @@ class TabbedWindowStateTest {
         assertTrue(reopenedModel.cleared)
         assertTrue(group.closeTab(first))
         assertTrue(firstModel.cleared)
+    }
+
+    @Test
+    fun `each selected tab restores its own bounds, not the window's launch bounds`() {
+        val launched = GameState().apply { initialBounds = WindowBounds(width = 1000) }
+        val later = GameState()
+        val group = GameWindowGroup(id = 1, initialTab = launched).apply { addTab(later, select = false) }
+        val saved = MainWindowBounds(0, 0, 500, 400)
+
+        val firstTab = restoredWindowSize(group.activeTab.initialBounds, saved, DpSize(640.dp, 480.dp))
+        assertEquals(1000, firstTab.width.value.toInt())
+        group.selectTab(later)
+        assertEquals(1000, group.launchBounds?.width) // the window keeps its launch size
+        val savedTab = restoredWindowSize(group.activeTab.initialBounds, saved, DpSize(1000.dp, 700.dp))
+        assertEquals(500, savedTab.width.value.toInt())
     }
 }

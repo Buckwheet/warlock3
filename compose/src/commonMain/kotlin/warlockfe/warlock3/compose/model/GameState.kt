@@ -23,6 +23,14 @@ class GameState {
     var exitOnDisconnect: Boolean = false
     var loginInProgress by mutableStateOf(false)
 
+    /** Set while this tab is closing; a game that connects after that is torn down, not shown. */
+    var closing: Boolean = false
+        private set
+
+    fun beginClose() {
+        closing = true
+    }
+
     /** This window's SGE settings, including any overrides forwarded with its launch. */
     var sgeSettings: SgeSettings? = null
 
@@ -33,6 +41,12 @@ class GameState {
 
     suspend fun setScreen(screen: GameScreen) {
         withContext(Dispatchers.Main.immediate) {
+            if (closing) {
+                // The window closed this tab while the login was still finishing. Nothing will show
+                // this game, so drop it here instead of publishing it for nobody to close.
+                (screen as? GameScreen.ConnectedGameState)?.viewModel?.discard()
+                return@withContext
+            }
             this@GameState.screen = screen
         }
     }

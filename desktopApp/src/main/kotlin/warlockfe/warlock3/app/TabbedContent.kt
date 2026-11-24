@@ -12,6 +12,7 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
+import warlockfe.warlock3.compose.desktop.shim.LocalWindowActive
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
 import warlockfe.warlock3.compose.desktop.ui.game.LocalDesktopDockHost
 import warlockfe.warlock3.compose.model.GameState
@@ -37,6 +38,8 @@ internal fun TabbedContent(
                     CompositionLocalProvider(
                         LocalViewModelStoreOwner provides storeOf(tab),
                         LocalDesktopDockHost provides dockHostOf(tab),
+                        // A hidden tab may keep its session and stores, but not its native dialogs.
+                        LocalWindowActive provides active,
                     ) { content(tab) }
                 }
             }

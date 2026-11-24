@@ -27,6 +27,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import warlockfe.warlock3.compose.desktop.shim.LocalWindowActive
+import warlockfe.warlock3.compose.desktop.shim.WarlockDialog
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import kotlin.test.Test
@@ -141,5 +143,48 @@ class WindowGroupTabsTest {
             group.closeTab(first)
             waitForIdle()
             assertTrue(wizard.cleared)
+        }
+
+    @Test
+    fun `only the active tab's window is active`() =
+        runComposeUiTest {
+            val (group, tabs) = twoTabs()
+            val active = mutableStateOf(tabs[0])
+            val seen = mutableMapOf<GameState, Boolean>()
+            setContent {
+                TabbedContent(group.tabs, active.value, group::viewModelStoreOwner) { tab ->
+                    seen[tab] = LocalWindowActive.current
+                }
+            }
+            waitForIdle()
+            assertEquals(listOf(true, false), listOf(seen[tabs[0]], seen[tabs[1]]))
+            active.value = tabs[1]
+            waitForIdle()
+            assertEquals(listOf(false, true), listOf(seen[tabs[0]], seen[tabs[1]]))
+        }
+
+    @Test
+    fun `a dialog in a hidden tab does not open`() =
+        runComposeUiTest {
+            var composed = false
+            setContent {
+                CompositionLocalProvider(LocalWindowActive provides false) {
+                    WarlockDialog(title = "Hidden", onCloseRequest = {}) { composed = true }
+                }
+            }
+            waitForIdle()
+            assertFalse(composed)
+        }
+
+    @Test
+    fun `a screen published after its window closed is refused`() =
+        runBlocking {
+            val (group, tabs) = twoTabs()
+            val models = tabs.associateWith { group.tracking(it) }
+            group.closeTabs { }
+            assertTrue(models.values.all { it.cleared })
+            assertTrue(tabs.all { it.closing })
+            tabs.forEach { it.setScreen(GameScreen.NewGameState) }
+            assertEquals(List(tabs.size) { GameScreen.Dashboard }, tabs.map { it.screen })
         }
 }

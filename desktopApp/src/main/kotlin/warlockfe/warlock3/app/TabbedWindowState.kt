@@ -24,6 +24,10 @@ internal class GameWindowGroup(
         private set
     var closing by mutableStateOf(false)
         private set
+
+    /** Bounds the window opened at: the first tab's launch overrides, fixed for the group's life. */
+    val launchBounds = initialTab.initialBounds
+
     private val stores = mutableMapOf<GameState, GameWindowViewModelStoreOwner>()
     private val dockHosts = mutableMapOf<GameState, DesktopDockHost>()
 
@@ -37,7 +41,10 @@ internal class GameWindowGroup(
     val activeDockHost: DesktopDockHost get() = dockHost(activeTab)
 
     /** Clears [game]'s store, stopping any login it runs, and keeps the tab. */
-    fun clearStore(game: GameState) = stores.remove(game)?.viewModelStore?.clear()
+    fun clearStore(game: GameState) {
+        game.beginClose() // before the clear can let a cancelled login publish a game
+        stores.remove(game)?.viewModelStore?.clear()
+    }
 
     /** Adds a tab unless the window is closing, when a tab nobody will tear down must not appear. */
     fun addTab(
