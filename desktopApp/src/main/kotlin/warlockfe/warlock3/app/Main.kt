@@ -445,6 +445,8 @@ private class WarlockCommand : CliktCommand() {
                                     position = if (x != null && y != null) WindowPosition(x.dp, y.dp) else WindowPosition.PlatformDefault,
                                 )
                             }
+                        // A close reads the live geometry before its switch moves the window.
+                        remember(windowState) { bounds.bind { windowState.currentBounds() } }
                         val subtitle by activeTab.getTitle().collectAsState("loading")
                         val title = "Warlock - $subtitle"
                         val connectedScreen = activeTab.screen as? GameScreen.ConnectedGameState

@@ -220,6 +220,7 @@ internal class WindowGroupCloser(
         closeConnection: suspend (GameState) -> Unit,
     ) {
         val group = groups.firstOrNull { tab in it.tabs } ?: return
+        group.bounds.capture(tab) // freeze its geometry before the neighbour's restore takes the window
         group.selectNeighbourOf(tab) // before the closing tab takes the active content with it
         val released = group.clearStore(tab) // stop a wizard before deciding what connection it left
         closeConnection(tab) // cancel any login job and close what it published
@@ -234,6 +235,7 @@ internal class WindowGroupCloser(
         group: GameWindowGroup,
         closeConnection: suspend (GameState) -> Unit,
     ) {
+        group.bounds.capture(group.activeTab) // the window may leave before the observer samples its resize
         group.closeTabs(closeConnection)
         finish { groups.remove(group) }
     }
@@ -324,6 +326,9 @@ internal class TabWindowBounds(
     private val liveBounds = mutableMapOf<GameState, WindowBounds>()
     private var displaying: GameState? = null
 
+    // The window's live geometry, read synchronously by a close before the tab switch can move it.
+    private var geometry: (() -> MainWindowBounds?)? = null
+
     /** The tab and character the geometry on screen belongs to; null while restoring, or on the dashboard. */
     var owner: BoundsOwner? by mutableStateOf<BoundsOwner?>(null)
         private set
@@ -335,6 +340,27 @@ internal class TabWindowBounds(
         pendingAxes[tab] ?: tab.initialBounds.takeUnless { tab in placed || hasGeometry(tab) }
 
     private fun hasGeometry(tab: GameState): Boolean = latest.keys.any { it.first === tab }
+
+    /** Where a close reads the window's geometry when the observer has not sampled it yet. */
+    fun bind(geometry: () -> MainWindowBounds?) {
+        this.geometry = geometry
+    }
+
+    /**
+     * Freezes [tab]'s on-screen geometry before its close selects a neighbour, since that switch can
+     * let the neighbour's restore overwrite the shared window before the observer samples a resize.
+     * Sampling stops here: after the switch the window no longer shows this tab.
+     */
+    fun capture(tab: GameState) {
+        val current = owner
+        if (current != null && current.first === tab) {
+            geometry?.invoke()?.let { sampled ->
+                liveBounds[tab] = WindowBounds(sampled.width, sampled.height, sampled.x, sampled.y)
+                if (latest[current]?.first != sampled) latest[current] = sampled to ++sequence
+            }
+        }
+        if (owner?.first === tab) owner = null // stop sampling: the window no longer shows this tab
+    }
 
     suspend fun forget(tab: GameState) {
         if (tab === restoringTab) restoring++ // a close supersedes its own restore that has not taken the window
