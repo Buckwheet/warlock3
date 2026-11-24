@@ -60,8 +60,6 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
-import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.compose.AppContainer
@@ -75,7 +73,6 @@ import warlockfe.warlock3.compose.desktop.ui.game.LocalDesktopDockHost
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.openPrefsDatabase
-import warlockfe.warlock3.compose.storeKeys
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.compose.ui.sge.SgeViewModel
 import warlockfe.warlock3.compose.ui.sge.SgeViewModelFactory
@@ -193,35 +190,56 @@ class WindowGroupTabsTest {
     // The screen can leave a destination before Compose applies the change; its store is still mounted.
     @Test
     fun `a close after leaving the wizard waits for the destination store still mounted`() =
-        runBlocking {
-            Dispatchers.setMain(Edt) // setScreen switches on the UI dispatcher
-            val tab = GameState()
-            val group = GameWindowGroup(1, tab)
-            tab.setScreen(GameScreen.NewGameState)
-            val provider = group.navigationProvider(tab)
-            val wizardKey = GameScreen.NewGameState.storeKeys().last() // the wizard's destination store
-            val wizard =
-                ViewModelProvider
-                    .create(
-                        provider.getOrCreate(wizardKey),
-                        ViewModelProvider.NewInstanceFactory(),
-                    ).get(TrackingViewModel::class)
-            val mounted = provider.acquireToken(wizardKey) // NavDisplay holds the mounted destination open
-            tab.setScreen(GameScreen.Dashboard) // the user backs out; composition has not applied it yet
-            val closing = CompletableDeferred<Unit>()
-            val release = CompletableDeferred<Unit>()
-            val groups = checkingGroups { assertTrue(wizard.cleared, "the mounted wizard store cleared before removal") }
-            groups += group
-            val job = launch { WindowGroupCloser(groups, Any(), {}, {}).closeTab(tab) { closing.complete(Unit).also { release.await() } } }
-            closing.await()
-            release.complete(Unit)
-            assertNull(withTimeoutOrNull(200) { job.join() }) // it waits for the mounted destination
-            assertFalse(wizard.cleared) // its store cannot clear while the destination is still mounted
-            assertTrue(group in groups) // so the group is not removed with the wizard still live
-            mounted.close() // composition lets the destination go
-            withTimeout(5_000) { job.join() }
-            assertTrue(wizard.cleared)
-            assertTrue(groups.isEmpty())
+        androidx.compose.ui.test.v2.runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-wizard-close-race") { container ->
+                val tab = GameState()
+                val group = GameWindowGroup(1, tab)
+                val clients = mutableListOf<GatedSgeClient>()
+                val closeJob = SupervisorJob()
+                try {
+                    val settings = SgeSettings("localhost", 1, ByteArray(0), secure = true)
+                    val factory =
+                        wizardFactory(container) {
+                            GatedSgeClient(SimuGameCredentials("127.0.0.1", 1, "key")).also { clients += it }
+                        }
+                    var openWizard: (() -> Unit)? = null
+                    setContent {
+                        TrackTabDestinations(group)
+                        if (!tab.closing) { // the group's close takes the tab's UI with it
+                            MainScreen(
+                                sgeViewModelFactory = factory,
+                                dashboardViewModelFactory = container.dashboardViewModelFactory,
+                                gameState = tab,
+                                updateCurrentCharacter = {},
+                                sgeSettings = settings,
+                                dashboardContent = { _, connectToSge -> openWizard = connectToSge },
+                                wizardContent = { _, _ -> },
+                                gameContent = { _, _ -> },
+                                errorContent = { _, _ -> },
+                                viewModelStoreProvider = group.navigationProvider(tab),
+                            )
+                        }
+                    }
+                    waitForIdle()
+                    assertNotNull(openWizard)
+                    openWizard.invoke() // mounts the production wizard and its SGE client
+                    waitUntil(timeoutMillis = 5_000) { clients.isNotEmpty() }
+                    val wizardClient = clients.single()
+                    assertFalse(wizardClient.closed)
+                    runBlocking { tab.setScreen(GameScreen.Dashboard) } // the user backs out
+                    assertFalse(wizardClient.closed) // composition has not applied it: it is still mounted
+                    val groups = checkingGroups { assertTrue(wizardClient.closed, "the wizard's client closed before removal") }
+                    groups += group
+                    CoroutineScope(closeJob + Edt).launch { WindowGroupCloser(groups, Any(), {}, {}).closeTab(tab) {} }
+                    waitUntil(timeoutMillis = 5_000) { groups.isEmpty() }
+                } finally {
+                    clients.forEach { it.release.complete(Unit) }
+                    closeJob.cancelAndJoin()
+                    group.clearStore(tab)
+                    runBlocking { container.close() }
+                }
+            }
         }
 
     @Test

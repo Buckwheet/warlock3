@@ -534,31 +534,17 @@ private class WarlockCommand : CliktCommand() {
                                     }
                                 }
                                 LaunchedEffect(windowState, activeTab, characterId) {
-                                    val load = appContainer.characterSettingsRepository::getMainWindowBounds
-                                    val restored = bounds.restore(activeTab, characterId, load)
-                                    val isActive = { group.activeTab === activeTab }
-                                    // A later switch may have claimed the window while the outgoing save
-                                    // ran; its geometry is already on screen and must not be replaced.
-                                    val applied =
-                                        bounds.commit(activeTab, restored, isActive) {
-                                            windowState.size =
-                                                restoredWindowSize(restored.launchBounds, restored.bounds, windowState.size)
-                                            restoredWindowPosition(
-                                                restored.launchBounds,
-                                                restored.bounds,
-                                            )?.let { windowState.position = it }
-                                            bounds.resume(activeTab, characterId, restored) // nothing owns the window before this
-                                        }
-                                    if (!applied) return@LaunchedEffect
-                                    // A lone CLI axis waits for the platform's other one; that wait can
-                                    // outlive the tab's selection, so its write goes through the same guard.
-                                    val fallback =
-                                        platformAxisPosition(
-                                            restored.launchBounds,
-                                            { windowState.position },
-                                            { nucleusWindow.boundsOnScreen()?.let { WindowPosition(it.x.dp, it.y.dp) } },
-                                        ) ?: return@LaunchedEffect
-                                    bounds.commit(activeTab, restored, isActive) { windowState.position = fallback }
+                                    placeTabWindow(
+                                        bounds = bounds,
+                                        windowState = windowState,
+                                        tab = activeTab,
+                                        characterId = characterId,
+                                        load = appContainer.characterSettingsRepository::getMainWindowBounds,
+                                        isActive = { group.activeTab === activeTab },
+                                        platform = {
+                                            nucleusWindow.boundsOnScreen()?.let { WindowPosition(it.x.dp, it.y.dp) }
+                                        },
+                                    )
                                 }
                                 LaunchedEffect(windowState) {
                                     snapshotFlow { windowState.size }
@@ -1028,6 +1014,35 @@ internal fun restoredWindowPosition(
     val x = launch?.positionX ?: saved?.x ?: return null
     val y = launch?.positionY ?: saved?.y ?: return null
     return WindowPosition(x.dp, y.dp)
+}
+
+/**
+ * Places [tab] in [windowState] from its saved record, its unapplied launch overrides, then the
+ * platform's own axis for a lone CLI position. Overrides are consumed only by the write that
+ * applies them, so an identification restarting this keeps the live size and the requested axis.
+ */
+internal suspend fun placeTabWindow(
+    bounds: TabWindowBounds,
+    windowState: WindowState,
+    tab: GameState,
+    characterId: String?,
+    load: suspend (String) -> MainWindowBounds?,
+    isActive: () -> Boolean,
+    platform: suspend () -> WindowPosition?,
+) {
+    val restored = bounds.restore(tab, characterId, load)
+    val launch = restored.launchBounds
+    // A lone CLI axis waits for the platform's other one; that wait can outlive this effect.
+    val pendingAxis = launch?.takeIf { (it.positionX == null) != (it.positionY == null) }
+    val applied =
+        bounds.commit(tab, restored, isActive, pendingAxis) {
+            windowState.size = restoredWindowSize(launch, restored.bounds, windowState.size)
+            restoredWindowPosition(launch, restored.bounds)?.let { windowState.position = it }
+            bounds.resume(tab, characterId, restored) // nothing owns the window before this
+        }
+    if (!applied) return // a later switch already claimed the window
+    val completed = platformAxisPosition(pendingAxis, { windowState.position }, platform) ?: return
+    bounds.commit(tab, restored, isActive) { windowState.position = completed }
 }
 
 /** A launch position whose omitted axis comes from [native], the platform's own placement; never

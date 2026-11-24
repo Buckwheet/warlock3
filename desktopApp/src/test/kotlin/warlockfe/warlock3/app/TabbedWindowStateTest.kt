@@ -9,6 +9,7 @@ import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowPosition
+import androidx.compose.ui.window.WindowState
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import kotlinx.coroutines.CompletableDeferred
@@ -16,6 +17,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -490,19 +492,43 @@ class TabbedWindowStateTest {
         runBlocking {
             val tab = GameState().apply { initialBounds = WindowBounds(width = 1000) }
             val bounds = TabWindowBounds { _, _ -> }
-            var size = DpSize(640.dp, 480.dp)
-            val launch = bounds.restore(tab, null) { null } // the dashboard, before a character names the window
-            assertTrue(bounds.commit(tab, launch, { true }) { size = restoredWindowSize(launch.launchBounds, launch.bounds, size) })
-            assertEquals(1000, size.width.value.toInt())
-            size = DpSize(900.dp, 700.dp) // the user resizes the dashboard
-            val identified = bounds.restore(tab, "char-1") { null } // the login names it, with no saved record
-            assertNull(identified.launchBounds) // the launch width was consumed by the placement
-            assertTrue(
-                bounds.commit(tab, identified, { true }) {
-                    size =
-                        restoredWindowSize(identified.launchBounds, identified.bounds, size)
-                },
+            val windowState = WindowState(size = DpSize(640.dp, 480.dp))
+            placeTabWindow(bounds, windowState, tab, null, { null }, { true }, { null })
+            assertEquals(
+                1000,
+                windowState.size.width.value
+                    .toInt(),
             )
-            assertEquals(900, size.width.value.toInt())
+            windowState.size = DpSize(900.dp, 700.dp) // the user resizes the dashboard
+            placeTabWindow(bounds, windowState, tab, "char-1", { null }, { true }, { null })
+            assertEquals(
+                900,
+                windowState.size.width.value
+                    .toInt(),
+            )
+        }
+
+    @Test
+    fun `identification while a lone axis waits for native placement keeps the requested axis`() =
+        runBlocking {
+            val tab = GameState().apply { initialBounds = WindowBounds(positionX = 500) }
+            val bounds = TabWindowBounds { _, _ -> }
+            val windowState = WindowState(size = DpSize(640.dp, 480.dp))
+            val placed = Channel<CompletableDeferred<WindowPosition>>(Channel.UNLIMITED)
+
+            suspend fun place(characterId: String?) =
+                placeTabWindow(bounds, windowState, tab, characterId, { null }, { true }) {
+                    CompletableDeferred<WindowPosition>().also { placed.send(it) }.await()
+                }
+            val dashboard = launch { place(null) } // the window is placed before a character names it
+            val firstPlacement = placed.receive() // waiting for the platform's other axis
+            val identified = launch { place("char-1") } // the login names the tab without switching it
+            val secondPlacement = placed.receive()
+            firstPlacement.complete(WindowPosition(30.dp, 40.dp))
+            secondPlacement.complete(WindowPosition(30.dp, 40.dp))
+            dashboard.join()
+            identified.join()
+            // The axis named at launch survives the identification, next to the platform's own one.
+            assertEquals(WindowPosition(500.dp, 40.dp), windowState.position)
         }
 }

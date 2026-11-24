@@ -278,6 +278,9 @@ internal class TabWindowBounds(
 
     private val placed = mutableSetOf<GameState>()
 
+    // A lone CLI axis is applied after the platform places the window; keep it until that write lands.
+    private val pendingAxes = mutableMapOf<GameState, WindowBounds>()
+
     /** The tab and character the geometry on screen belongs to; null while restoring, or on the dashboard. */
     var owner: BoundsOwner? by mutableStateOf<BoundsOwner?>(null)
         private set
@@ -285,7 +288,8 @@ internal class TabWindowBounds(
     fun observe(geometry: () -> MainWindowBounds): Flow<Pair<BoundsOwner, MainWindowBounds>?> =
         snapshotFlow { owner?.let { it to geometry() } }
 
-    fun launchBoundsFor(tab: GameState): WindowBounds? = tab.initialBounds.takeUnless { tab in placed || hasGeometry(tab) }
+    fun launchBoundsFor(tab: GameState): WindowBounds? =
+        pendingAxes[tab] ?: tab.initialBounds.takeUnless { tab in placed || hasGeometry(tab) }
 
     private fun hasGeometry(tab: GameState): Boolean = latest.keys.any { it.first === tab }
 
@@ -294,6 +298,7 @@ internal class TabWindowBounds(
         latest.keys.filter { it.first === tab }.forEach { saveLatest(it) }
         latest.keys.removeAll { it.first === tab }
         placed.remove(tab)
+        pendingAxes.remove(tab)
         owner = owner?.takeUnless { it.first === tab }
     }
 
@@ -348,11 +353,17 @@ internal class TabWindowBounds(
         tab: GameState,
         restored: RestoredBounds,
         isActive: () -> Boolean,
+        pendingAxis: WindowBounds? = null,
         change: () -> Unit,
     ): Boolean {
         if (!isActive() || !isCurrent(restored) || restoringTab !== tab) return false
         change()
-        placed += tab // the window is placed, so a later restore for it keeps the live geometry
+        if (pendingAxis != null) {
+            pendingAxes[tab] = pendingAxis.copy(width = null, height = null)
+        } else {
+            pendingAxes.remove(tab)
+            placed += tab // the window is placed, so a later restore for it keeps the live geometry
+        }
         return true
     }
 
