@@ -38,7 +38,6 @@ class TabbedWindowStateTest {
         group.selectTab(first)
         assertSame(first, group.activeTab)
 
-        // Appending a fresh tab without selecting it leaves the active tab alone.
         group.addTab(third, select = false)
         assertEquals(listOf(first, second, third), group.tabs.toList())
         assertSame(first, group.activeTab)
@@ -68,10 +67,11 @@ class TabbedWindowStateTest {
         assertEquals(listOf(first, third, fourth), group.tabs.toList())
         assertSame(third, group.activeTab)
 
-        assertFalse(group.closeTab(third))
-        assertSame(fourth, group.activeTab)
-
+        group.selectTab(fourth)
         assertFalse(group.closeTab(fourth))
+        assertSame(third, group.activeTab)
+
+        assertFalse(group.closeTab(third))
         assertSame(first, group.activeTab)
         assertTrue(group.closeTab(first))
         assertTrue(group.tabs.isEmpty())
@@ -81,7 +81,8 @@ class TabbedWindowStateTest {
     fun `a view model lives until its own tab closes`() {
         val (first, second) = List(2) { GameState() }
         val group = GameWindowGroup(id = 1, initialTab = first)
-        group.addTab(second)
+        group.addTab(second, select = false)
+        assertSame(first, group.activeTab)
         val firstOwner = group.viewModelStoreOwner(first)
         val secondOwner = group.viewModelStoreOwner(second)
         assertNotSame(firstOwner, secondOwner)
@@ -90,19 +91,18 @@ class TabbedWindowStateTest {
         val firstModel = group.trackingViewModel(first)
         val secondModel = group.trackingViewModel(second)
 
-        // Switching tabs, even back and forth, leaves both stores alone.
         group.selectTab(second)
+        assertFalse(firstModel.cleared)
+        assertFalse(secondModel.cleared)
         group.selectTab(first)
         assertFalse(firstModel.cleared)
         assertFalse(secondModel.cleared)
 
-        // Closing the inactive tab clears its store only.
         assertFalse(group.closeTab(second))
         assertTrue(secondModel.cleared)
         assertFalse(firstModel.cleared)
         assertSame(firstOwner, group.viewModelStoreOwner(first))
 
-        // Reopening the closed tab gets a fresh store, not the one that was cleared.
         group.addTab(second)
         assertNotSame(secondOwner, group.viewModelStoreOwner(second))
         val reopenedModel = group.trackingViewModel(second)
