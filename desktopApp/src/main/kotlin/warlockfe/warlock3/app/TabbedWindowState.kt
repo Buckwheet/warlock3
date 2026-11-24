@@ -97,12 +97,10 @@ internal class GameWindowGroup(
         tab: GameState,
         previous: GameScreen,
     ) {
-        // Navigation 3 retires the destinations a mounted tab leaves as their exit transitions end.
-        // Clearing one here would arm its store's disposal, so a destination reopened before that
-        // transition ends would be reused and then cleared on a later tab switch. A selected tab can
-        // still be mounted (the selection changes before composition applies it), so only a tab that
-        // composition has released is reconciled here. Its keys stay in the close wait set until the
-        // store actually clears, even when that clear is deferred by an exit transition.
+        // Navigation 3 retires a mounted tab's left destinations as their exit transitions end.
+        // Clearing one here would arm its store, so a destination reopened before that transition
+        // could be cleared on a later switch: only a tab composition has released is reconciled
+        // here, and its keys stay in the close wait set until the store actually clears.
         if (tab !in mountedTabs) {
             navigationStores[tab]?.clearLeftDestinations(previous, tab.screen)
         }
@@ -124,10 +122,8 @@ internal class GameWindowGroup(
     }
 
     /**
-     * Retires the destinations a tab left before it went off screen: composition would have cleared
-     * their stores as their exit transitions ended, but it no longer runs while the tab is unmounted.
-     * The retired keys remain in the close wait set: a deferred clear still has to finish before the
-     * tab is removed.
+     * Retires the destinations a tab left before it went off screen, where no exit transition can.
+     * The retired keys remain in the close wait set: a deferred clear still has to finish first.
      */
     private fun retireDestinations(tab: GameState) {
         if (tab in mountedTabs) return
@@ -288,9 +284,9 @@ internal fun newTabGameState(): GameState = GameState().apply { autoConnectAttem
 internal typealias BoundsOwner = Pair<GameState, String>
 
 /**
- * A restore's outcome and its claim on the window. The geometry is applied, and its owner assigned,
- * only while [token] is still the latest: a switch that starts another restore, or a close, supersedes
- * an older one, including one suspended in the outgoing tab's save.
+ * A restore's outcome and its claim on the window. The geometry is applied and its owner assigned
+ * only while [token] is the latest: a switch or close supersedes an older restore, including one
+ * suspended in the outgoing tab's save.
  */
 internal class RestoredBounds internal constructor(
     val bounds: MainWindowBounds?,
@@ -318,12 +314,10 @@ internal class TabWindowBounds(
     // A lone CLI axis is applied after the platform places the window; keep it until that write lands.
     private val pendingAxes = mutableMapOf<GameState, WindowBounds>()
 
-    // Explicit launch axes the window already shows: the first character restore keeps their live
-    // values, so the character's saved record can only fill the axes the launch left alone.
+    // Explicit launch axes already on screen: a character's saved record fills only the axes left alone.
     private val appliedLaunch = mutableMapOf<GameState, WindowBounds>()
 
-    // What each tab last showed on the shared window, captured when another tab takes it: a tab
-    // that identifies in the background must return to its own geometry, not the new tab's.
+    // What each tab last showed, captured when another tab takes the window: it returns to this.
     private val liveBounds = mutableMapOf<GameState, MainWindowBounds>()
     private var displaying: GameState? = null
 
@@ -331,8 +325,8 @@ internal class TabWindowBounds(
     var owner: BoundsOwner? by mutableStateOf<BoundsOwner?>(null)
         private set
 
-    fun observe(geometry: () -> MainWindowBounds): Flow<Pair<BoundsOwner, MainWindowBounds>?> =
-        snapshotFlow { owner?.let { it to geometry() } }
+    fun observe(geometry: () -> MainWindowBounds?): Flow<Pair<BoundsOwner, MainWindowBounds>?> =
+        snapshotFlow { owner?.let { owner -> geometry()?.let { owner to it } } }
 
     fun launchBoundsFor(tab: GameState): WindowBounds? =
         pendingAxes[tab] ?: tab.initialBounds.takeUnless { tab in placed || hasGeometry(tab) }
@@ -352,9 +346,9 @@ internal class TabWindowBounds(
     }
 
     /**
-     * Gives the window to [tab], saving what the outgoing tab last showed. The save outlives
-     * cancellation: a switch away while it writes still stores the outgoing geometry, and the
-     * caller checks [isCurrent] before applying anything, since that later switch has superseded it.
+     * Gives the window to [tab], saving what the outgoing tab last showed. That save outlives
+     * cancellation; the caller checks [isCurrent] before applying anything, since a later switch
+     * has superseded it.
      */
     suspend fun restore(
         tab: GameState,
@@ -364,24 +358,21 @@ internal class TabWindowBounds(
     ): RestoredBounds {
         val token = ++restoring
         restoringTab = tab
-        // Capture the outgoing tab's own live values before this tab's commit overwrites the shared
-        // window: a background identification returns to them, not to the geometry left here.
+        // Capture the outgoing tab's live values before this tab's commit overwrites the shared window.
         displaying?.let { shown -> geometry()?.let { liveBounds[shown] = it } }
         val outgoing = owner
         owner = null // stop sampling before the write can suspend
         outgoing?.let { withContext(NonCancellable) { saveLatest(it) } }
         currentCoroutineContext().ensureActive()
         if (token != restoring) return RestoredBounds(null, token, null) // a later restore claimed the window
-        // A retired tab's save can still be writing this character's record; read behind that lock so
-        // a cold restore never loads geometry that write has not stored yet.
+        // A retired tab's save may still be writing this character's record; read behind that lock.
         val restored =
             characterId?.let { id ->
                 latest[tab to id]?.first ?: saveLock(id).withLock { load(id) }
             }
         currentCoroutineContext().ensureActive()
         if (token != restoring) return RestoredBounds(null, token, null)
-        // Its launch geometry is offered with the restore; the caller's commit consumes it, since
-        // only then is the window actually placed (a later identification keeps the live geometry).
+        // Its launch geometry is offered with the restore; only the caller's commit consumes it.
         return RestoredBounds(restored, token, launchBoundsFor(tab), characterId?.let { appliedLaunch[tab] }, liveBounds[tab])
     }
 
@@ -412,8 +403,7 @@ internal class TabWindowBounds(
     ): Boolean {
         if (!isActive() || !isCurrent(restored) || restoringTab !== tab) return false
         change()
-        // A lone CLI axis is not on screen yet: keep it, together with the launch's other axes,
-        // until the write that completes it from the platform's placement actually lands.
+        // A lone CLI axis is not on screen yet: keep it until the platform's placement write lands.
         val unfinished = pendingAxis != null
         if (pendingAxis != null) {
             pendingAxes[tab] = pendingAxis.copy(width = null, height = null)

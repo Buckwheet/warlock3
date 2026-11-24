@@ -171,9 +171,9 @@ class WindowGroupTabsTest {
     private fun GameWindowGroup.tracking(game: GameState): TrackingViewModel =
         ViewModelProvider.create(viewModelStoreOwner(game), ViewModelProvider.NewInstanceFactory()).get(TrackingViewModel::class)
 
-    private fun twoTabs(): Pair<GameWindowGroup, List<GameState>> {
+    private fun twoTabs(bounds: TabWindowBounds = TabWindowBounds { _, _ -> }): Pair<GameWindowGroup, List<GameState>> {
         val tabs = List(2) { GameState() }
-        return GameWindowGroup(1, tabs[0]).apply { addTab(tabs[1], select = false) } to tabs
+        return GameWindowGroup(1, tabs[0], bounds).apply { addTab(tabs[1], select = false) } to tabs
     }
 
     private fun checkingGroups(check: () -> Unit): MutableList<GameWindowGroup> =
@@ -242,8 +242,7 @@ class WindowGroupTabsTest {
                     waitForIdle() // settle the entry transition: only the wizard's store is mounted now
                     val wizardClient = clients.single()
                     assertFalse(wizardClient.closed)
-                    // Back out and start the close before a frame applies either: the still-mounted
-                    // wizard's store can only be released by composition, so the group must wait for it.
+                    // Back out and start the close before a frame applies either: only composition releases the wizard's store.
                     mainClock.autoAdvance = false
                     runBlocking { tab.setScreen(GameScreen.Dashboard) }
                     assertFalse(wizardClient.closed) // composition has not applied it: it is still mounted
@@ -270,8 +269,7 @@ class WindowGroupTabsTest {
         }
 
     // A selected tab's UI can stay mounted while the group selects another; only composition can
-    // say the wizard has left. A premature clear there would arm the reopened wizard's store and
-    // close its SGE client as the tab goes off screen.
+    // say the wizard has left, and a premature clear would close its client as the tab leaves.
     @Test
     fun `a wizard reopened mid-exit keeps its store and client across a tab switch`() =
         androidx.compose.ui.test.v2.runComposeUiTest {
@@ -333,8 +331,7 @@ class WindowGroupTabsTest {
                     waitForIdle()
                     val wizardClient = clients.single()
                     assertEquals(1, wizards.size)
-                    // Stop the clock and back out: Dashboard enters while the wizard's exit
-                    // transition is still running, so composition has not released the wizard.
+                    // Stop the clock and back out: Dashboard enters while the wizard's exit transition still runs.
                     mainClock.autoAdvance = false
                     runBlocking { tab.setScreen(GameScreen.Dashboard) }
                     mainClock.advanceTimeByFrame()
@@ -343,8 +340,7 @@ class WindowGroupTabsTest {
                     assertEquals(1, dashboardMounted, "the dashboard did not enter")
                     assertEquals(1, wizardMounted, "the wizard left before its exit transition ended")
                     assertFalse(wizardClient.closed, "the wizard's client closed before it was reopened")
-                    // Reopen before that exit ends, and let the production observer compose it: the
-                    // same wizard store and SGE client come back on the tab's navigation stack.
+                    // Reopen before that exit ends: the same wizard store and SGE client come back on the tab's stack.
                     runBlocking { tab.setScreen(GameScreen.NewGameState) }
                     mainClock.advanceTimeByFrame()
                     mainClock.advanceTimeByFrame()
@@ -352,9 +348,8 @@ class WindowGroupTabsTest {
                     assertFalse(wizardClient.closed, "the reopened wizard's client closed")
                     assertEquals(1, clients.size)
                     assertEquals(1, wizards.size) // the reopened wizard reused its own view model
-                    // Another tab is selected while the exit transition was still running: the
-                    // production observer must wait for composition to release the tab, and the
-                    // reopened wizard must keep its store and client as the tab leaves.
+                    // Another tab is selected while the exit transition runs: the production observer
+                    // must wait for composition, and the reopened wizard keeps its store and client.
                     group.selectTab(other)
                     mainClock.advanceTimeBy(2_000) // the tab leaves composition
                     waitForIdle()
@@ -394,8 +389,7 @@ class WindowGroupTabsTest {
                 TabbedContent(active.value, group::viewModelStoreOwner, group::dockHost) { tab ->
                     dockHosts[tab] = LocalDesktopDockHost.current
                     CompositionLocalProvider(LocalViewModelStoreOwner provides rememberViewModelStoreOwner(group.navigationProvider(tab))) {
-                        models[tab] =
-                            viewModel { TrackingViewModel() }
+                        models[tab] = viewModel { TrackingViewModel() }
                     }
                     if (requestedBy.value === tab) {
                         WarlockDialog(
@@ -472,19 +466,8 @@ class WindowGroupTabsTest {
     @Test
     fun `a suspended close selects a live neighbour, saves its bounds, and stops retaining it`() =
         runBlocking {
-            val tabs = List(2) { GameState() }
             val saved = mutableMapOf<String, MainWindowBounds>()
-            val group =
-                GameWindowGroup(
-                    1,
-                    tabs[0],
-                    TabWindowBounds {
-                        id,
-                        value,
-                        ->
-                        saved[id] = value
-                    },
-                ).apply { addTab(tabs[1], select = false) }
+            val (group, tabs) = twoTabs(TabWindowBounds { id, value -> saved[id] = value })
             val (first, second) = tabs
             group.selectTab(second)
             group.bounds.resume(second, "A")
@@ -561,8 +544,7 @@ class WindowGroupTabsTest {
                         waitForIdle()
                         assertEquals(2, wizards.size)
                         assertNotSame(wizard, wizards.last()) // the finished wizard's store was cleared
-                        // A group close must wait for the still-mounted wizard's store: its clear
-                        // closes the login socket, which has to happen before the group leaves.
+                        // A group close waits for the still-mounted wizard's store: its clear closes the login socket.
                         val groups = checkingGroups { assertTrue(clients.last().closed, "the wizard closed before removal") }
                         groups += group
                         CoroutineScope(closeJob + Edt).launch { WindowGroupCloser(groups, Any(), {}, {}).closeGroup(group) {} }
@@ -775,8 +757,10 @@ class WindowGroupTabsTest {
                 object : DecoratedWindowScope {
                     override val state = DecoratedWindowState.of()
                 }
+            var model: GameViewModel? = null
             try {
                 runBlocking { container.gameViewModelFactory.connect(client, "key", registry, tab) }
+                model = (tab.screen as? GameScreen.ConnectedGameState)?.viewModel
                 setContent {
                     if (group.activeTab === tab) {
                         windowScope.WarlockApp(
@@ -792,8 +776,7 @@ class WindowGroupTabsTest {
                             showUpdateDialog = {},
                             sgeSettings = SgeSettings("localhost", 1, ByteArray(0), secure = false),
                             viewModelStoreProvider = group.navigationProvider(tab),
-                            // The production File menu item and Dashboard binding, rendered plainly:
-                            // Jewel's widgets ship a class file this test JVM cannot load.
+                            // The production File menu item and Dashboard binding, for a JVM Jewel's widgets cannot load.
                             titleBarContent = { menus, dashboard -> TestTitleBar(menus, dashboard) },
                             content = {},
                         )
@@ -810,9 +793,10 @@ class WindowGroupTabsTest {
                 waitUntil(timeoutMillis = 5_000) { client.disconnected.value }
                 verify(tab)
             } finally {
-                // Let a gated quit finish, stop the close, and close the client even if an assertion failed.
+                // Let a gated quit finish, stop the close, then close the fixture's model and client even on failure.
                 client.release.complete(Unit)
                 job.cancelAndJoin()
+                runCatching { model?.close() }
                 runCatching { client.close() }
             }
         }

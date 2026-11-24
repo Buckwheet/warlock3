@@ -116,8 +116,7 @@ class TabbedWindowStateTest {
                 tab.setScreen(GameScreen.NewGameState)
                 val provider = group.navigationProvider(tab) // the wizard's destination is mounted
                 val wizardStore = provider.getOrCreate(GameScreen.NewGameState.storeKey())
-                val wizard =
-                    ViewModelProvider.create(wizardStore, ViewModelProvider.NewInstanceFactory()).get(TrackingViewModel::class)
+                val wizard = ViewModelProvider.create(wizardStore, ViewModelProvider.NewInstanceFactory()).get(TrackingViewModel::class)
                 group.tabMount(tab)
                 tab.setScreen(GameScreen.Dashboard) // the exit transition starts
                 group.selectTab(other) // selected away before composition applies the switch
@@ -430,8 +429,7 @@ class TabbedWindowStateTest {
             secondCharacter.value = GameCharacter("A", "TEST", "A") // the same character as the first tab
             waitForIdle()
             assertEquals("A", collected)
-            val secondBounds =
-                bounds.restore(second, collected) { MainWindowBounds(20, 20, 500, 400) }.bounds
+            val secondBounds = bounds.restore(second, collected) { MainWindowBounds(20, 20, 500, 400) }.bounds
             assertEquals(1000, restoredWindowSize(secondLaunch, secondBounds, DpSize(640.dp, 480.dp)).width.value.toInt())
             bounds.resume(second, "A")
             bounds.sample((second to "A") to MainWindowBounds(30, 30, 600, 500))
@@ -595,10 +593,11 @@ class TabbedWindowStateTest {
             val first = GameState().apply { initialBounds = WindowBounds(width = 1000) }
             val second = GameState().apply { initialBounds = WindowBounds(width = 700) }
             val bounds = TabWindowBounds { _, _ -> }
-            val windowState = WindowState(size = DpSize(640.dp, 480.dp))
+            val windowState = WindowState(size = DpSize(640.dp, 480.dp), position = WindowPosition(10.dp, 10.dp))
             var active = first
             // Both launch while selected, so the shared window ends up showing the second's width.
             placeTabWindow(bounds, windowState, first, null, { null }, { active === first }, { null })
+            windowState.size = DpSize(1100.dp, 700.dp) // the user resizes the first tab before leaving it
             active = second
             placeTabWindow(bounds, windowState, second, null, { null }, { active === second }, { null })
             assertEquals(
@@ -606,45 +605,72 @@ class TabbedWindowStateTest {
                 windowState.size.width.value
                     .toInt(),
             )
-            // The first identifies in the background; selecting it restores the width it actually
-            // had, which the second tab's 700 has since replaced in the shared window.
+            // Selecting the first tab starts from its own geometry, before its character arrives, not the second's.
             active = first
+            placeTabWindow(bounds, windowState, first, null, { null }, { active === first }, { null })
+            assertEquals(
+                1100,
+                windowState.size.width.value
+                    .toInt(),
+            )
+            // Its character arrives; the identification keeps the width the tab was showing.
             placeTabWindow(bounds, windowState, first, "char-1", { null }, { active === first }, { null })
             assertEquals(
-                1000,
+                1100,
                 windowState.size.width.value
                     .toInt(),
             )
         }
 
     @Test
-    fun `a lone launch axis survives a switch away before its platform write lands`() =
+    fun `a lone launch axis survives a switch away and publishes no fabricated position`() =
         runBlocking {
-            val first = GameState().apply { initialBounds = WindowBounds(positionX = 500) }
-            val second = GameState()
-            val bounds = TabWindowBounds { _, _ -> }
-            val windowState = WindowState(size = DpSize(640.dp, 480.dp))
-            var active = first
-            val placements = Channel<CompletableDeferred<WindowPosition>>(Channel.UNLIMITED)
-
-            suspend fun place(tab: GameState) =
-                placeTabWindow(bounds, windowState, tab, "char-1", { null }, { active === tab }) {
-                    CompletableDeferred<WindowPosition>().also { placements.send(it) }.await()
+            for (launch in listOf(WindowBounds(positionX = 500), WindowBounds(positionY = 300))) {
+                val tab = GameState().apply { initialBounds = launch }
+                val other = GameState()
+                val saved = mutableMapOf<String, MainWindowBounds>()
+                val bounds = TabWindowBounds { id, value -> saved[id] = value }
+                val windowState = WindowState(size = DpSize(640.dp, 480.dp))
+                // Production's own observer: every emitted geometry is sampled for the next save.
+                val observer =
+                    launch(Dispatchers.Unconfined) {
+                        bounds.observe { windowState.currentBounds() }.collect { bounds.sample(it) }
+                    }
+                try {
+                    val platform = CompletableDeferred<WindowPosition>()
+                    val waiting = CompletableDeferred<Unit>()
+                    var active = tab
+                    val placing =
+                        launch {
+                            placeTabWindow(bounds, windowState, tab, "char-1", { null }, { active === tab }) {
+                                waiting.complete(Unit)
+                                platform.await()
+                            }
+                        }
+                    // Identified, waiting for the platform's other axis; bounded so a lost axis fails, not hangs.
+                    withTimeout(5_000) { waiting.await() }
+                    Snapshot.sendApplyNotifications()
+                    assertNull(bounds.owner) // the lone axis is still pending: nothing is published
+                    active = other // the user switches away before the platform places the window
+                    bounds.restore(other, null) { null }
+                    Snapshot.sendApplyNotifications()
+                    assertTrue(saved.isEmpty()) // a fabricated zero never reached the character
+                    platform.complete(WindowPosition(30.dp, 40.dp)) // too late: its tab no longer owns it
+                    placing.join()
+                    assertEquals(WindowPosition.PlatformDefault, windowState.position) // the stale write did not land
+                    // Selecting it again still requests the launched axis; only the platform's other axis completes it.
+                    active = tab
+                    placeTabWindow(bounds, windowState, tab, "char-1", { null }, { active === tab }) {
+                        WindowPosition(30.dp, 40.dp)
+                    }
+                    Snapshot.sendApplyNotifications()
+                    val (x, y) = if (launch.positionX != null) 500 to 40 else 30 to 300
+                    assertEquals(WindowPosition(x.dp, y.dp), windowState.position)
+                    bounds.restore(other, "char-2") { null } // switching away saves what the tab showed
+                    assertEquals(MainWindowBounds(x, y, 640, 480), saved["char-1"])
+                } finally {
+                    observer.cancelAndJoin()
                 }
-            val placingFirst = launch { place(first) }
-            // Identified, waiting for the platform's other axis; bounded so a lost axis fails, not hangs.
-            val firstPlacement = withTimeout(5_000) { placements.receive() }
-            active = second
-            place(second) // the switch takes the window before the first tab's write lands
-            firstPlacement.complete(WindowPosition(30.dp, 40.dp)) // too late: the first tab no longer owns it
-            placingFirst.join()
-            assertEquals(WindowPosition.PlatformDefault, windowState.position) // the stale write did not land
-
-            active = first // selecting it again must still request the axis the launch named
-            val placingAgain = launch { place(first) }
-            val secondPlacement = withTimeout(5_000) { placements.receive() }
-            secondPlacement.complete(WindowPosition(30.dp, 40.dp))
-            placingAgain.join()
-            assertEquals(WindowPosition(500.dp, 40.dp), windowState.position)
+            }
         }
 }

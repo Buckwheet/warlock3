@@ -981,10 +981,13 @@ internal class SgeLaunchSettings(
         }
 }
 
-/** The window's geometry as the bounds store keeps it, sampled from what it actually shows. */
-private fun WindowState.currentBounds(): MainWindowBounds {
+/**
+ * The window's geometry as the bounds store keeps it, sampled from what it actually shows. Null
+ * until the platform places the window: a fabricated (0, 0) must not reach a saved record.
+ */
+internal fun WindowState.currentBounds(): MainWindowBounds? {
     val size = this.size
-    val position = this.position
+    val position = this.position as? WindowPosition.Absolute ?: return null
     return MainWindowBounds(
         position.x.value.toInt(),
         position.y.value.toInt(),
@@ -1015,9 +1018,10 @@ internal fun restoredWindowSize(
     live: MainWindowBounds? = null,
 ): DpSize {
     // A launched axis already on screen keeps the tab's own live value (the launch itself, or the
-    // user's edit before a switch), never the geometry another tab left in the shared window.
-    val width = launch?.width?.dp ?: pinned?.width?.let { live?.width?.dp ?: current.width }
-    val height = launch?.height?.dp ?: pinned?.height?.let { live?.height?.dp ?: current.height }
+    // user's edit before a switch), never the geometry another tab left in the shared window. A tab
+    // returning to the window shows the size it last had, even before its character is known.
+    val width = launch?.width?.dp ?: pinned?.width?.let { live?.width?.dp ?: current.width } ?: live?.width?.takeIf { it >= 240 }?.dp
+    val height = launch?.height?.dp ?: pinned?.height?.let { live?.height?.dp ?: current.height } ?: live?.height?.takeIf { it >= 240 }?.dp
     return DpSize(
         width = width ?: saved?.width?.takeIf { it >= 240 }?.dp ?: current.width,
         height = height ?: saved?.height?.takeIf { it >= 240 }?.dp ?: current.height,
@@ -1035,11 +1039,13 @@ internal fun restoredWindowPosition(
     val x =
         launch?.positionX
             ?: pinned?.positionX?.let { live?.x ?: onScreen?.x?.value?.toInt() ?: it }
+            ?: live?.x
             ?: saved?.x
             ?: return null
     val y =
         launch?.positionY
             ?: pinned?.positionY?.let { live?.y ?: onScreen?.y?.value?.toInt() ?: it }
+            ?: live?.y
             ?: saved?.y
             ?: return null
     return WindowPosition(x.dp, y.dp)
@@ -1071,11 +1077,18 @@ internal suspend fun placeTabWindow(
             restoredWindowPosition(launch, restored.bounds, pinned, windowState.position, restored.liveBounds)?.let {
                 windowState.position = it
             }
-            bounds.resume(tab, characterId, restored) // nothing owns the window before this
+            // A tab publishes (and saves) its bounds only once its position is complete: an axis
+            // still waiting for the platform would otherwise be persisted as a fabricated zero.
+            if (pendingAxis == null) bounds.resume(tab, characterId, restored)
         }
     if (!applied) return // a later switch already claimed the window
     val completed = platformAxisPosition(pendingAxis, { windowState.position }, platform) ?: return
-    bounds.commit(tab, restored, isActive, characterId) { windowState.position = completed }
+    bounds.commit(tab, restored, isActive, characterId) {
+        windowState.position = completed
+        // The commit that supplies the missing axis also makes the window samplable, and this is
+        // the commit that clears the pending axis.
+        bounds.resume(tab, characterId, restored)
+    }
 }
 
 /** A launch position whose omitted axis comes from [native], the platform's own placement; never
