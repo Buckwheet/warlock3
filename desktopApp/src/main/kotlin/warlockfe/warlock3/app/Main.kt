@@ -315,6 +315,7 @@ private class WarlockCommand : CliktCommand() {
                 suspend fun closeTabNow(tab: GameState) {
                     val group = windowGroups.firstOrNull { tab in it.tabs } ?: return
                     group.clearStore(tab) // stop a wizard before deciding what connection it left
+                    tab.awaitConnects() // and let a login that is already connecting finish closing
                     closeConnection(tab)
                     val exit =
                         synchronized(admissionLock) {
@@ -588,13 +589,13 @@ private class WarlockCommand : CliktCommand() {
                                     activeBounds?.withPlatformAxis(platform ?: return@LaunchedEffect)?.let { windowState.position = it }
                                 }
                                 LaunchedEffect(windowState, connectedCharacter?.id, activeBounds) {
-                                    val characterId = connectedCharacter?.id ?: return@LaunchedEffect
                                     val saved =
-                                        appContainer.characterSettingsRepository.getMainWindowBounds(characterId) ?: return@LaunchedEffect
-                                    // The selected tab's own overrides win field by field; a partial
-                                    // one leaves the rest of the character's saved bounds in place.
+                                        connectedCharacter?.id
+                                            ?.let { appContainer.characterSettingsRepository.getMainWindowBounds(it) }
+                                    // The selected tab's own overrides win field by field, even when no
+                                    // character bounds were saved; a partial one leaves the rest alone.
                                     windowState.size = restoredWindowSize(activeBounds, saved, windowState.size)
-                                    windowState.position = restoredWindowPosition(activeBounds, saved)
+                                    restoredWindowPosition(activeBounds, saved)?.let { windowState.position = it }
                                 }
                                 LaunchedEffect(windowState) {
                                     snapshotFlow { windowState.size }
@@ -1050,8 +1051,12 @@ internal fun restoredWindowSize(
 
 internal fun restoredWindowPosition(
     launch: WindowBounds?,
-    saved: MainWindowBounds,
-): WindowPosition = WindowPosition(launch?.positionX?.dp ?: saved.x.dp, launch?.positionY?.dp ?: saved.y.dp)
+    saved: MainWindowBounds?,
+): WindowPosition? {
+    val x = launch?.positionX ?: saved?.x ?: return null
+    val y = launch?.positionY ?: saved?.y ?: return null
+    return WindowPosition(x.dp, y.dp)
+}
 
 /** A launch position whose omitted axis comes from [native], the platform's own placement; never
  *  Dp.Unspecified, which the Tao runtime passes to setOuterPosition as NaN. */

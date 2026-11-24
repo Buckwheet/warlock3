@@ -63,6 +63,8 @@ class GameViewModelFactory(
                     ?.viewModel
                     ?.reportScriptsStoppedByReconnect(stoppedScripts)
             }
+        // A tab that began closing while this login set up owns no game: drop it before it can publish.
+        if (!gameState.beginConnect()) return viewModel.discard()
         var shown = false
         try {
             client.connect(key)
@@ -74,6 +76,8 @@ class GameViewModelFactory(
             }
         } finally {
             if (!shown) viewModel.discard()
+            // Teardown of the tab awaits this, so the client above is closed before it returns.
+            gameState.endConnect()
         }
     }
 

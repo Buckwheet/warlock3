@@ -18,6 +18,7 @@ import kotlinx.coroutines.launch
 import warlockfe.warlock3.compose.AppContainer
 import warlockfe.warlock3.compose.desktop.shim.WarlockAlertDialog
 import warlockfe.warlock3.compose.desktop.shim.WarlockButton
+import warlockfe.warlock3.compose.desktop.shim.LocalWindowActive
 import warlockfe.warlock3.compose.desktop.ui.DesktopMainScreen
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopReconnectingDialog
 import warlockfe.warlock3.compose.model.GameScreen
@@ -187,7 +188,7 @@ fun DecoratedWindowScope.WarlockApp(
         currentCharacterName = currentCharacter?.name,
     )
     // Between the title bar and the screen, so the strip never covers the menu.
-    tabStrip()
+    if (LocalWindowActive.current) tabStrip()
 
     if (showWraythCharacterSelect) {
         SelectCharacterDialog(

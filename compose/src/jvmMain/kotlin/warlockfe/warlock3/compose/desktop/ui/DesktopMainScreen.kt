@@ -10,6 +10,7 @@ import androidx.compose.ui.Modifier
 import org.jetbrains.jewel.foundation.theme.JewelTheme
 import org.jetbrains.jewel.ui.component.Text
 import warlockfe.warlock3.compose.MainScreen
+import warlockfe.warlock3.compose.LocalTabVisible
 import warlockfe.warlock3.compose.desktop.shim.WarlockButton
 import warlockfe.warlock3.compose.desktop.ui.dashboard.DesktopDashboardView
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopGameView
@@ -42,21 +43,18 @@ fun DesktopMainScreen(
         sgeSettings = sgeSettings,
         modifier = modifier,
         dashboardContent = { viewModel, connectToSge ->
-            DesktopDashboardView(viewModel = viewModel, connectToSGE = connectToSge)
+            if (LocalTabVisible.current) DesktopDashboardView(viewModel = viewModel, connectToSGE = connectToSge)
         },
         wizardContent = { viewModel, onCancel ->
-            DesktopSgeWizard(viewModel = viewModel, onCancel = onCancel)
+            if (LocalTabVisible.current) DesktopSgeWizard(viewModel = viewModel, onCancel = onCancel)
         },
         gameContent = { viewModel, _ ->
             // Dashboard navigation lives in the desktop title bar (see TitleBarView), so the game
             // view no longer needs the navigate-to-dashboard callback.
-            DesktopGameView(
-                viewModel = viewModel,
-                sideBarVisible = sideBarVisible,
-            )
+            if (LocalTabVisible.current) DesktopGameView(viewModel = viewModel, sideBarVisible = sideBarVisible)
         },
         errorContent = { message, onDismiss ->
-            DesktopErrorScreen(message = message, onDismiss = onDismiss)
+            if (LocalTabVisible.current) DesktopErrorScreen(message = message, onDismiss = onDismiss)
         },
     )
 }

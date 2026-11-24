@@ -82,6 +82,7 @@ internal class GameWindowGroup(
         closing = true
         val toClose = tabs.toList()
         toClose.forEach { clearStore(it) }
+        toClose.forEach { it.awaitConnects() }
         repeat(2) { toClose.forEach { close(it) } }
         closeAll()
     }

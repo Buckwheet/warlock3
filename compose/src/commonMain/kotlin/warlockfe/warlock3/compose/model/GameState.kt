@@ -4,9 +4,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.core.sge.SgeSettings
+import kotlin.time.Duration.Companion.seconds
 
 data class WindowBounds(
     val width: Int? = null,
@@ -30,6 +34,18 @@ class GameState {
     fun beginClose() {
         closing = true
     }
+
+    private val pendingConnects = MutableStateFlow(0)
+
+    /** Registers a login that is still connecting; false once the tab is closing. */
+    fun beginConnect(): Boolean = if (closing) false else true.also { pendingConnects.value++ }
+
+    fun endConnect() {
+        pendingConnects.value--
+    }
+
+    /** Waits for connections registered by [beginConnect] to publish or be refused before teardown. */
+    suspend fun awaitConnects() = withTimeoutOrNull(2.seconds) { pendingConnects.first { it == 0 } }
 
     /** This window's SGE settings, including any overrides forwarded with its launch. */
     var sgeSettings: SgeSettings? = null

@@ -3,6 +3,7 @@ package warlockfe.warlock3.compose
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
@@ -23,6 +24,9 @@ import warlockfe.warlock3.compose.ui.sge.SgeViewModelFactory
 import warlockfe.warlock3.compose.util.SafeUriHandler
 import warlockfe.warlock3.core.client.GameCharacter
 import warlockfe.warlock3.core.sge.SgeSettings
+
+/** False in a desktop tab hidden behind another: its destinations keep their stores but draw nothing. */
+val LocalTabVisible = compositionLocalOf { true }
 
 /**
  * The shared app navigation host for both desktop and mobile. The current [GameState.screen] is
