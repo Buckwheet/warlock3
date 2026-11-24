@@ -99,7 +99,6 @@ import warlockfe.warlock3.compose.desktop.shim.WarlockOutlinedButton
 import warlockfe.warlock3.compose.desktop.theme.WarlockDesktopTheme
 import warlockfe.warlock3.compose.desktop.theme.WarlockTitleBar
 import warlockfe.warlock3.compose.desktop.ui.game.DetachedGameWindows
-import warlockfe.warlock3.compose.desktop.ui.game.DetachedWindowsForTab
 import warlockfe.warlock3.compose.desktop.ui.settings.DesktopCrashReportingNotice
 import warlockfe.warlock3.compose.generated.resources.Res
 import warlockfe.warlock3.compose.generated.resources.app_icon
@@ -572,17 +571,14 @@ private class WarlockCommand : CliktCommand() {
                             }
                         }
                         // The windows torn off this window's dock, alongside it rather than inside
-                        // it, and never the panes of a connection this one replaced.
-                        val dockHost = group.activeDockHost
-                        val dockViewModel = connectedScreen?.viewModel
-                        if (dockViewModel != null && dockHost.hasStateFrom(dockViewModel)) {
-                            DetachedWindowsForTab(activeTab, dockViewModel) {
-                                DetachedGameWindows(
-                                    dockHost = dockHost,
-                                    viewModel = dockViewModel,
-                                    skin = skin,
-                                )
-                            }
+                        // it, and never the panes of a connection this one replaced. A close unmounts
+                        // them at once, before its teardown can suspend.
+                        GroupDetachedWindows(group, activeTab, connectedScreen?.viewModel) { viewModel, dockHost ->
+                            DetachedGameWindows(
+                                dockHost = dockHost,
+                                viewModel = viewModel,
+                                skin = skin,
+                            )
                         }
                     }
                 }

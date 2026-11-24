@@ -63,6 +63,7 @@ import org.jetbrains.jewel.ui.component.IconButton
 import org.jetbrains.jewel.ui.component.Text
 import org.jetbrains.jewel.ui.icon.IconKey
 import org.jetbrains.jewel.ui.icons.AllIconsKeys
+import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.SkinObject
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.compose.ui.game.GameWindowStyles
@@ -133,6 +134,8 @@ fun DetachedWindowsForTab(
     viewModel: GameViewModel?,
     content: @Composable () -> Unit,
 ) {
+    // A closing tab's teardown may suspend; its panes have to go the moment it starts, not when it ends.
+    if ((tab as? GameState)?.closing == true) return
     key(tab, viewModel) { content() }
 }
 

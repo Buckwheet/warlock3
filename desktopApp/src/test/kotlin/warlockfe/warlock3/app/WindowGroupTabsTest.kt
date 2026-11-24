@@ -981,6 +981,102 @@ class WindowGroupTabsTest {
         }
 
     /**
+     * A close can suspend in its teardown; the panes its tab tore off must leave the moment it
+     * starts, or they stay interactive after the close has flushed the layout they belong to.
+     */
+    @Test
+    fun `a close unmounts its tab's detached panes before the teardown finishes`() =
+        listOf(false, true).forEach(::assertDetachedPanesUnmountOnClose)
+
+    private fun assertDetachedPanesUnmountOnClose(closeWindow: Boolean) =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp(if (closeWindow) "warlock-group-panes-close" else "warlock-tab-panes-close") { container ->
+                val tab = GameState()
+                val group = GameWindowGroup(1, tab)
+                val groups = mutableListOf<GameWindowGroup>(group)
+                var model: GameViewModel? = null
+                var paneMounted = false
+                val teardownReached = CompletableDeferred<Unit>()
+                val letTeardownFinish = CompletableDeferred<Unit>()
+                var exiting = false
+                try {
+                    val registry = container.windowRegistryFactory.create()
+                    val client = ConnectedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
+                    setContent {
+                        val viewModel = (tab.screen as? GameScreen.ConnectedGameState)?.viewModel
+                        GroupDetachedWindows(group, group.activeTab, viewModel) { connected, dockHost ->
+                            val state = dockHost.stateFor(connected)
+                            if (state != null) {
+                                DisposableEffect(connected) {
+                                    paneMounted = true
+                                    onDispose { paneMounted = false }
+                                }
+                                FloatingDockWindows(state) { }
+                            }
+                        }
+                    }
+                    runBlocking { container.gameViewModelFactory.connect(client, "key", registry, tab) }
+                    val connectedModel = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
+                    model = connectedModel
+                    runOnIdle { group.dockHost(tab).publish(connectedModel, dockState("pane", WindowBounds(20f, 30f, 320f, 240f))) }
+                    waitForIdle()
+                    assertTrue(paneMounted)
+
+                    val closing = CompletableDeferred<Unit>()
+                    CoroutineScope(Dispatchers.Default).launch {
+                        val closer = WindowGroupCloser(groups, Any(), {}, { exiting = true })
+                        val closeConnection: suspend (GameState) -> Unit = { state ->
+                            (state.screen as? GameScreen.ConnectedGameState)?.viewModel?.close()
+                            teardownReached.complete(Unit)
+                            letTeardownFinish.await()
+                        }
+                        if (closeWindow) closer.closeGroup(group, closeConnection) else closer.closeTab(tab, closeConnection)
+                        closing.complete(Unit)
+                    }
+                    // The close is now suspended in teardown, having marked the tab or the window closing.
+                    waitUntil(timeoutMillis = 5_000) { teardownReached.isCompleted }
+                    waitForIdle()
+                    assertFalse(closing.isCompleted, "the teardown was not held")
+                    assertFalse(paneMounted, "the detached pane stayed mounted while the close was still running")
+                    assertTrue(group in groups)
+                    assertFalse(exiting)
+
+                    letTeardownFinish.complete(Unit)
+                    waitUntil(timeoutMillis = 5_000) { closing.isCompleted }
+                    assertTrue(groups.isEmpty())
+                    assertTrue(exiting)
+                } finally {
+                    letTeardownFinish.complete(Unit)
+                    model?.let { runBlocking { it.close() } }
+                    group.clearStore(tab)
+                    runBlocking { container.close() }
+                }
+            }
+        }
+
+    /** The nested guard: a caller drawing a tab's panes directly must drop them when it closes. */
+    @Test
+    fun `detached panes drop a tab that starts closing`() =
+        runComposeUiTest {
+            val tab = GameState()
+            var mounted = false
+            setContent {
+                DetachedWindowsForTab(tab, null) {
+                    DisposableEffect(Unit) {
+                        mounted = true
+                        onDispose { mounted = false }
+                    }
+                }
+            }
+            waitForIdle()
+            assertTrue(mounted)
+            runOnIdle { tab.beginClose() }
+            waitForIdle()
+            assertFalse(mounted)
+        }
+
+    /**
      * A reconnect publishes its replacement before the old model has stopped its dock. Closing the
      * tab - or the window - must still wait for that retirement before the last window exits.
      */
@@ -1010,8 +1106,11 @@ class WindowGroupTabsTest {
                     )
                 }
                 var exiting = false
+                val replacementClosed = CompletableDeferred<Unit>()
                 val closeConnection: suspend (GameState) -> Unit = { state ->
                     (state.screen as? GameScreen.ConnectedGameState)?.viewModel?.close()
+                    // The closer has finished with the replacement; only the retirement is left.
+                    replacementClosed.complete(Unit)
                 }
                 // The old dock's NonCancellable finalizer holds the join open; retirement and the close wait.
                 val dockStopping = CompletableDeferred<Unit>()
@@ -1040,6 +1139,9 @@ class WindowGroupTabsTest {
                             if (closeWindow) closer.closeGroup(group, closeConnection) else closer.closeTab(tab, closeConnection)
                             closing.complete(Unit)
                         }
+                    // Prove the closer reached the retirement wait: a slow replacement close must not
+                    // stand in for the block this test is about.
+                    withTimeout(5_000) { replacementClosed.await() }
                     assertNull(
                         withTimeoutOrNull(300) { closing.await() },
                         "the close must wait for the replaced model's retirement",

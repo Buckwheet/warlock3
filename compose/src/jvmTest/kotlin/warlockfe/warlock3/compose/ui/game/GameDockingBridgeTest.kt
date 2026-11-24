@@ -582,7 +582,11 @@ class GameDockingBridgeTest {
                 }
                 // ...then a reconcile that opens another window; it must not fold the move in.
                 gameModel.openWindow("room")
-                waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("room")) == true }
+                // Wait for that reconcile pass to finish recording its baseline, not merely to have
+                // opened the window: a close in the gap could save the move on a layout difference.
+                waitUntil(timeoutMillis = 5_000) {
+                    dock?.isOpen(DockableId("room")) == true && !gameModel.dockSession.inProgrammaticLayout
+                }
                 waitUntil(timeoutMillis = 5_000) { gameModel.dockSession.hasUserEdit }
 
                 // The close is the first operation that can save the move: flush, then join the held scope.

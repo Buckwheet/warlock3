@@ -10,9 +10,11 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
+import warlockfe.warlock3.compose.desktop.ui.game.DetachedWindowsForTab
 import warlockfe.warlock3.compose.desktop.ui.game.LocalDesktopDockHost
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
+import warlockfe.warlock3.compose.ui.game.GameViewModel
 
 /** Draws only the selected tab; its stores, connection and dock host stay with the owning group. */
 @Composable
@@ -38,6 +40,25 @@ internal fun TabbedContent(
             LocalViewModelStoreOwner provides storeOf(activeTab),
             LocalDesktopDockHost provides dockHostOf(activeTab),
         ) { content(activeTab) }
+    }
+}
+
+/**
+ * Draws the panes [activeTab] has torn off [group]'s dock, and nothing once either it or the window
+ * starts closing. A close suspends in its teardown; a pane still mounted could be moved after the
+ * close has already flushed the layout it belongs to.
+ */
+@Composable
+internal fun GroupDetachedWindows(
+    group: GameWindowGroup,
+    activeTab: GameState,
+    viewModel: GameViewModel?,
+    content: @Composable (GameViewModel, DesktopDockHost) -> Unit,
+) {
+    if (group.closing || activeTab.closing) return
+    val dockHost = group.dockHost(activeTab)
+    if (viewModel != null && dockHost.hasStateFrom(viewModel)) {
+        DetachedWindowsForTab(activeTab, viewModel) { content(viewModel, dockHost) }
     }
 }
 
