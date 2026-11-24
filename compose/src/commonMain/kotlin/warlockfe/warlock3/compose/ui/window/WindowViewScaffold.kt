@@ -301,16 +301,11 @@ private fun WindowViewContent(
         }
     }
 
-    // One press observer for the whole content area. Its coordinates are the container's - the same
-    // origin [actionContextMenu] anchors the popup against - so a row needs no position bookkeeping
-    // of its own to translate a click into a menu anchor.
     Box(
-        modifier
-            .fillMaxSize()
-            .onPress(PointerEventPass.Initial) { event ->
-                Logger.d { "Click: $event" }
-                clickOffset = event.changes.firstOrNull()?.position
-            },
+        modifier.fillMaxSize().onPress(PointerEventPass.Initial) { event ->
+            Logger.d { "Click: $event" }
+            clickOffset = event.changes.firstOrNull()?.position
+        },
     ) {
         // Keyed because the phone runs every tab through this one call site: a shared state would
         // carry a selection into the next window, anchored in rows that are already gone.
@@ -527,10 +522,10 @@ private fun WindowViewContent(
                 modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
             )
         }
-    }
-
-    if (menuData != null && menuData.id == openMenuId) {
-        actionContextMenu(clickOffset, menuData) { openMenuId = null }
+        // Anchors to this box rather than the enclosing Column, which sits above the header.
+        if (menuData != null && menuData.id == openMenuId) {
+            actionContextMenu(clickOffset, menuData) { openMenuId = null }
+        }
     }
 
     // Jump the current find match into view. While find is active, suppress the sticky auto-scroll
