@@ -1674,4 +1674,98 @@ class GameDockingTest {
             assertNotNull(savedSpots, "the retry must still have the spots the failed attempt encoded")
             assertNotNull(DockSpotMemory().apply { restore(savedSpots) }.peek("thoughts"))
         }
+
+    /**
+     * A close persists the arrangement the live dock shows while the capture queued before it still
+     * carries the superseded one, and the close's spots write fails. Releasing that capture must
+     * retry the spots the close dropped without writing its pre-undo layout back over the one the
+     * close stored - only the layout the close confirmed is out of date, not the spots beside it.
+     */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun aQueuedCaptureRetriesTheSpotsWithoutOverwritingTheLayoutACloseStored() =
+        runTest {
+            val state = newState()
+            val session =
+                GameDockSession().apply {
+                    this.state = state
+                    saveDebounce = 20.milliseconds
+                }
+            session.restoreFinished.complete(Unit)
+            val open =
+                openWindows(
+                    MAIN_WINDOW_NAME to WindowLocation.CENTER,
+                    "thoughts" to WindowLocation.LEFT,
+                    "room" to WindowLocation.CENTER,
+                )
+            reconcile(state, open, register(state), session.spots)
+            session.markProgrammaticLayout()
+            session.recordStoredLayout()
+
+            var stored: String? = DockingPersistence.encode(state.captureLayout())
+            val layoutWrites = mutableListOf<String>()
+            val spotWrites = mutableListOf<String>()
+            backgroundScope.launch {
+                session.saveArrangement(
+                    {
+                        layoutWrites += it
+                        stored = it
+                        true
+                    },
+                    {
+                        spotWrites += it
+                        true
+                    },
+                    { true },
+                )
+            }
+            testScheduler.runCurrent()
+
+            // A close is captured, then undone before its debounce expires: the capture queued here
+            // carries the pre-undo layout, the close below the one the live dock settled on.
+            reconcile(state, open - "thoughts", register(state), session.spots)
+            Snapshot.sendApplyNotifications()
+            testScheduler.runCurrent()
+            assertTrue(session.hasPendingSave, "the close must be captured and waiting out its debounce")
+            val preUndo = DockingPersistence.encode(state.captureLayout())
+            reconcile(state, open - "room", register(state), session.spots)
+            val undo = DockingPersistence.encode(state.captureLayout())
+            assertNotEquals(preUndo, undo, "the undo must differ from the capture queued before it")
+
+            // The close writes the undo before the observer sees it, and its spots write hangs: the
+            // queued capture's debounce expires while the close still holds the save lock.
+            val writingSpots = CompletableDeferred<Unit>()
+            val releaseSpots = CompletableDeferred<Unit>()
+            backgroundScope.launch {
+                session.flushPendingArrangement(
+                    {
+                        layoutWrites += it
+                        stored = it
+                        true
+                    },
+                    {
+                        spotWrites += it
+                        writingSpots.complete(Unit)
+                        releaseSpots.await()
+                        false
+                    },
+                    { true },
+                )
+            }
+            testScheduler.runCurrent()
+            assertTrue(writingSpots.isCompleted, "the close must be suspended in its spots write")
+            assertEquals(listOf(undo), layoutWrites, "the close must store the undo")
+            testScheduler.advanceTimeBy(1_000)
+            testScheduler.runCurrent()
+
+            // The close's spots write fails, which frees the capture queued before it.
+            releaseSpots.complete(Unit)
+            testScheduler.runCurrent()
+
+            assertEquals(undo, stored, "the retry must leave the undo the close stored in place")
+            assertEquals(listOf(undo), layoutWrites, "the queued capture must not write its older layout")
+            assertEquals(2, spotWrites.size, "the retry must write the spots the close dropped")
+            assertNotNull(DockSpotMemory().apply { restore(spotWrites.last()) }.peek("room"))
+            assertFalse(session.hasPendingSave, "the retry must clear the spots it stored")
+        }
 }

@@ -325,7 +325,11 @@ internal class GameDockSession {
     // older capture is not put back on top of it.
     @Volatile
     private var observedChanges = 0L
-    private var flushedChanges = 0L
+
+    // The change whose layout storage holds. A close advances it as soon as the layout lands, before
+    // the spots beside it: a spots failure leaves them owed, but must not free a capture queued
+    // before that close to write its superseded arrangement back over the one it just confirmed.
+    private var flushedLayoutChanges = 0L
 
     // Numbers the spot sets this session encodes. A set stays pending until a write confirms its
     // version, so a capture taken while that write is in flight can tell whether the set it carries
@@ -409,15 +413,22 @@ internal class GameDockSession {
             }.debounce(saveDebounce)
             .collect { arrangement ->
                 saveMutex.withLock {
-                    // A close wrote this change, or a newer one, already.
-                    if (arrangement.change <= flushedChanges) return@collect
+                    // Only what storage still lacks. A layout a close already confirmed is skipped
+                    // even for a capture queued before that close: writing it would put the
+                    // superseded arrangement back over the one the close stored.
+                    val writeNeeded =
+                        arrangement.change > flushedLayoutChanges && arrangement.layout != storedLayout
+                    // The newest set still owed, read now: a write that finished while this one waited
+                    // out its debounce may already have stored the capture's own set, and a close may
+                    // hold a newer one - the retry writes that, not what this capture happened to
+                    // carry.
+                    val spotsToSave =
+                        newerSpots(pendingSave?.spots, arrangement.spots)
+                            ?.takeIf { it.version > confirmedSpotsVersion }
+                    if (!writeNeeded && spotsToSave == null) return@collect
                     // A failed save keeps the change pending, so closing retries it once storage
-                    // recovers, rather than recording a write that never landed as saved. Both
-                    // parts have to land before the capture counts as written. A layout a close
-                    // already wrote is confirmed here: skip its write and retry only the spots, or
-                    // a capture queued before that close would put its arrangement back over a
-                    // newer one another tab has saved since.
-                    if (arrangement.layout != storedLayout &&
+                    // recovers, rather than recording a write that never landed as saved.
+                    if (writeNeeded &&
                         !writeLayout(arrangement.layout, arrangement.onlyIfAbsent, saveLayout, saveLayoutIfAbsent)
                     ) {
                         return@collect
@@ -426,16 +437,18 @@ internal class GameDockSession {
                     // spots write must leave only them pending, or a user undoing back to the earlier
                     // arrangement would compare equal to what this session still calls stored and the
                     // close would skip writing the undo, leaving this arrangement in the database.
-                    if (!arrangement.onlyIfAbsent) storedLayout = arrangement.layout
-                    // Read now, not when the capture was taken: a write that finished while this one
-                    // waited out its debounce may already have stored the very set it carries, and
-                    // replaying it would put it over newer spots another tab has since saved.
-                    val spots = arrangement.spots?.takeIf { it.version > confirmedSpotsVersion }
-                    if (spots != null && !saveSpots(spots.payload)) return@collect
+                    if (writeNeeded) {
+                        if (!arrangement.onlyIfAbsent) storedLayout = arrangement.layout
+                        flushedLayoutChanges = maxOf(flushedLayoutChanges, arrangement.change)
+                    }
+                    if (spotsToSave != null && !saveSpots(spotsToSave.payload)) return@collect
                     if (pendingSave === arrangement) pendingSave = null
                     // After the pending set is cleared, so confirmation only scrubs a newer capture.
-                    if (spots != null) confirmSpots(spots)
-                    flushedChanges = arrangement.change
+                    if (spotsToSave != null) confirmSpots(spotsToSave)
+                    // A closed session's capture stays pending only for the spots it still owes.
+                    if (pendingSave?.spots == null && (pendingSave?.change ?: 0L) <= flushedLayoutChanges) {
+                        pendingSave = null
+                    }
                 }
             }
     }
@@ -497,12 +510,13 @@ internal class GameDockSession {
                     if (!writeLayout(layout, onlyIfAbsent, saveLayout, saveLayoutIfAbsent)) return
                 }
                 // Storage holds the layout now, whichever branch wrote it: say so before the spots,
-                // so their failure leaves only them pending for the retry.
+                // so their failure leaves only them pending for the retry - and so a capture queued
+                // before this close cannot write its older arrangement while that retry is owed.
                 if (!onlyIfAbsent) storedLayout = layout
+                flushedLayoutChanges = maxOf(flushedLayoutChanges, written)
                 if (spotsToSave != null && !saveSpots(spotsToSave.payload)) return
                 pendingSave = pendingSave?.takeIf { it.change > written }
                 if (spotsToSave != null) confirmSpots(spotsToSave)
-                flushedChanges = written
                 return
             }
             val arrangement = pendingSave ?: return
@@ -512,12 +526,12 @@ internal class GameDockSession {
             // Recorded before the spots write, so a spots failure cannot let a later undo look
             // already stored and be skipped by the close that follows.
             if (!arrangement.onlyIfAbsent) storedLayout = arrangement.layout
+            flushedLayoutChanges = maxOf(flushedLayoutChanges, arrangement.change)
             val spots = arrangement.spots
             if (spots != null && !saveSpots(spots.payload)) return
             if (pendingSave === arrangement) pendingSave = null
             // After the pending set is cleared, so confirmation only scrubs a newer capture.
             if (spots != null) confirmSpots(spots)
-            flushedChanges = arrangement.change
         }
     }
 }
