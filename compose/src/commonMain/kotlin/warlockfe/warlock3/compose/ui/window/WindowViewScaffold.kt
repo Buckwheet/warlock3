@@ -41,9 +41,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onLayoutRectChanged
-import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -303,7 +301,17 @@ private fun WindowViewContent(
         }
     }
 
-    Box(modifier.fillMaxSize()) {
+    // One press observer for the whole content area. Its coordinates are the container's - the same
+    // origin [actionContextMenu] anchors the popup against - so a row needs no position bookkeeping
+    // of its own to translate a click into a menu anchor.
+    Box(
+        modifier
+            .fillMaxSize()
+            .onPress(PointerEventPass.Initial) { event ->
+                Logger.d { "Click: $event" }
+                clickOffset = event.changes.firstOrNull()?.position
+            },
+    ) {
         // Keyed because the phone runs every tab through this one call site: a shared state would
         // carry a selection into the next window, anchored in rows that are already gone.
         val state = key(windowName) { rememberWindowSelectionState() }
@@ -411,33 +419,18 @@ private fun WindowViewContent(
                                     if (lines.rendersContent(index, openWindows)) {
                                         val lineText = line.text ?: return@items
                                         rowPins.PinnedRow(line.serialNumber)
-                                        var positionInParent by remember { mutableStateOf(Offset.Zero) }
                                         Box(
                                             modifier =
                                                 Modifier
                                                     .fillMaxWidth()
                                                     // Fires only on a size change.
                                                     .recordRowHeight(line.serialNumber, measuredHeights)
-                                                    .onGloballyPositioned {
-                                                        positionInParent = it.positionInParent()
-                                                    }.background(
+                                                    .background(
                                                         line.entireLineStyle?.backgroundColor?.toColor()
                                                             ?: Color.Unspecified,
                                                     ).padding(start = streamRowStartPadding, end = streamRowEndPadding),
                                         ) {
                                             BasicText(
-                                                modifier =
-                                                    Modifier
-                                                        // Main pass, unlike the window's other press
-                                                        // observers: this one always ran there.
-                                                        .onPress(PointerEventPass.Main) { event ->
-                                                            Logger.d { "Click: $event" }
-                                                            clickOffset =
-                                                                event.changes
-                                                                    .firstOrNull()
-                                                                    ?.position
-                                                                    ?.let { it + positionInParent }
-                                                        },
                                                 text =
                                                     if (activeFind != null) {
                                                         val ranges =
