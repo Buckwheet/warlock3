@@ -5,7 +5,6 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -35,7 +34,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.WindowState
 import androidx.compose.ui.window.rememberWindowState
-import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.room3.Room
 import androidx.room3.RoomDatabase
 import ca.gosyer.appdirs.AppDirs
@@ -273,8 +271,7 @@ private class WarlockCommand : CliktCommand() {
                     add(GameWindowGroup(id = nextGroupId++, initialTab = state))
                 }
             }
-        // Every tab of every window, in window order: memory reporting and the crash notice care about
-        // the whole app, not just the window that happens to hold them.
+        // Every tab of every window, for memory reporting and the crash notice.
         val allGames by derivedStateOf { windowGroups.flatMap { it.tabs } }
 
         val updater = buildUpdater(clientSettings)
@@ -306,10 +303,14 @@ private class WarlockCommand : CliktCommand() {
                     windowGroups.add(GameWindowGroup(id = nextGroupId++, initialTab = tab))
                 }
 
-                suspend fun closeTabNow(tab: GameState) {
-                    val group = windowGroups.firstOrNull { tab in it.tabs } ?: return
+                suspend fun closeConnection(tab: GameState) {
                     loginJobs.remove(tab)?.cancelAndJoin()
                     (tab.screen as? GameScreen.ConnectedGameState)?.let { runCatching { it.viewModel.close() } }
+                }
+
+                suspend fun closeTabNow(tab: GameState) {
+                    val group = windowGroups.firstOrNull { tab in it.tabs } ?: return
+                    closeConnection(tab)
                     val exit =
                         synchronized(admissionLock) {
                             if (group.closeTab(tab)) windowGroups.remove(group)
@@ -319,15 +320,11 @@ private class WarlockCommand : CliktCommand() {
                 }
 
                 // Closing a window closes every tab it holds, background ones included, before the
-                // group (and with it each tab's store) goes away.
+                // group (and with it each tab's store) goes away. Tabs added meanwhile are refused.
                 suspend fun closeGroupNow(group: GameWindowGroup) {
-                    group.tabs.toList().forEach { tab ->
-                        loginJobs.remove(tab)?.cancelAndJoin()
-                        (tab.screen as? GameScreen.ConnectedGameState)?.let { runCatching { it.viewModel.close() } }
-                    }
+                    group.closeTabs { closeConnection(it) }
                     val exit =
                         synchronized(admissionLock) {
-                            group.closeAll()
                             windowGroups.remove(group)
                             windowGroups.isEmpty().also { if (it) admission.refuseAll() }
                         }
@@ -492,16 +489,15 @@ private class WarlockCommand : CliktCommand() {
                         val characterFlow = connectedScreen?.viewModel?.character ?: flowOf(null)
                         val connectedCharacter by characterFlow.collectAsState(null)
 
-                        // Close a tab as soon as its own connection drops (e.g. an input file
-                        // replayed to EOF) instead of showing the reconnect banner. Every tab is
-                        // watched, not just the visible one: a background connection can drop too.
+                        // Close a tab as soon as its connection drops (e.g. a replayed input file),
+                        // and watch background tabs too: their connection can drop while hidden.
                         group.tabs.forEach { tab ->
                             key(tab) {
                                 if (tab.exitOnDisconnect) {
-                                    val disconnectedFlow =
+                                    val disconnected by (
                                         (tab.screen as? GameScreen.ConnectedGameState)?.viewModel?.disconnected
                                             ?: flowOf(false)
-                                    val disconnected by disconnectedFlow.collectAsState(false)
+                                    ).collectAsState(false)
                                     LaunchedEffect(disconnected) {
                                         if (disconnected) {
                                             println("App ran for ${started.elapsedNow()}")
@@ -521,46 +517,44 @@ private class WarlockCommand : CliktCommand() {
                         ) {
                             val safeClipboard = rememberSafeClipboard()
                             Column(Modifier.fillMaxSize()) {
-                                if (group.tabs.size > 1) {
-                                    GameTabStrip(
-                                        tabs = group.tabs,
-                                        activeTab = activeTab,
-                                        onSelect = { group.selectTab(it) },
-                                        onClose = { closeTab(it) },
-                                        onAdd = { group.addTab(newTabGameState()) },
-                                    )
-                                }
-                                Box(Modifier.weight(1f).fillMaxWidth()) {
-                                    key(activeTab) {
-                                        CompositionLocalProvider(
-                                            LocalViewModelStoreOwner provides group.viewModelStoreOwner(activeTab),
-                                            LocalSkin provides skin,
-                                            LocalDesktopDockHost provides dockHost,
-                                            // A copy that cannot open the system clipboard must not
-                                            // take the app down with it; see [SafeClipboard].
-                                            LocalClipboard provides safeClipboard,
+                                CompositionLocalProvider(
+                                    LocalSkin provides skin,
+                                    LocalDesktopDockHost provides dockHost,
+                                    // A copy that cannot open the system clipboard must not take
+                                    // the app down with it; see [SafeClipboard].
+                                    LocalClipboard provides safeClipboard,
+                                ) {
+                                    TabbedContent(group.tabs, activeTab, group::viewModelStoreOwner) { tab ->
+                                        if (crashReportingConsent == null && !crashNoticeClosed &&
+                                            tab === activeTab && tab === allGames.firstOrNull()
                                         ) {
-                                            if (crashReportingConsent == null &&
-                                                !crashNoticeClosed &&
-                                                activeTab === allGames.firstOrNull()
-                                            ) {
-                                                DesktopCrashReportingNotice(
-                                                    crashReporting = appContainer.crashReporting,
-                                                    onDismiss = { crashNoticeClosed = true },
-                                                )
-                                            }
-                                            WarlockApp(
-                                                title = title,
-                                                warlockVersion = version ?: "Development",
-                                                appContainer = appContainer,
-                                                gameState = activeTab,
-                                                games = allGames,
-                                                openNewWindow = { addGroup(newTabGameState()) },
-                                                openNewTab = { group.addTab(newTabGameState()) },
-                                                showUpdateDialog = { showUpdateDialog = true },
-                                                sgeSettings = activeTab.sgeSettings ?: standardSgeDefaults,
+                                            DesktopCrashReportingNotice(
+                                                crashReporting = appContainer.crashReporting,
+                                                onDismiss = { crashNoticeClosed = true },
                                             )
                                         }
+                                        WarlockApp(
+                                            title = title,
+                                            warlockVersion = version ?: "Development",
+                                            appContainer = appContainer,
+                                            gameState = tab,
+                                            games = allGames,
+                                            openNewWindow = { addGroup(newTabGameState()) },
+                                            openNewTab = { group.addTab(newTabGameState()) },
+                                            tabStrip = {
+                                                if (group.tabs.size > 1) {
+                                                    GameTabStrip(
+                                                        group.tabs,
+                                                        activeTab,
+                                                        { group.selectTab(it) },
+                                                        { closeTab(it) },
+                                                        { group.addTab(newTabGameState()) },
+                                                    )
+                                                }
+                                            },
+                                            showUpdateDialog = { showUpdateDialog = true },
+                                            sgeSettings = tab.sgeSettings ?: standardSgeDefaults,
+                                        )
                                     }
                                 }
                                 LaunchedEffect(windowState, bounds) {

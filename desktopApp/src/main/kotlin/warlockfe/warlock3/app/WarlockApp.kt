@@ -41,6 +41,7 @@ fun DecoratedWindowScope.WarlockApp(
     openNewTab: () -> Unit,
     showUpdateDialog: () -> Unit,
     sgeSettings: SgeSettings,
+    tabStrip: @Composable () -> Unit = {},
 ) {
     var showSettings by remember { mutableStateOf(false) }
     // Which page the settings dialog opens to, plus the window whose editor to focus. Set by a game
@@ -185,6 +186,8 @@ fun DecoratedWindowScope.WarlockApp(
         importWraythSettings = { showWraythCharacterSelect = true },
         currentCharacterName = currentCharacter?.name,
     )
+    // Between the title bar and the screen, so the strip never covers the menu.
+    tabStrip()
 
     if (showWraythCharacterSelect) {
         SelectCharacterDialog(

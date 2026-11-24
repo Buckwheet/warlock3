@@ -21,15 +21,19 @@ internal class GameWindowGroup(
     val tabs = mutableStateListOf(initialTab)
     var activeTab by mutableStateOf(initialTab)
         private set
+    var closing by mutableStateOf(false)
+        private set
     private val stores = mutableMapOf<GameState, GameWindowViewModelStoreOwner>()
 
     /** The store of [game]'s tab, created the first time the tab's content asks for it. */
     fun viewModelStoreOwner(game: GameState): ViewModelStoreOwner = stores.getOrPut(game) { GameWindowViewModelStoreOwner() }
 
+    /** Adds a tab unless the window is closing, when a tab nobody will tear down must not appear. */
     fun addTab(
         game: GameState,
         select: Boolean = true,
     ) {
+        if (closing) return
         if (game !in tabs) tabs.add(game)
         if (select) activeTab = game
     }
@@ -53,6 +57,13 @@ internal class GameWindowGroup(
     /** Closes every tab and clears each tab's store, as closing the window does. */
     fun closeAll() {
         tabs.toList().forEach { closeTab(it) }
+    }
+
+    /** Closes the tabs held when closing began; a tab added while [close] suspends is refused. */
+    suspend fun closeTabs(close: suspend (GameState) -> Unit) {
+        closing = true
+        tabs.toList().forEach { close(it) }
+        closeAll()
     }
 }
 
