@@ -519,7 +519,9 @@ class TabbedWindowStateTest {
         runBlocking {
             val tab = GameState().apply { initialBounds = WindowBounds(width = 1000) }
             val bounds = TabWindowBounds { _, _ -> }
-            val windowState = WindowState(size = DpSize(640.dp, 480.dp))
+            // The platform has already placed the window: its live geometry must not outrank the
+            // character's saved height and position on axes the launch left alone.
+            val windowState = WindowState(size = DpSize(640.dp, 480.dp), position = WindowPosition(50.dp, 60.dp))
             // The dashboard is placed from the forwarded launch before a character names the window.
             placeTabWindow(bounds, windowState, tab, null, { null }, { true }, { null })
             assertEquals(
@@ -527,7 +529,8 @@ class TabbedWindowStateTest {
                 windowState.size.width.value
                     .toInt(),
             )
-            // Login identifies the character; its saved record conflicts with the launched width.
+            // Login identifies the character; its saved record conflicts with the launched width
+            // and with the live height and position.
             placeTabWindow(bounds, windowState, tab, "char-1", { MainWindowBounds(10, 10, 500, 400) }, { true }, { null })
             assertEquals(
                 1000,
@@ -593,7 +596,8 @@ class TabbedWindowStateTest {
             val first = GameState().apply { initialBounds = WindowBounds(width = 1000) }
             val second = GameState().apply { initialBounds = WindowBounds(width = 700) }
             val bounds = TabWindowBounds { _, _ -> }
-            val windowState = WindowState(size = DpSize(640.dp, 480.dp), position = WindowPosition(10.dp, 10.dp))
+            // Native placement is still pending: the first tab's size must be captured anyway.
+            val windowState = WindowState(size = DpSize(640.dp, 480.dp))
             var active = first
             // Both launch while selected, so the shared window ends up showing the second's width.
             placeTabWindow(bounds, windowState, first, null, { null }, { active === first }, { null })
@@ -605,15 +609,16 @@ class TabbedWindowStateTest {
                 windowState.size.width.value
                     .toInt(),
             )
-            // Selecting the first tab starts from its own geometry, before its character arrives, not the second's.
-            active = first
-            placeTabWindow(bounds, windowState, first, null, { null }, { active === first }, { null })
+            // Its character arrives while the second tab is selected; the background identify must
+            // neither take the window nor lose the width the first tab was showing.
+            placeTabWindow(bounds, windowState, first, "char-1", { null }, { active === first }, { null })
             assertEquals(
-                1100,
+                700,
                 windowState.size.width.value
                     .toInt(),
             )
-            // Its character arrives; the identification keeps the width the tab was showing.
+            // Selecting the first tab returns to its own captured width, not the second's.
+            active = first
             placeTabWindow(bounds, windowState, first, "char-1", { null }, { active === first }, { null })
             assertEquals(
                 1100,

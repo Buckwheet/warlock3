@@ -296,7 +296,7 @@ internal class RestoredBounds internal constructor(
     /** Launch axes already on screen: the first character restore keeps their live values. */
     val pinnedBounds: WindowBounds? = null,
     /** The geometry [tab] itself last showed, before another tab took the shared window. */
-    val liveBounds: MainWindowBounds? = null,
+    val liveBounds: WindowBounds? = null,
 )
 
 internal class TabWindowBounds(
@@ -318,7 +318,7 @@ internal class TabWindowBounds(
     private val appliedLaunch = mutableMapOf<GameState, WindowBounds>()
 
     // What each tab last showed, captured when another tab takes the window: it returns to this.
-    private val liveBounds = mutableMapOf<GameState, MainWindowBounds>()
+    private val liveBounds = mutableMapOf<GameState, WindowBounds>()
     private var displaying: GameState? = null
 
     /** The tab and character the geometry on screen belongs to; null while restoring, or on the dashboard. */
@@ -353,7 +353,7 @@ internal class TabWindowBounds(
     suspend fun restore(
         tab: GameState,
         characterId: String?,
-        geometry: () -> MainWindowBounds? = { null },
+        geometry: () -> WindowBounds? = { null },
         load: suspend (String) -> MainWindowBounds?,
     ): RestoredBounds {
         val token = ++restoring

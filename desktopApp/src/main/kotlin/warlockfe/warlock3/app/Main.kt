@@ -996,6 +996,23 @@ internal fun WindowState.currentBounds(): MainWindowBounds? {
     )
 }
 
+/**
+ * What the outgoing tab was showing, captured when another tab takes the window. Unlike
+ * [currentBounds], the size is sampled even before the platform places the window: a tab whose
+ * lone launch axis is still pending must return to its own size, not the one the next tab shows.
+ * Position axes stay null in that case rather than becoming a fabricated zero.
+ */
+internal fun WindowState.shownBounds(): WindowBounds {
+    val size = this.size
+    val position = this.position as? WindowPosition.Absolute
+    return WindowBounds(
+        width = size.width.value.toInt(),
+        height = size.height.value.toInt(),
+        positionX = position?.x?.value?.toInt(),
+        positionY = position?.y?.value?.toInt(),
+    )
+}
+
 /** The tab's character, collected per tab so a switch cannot restore the window for the outgoing id. */
 @Composable
 internal fun rememberCharacterId(
@@ -1015,17 +1032,25 @@ internal fun restoredWindowSize(
     saved: MainWindowBounds?,
     current: DpSize,
     pinned: WindowBounds? = null,
-    live: MainWindowBounds? = null,
+    live: WindowBounds? = null,
 ): DpSize {
-    // A launched axis already on screen keeps the tab's own live value (the launch itself, or the
-    // user's edit before a switch), never the geometry another tab left in the shared window. A tab
-    // returning to the window shows the size it last had, even before its character is known.
-    val width = launch?.width?.dp ?: pinned?.width?.let { live?.width?.dp ?: current.width } ?: live?.width?.takeIf { it >= 240 }?.dp
-    val height = launch?.height?.dp ?: pinned?.height?.let { live?.height?.dp ?: current.height } ?: live?.height?.takeIf { it >= 240 }?.dp
-    return DpSize(
-        width = width ?: saved?.width?.takeIf { it >= 240 }?.dp ?: current.width,
-        height = height ?: saved?.height?.takeIf { it >= 240 }?.dp ?: current.height,
-    )
+    // Per axis: the launch override, then the live value of an axis already on screen (the launch
+    // itself, or the user's edit before a switch), then the character's saved record, and only then
+    // the geometry the outgoing tab left in the shared window. A tab returning to the window shows
+    // the size it last had, even before its character is known.
+    val width =
+        launch?.width?.dp
+            ?: pinned?.width?.let { live?.width?.dp ?: current.width }
+            ?: saved?.width?.takeIf { it >= 240 }?.dp
+            ?: live?.width?.takeIf { it >= 240 }?.dp
+            ?: current.width
+    val height =
+        launch?.height?.dp
+            ?: pinned?.height?.let { live?.height?.dp ?: current.height }
+            ?: saved?.height?.takeIf { it >= 240 }?.dp
+            ?: live?.height?.takeIf { it >= 240 }?.dp
+            ?: current.height
+    return DpSize(width = width, height = height)
 }
 
 internal fun restoredWindowPosition(
@@ -1033,20 +1058,22 @@ internal fun restoredWindowPosition(
     saved: MainWindowBounds?,
     pinned: WindowBounds? = null,
     current: WindowPosition? = null,
-    live: MainWindowBounds? = null,
+    live: WindowBounds? = null,
 ): WindowPosition? {
     val onScreen = current as? WindowPosition.Absolute
+    // As with the size: a launched axis keeps its live value, then the character's record, and only
+    // an axis the record lacks falls back to what the outgoing tab left on screen.
     val x =
         launch?.positionX
-            ?: pinned?.positionX?.let { live?.x ?: onScreen?.x?.value?.toInt() ?: it }
-            ?: live?.x
+            ?: pinned?.positionX?.let { live?.positionX ?: onScreen?.x?.value?.toInt() ?: it }
             ?: saved?.x
+            ?: live?.positionX
             ?: return null
     val y =
         launch?.positionY
-            ?: pinned?.positionY?.let { live?.y ?: onScreen?.y?.value?.toInt() ?: it }
-            ?: live?.y
+            ?: pinned?.positionY?.let { live?.positionY ?: onScreen?.y?.value?.toInt() ?: it }
             ?: saved?.y
+            ?: live?.positionY
             ?: return null
     return WindowPosition(x.dp, y.dp)
 }
@@ -1065,7 +1092,7 @@ internal suspend fun placeTabWindow(
     isActive: () -> Boolean,
     platform: suspend () -> WindowPosition?,
 ) {
-    val restored = bounds.restore(tab, characterId, { windowState.currentBounds() }, load)
+    val restored = bounds.restore(tab, characterId, { windowState.shownBounds() }, load)
     val launch = restored.launchBounds
     val pinned = restored.pinnedBounds
     // A lone CLI axis waits for the platform's other one; that wait can outlive this effect.
