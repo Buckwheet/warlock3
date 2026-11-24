@@ -41,7 +41,6 @@ internal fun TabbedContent(
                     CompositionLocalProvider(
                         LocalViewModelStoreOwner provides storeOf(tab),
                         LocalDesktopDockHost provides dockHostOf(tab),
-                        // A hidden tab may keep its session and stores, but not its chrome or dialogs.
                         LocalWindowActive provides active,
                         LocalTabVisible provides active,
                     ) { content(tab) }

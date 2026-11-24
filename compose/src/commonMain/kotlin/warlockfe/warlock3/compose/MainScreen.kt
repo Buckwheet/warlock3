@@ -7,6 +7,7 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
 import androidx.navigation3.runtime.NavKey
@@ -97,6 +98,7 @@ fun MainScreen(
                             viewModel {
                                 dashboardViewModelFactory.create(gameState, sgeSettings)
                             }
+                        gameState.trackLogin(viewModel.viewModelScope)
                         dashboardContent(viewModel) {
                             // A forwarded launch is logging this window in; its wizard would race it.
                             if (!gameState.loginInProgress) scope.launch { gameState.setScreen(GameScreen.NewGameState) }
@@ -107,6 +109,7 @@ fun MainScreen(
                             viewModel {
                                 sgeViewModelFactory.create(gameState, sgeSettings)
                             }
+                        gameState.trackLogin(viewModel.viewModelScope)
                         wizardContent(viewModel) {
                             scope.launch { gameState.setScreen(GameScreen.Dashboard) }
                         }

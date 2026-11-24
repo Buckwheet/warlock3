@@ -4,6 +4,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
@@ -11,10 +13,12 @@ import androidx.lifecycle.ViewModelProvider
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.WindowBounds
+import warlockfe.warlock3.core.client.GameCharacter
 import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -185,5 +189,39 @@ class TabbedWindowStateTest {
             // A tab's launch bounds still win over anything saved for its character.
             assertEquals(1000, restoredWindowSize(WindowBounds(width = 1000), b, DpSize(640.dp, 480.dp)).width.value.toInt())
             observer.cancelAndJoin()
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `a tab switch collects the incoming tab's character afresh`() =
+        runComposeUiTest {
+            val first = GameState()
+            val second = GameState()
+            val firstCharacter = MutableStateFlow<GameCharacter?>(GameCharacter("A", "TEST", "A"))
+            val secondCharacter = MutableStateFlow<GameCharacter?>(null)
+            val active = mutableStateOf(first)
+            var collected: String? = null
+            setContent {
+                val tab = active.value
+                collected = rememberCharacterId(tab, if (tab === first) firstCharacter else secondCharacter)
+            }
+            waitForIdle()
+            assertEquals("A", collected)
+            active.value = second // its character has not arrived yet
+            waitForIdle()
+            assertNull(collected) // the outgoing tab's id must not name the window now
+            // The geometry follows the collected id, as Main.kt's restore effect does.
+            val saved = mutableMapOf<String, MainWindowBounds>()
+            val bounds = TabWindowBounds { id, value -> saved[id] = value }
+            bounds.resume("A") // A owned the window while it was on screen
+            bounds.sample("A" to MainWindowBounds(10, 10, 900, 700))
+            assertNull(bounds.restore(collected) { null })
+            assertNull(bounds.owner)
+            assertEquals(MainWindowBounds(10, 10, 900, 700), saved["A"])
+
+            secondCharacter.value = GameCharacter("B", "TEST", "B")
+            waitForIdle()
+            assertEquals("B", collected)
+            assertEquals(MainWindowBounds(20, 20, 500, 400), bounds.restore(collected) { MainWindowBounds(20, 20, 500, 400) })
         }
 }

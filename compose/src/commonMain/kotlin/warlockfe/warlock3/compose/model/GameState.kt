@@ -3,10 +3,14 @@ package warlockfe.warlock3.compose.model
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.withContext
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.core.sge.SgeSettings
@@ -29,8 +33,7 @@ class GameState {
     var closing by mutableStateOf(false)
         private set
 
-    // Admitted logins, or -(pending + 1) once closing: registration and close share this value, so
-    // teardown cannot see an idle tab between a login's check and its increment, nor reopen it later.
+    // Admitted logins, or -(pending + 1) once closing: one value, so a close cannot miss a login.
     private val connects = MutableStateFlow(0)
 
     fun beginClose() {
@@ -38,25 +41,22 @@ class GameState {
         connects.update { if (it < 0) it else -(it + 1) }
     }
 
-    fun beginConnect(): Boolean {
-        while (true) {
-            val current = connects.value
-            if (current < 0) return false
-            if (connects.compareAndSet(current, current + 1)) return true
-        }
-    }
+    fun beginConnect(): Boolean = connects.updateAndGet { if (it < 0) it else it + 1 } >= 0
 
     fun endConnect() = connects.update { if (it >= 0) (it - 1).coerceAtLeast(0) else (it + 1).coerceAtMost(-1) }
 
-    /** Runs a login registered before it acquires resources, so teardown waits for its cleanup. */
-    suspend fun runLogin(block: suspend () -> Unit) {
-        if (!beginConnect()) return
-        try {
-            block()
-        } finally {
-            endConnect()
-        }
+    // Destination scopes that can be logging in: teardown cancels them and waits for the socket or
+    // proxy their login still owns, which the game factory does not hold yet.
+    private val logins = mutableSetOf<Job>()
+
+    fun trackLogin(scope: CoroutineScope) {
+        val job = scope.coroutineContext[Job] ?: return
+        logins.removeAll { it.isCompleted }
+        logins += job
     }
+
+    /** Cancels the tracked logins and joins them, so the resources they release go before the tab. */
+    suspend fun closeLogins() = logins.toList().forEach { it.cancelAndJoin() }
 
     suspend fun awaitConnects() = connects.first { it == -1 }
 
@@ -71,8 +71,7 @@ class GameState {
     suspend fun setScreen(screen: GameScreen) {
         withContext(Dispatchers.Main.immediate) {
             if (closing) {
-                // The window closed this tab while the login was still finishing. Nothing will show
-                // this game, so drop it here instead of publishing it for nobody to close.
+                // Closed while this login was finishing: nothing will show it, so drop it here.
                 (screen as? GameScreen.ConnectedGameState)?.viewModel?.discard()
                 return@withContext
             }

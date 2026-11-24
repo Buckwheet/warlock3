@@ -33,7 +33,6 @@ internal class GameWindowGroup(
     private val stores = mutableMapOf<GameState, GameWindowViewModelStoreOwner>()
     private val dockHosts = mutableMapOf<GameState, DesktopDockHost>()
 
-    /** The store of [game]'s tab, created the first time the tab's content asks for it. */
     fun viewModelStoreOwner(game: GameState): ViewModelStoreOwner = stores.getOrPut(game) { GameWindowViewModelStoreOwner() }
 
     fun dockHost(game: GameState): DesktopDockHost = dockHosts.getOrPut(game) { DesktopDockHost() }
@@ -71,24 +70,19 @@ internal class GameWindowGroup(
         return tabs.isEmpty()
     }
 
-    /** Closes every tab and clears each tab's store, as closing the window does. */
-    fun closeAll() = tabs.toList().forEach { closeTab(it) }
-
     // Closes the tabs held when closing began; one added while close suspends is refused.
     suspend fun closeTabs(close: suspend (GameState) -> Unit) {
         closing = true
         val toClose = tabs.toList()
         toClose.forEach { clearStore(it) }
         toClose.forEach { close(it) }
+        toClose.forEach { it.closeLogins() }
         toClose.forEach { it.awaitConnects() }
-        closeAll()
+        tabs.toList().forEach { closeTab(it) }
     }
 }
 
-/**
- * Closes a tab or window: stop its login, wait for any connection it is already publishing, close
- * that connection, and only then remove it — exiting when nothing is left.
- */
+/** Closes a tab: stop its login, close what it published, and only then remove it, exiting last. */
 internal class WindowGroupCloser(
     private val groups: MutableList<GameWindowGroup>,
     private val lock: Any,
@@ -102,6 +96,7 @@ internal class WindowGroupCloser(
         val group = groups.firstOrNull { tab in it.tabs } ?: return
         group.clearStore(tab) // stop a wizard before deciding what connection it left
         closeConnection(tab) // cancel any login job and close what it published
+        tab.closeLogins() // and let a destination's login release the socket it still holds
         tab.awaitConnects() // and let an admitted login finish discarding its client
         val empty =
             synchronized(lock) {
@@ -111,7 +106,6 @@ internal class WindowGroupCloser(
         if (empty) exitApplication()
     }
 
-    /** Closing a window closes every tab it holds, background ones too, before its stores go. */
     suspend fun closeGroup(
         group: GameWindowGroup,
         closeConnection: suspend (GameState) -> Unit,
@@ -126,10 +120,8 @@ internal class WindowGroupCloser(
     }
 }
 
-/** A tab that opens on the dashboard and never auto-connects, for "New tab" and "New window". */
 internal fun newTabGameState(): GameState = GameState().apply { autoConnectAttempted = true }
 
-/** Each character's last geometry; [restore] saves the outgoing one and [resume] starts sampling. */
 internal class TabWindowBounds(
     private val save: suspend (String, MainWindowBounds) -> Unit,
 ) {
@@ -139,7 +131,6 @@ internal class TabWindowBounds(
     var owner: String? by mutableStateOf<String?>(null)
         private set
 
-    /** Emits the geometry attributed to a character, again whenever the character changes. */
     fun observe(geometry: () -> MainWindowBounds): Flow<Pair<String, MainWindowBounds>?> = snapshotFlow { owner?.let { it to geometry() } }
 
     /** Writes the outgoing character's last geometry and returns [characterId]'s remembered bounds. */
@@ -152,7 +143,6 @@ internal class TabWindowBounds(
         return characterId?.let { latest[it] ?: load(it) }
     }
 
-    /** Attributes later samples to [characterId], once the geometry on screen has been applied. */
     fun resume(characterId: String?) {
         owner = characterId
     }

@@ -115,6 +115,7 @@ import warlockfe.warlock3.compose.util.LocalSkin
 import warlockfe.warlock3.compose.util.SentryCrashReporter
 import warlockfe.warlock3.compose.util.configureWarlockImageLoader
 import warlockfe.warlock3.compose.util.rememberSafeClipboard
+import warlockfe.warlock3.core.client.GameCharacter
 import warlockfe.warlock3.core.client.JavaProxy
 import warlockfe.warlock3.core.client.WarlockSocket
 import warlockfe.warlock3.core.prefs.PrefsDatabase
@@ -460,12 +461,8 @@ private class WarlockCommand : CliktCommand() {
                         val subtitle by activeTab.getTitle().collectAsState("loading")
                         val title = "Warlock - $subtitle"
                         val connectedScreen = activeTab.screen as? GameScreen.ConnectedGameState
-                        val characterFlow = connectedScreen?.viewModel?.character ?: flowOf(null)
-                        val connectedCharacter by characterFlow.collectAsState(null)
-                        val pendingBounds =
-                            remember {
-                                TabWindowBounds(appContainer.characterSettingsRepository::saveMainWindowBounds)
-                            }
+                        val characterId = rememberCharacterId(activeTab, connectedScreen?.viewModel?.character ?: flowOf(null))
+                        val bounds = remember { TabWindowBounds(appContainer.characterSettingsRepository::saveMainWindowBounds) }
 
                         // Close a tab when its connection drops, including a background tab's.
                         group.tabs.forEach { tab ->
@@ -488,12 +485,11 @@ private class WarlockCommand : CliktCommand() {
                             minimumSize = DpSize(240.dp, 240.dp),
                             onPreviewKeyEvent = group.activeDockHost::cancelDragOnEscape,
                         ) {
-                            val safeClipboard = rememberSafeClipboard()
                             Column(Modifier.fillMaxSize()) {
                                 CompositionLocalProvider(
                                     LocalSkin provides skin,
                                     // A copy that cannot open the system clipboard must not crash us.
-                                    LocalClipboard provides safeClipboard,
+                                    LocalClipboard provides rememberSafeClipboard(),
                                 ) {
                                     TabbedContent(group.tabs, activeTab, group::viewModelStoreOwner, group::dockHost) { tab ->
                                         if (crashReportingConsent == null && !crashNoticeClosed &&
@@ -557,16 +553,12 @@ private class WarlockCommand : CliktCommand() {
                                     }
                                     activeBounds?.withPlatformAxis(platform ?: return@LaunchedEffect)?.let { windowState.position = it }
                                 }
-                                LaunchedEffect(windowState, connectedCharacter?.id, activeBounds) {
-                                    val characterId = connectedCharacter?.id
-                                    // Nothing owns the window yet: the outgoing tab's geometry is on screen.
-                                    val saved =
-                                        pendingBounds.restore(characterId) { id ->
-                                            appContainer.characterSettingsRepository.getMainWindowBounds(id)
-                                        }
+                                LaunchedEffect(windowState, activeTab, characterId, activeBounds) {
+                                    val load = appContainer.characterSettingsRepository::getMainWindowBounds
+                                    val saved = bounds.restore(characterId, load)
                                     windowState.size = restoredWindowSize(activeBounds, saved, windowState.size)
                                     restoredWindowPosition(activeBounds, saved)?.let { windowState.position = it }
-                                    pendingBounds.resume(characterId)
+                                    bounds.resume(characterId) // nothing owns the window before this
                                 }
                                 LaunchedEffect(windowState) {
                                     snapshotFlow { windowState.size }
@@ -582,7 +574,7 @@ private class WarlockCommand : CliktCommand() {
                                             }
                                         }.launchIn(this)
 
-                                    pendingBounds
+                                    bounds
                                         .observe {
                                             val position = windowState.position
                                             val size = windowState.size
@@ -592,9 +584,9 @@ private class WarlockCommand : CliktCommand() {
                                                 width = size.width.value.toInt(),
                                                 height = size.height.value.toInt(),
                                             )
-                                        }.onEach { pendingBounds.sample(it) }
+                                        }.onEach { bounds.sample(it) }
                                         .debounce(2.seconds)
-                                        .onEach { pendingBounds.flush(it) }
+                                        .onEach { bounds.flush(it) }
                                         .launchIn(this)
                                 }
                             }
@@ -1000,6 +992,20 @@ internal class SgeLaunchSettings(
             autoConnectAttempted = request.hasLoginTarget
             loginInProgress = request.hasLoginTarget
         }
+}
+
+/** The tab's character, collected per tab so a switch cannot restore the window for the outgoing id. */
+@Composable
+internal fun rememberCharacterId(
+    tab: GameState,
+    character: Flow<GameCharacter?>,
+): String? {
+    var characterId by remember(tab) { mutableStateOf<String?>(null) }
+    LaunchedEffect(tab, character) {
+        characterId = null
+        character.collect { characterId = it?.id }
+    }
+    return characterId
 }
 
 internal fun restoredWindowSize(

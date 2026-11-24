@@ -37,12 +37,6 @@ class ConnectToGameUseCase(
         credentials: SimuGameCredentials,
         proxySettings: ConnectionProxySettings,
         gameState: GameState,
-    ) = gameState.runLogin { connect(credentials, proxySettings, gameState) }
-
-    private suspend fun connect(
-        credentials: SimuGameCredentials,
-        proxySettings: ConnectionProxySettings,
-        gameState: GameState,
     ) {
         withContext(ioDispatcher) {
             var loginCredentials = credentials

@@ -26,18 +26,36 @@ import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.rememberViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.rememberViewModelStoreProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.room3.Room
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.io.files.Path
+import kotlinx.io.files.SystemFileSystem
+import warlockfe.warlock3.compose.AppContainer
+import warlockfe.warlock3.compose.crash.CrashReporter
+import warlockfe.warlock3.compose.crash.CrashReporting
 import warlockfe.warlock3.compose.desktop.shim.WarlockDialog
 import warlockfe.warlock3.compose.desktop.ui.TabGameContent
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
+import warlockfe.warlock3.compose.openPrefsDatabase
+import warlockfe.warlock3.core.client.WarlockClient
+import warlockfe.warlock3.core.prefs.PrefsDatabase
+import warlockfe.warlock3.core.util.SoundPlayer
+import warlockfe.warlock3.core.util.WarlockDirs
+import warlockfe.warlock3.wrayth.network.NetworkSocket
+import java.nio.file.Files
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -180,40 +198,89 @@ class WindowGroupTabsTest {
             assertEquals(2, created) // composing it again would start another login
         }
 
+    @AfterTest
+    fun tearDown() = Dispatchers.resetMain()
+
+    private fun appContainer(
+        db: PrefsDatabase,
+        io: CoroutineDispatcher,
+    ): AppContainer {
+        val tmp = System.getProperty("java.io.tmpdir")
+        return AppContainer(
+            db,
+            WarlockDirs(tmp, tmp, tmp, tmp),
+            SystemFileSystem,
+            object : SoundPlayer {
+                override suspend fun playSound(filename: String) = null
+            },
+            { throw UnsupportedOperationException() },
+            CrashReporting(tmp, tmp, SystemFileSystem, NoopReporter, Dispatchers.Unconfined),
+            io,
+        )
+    }
+
+    private object NoopReporter : CrashReporter {
+        override fun start(onReport: (eventId: String, json: String) -> Unit) = Unit
+
+        override fun stop() = Unit
+    }
+
+    /** A real client whose connect never finishes, so a tab can close while its login is in flight. */
+    private class GatedClient(
+        private val delegate: WarlockClient,
+    ) : WarlockClient by delegate {
+        val connecting = CompletableDeferred<Unit>()
+        var closed = false
+            private set
+
+        override suspend fun connect(key: String) {
+            connecting.complete(Unit)
+            awaitCancellation()
+        }
+
+        override fun close() {
+            closed = true
+            delegate.close()
+        }
+    }
+
     @Test
-    fun `a store-owned login finishes releasing its socket before its tab is removed`() =
+    fun `a closing tab waits for the game factory to discard a login it can no longer reach`() =
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val io = StandardTestDispatcher(testScheduler)
+            val dir = Files.createTempDirectory("warlock-tab-close")
+            val database =
+                openPrefsDatabase(
+                    directory = Path(dir.toString()),
+                    fileSystem = SystemFileSystem,
+                    builderFactory = { Room.databaseBuilder<PrefsDatabase>(name = it) },
+                )
             try {
-                var socketClosed = false
+                val container = appContainer(database, io)
+                val registry = container.windowRegistryFactory.create()
+                val client = GatedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(io)))
                 val tab = GameState()
+                // Its store clear cancels the login without joining it; the factory says when it is done.
+                val login =
+                    CoroutineScope(SupervisorJob() + io).launch {
+                        container.gameViewModelFactory.connect(client, "key", registry, tab)
+                    }
+                client.connecting.await()
+                login.cancel()
                 val groups =
                     object : ArrayList<GameWindowGroup>() {
                         override fun remove(element: GameWindowGroup) =
-                            super.remove(element).also { assertTrue(socketClosed, "cleanup finished before removal") }
+                            super.remove(element).also {
+                                assertTrue(client.closed, "the factory released the client before removal")
+                            }
                     }
                 groups += GameWindowGroup(1, tab)
-                val model = groups[0].tracking(tab)
-                val started = CompletableDeferred<Unit>()
-                val release = CompletableDeferred<Unit>()
-                // A dashboard or wizard login owns its socket before GameViewModelFactory.connect.
-                model.viewModelScope.launch {
-                    tab.runLogin {
-                        started.complete(Unit)
-                        try {
-                            release.await()
-                        } finally {
-                            socketClosed = true
-                        }
-                    }
-                }
-                started.await()
-                // No cancelAndJoin: clearing the store cancels the login; the closer must await it.
                 WindowGroupCloser(groups, Any(), {}, {}).closeTab(tab) {}
-                assertTrue(socketClosed)
                 assertTrue(groups.isEmpty())
             } finally {
-                Dispatchers.resetMain()
+                database.close()
+                dir.toFile().deleteRecursively()
             }
         }
 
