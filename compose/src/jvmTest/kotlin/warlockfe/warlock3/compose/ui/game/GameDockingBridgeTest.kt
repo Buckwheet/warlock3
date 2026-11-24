@@ -1,5 +1,6 @@
 package warlockfe.warlock3.compose.ui.game
 
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -58,6 +59,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNotSame
 import kotlin.test.assertSame
+import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.hours
 
 /**
@@ -68,15 +70,46 @@ import kotlin.time.Duration.Companion.hours
  */
 @OptIn(ExperimentalTestApi::class)
 class GameDockingBridgeTest {
-    /** The desktop UI thread, where the view model's main-dispatcher work runs. */
-    private object Edt : CoroutineDispatcher() {
-        override fun isDispatchNeeded(context: CoroutineContext): Boolean = !EventQueue.isDispatchThread()
+    /**
+     * The desktop UI thread, where the view model's main-dispatcher work runs. [hold] keeps
+     * dispatches back, so a test can say exactly how far that work has got when a later step runs.
+     */
+    private class Edt : CoroutineDispatcher() {
+        private val lock = Any()
+        private var held = false
+        private val deferred = ArrayDeque<Runnable>()
+
+        /** Stop delivering dispatches until [release]: they queue in order instead. */
+        fun hold() {
+            synchronized(lock) { held = true }
+        }
+
+        fun release() {
+            val queued =
+                synchronized(lock) {
+                    held = false
+                    deferred.toList().also { deferred.clear() }
+                }
+            queued.forEach { EventQueue.invokeLater(it) }
+        }
+
+        override fun isDispatchNeeded(context: CoroutineContext): Boolean = synchronized(lock) { held } || !EventQueue.isDispatchThread()
 
         override fun dispatch(
             context: CoroutineContext,
             block: Runnable,
-        ) = EventQueue.invokeLater(block)
+        ) {
+            synchronized(lock) {
+                if (held) {
+                    deferred.add(block)
+                    return
+                }
+            }
+            EventQueue.invokeLater(block)
+        }
     }
+
+    private val edt = Edt()
 
     /** A connected client with a character and two windows, without opening a socket. */
     private class ScriptedClient(
@@ -103,7 +136,7 @@ class GameDockingBridgeTest {
     @Test
     fun `a tab switch before the debounce keeps the moved pane and saves it`() =
         runComposeUiTest {
-            Dispatchers.setMain(Edt)
+            Dispatchers.setMain(edt)
             val dir = Files.createTempDirectory("warlock-dock-bridge")
             val database =
                 openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
@@ -179,7 +212,7 @@ class GameDockingBridgeTest {
     @Test
     fun `closing an inactive tab before the debounce stores the pane it moved`() =
         runComposeUiTest {
-            Dispatchers.setMain(Edt)
+            Dispatchers.setMain(edt)
             val dir = Files.createTempDirectory("warlock-dock-close")
             val database =
                 openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
@@ -198,8 +231,10 @@ class GameDockingBridgeTest {
 
                 val shown = mutableStateOf(true)
                 var dock: DockState? = null
+                var leftComposition = false
                 setContent {
                     if (shown.value) {
+                        DisposableEffect(Unit) { onDispose { leftComposition = true } }
                         val state = rememberGameDockState(gameModel, trailingActions = { _, _ -> }, windowContent = { })
                         SideEffect { dock = state }
                     }
@@ -207,14 +242,23 @@ class GameDockingBridgeTest {
                 waitForIdle()
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
                 val initial = assertNotNull(dock)
-                runOnIdle { initial.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East) }
 
-                // Close without waiting for the bridge's observer to record the move: the close has
-                // to read the live layout itself, since the debounced writer never gets the chance.
-                assertFalse(gameModel.dockSession.hasPendingSave, "the observer must not have recorded the move yet")
+                // Hold the connection's main-dispatcher work first, so the bridge's observer - the
+                // only thing that records a move for the debounced save - cannot run until the
+                // close has flushed. Without the hold the observer would be free to record the move
+                // while the tab unmounts, and a close that only wrote what was recorded would pass.
+                edt.hold()
+                runOnIdle { initial.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East) }
                 shown.value = false
+                waitForIdle()
+                assertTrue(leftComposition, "the tab must have left composition before the close")
+                assertFalse(gameModel.dockSession.hasPendingSave, "the held observer must not have recorded the move")
+
+                // The close reaches its flush with the observer still held, so it has to read the
+                // live layout itself: nothing recorded the move for it.
                 runBlocking { gameModel.close() }
                 model = null
+                assertFalse(gameModel.dockSession.hasPendingSave)
 
                 val saved = runBlocking { container.characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) }
                 val restored = DockState(initialLayout = gameDockLayout())
@@ -227,6 +271,7 @@ class GameDockingBridgeTest {
                 // A failure before the close under test must not leave its collectors, client, or
                 // window registry running against the database this tears down.
                 model?.let { runBlocking { it.close() } }
+                edt.release()
                 container?.let { runBlocking { it.close() } }
                 database.close()
                 dir.toFile().deleteRecursively()
@@ -237,7 +282,7 @@ class GameDockingBridgeTest {
     @Test
     fun `switching tabs with the same floating window id keeps their geometry apart`() =
         runComposeUiTest {
-            Dispatchers.setMain(Edt)
+            Dispatchers.setMain(edt)
             val first = GameState()
             val second = GameState()
             val firstState = dockStateWithFloating(WindowBounds(20f, 30f, 320f, 240f))
