@@ -415,12 +415,16 @@ internal class GameDockSession {
                     // recovers, rather than recording a write that never landed as saved. Both
                     // parts have to land before the capture counts as written.
                     if (!writeLayout(arrangement.layout, arrangement.onlyIfAbsent, saveLayout, saveLayoutIfAbsent)) return@collect
+                    // The layout reached storage, so record it now, before the spots write: a failed
+                    // spots write must leave only them pending, or a user undoing back to the earlier
+                    // arrangement would compare equal to what this session still calls stored and the
+                    // close would skip writing the undo, leaving this arrangement in the database.
+                    if (!arrangement.onlyIfAbsent) storedLayout = arrangement.layout
                     // Read now, not when the capture was taken: a write that finished while this one
                     // waited out its debounce may already have stored the very set it carries, and
                     // replaying it would put it over newer spots another tab has since saved.
                     val spots = arrangement.spots?.takeIf { it.version > confirmedSpotsVersion }
                     if (spots != null && !saveSpots(spots.payload)) return@collect
-                    if (!arrangement.onlyIfAbsent) storedLayout = arrangement.layout
                     if (pendingSave === arrangement) pendingSave = null
                     // After the pending set is cleared, so confirmation only scrubs a newer capture.
                     if (spots != null) confirmSpots(spots)
@@ -485,8 +489,10 @@ internal class GameDockSession {
                 if (layout != storedLayout) {
                     if (!writeLayout(layout, onlyIfAbsent, saveLayout, saveLayoutIfAbsent)) return
                 }
-                if (spotsToSave != null && !saveSpots(spotsToSave.payload)) return
+                // Storage holds the layout now, whichever branch wrote it: say so before the spots,
+                // so their failure leaves only them pending for the retry.
                 if (!onlyIfAbsent) storedLayout = layout
+                if (spotsToSave != null && !saveSpots(spotsToSave.payload)) return
                 pendingSave = pendingSave?.takeIf { it.change > written }
                 if (spotsToSave != null) confirmSpots(spotsToSave)
                 flushedChanges = written
@@ -496,9 +502,11 @@ internal class GameDockSession {
             if (arrangement.layout != storedLayout) {
                 if (!writeLayout(arrangement.layout, arrangement.onlyIfAbsent, saveLayout, saveLayoutIfAbsent)) return
             }
+            // Recorded before the spots write, so a spots failure cannot let a later undo look
+            // already stored and be skipped by the close that follows.
+            if (!arrangement.onlyIfAbsent) storedLayout = arrangement.layout
             val spots = arrangement.spots
             if (spots != null && !saveSpots(spots.payload)) return
-            if (!arrangement.onlyIfAbsent) storedLayout = arrangement.layout
             if (pendingSave === arrangement) pendingSave = null
             // After the pending set is cleared, so confirmation only scrubs a newer capture.
             if (spots != null) confirmSpots(spots)

@@ -1157,14 +1157,33 @@ class GameDockingBridgeTest {
                     }
                 }
                 runOnIdle {
-                    assertNotNull(dock).restoreLayout(
+                    val current = assertNotNull(dock)
+                    current.restoreLayout(
                         DockingPersistence.decode(stored),
                         mergeFloatingWindows = !platformDockCapabilities.floatingWindows,
                     )
+                    assertEquals(stored, DockingPersistence.encode(current.captureLayout()), "the undo must be the stored arrangement")
+                    // Held from here, so the undo's own debounced save cannot write it before the
+                    // close: only the close's flush may reach storage, or this test could pass on a
+                    // close that skips the layout write because the debounce already replaced the
+                    // failed payload the old writer still held.
+                    edt.hold()
                 }
                 waitForIdle()
 
-                runBlocking { withTimeout(5_000) { gameModel.close() } }
+                val closing = CompletableDeferred<Unit>()
+                CoroutineScope(Dispatchers.Default).launch {
+                    gameModel.close()
+                    closing.complete(Unit)
+                }
+                // The flush has run and cancelled the dock scope before any undo debounce could:
+                // releasing the thread now cannot let a second writer reach storage.
+                waitUntil(timeoutMillis = 5_000) {
+                    gameModel.dockSession.scope.coroutineContext[Job]
+                        ?.isCancelled == true
+                }
+                edt.release()
+                runBlocking { withTimeout(5_000) { closing.await() } }
                 model = null
 
                 assertEquals(
@@ -1178,6 +1197,116 @@ class GameDockingBridgeTest {
                     "closing must leave the stored arrangement intact, not replay the failed move",
                 )
             } finally {
+                // Release first: the close below waits for the dock's own (UI-dispatched) scope.
+                edt.release()
+                model?.let { runBlocking { it.close() } }
+                container?.let { runBlocking { it.close() } }
+                database.close()
+                dir.toFile().deleteRecursively()
+            }
+        }
+
+    /**
+     * A layout write can land while the spots write beside it fails. Storage holds that arrangement
+     * then, so the session has to know it does: when the user returns to the earlier arrangement and
+     * closes the tab, the close must write the undo instead of skipping it as already stored and
+     * leaving the orphaned move behind. The spots that never landed are still owed, and the close
+     * retries them once storage has recovered.
+     */
+    @Test
+    fun `a layout written before its failed spots is replaced by the undo the close writes`() =
+        runComposeUiTest {
+            Dispatchers.setMain(edt)
+            val dir = Files.createTempDirectory("warlock-dock-failed-spots")
+            val database =
+                openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
+            var container: AppContainer? = null
+            var model: GameViewModel? = null
+            try {
+                container = appContainer(database)
+                val seeded = seededLayout()
+                runBlocking { container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, seeded) }
+                val gameModel = connectTab(container)
+                model = gameModel
+                // Short enough that the change below is written by the debounced save itself.
+                gameModel.dockSession.saveDebounce = 20.milliseconds
+                gameModel.openWindow("thoughts")
+
+                var dock: DockState? = null
+                setContent {
+                    val state = rememberGameDockState(gameModel, trailingActions = { _, _ -> }, windowContent = { })
+                    SideEffect { dock = state }
+                }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) {
+                    gameModel.dockSession.restoreFinished.isCompleted &&
+                        !gameModel.dockSession.inProgrammaticLayout
+                }
+                waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
+                assertEquals(seeded, savedLayout(container), "the fixture must start from the seeded arrangement")
+
+                // Only the spots insert fails: the arrangement written beside it still lands.
+                runBlocking {
+                    database.useWriterConnection { connection ->
+                        connection.usePrepared(FAIL_DOCK_SPOTS_WRITES) { statement -> statement.step() }
+                    }
+                }
+                // Closing the pane changes the arrangement and remembers where it was: one capture,
+                // whose layout reaches storage and whose spots do not.
+                runOnIdle { gameModel.closeWindow("thoughts") }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) { assertNotNull(container).settingsProblems.current.value != null }
+                waitUntil(timeoutMillis = 5_000) { gameModel.dockSession.hasPendingSave }
+                val moved = assertNotNull(savedLayout(container), "the layout beside the failed spots must have been stored")
+                assertTrue(moved != seeded, "the orphaned move must be a different arrangement")
+
+                // Storage recovers, and the user returns to the arrangement it held before.
+                runBlocking {
+                    database.useWriterConnection { connection ->
+                        connection.usePrepared("DROP TRIGGER fail_dock_spots_writes") { statement -> statement.step() }
+                    }
+                }
+                runOnIdle {
+                    val current = assertNotNull(dock)
+                    current.restoreLayout(
+                        DockingPersistence.decode(seeded),
+                        mergeFloatingWindows = !platformDockCapabilities.floatingWindows,
+                    )
+                    assertEquals(seeded, DockingPersistence.encode(current.captureLayout()), "the undo must be the seeded arrangement")
+                    // Held from here, so the undo's debounce cannot write it: only the close's flush
+                    // may, and it has to see that storage holds the orphaned move rather than the
+                    // arrangement the user returned to.
+                    edt.hold()
+                }
+                waitForIdle()
+
+                val closing = CompletableDeferred<Unit>()
+                CoroutineScope(Dispatchers.Default).launch {
+                    gameModel.close()
+                    closing.complete(Unit)
+                }
+                waitUntil(timeoutMillis = 5_000) {
+                    gameModel.dockSession.scope.coroutineContext[Job]
+                        ?.isCancelled == true
+                }
+                edt.release()
+                runBlocking { withTimeout(5_000) { closing.await() } }
+                model = null
+
+                assertEquals(
+                    seeded,
+                    savedLayout(container),
+                    "closing must write back the arrangement the user returned to, not keep the orphaned move",
+                )
+                val spots =
+                    assertNotNull(
+                        runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) },
+                        "the close must retry the spots the failed write dropped",
+                    )
+                assertTrue(spots.contains("thoughts"), "the retried spots must hold the closed window")
+            } finally {
+                // Release first: the close below waits for the dock's own (UI-dispatched) scope.
+                edt.release()
                 model?.let { runBlocking { it.close() } }
                 container?.let { runBlocking { it.close() } }
                 database.close()
@@ -1286,6 +1415,12 @@ class GameDockingBridgeTest {
         /** Every settings insert fails the way a failing disk does: reported to the app, not thrown. */
         const val FAIL_SETTINGS_WRITES =
             "CREATE TRIGGER fail_character_setting_writes BEFORE INSERT ON charactersetting " +
+                "BEGIN SELECT RAISE(ABORT, 'Error code: 1034, message: disk I/O error'); END"
+
+        /** Only the dock's spots insert fails, so the arrangement written beside it still lands. */
+        const val FAIL_DOCK_SPOTS_WRITES =
+            "CREATE TRIGGER fail_dock_spots_writes BEFORE INSERT ON charactersetting " +
+                "WHEN NEW.\"key\" = '$DOCK_SPOTS_KEY' " +
                 "BEGIN SELECT RAISE(ABORT, 'Error code: 1034, message: disk I/O error'); END"
 
         fun info(
