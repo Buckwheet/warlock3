@@ -28,15 +28,31 @@ suspend fun persistToDatabase(
     what: String,
     write: suspend () -> Unit,
 ) {
+    persistToDatabaseResult(problems, what, write)
+}
+
+/**
+ * [persistToDatabase], reporting whether the write actually reached storage.
+ *
+ * Most callers only need the failure reported, but a caller that holds the value until it is known
+ * to be stored cannot guess: a write that failed leaves the old value in the database with nothing
+ * to correct it, so it has to keep the value and retry rather than treat a returned call as a save.
+ */
+suspend fun persistToDatabaseResult(
+    problems: SettingsProblems,
+    what: String,
+    write: suspend () -> Unit,
+): Boolean =
     withContext(NonCancellable) {
         try {
             write()
             problems.recordSuccess()
+            true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
             logger.e(e) { "Failed to save $what" }
             problems.recordSaveFailure(what = what, reason = e.describeForUser())
+            false
         }
     }
-}

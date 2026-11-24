@@ -9,6 +9,7 @@ import warlockfe.warlock3.core.prefs.config.toBaseStyleLayer
 import warlockfe.warlock3.core.prefs.dao.CharacterSettingDao
 import warlockfe.warlock3.core.prefs.models.CharacterSettingEntity
 import warlockfe.warlock3.core.prefs.persistToDatabase
+import warlockfe.warlock3.core.prefs.persistToDatabaseResult
 import warlockfe.warlock3.core.text.FontConfig
 import warlockfe.warlock3.core.text.StyleLayer
 
@@ -61,6 +62,56 @@ class CharacterSettingsRepository(
             }
         }
     }
+
+    /**
+     * [save], reporting whether the value reached storage. A caller that keeps the value until it is
+     * stored (the debounced auto-saves) needs to know, or a failed write is mistaken for a committed
+     * one and never retried.
+     */
+    suspend fun saveResult(
+        characterId: String,
+        key: String,
+        value: String,
+    ): Boolean =
+        when (key) {
+            MAX_TYPE_AHEAD_KEY, SCRIPT_COMMAND_PREFIX_KEY -> {
+                save(characterId, key, value)
+                true
+            }
+
+            else -> {
+                persistToDatabaseResult(settingsProblems, "this character's settings") {
+                    characterSettingsQueries.save(
+                        CharacterSettingEntity(characterId = characterId, key = key, value = value),
+                    )
+                }
+            }
+        }
+
+    /**
+     * Stores [value] only when the character has no value for [key] yet. Two sessions that both
+     * started without a saved record can otherwise stack their initial defaults over whatever the
+     * other has since saved; true also when an existing value was kept, which is a successful no-op.
+     */
+    suspend fun saveIfAbsent(
+        characterId: String,
+        key: String,
+        value: String,
+    ): Boolean =
+        when (key) {
+            MAX_TYPE_AHEAD_KEY, SCRIPT_COMMAND_PREFIX_KEY -> {
+                save(characterId, key, value)
+                true
+            }
+
+            else -> {
+                persistToDatabaseResult(settingsProblems, "this character's settings") {
+                    characterSettingsQueries.insertIfAbsent(
+                        CharacterSettingEntity(characterId = characterId, key = key, value = value),
+                    )
+                }
+            }
+        }
 
     suspend fun get(
         characterId: String,

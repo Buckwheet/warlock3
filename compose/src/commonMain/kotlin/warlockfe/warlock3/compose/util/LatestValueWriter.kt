@@ -14,28 +14,41 @@ import kotlinx.coroutines.sync.withLock
  *
  * Nothing here replays a value once it has been written: a successful save clears it, so a later
  * flush cannot put an older value back over a newer one another owner stored in the meantime. A
- * failed save leaves it pending, so a flush still stores what the failed write dropped.
+ * failed save leaves it pending, so a flush still stores what the failed write dropped. The save
+ * reports whether the value actually reached storage; a returned call is not evidence of a write,
+ * because SQLite failures are reported to the user rather than thrown.
  */
 internal class LatestValueWriter<T : Any>(
-    private val save: suspend (T) -> Unit,
+    private val save: suspend (T) -> Boolean,
 ) {
     private val mutex = Mutex()
     private var pending: T? = null
 
     /** Records [value] as the latest and writes it, waiting for any write already in flight. */
-    suspend fun write(value: T) {
+    suspend fun write(value: T): Boolean {
         pending = value
-        flush()
+        return flush()
     }
 
-    /** Writes the latest value, if one has been recorded. */
-    suspend fun flush() {
+    /** Writes the latest value, if one has been recorded; true when nothing is left unwritten. */
+    suspend fun flush(): Boolean {
         mutex.withLock {
-            val value = pending ?: return
-            save(value)
+            val value = pending ?: return true
+            // Keep the value a failure leaves behind: the store still holds the older version, and
+            // nothing else will correct it unless a later flush retries.
+            if (!save(value)) return false
             // Written: keep a newer value a queued write recorded meanwhile, but do not replay this
             // one on a later flush.
             if (pending === value) pending = null
+            return true
         }
+    }
+
+    /**
+     * Forgets the recorded value without writing it, for a caller that has just stored a current
+     * value another way: replaying a pending one would be a replacing write over that decision.
+     */
+    suspend fun forgetPending() {
+        mutex.withLock { pending = null }
     }
 }

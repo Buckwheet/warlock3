@@ -338,8 +338,9 @@ internal class GameDockSession {
 
     @OptIn(FlowPreview::class)
     suspend fun saveArrangement(
-        saveLayout: suspend (String) -> Unit,
-        saveSpots: suspend (String) -> Unit,
+        saveLayout: suspend (String) -> Boolean,
+        saveSpots: suspend (String) -> Boolean,
+        saveLayoutIfAbsent: suspend (String) -> Boolean,
     ) {
         val state = state ?: return
         snapshotFlow { state.layout }
@@ -356,25 +357,49 @@ internal class GameDockSession {
                 saveMutex.withLock {
                     // A close wrote this change, or a newer one, already.
                     if (arrangement.change <= flushedChanges) return@collect
-                    saveLayout(arrangement.layout)
+                    // A failed save keeps the change pending, so closing retries it once storage
+                    // recovers, rather than recording a write that never landed as saved.
+                    if (!writeLayout(arrangement.layout, saveLayout, saveLayoutIfAbsent)) return@collect
                     storedLayout = arrangement.layout
-                    arrangement.spots?.let { saveSpots(it) }
+                    if (arrangement.spots != null && !saveSpots(arrangement.spots)) {
+                        spots.markDirty()
+                        return@collect
+                    }
                     if (pendingSave === arrangement) pendingSave = null
+                    flushedChanges = arrangement.change
                 }
             }
     }
+
+    /**
+     * Writes [layout] as an initial default when nothing is stored and this session never edited the
+     * dock: an if-absent write, so an untouched tab closing after another tab's first save cannot put
+     * its defaults over that save. Every other arrangement is the user's and replaces what is there.
+     */
+    private suspend fun writeLayout(
+        layout: String,
+        saveLayout: suspend (String) -> Boolean,
+        saveLayoutIfAbsent: suspend (String) -> Boolean,
+    ): Boolean =
+        if (storedLayout == null && !hasUserEdit) {
+            saveLayoutIfAbsent(layout)
+        } else {
+            saveLayout(layout)
+        }
 
     /**
      * Writes the arrangement a close would otherwise take with it. Once the restore has finished, or
      * the live dock shows a move, that is read live: a move on the way out can still be waiting for
      * snapshotFlow. With the restore still pending and nothing moved, only a recorded change is
      * written, so the default dock cannot replace the character's saved arrangement. Either way only
-     * a layout storage does not already hold is written: an untouched tab restoring the same
-     * character must not replay its older arrangement over one another tab has since saved.
+     * a layout storage does not already hold is written, and a default write is conditional on there
+     * still being no record: an untouched tab must not replay its older arrangement over one another
+     * tab has since saved.
      */
     suspend fun flushPendingArrangement(
-        saveLayout: suspend (String) -> Unit,
-        saveSpots: suspend (String) -> Unit,
+        saveLayout: suspend (String) -> Boolean,
+        saveSpots: suspend (String) -> Boolean,
+        saveLayoutIfAbsent: suspend (String) -> Boolean,
     ) {
         saveMutex.withLock {
             val dock = state
@@ -389,20 +414,26 @@ internal class GameDockSession {
                 val layout = DockingPersistence.encode(live)
                 val spotsToSave = dockSpotsToSave(spots) ?: pendingSave?.spots
                 if (layout != storedLayout) {
-                    saveLayout(layout)
+                    if (!writeLayout(layout, saveLayout, saveLayoutIfAbsent)) return
                     storedLayout = layout
                 }
-                spotsToSave?.let { saveSpots(it) }
+                if (spotsToSave != null && !saveSpots(spotsToSave)) {
+                    spots.markDirty()
+                    return
+                }
                 pendingSave = pendingSave?.takeIf { it.change > written }
                 flushedChanges = written
                 return
             }
             val arrangement = pendingSave ?: return
             if (arrangement.layout != storedLayout) {
-                saveLayout(arrangement.layout)
+                if (!writeLayout(arrangement.layout, saveLayout, saveLayoutIfAbsent)) return
                 storedLayout = arrangement.layout
             }
-            arrangement.spots?.let { saveSpots(it) }
+            if (arrangement.spots != null && !saveSpots(arrangement.spots)) {
+                spots.markDirty()
+                return
+            }
             if (pendingSave === arrangement) pendingSave = null
             flushedChanges = arrangement.change
         }
@@ -617,7 +648,11 @@ internal fun rememberGameDockState(
                 // default layout is still this session's to write on close.
                 if (restored) dock.recordStoredLayout()
                 restoreFinished.complete(Unit)
-                dock.saveArrangement(viewModel::saveDockLayout, viewModel::saveDockSpots)
+                dock.saveArrangement(
+                    viewModel::saveDockLayout,
+                    viewModel::saveDockSpots,
+                    viewModel::saveDefaultDockLayoutIfAbsent,
+                )
             }
             // Hold the first layout pass for the restore, so early windows do not flash into
             // default spots only to be replaced - but only for a bounded moment, so a session
@@ -1128,6 +1163,14 @@ internal class DockSpotMemory {
     /** Whether anything has changed since the last [encode]. */
     fun isDirty(): Boolean = dirty
 
+    /**
+     * Marks the recorded spots as worth writing again, for a caller whose [encode] was handed to a
+     * save that did not land: [encode] spent the change, storage never took it.
+     */
+    fun markDirty() {
+        dirty = true
+    }
+
     /** Looks without spending. A spot survives a pass that could not use it. */
     fun peek(name: String): RememberedSpot? = spots[name]
 
@@ -1143,6 +1186,10 @@ internal class DockSpotMemory {
      * Reads [saved] in, keeping anything already recorded this session - a window closed while the
      * character was still being identified would otherwise have its spot wiped by the restore that
      * follows. Read entry by entry, so one unreadable spot costs only itself.
+     *
+     * What storage already holds is not a change to write: marking it dirty would make an untouched
+     * tab rewrite its restored spots on close, over newer ones another tab saved for the same
+     * character. A spot recorded before the restore keeps the dirty flag [remember] gave it.
      */
     fun restore(saved: String?) {
         if (saved.isNullOrBlank()) return
@@ -1154,12 +1201,10 @@ internal class DockSpotMemory {
             if (name in spots) return@forEach
             runCatching { json.decodeFromJsonElement<StoredSpot>(element).toSpot() }
                 .onSuccess { spot ->
-                    spot?.let {
-                        spots[name] = it
-                        dirty = true
-                    }
+                    spot?.let { spots[name] = it }
                 }.onFailure { Logger.w(it) { "Discarding unreadable dock spot for $name" } }
         }
+        trim(markDirty = false)
     }
 
     /**
@@ -1171,11 +1216,11 @@ internal class DockSpotMemory {
      * window that had just been closed, on the debounced save a second later - which is every close
      * a user is likely to undo.
      */
-    private fun trim() {
+    private fun trim(markDirty: Boolean = true) {
         while (spots.size > MAX_SPOTS) {
             val oldest = spots.keys.firstOrNull() ?: break
             spots.remove(oldest)
-            dirty = true
+            if (markDirty) dirty = true
         }
     }
 

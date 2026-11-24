@@ -27,6 +27,14 @@ interface CharacterSettingDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun save(characterSetting: CharacterSettingEntity)
 
+    /**
+     * Stores a value only when the character has none for that key yet, returning the row id, or -1
+     * when an existing value was kept. A first session's defaults use this so they cannot replace
+     * what another session has since saved.
+     */
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIfAbsent(characterSetting: CharacterSettingEntity): Long
+
     @Query("DELETE FROM CharacterSetting WHERE `key` = :key AND characterId = :characterId")
     suspend fun delete(
         key: String,

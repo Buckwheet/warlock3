@@ -1177,6 +1177,55 @@ class GameDockingTest {
         assertNull(dockSpotsToSave(spots), "nothing moved, so there is nothing to write")
     }
 
+    /**
+     * Two tabs on one character both restore the same spots. Only the one that actually moved
+     * something may write them on close: the untouched tab's copy would be older, and would undo
+     * what the other tab saved.
+     */
+    @Test
+    fun restoredSpotsAreNotWorthASave() {
+        val saved =
+            DockSpotMemory().apply {
+                remember("thoughts", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f))
+            }
+
+        val restored = DockSpotMemory().apply { restore(saved.encode()) }
+
+        assertNotNull(restored.peek("thoughts"), "the restore must still have put the spot back")
+        assertNull(dockSpotsToSave(restored), "restoring what storage holds is not a change to write")
+    }
+
+    /** A window closed before the character was identified keeps its spot and is still written. */
+    @Test
+    fun aSpotRecordedBeforeTheRestoreIsStillWorthASave() {
+        val saved =
+            DockSpotMemory().apply {
+                remember("thoughts", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f))
+            }
+
+        val spots =
+            DockSpotMemory().apply {
+                remember("room", RememberedSpot(listOf("logons"), DockRegion.East, 0.5f))
+                restore(saved.encode())
+            }
+
+        val encoded = assertNotNull(dockSpotsToSave(spots), "the pre-restore spot must still be written")
+        assertTrue(encoded.contains("room"))
+        assertTrue(encoded.contains("thoughts"))
+    }
+
+    /** A save that did not land hands the change back, so the close flush writes it again. */
+    @Test
+    fun aFailedSaveMakesTheSpotsWorthWritingAgain() {
+        val spots = DockSpotMemory()
+        spots.remember("thoughts", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f))
+
+        assertNotNull(dockSpotsToSave(spots))
+        spots.markDirty()
+
+        assertNotNull(dockSpotsToSave(spots), "a failed save must leave the spots pending")
+    }
+
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
     fun aLateSaveKeepsTheNewerArrangementAndItsSpot() =
@@ -1185,10 +1234,18 @@ class GameDockingTest {
             val session = GameDockSession().apply { this.state = state }
             val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
             reconcile(state, open, register(state), session.spots)
+            // What a real session has once its restore applied: later changes are the ones it owes.
+            session.recordStoredLayout()
             var savedSpots: String? = null
             val release = CompletableDeferred<Unit>()
             backgroundScope.launch {
-                session.saveArrangement({ release.await() }, { savedSpots = it })
+                session.saveArrangement({
+                    release.await()
+                    true
+                }, {
+                    savedSpots = it
+                    true
+                }, { true })
             }
             testScheduler.runCurrent()
             reconcile(state, open - "thoughts", register(state), session.spots)
@@ -1201,7 +1258,10 @@ class GameDockingTest {
             testScheduler.runCurrent()
             savedSpots = null
             assertTrue(session.hasPendingSave, "the older write must not clear the newer capture")
-            session.flushPendingArrangement({}, { savedSpots = it })
+            session.flushPendingArrangement({ true }, {
+                savedSpots = it
+                true
+            }, { true })
             assertNotNull(DockSpotMemory().apply { restore(savedSpots) }.peek("thoughts"))
         }
 
@@ -1215,15 +1275,18 @@ class GameDockingTest {
             session.restoreFinished.complete(Unit)
             val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
             reconcile(state, open, register(state), session.spots)
-            backgroundScope.launch { session.saveArrangement({}, {}) }
+            backgroundScope.launch { session.saveArrangement({ true }, { true }, { true }) }
             testScheduler.runCurrent()
             val writing = CompletableDeferred<Unit>()
             val release = CompletableDeferred<Unit>()
+            val suspendingWrite: suspend (String) -> Boolean = {
+                writing.complete(Unit)
+                release.await()
+                true
+            }
             backgroundScope.launch {
-                session.flushPendingArrangement({
-                    writing.complete(Unit)
-                    release.await()
-                }, {})
+                // Either layout path - replacing or if-absent - is the one that has to suspend here.
+                session.flushPendingArrangement(suspendingWrite, { true }, suspendingWrite)
             }
             testScheduler.runCurrent()
             assertTrue(writing.isCompleted, "the close must be suspended in its write")
@@ -1234,7 +1297,10 @@ class GameDockingTest {
             testScheduler.runCurrent()
             var savedSpots: String? = null
             assertTrue(session.hasPendingSave, "the capture the close did not write must survive it")
-            session.flushPendingArrangement({}, { savedSpots = it })
+            session.flushPendingArrangement({ true }, {
+                savedSpots = it
+                true
+            }, { true })
             assertNotNull(DockSpotMemory().apply { restore(savedSpots) }.peek("thoughts"))
         }
 
@@ -1265,12 +1331,18 @@ class GameDockingTest {
             first.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East)
 
             val writes = mutableListOf<String>()
-            firstSession.flushPendingArrangement({ writes += it }, {})
+            firstSession.flushPendingArrangement({
+                writes += it
+                true
+            }, { true }, { true })
             assertEquals(1, writes.size, "the moved tab writes its arrangement")
             val moved = writes.single()
             assertNotEquals(DockingPersistence.encode(second.captureLayout()), moved)
 
-            secondSession.flushPendingArrangement({ writes += it }, {})
+            secondSession.flushPendingArrangement({
+                writes += it
+                true
+            }, { true }, { true })
             assertEquals(listOf(moved), writes, "the untouched tab must not replay the arrangement it restored")
         }
 }

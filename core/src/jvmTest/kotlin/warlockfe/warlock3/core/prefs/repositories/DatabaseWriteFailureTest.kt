@@ -29,6 +29,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -115,6 +116,23 @@ class DatabaseWriteFailureTest {
             val repository = CharacterSettingsRepository(FailingCharacterSettingDao, store, problems)
 
             repository.save(character, "mainWindowWidth", "1280")
+
+            assertEquals("Warlock could not save this character's settings.", problems.current.value?.headline)
+        }
+
+    /**
+     * A caller holding a value until it is stored cannot take a returned call as success: the
+     * failure is swallowed here, so only the reported result can tell it the write did not land.
+     */
+    @Test
+    fun aFailedCharacterSettingWriteReportsThatItDidNotLand() =
+        runBlocking {
+            val store = CharacterConfigStore(dir.toString(), SystemFileSystem).also { it.load() }
+            val problems = SettingsProblems(dir.toString())
+            val repository = CharacterSettingsRepository(FailingCharacterSettingDao, store, problems)
+
+            assertFalse(repository.saveResult(character, "dockLayout", "{}"))
+            assertFalse(repository.saveIfAbsent(character, "dockLayout", "{}"))
 
             assertEquals("Warlock could not save this character's settings.", problems.current.value?.headline)
         }
@@ -345,6 +363,8 @@ private object FailingCharacterSettingDao : CharacterSettingDao {
     override suspend fun getByCharacter(characterId: String): List<CharacterSettingEntity> = emptyList()
 
     override suspend fun save(characterSetting: CharacterSettingEntity) = unwritable()
+
+    override suspend fun insertIfAbsent(characterSetting: CharacterSettingEntity): Long = unwritable()
 
     override suspend fun delete(
         key: String,

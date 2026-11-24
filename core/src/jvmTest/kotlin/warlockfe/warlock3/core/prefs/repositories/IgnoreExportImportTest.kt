@@ -185,6 +185,8 @@ private object EmptyCharacterSettingDao : CharacterSettingDao {
 
     override suspend fun save(characterSetting: CharacterSettingEntity) = Unit
 
+    override suspend fun insertIfAbsent(characterSetting: CharacterSettingEntity): Long = -1
+
     override suspend fun delete(
         key: String,
         characterId: String,

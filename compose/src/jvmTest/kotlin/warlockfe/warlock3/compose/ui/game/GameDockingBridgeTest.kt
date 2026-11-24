@@ -9,6 +9,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowState
 import androidx.lifecycle.viewModelScope
 import androidx.room3.Room
+import androidx.room3.useWriterConnection
 import com.seanproctor.docking.desktop.FloatingDockWindows
 import com.seanproctor.docking.model.AnchorId
 import com.seanproctor.docking.model.DockLayout
@@ -816,6 +817,272 @@ class GameDockingBridgeTest {
             }
         }
 
+    /**
+     * Two tabs on one character both restore the same saved arrangement and spots. Only the tab
+     * that actually changed something may save; the untouched one, closing last, must not replay
+     * the older copy it loaded over what the other tab has since stored.
+     */
+    @Test
+    fun `closing an untouched tab leaves another tab's saved arrangement and spots alone`() =
+        runComposeUiTest {
+            Dispatchers.setMain(edt)
+            val dir = Files.createTempDirectory("warlock-dock-two-tabs")
+            val database =
+                openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
+            var container: AppContainer? = null
+            var moved: GameViewModel? = null
+            var untouched: GameViewModel? = null
+            try {
+                container = appContainer(database)
+                val seededLayout = seededLayout()
+                val seededSpots =
+                    DockSpotMemory()
+                        .apply {
+                            remember("thoughts", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f))
+                        }.encode()
+                runBlocking {
+                    container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, seededLayout)
+                    container.characterSettingsRepository.save("char-1", DOCK_SPOTS_KEY, seededSpots)
+                }
+
+                val untouchedTab = connectTab(container)
+                val movedTab = connectTab(container)
+                untouched = untouchedTab
+                moved = movedTab
+                // The untouched tab never gets its own debounced save: whatever it holds when it
+                // closes is what its close would write.
+                untouchedTab.dockSession.saveDebounce = 1.hours
+                movedTab.dockSession.saveDebounce = 20.milliseconds
+                // Both tabs restore the same windows, so neither reconcile changes anything: the
+                // untouched tab's only claim on the records is the copy it loaded.
+                untouchedTab.openWindow("thoughts")
+                movedTab.openWindow("thoughts")
+
+                // The untouched tab restores first, so the copy it holds really is the older one.
+                val shown = mutableStateOf<GameViewModel?>(untouchedTab)
+                var dock: DockState? = null
+                setContent {
+                    shown.value?.let { model ->
+                        val state = rememberGameDockState(model, trailingActions = { _, _ -> }, windowContent = { })
+                        SideEffect { dock = state }
+                    }
+                }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) {
+                    untouchedTab.dockSession.restoreFinished.isCompleted &&
+                        !untouchedTab.dockSession.inProgrammaticLayout
+                }
+
+                shown.value = movedTab
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) {
+                    movedTab.dockSession.restoreFinished.isCompleted &&
+                        !movedTab.dockSession.inProgrammaticLayout
+                }
+                waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
+
+                // Closing a window changes the arrangement and remembers where it was.
+                runOnIdle { movedTab.closeWindow("thoughts") }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) {
+                    runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) } != seededSpots
+                }
+                val savedLayout = runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) }
+                val savedSpots = runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) }
+                assertNotNull(savedLayout)
+                assertNotNull(savedSpots)
+                assertTrue(savedLayout != seededLayout, "the changed tab must have stored its arrangement")
+                assertTrue(savedSpots.contains("thoughts"), "the closed window's spot must be in the saved spots")
+
+                // The untouched tab leaves last, and has nothing new to say about either record.
+                shown.value = null
+                waitForIdle()
+                runBlocking { withTimeout(5_000) { untouchedTab.close() } }
+                untouched = null
+
+                assertEquals(
+                    savedLayout,
+                    runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) },
+                    "the untouched tab must not put its restored arrangement back",
+                )
+                assertEquals(
+                    savedSpots,
+                    runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) },
+                    "the untouched tab must not put its older spots back",
+                )
+            } finally {
+                untouched?.let { runBlocking { it.close() } }
+                moved?.let { runBlocking { it.close() } }
+                container?.let { runBlocking { it.close() } }
+                database.close()
+                dir.toFile().deleteRecursively()
+            }
+        }
+
+    /**
+     * Both tabs start before the character has a saved arrangement. The first tab's move creates
+     * the record; the untouched tab closing afterwards must not write its defaults over it.
+     */
+    @Test
+    fun `an untouched tab that started without a saved layout leaves another tab's first save alone`() =
+        runComposeUiTest {
+            Dispatchers.setMain(edt)
+            val dir = Files.createTempDirectory("warlock-dock-no-record")
+            val database =
+                openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
+            var container: AppContainer? = null
+            var moved: GameViewModel? = null
+            var untouched: GameViewModel? = null
+            try {
+                container = appContainer(database)
+                val untouchedTab = connectTab(container)
+                val movedTab = connectTab(container)
+                untouched = untouchedTab
+                moved = movedTab
+                untouchedTab.dockSession.saveDebounce = 20.milliseconds
+                movedTab.dockSession.saveDebounce = 20.milliseconds
+                movedTab.openWindow("thoughts")
+
+                val shown = mutableStateOf<GameViewModel?>(untouchedTab)
+                var dock: DockState? = null
+                setContent {
+                    shown.value?.let { model ->
+                        val state = rememberGameDockState(model, trailingActions = { _, _ -> }, windowContent = { })
+                        SideEffect { dock = state }
+                    }
+                }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) {
+                    untouchedTab.dockSession.restoreFinished.isCompleted &&
+                        !untouchedTab.dockSession.inProgrammaticLayout &&
+                        runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) } == null
+                }
+
+                shown.value = movedTab
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) {
+                    movedTab.dockSession.restoreFinished.isCompleted &&
+                        !movedTab.dockSession.inProgrammaticLayout
+                }
+                waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
+
+                // The user's own move, which is the first arrangement this character ever had.
+                runOnIdle { assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East) }
+                waitForIdle()
+                var saved: String? = null
+                waitUntil(timeoutMillis = 5_000) {
+                    saved = runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) }
+                    saved != null
+                }
+
+                // The untouched tab still shows the defaults, and closes last.
+                shown.value = null
+                waitForIdle()
+                runBlocking { withTimeout(5_000) { untouchedTab.close() } }
+                untouched = null
+
+                assertEquals(
+                    saved,
+                    runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) },
+                    "the untouched tab must not write its defaults over the first saved arrangement",
+                )
+                assertEquals(
+                    WindowLocation.RIGHT.anchor,
+                    savedAnchor(container, "thoughts"),
+                    "the first tab's move must still be what storage holds",
+                )
+            } finally {
+                untouched?.let { runBlocking { it.close() } }
+                moved?.let { runBlocking { it.close() } }
+                container?.let { runBlocking { it.close() } }
+                database.close()
+                dir.toFile().deleteRecursively()
+            }
+        }
+
+    /**
+     * A settings write that fails is reported, not thrown, so the debounced save cannot tell from a
+     * returned call whether it landed. The change has to stay pending, or the close flush skips the
+     * retry and the user's last move never reaches a store that has recovered.
+     */
+    @Test
+    fun `a failed debounced save is written by the close once storage recovers`() =
+        runComposeUiTest {
+            Dispatchers.setMain(edt)
+            val dir = Files.createTempDirectory("warlock-dock-failed-save")
+            val database =
+                openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
+            var container: AppContainer? = null
+            var model: GameViewModel? = null
+            try {
+                container = appContainer(database)
+                val gameModel = connectTab(container)
+                model = gameModel
+                gameModel.dockSession.saveDebounce = 20.milliseconds
+                gameModel.openWindow("thoughts")
+
+                var dock: DockState? = null
+                setContent {
+                    val state = rememberGameDockState(gameModel, trailingActions = { _, _ -> }, windowContent = { })
+                    SideEffect { dock = state }
+                }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) {
+                    gameModel.dockSession.restoreFinished.isCompleted &&
+                        !gameModel.dockSession.inProgrammaticLayout
+                }
+                waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
+
+                // The disk stops accepting settings writes: the statement fails, the app is told.
+                runBlocking {
+                    database.useWriterConnection { connection ->
+                        connection.usePrepared(FAIL_SETTINGS_WRITES) { statement -> statement.step() }
+                    }
+                }
+                runOnIdle { assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East) }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) {
+                    assertNotNull(container).settingsProblems.current.value != null
+                }
+
+                // Storage recovers before the tab closes, so the flush can retry what was dropped.
+                runBlocking {
+                    database.useWriterConnection { connection ->
+                        connection.usePrepared("DROP TRIGGER fail_character_setting_writes") { statement -> statement.step() }
+                    }
+                }
+                runBlocking { withTimeout(5_000) { gameModel.close() } }
+                model = null
+
+                assertEquals(
+                    WindowLocation.RIGHT.anchor,
+                    savedAnchor(container, "thoughts"),
+                    "the close must write the move the failed debounce dropped",
+                )
+            } finally {
+                model?.let { runBlocking { it.close() } }
+                container?.let { runBlocking { it.close() } }
+                database.close()
+                dir.toFile().deleteRecursively()
+            }
+        }
+
+    /** A connected tab on the container's shared character, with its own client and registry. */
+    private suspend fun connectTab(
+        container: AppContainer,
+        character: String? = "char-1",
+    ): GameViewModel {
+        val registry = container.windowRegistryFactory.create()
+        val client =
+            ScriptedClient(
+                container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)),
+                character = character,
+            )
+        val gameState = GameState()
+        container.gameViewModelFactory.connect(client, "key", registry, gameState)
+        return assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel
+    }
+
     @Test
     fun `switching tabs with the same floating window id keeps their geometry apart`() =
         runComposeUiTest {
@@ -889,6 +1156,11 @@ class GameDockingBridgeTest {
     }
 
     private companion object {
+        /** Every settings insert fails the way a failing disk does: reported to the app, not thrown. */
+        const val FAIL_SETTINGS_WRITES =
+            "CREATE TRIGGER fail_character_setting_writes BEFORE INSERT ON charactersetting " +
+                "BEGIN SELECT RAISE(ABORT, 'Error code: 1034, message: disk I/O error'); END"
+
         fun info(
             name: String,
             location: WindowLocation,

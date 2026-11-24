@@ -150,6 +150,8 @@ private object UnusedCharacterSettingDao : CharacterSettingDao {
 
     override suspend fun save(characterSetting: CharacterSettingEntity) = error("unused")
 
+    override suspend fun insertIfAbsent(characterSetting: CharacterSettingEntity): Long = error("unused")
+
     override suspend fun delete(
         key: String,
         characterId: String,
