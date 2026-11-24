@@ -58,6 +58,7 @@ internal fun DecoratedWindowScope.TitleBarView(
     reconnect: () -> Unit,
     goToDashboard: () -> Unit,
     openNewWindow: () -> Unit,
+    openNewTab: () -> Unit,
     showSettingsDialog: () -> Unit,
     disconnect: () -> Unit,
     scriptDirectory: String?,
@@ -141,6 +142,7 @@ internal fun DecoratedWindowScope.TitleBarView(
                         items =
                             listOf(
                                 AppMenuItem("New window", onClick = openNewWindow),
+                                AppMenuItem("New tab", onClick = openNewTab),
                                 AppMenuItem("Run script...", enabled = isConnected, onClick = { scriptFilePickerLauncher.launch() }),
                                 null,
                                 AppMenuItem(

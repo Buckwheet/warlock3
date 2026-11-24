@@ -49,4 +49,12 @@ internal class GameWindowGroup(
         }
         return tabs.isEmpty()
     }
+
+    /** Closes every tab and clears each tab's store, as closing the window does. */
+    fun closeAll() {
+        tabs.toList().forEach { closeTab(it) }
+    }
 }
+
+/** A tab that opens on the dashboard and never auto-connects, for "New tab" and "New window". */
+internal fun newTabGameState(): GameState = GameState().apply { autoConnectAttempted = true }

@@ -5,6 +5,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,9 +16,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
@@ -262,15 +263,19 @@ private class WarlockCommand : CliktCommand() {
         val standardSgeDefaults = SgeSettings("eaccess.play.net", 7910, simuCert, secure = true)
         val sgeLaunchSettings = SgeLaunchSettings(standardSgeDefaults, sgeHost, sgePort, sgeSecure)
 
-        val games =
-            mutableStateListOf<GameState>().apply {
-                addAll(createInitialGameStates(appContainer, credentials, sgeLaunchSettings.primary, logger))
-                forEach {
-                    it.initialBounds = WindowBounds(width, height, positionX, positionY)
-                    it.exitOnDisconnect = exitOnDisconnect
-                    it.sgeSettings = sgeLaunchSettings.primary
+        var nextGroupId = 0L
+        val windowGroups =
+            mutableStateListOf<GameWindowGroup>().apply {
+                createInitialGameStates(appContainer, credentials, sgeLaunchSettings.primary, logger).forEach { state ->
+                    state.initialBounds = WindowBounds(width, height, positionX, positionY)
+                    state.exitOnDisconnect = exitOnDisconnect
+                    state.sgeSettings = sgeLaunchSettings.primary
+                    add(GameWindowGroup(id = nextGroupId++, initialTab = state))
                 }
             }
+        // Every tab of every window, in window order: memory reporting and the crash notice care about
+        // the whole app, not just the window that happens to hold them.
+        val allGames by derivedStateOf { windowGroups.flatMap { it.tabs } }
 
         val updater = buildUpdater(clientSettings)
         val updateSupported = updater.isUpdateSupported()
@@ -295,6 +300,47 @@ private class WarlockCommand : CliktCommand() {
                 val scope = rememberCoroutineScope()
                 val closeMutex = remember { Mutex() }
                 val loginJobs = remember { mutableMapOf<GameState, Job>() }
+
+                // A manually opened tab or window shows the dashboard; never auto-connect into it.
+                fun addGroup(tab: GameState) {
+                    windowGroups.add(GameWindowGroup(id = nextGroupId++, initialTab = tab))
+                }
+
+                suspend fun closeTabNow(tab: GameState) {
+                    val group = windowGroups.firstOrNull { tab in it.tabs } ?: return
+                    loginJobs.remove(tab)?.cancelAndJoin()
+                    (tab.screen as? GameScreen.ConnectedGameState)?.let { runCatching { it.viewModel.close() } }
+                    val exit =
+                        synchronized(admissionLock) {
+                            if (group.closeTab(tab)) windowGroups.remove(group)
+                            windowGroups.isEmpty().also { if (it) admission.refuseAll() }
+                        }
+                    if (exit) exitApplication()
+                }
+
+                // Closing a window closes every tab it holds, background ones included, before the
+                // group (and with it each tab's store) goes away.
+                suspend fun closeGroupNow(group: GameWindowGroup) {
+                    group.tabs.toList().forEach { tab ->
+                        loginJobs.remove(tab)?.cancelAndJoin()
+                        (tab.screen as? GameScreen.ConnectedGameState)?.let { runCatching { it.viewModel.close() } }
+                    }
+                    val exit =
+                        synchronized(admissionLock) {
+                            group.closeAll()
+                            windowGroups.remove(group)
+                            windowGroups.isEmpty().also { if (it) admission.refuseAll() }
+                        }
+                    if (exit) exitApplication()
+                }
+
+                fun closeTab(tab: GameState) {
+                    scope.launch { closeMutex.withLock { closeTabNow(tab) } }
+                }
+
+                fun closeGroup(group: GameWindowGroup) {
+                    scope.launch { closeMutex.withLock { closeGroupNow(group) } }
+                }
 
                 suspend fun checkUpdate() {
                     when (val result = updater.checkForUpdates()) {
@@ -404,7 +450,7 @@ private class WarlockCommand : CliktCommand() {
                     for (pending in admission.requests) {
                         val request = pending.request
                         val state = sgeLaunchSettings.forwardedGameState(request)
-                        if (!admission.accept(pending) { games.add(state) }) continue
+                        if (!admission.accept(pending) { addGroup(state) }) continue
                         loginJobs[state] =
                             launch(Dispatchers.IO) {
                                 try {
@@ -418,9 +464,10 @@ private class WarlockCommand : CliktCommand() {
                             }.also { job -> job.invokeOnCompletion { state.loginInProgress = false } }
                     }
                 }
-                games.forEach { gameState ->
-                    key(gameState) {
-                        val bounds = gameState.initialBounds
+                windowGroups.forEach { group ->
+                    key(group.id) {
+                        val activeTab = group.activeTab
+                        val bounds = remember(group) { group.activeTab.initialBounds }
                         val windowState =
                             remember {
                                 val x = bounds?.positionX
@@ -439,46 +486,28 @@ private class WarlockCommand : CliktCommand() {
                             }
                         // Where this window's game screen publishes its dock state.
                         val dockHost = remember { DesktopDockHost() }
-                        // This window's own view-model store, cleared when the game closes. A Tao
-                        // window, unlike an AWT one, gives its scene no store of its own: every
-                        // window falls back to one process-wide store, where a second window's
-                        // dashboard got the first window's view model, bound to the first window's
-                        // game, and connecting from it took that window over.
-                        val viewModelStoreOwner = remember { GameWindowViewModelStoreOwner() }
-                        DisposableEffect(viewModelStoreOwner) {
-                            onDispose { viewModelStoreOwner.viewModelStore.clear() }
-                        }
-                        val subtitle by gameState.getTitle().collectAsState("loading")
+                        val subtitle by activeTab.getTitle().collectAsState("loading")
                         val title = "Warlock - $subtitle"
-                        val connectedScreen = gameState.screen as? GameScreen.ConnectedGameState
+                        val connectedScreen = activeTab.screen as? GameScreen.ConnectedGameState
                         val characterFlow = connectedScreen?.viewModel?.character ?: flowOf(null)
                         val connectedCharacter by characterFlow.collectAsState(null)
 
-                        // Close just this window; tear the whole app down only once the last one is gone.
-                        fun closeGame() {
-                            scope.launch {
-                                closeMutex.withLock {
-                                    if (games.none { it === gameState }) return@withLock
-                                    loginJobs.remove(gameState)?.cancelAndJoin()
-                                    (gameState.screen as? GameScreen.ConnectedGameState)?.let { runCatching { it.viewModel.close() } }
-                                    val exit =
-                                        synchronized(admissionLock) {
-                                            games.remove(gameState)
-                                            games.isEmpty().also { if (it) admission.refuseAll() }
+                        // Close a tab as soon as its own connection drops (e.g. an input file
+                        // replayed to EOF) instead of showing the reconnect banner. Every tab is
+                        // watched, not just the visible one: a background connection can drop too.
+                        group.tabs.forEach { tab ->
+                            key(tab) {
+                                if (tab.exitOnDisconnect) {
+                                    val disconnectedFlow =
+                                        (tab.screen as? GameScreen.ConnectedGameState)?.viewModel?.disconnected
+                                            ?: flowOf(false)
+                                    val disconnected by disconnectedFlow.collectAsState(false)
+                                    LaunchedEffect(disconnected) {
+                                        if (disconnected) {
+                                            println("App ran for ${started.elapsedNow()}")
+                                            closeTab(tab)
                                         }
-                                    if (exit) exitApplication()
-                                }
-                            }
-                        }
-                        if (gameState.exitOnDisconnect) {
-                            // Close the window as soon as its connection drops (e.g. an input file
-                            // replayed to EOF) instead of showing the reconnect banner.
-                            val disconnectedFlow = connectedScreen?.viewModel?.disconnected ?: flowOf(false)
-                            val disconnected by disconnectedFlow.collectAsState(false)
-                            LaunchedEffect(disconnected) {
-                                if (disconnected) {
-                                    println("App ran for ${started.elapsedNow()}")
-                                    closeGame()
+                                    }
                                 }
                             }
                         }
@@ -486,37 +515,54 @@ private class WarlockCommand : CliktCommand() {
                             title = title,
                             state = windowState,
                             icon = appIcon,
-                            onCloseRequest = { closeGame() },
+                            onCloseRequest = { closeGroup(group) },
                             minimumSize = DpSize(240.dp, 240.dp),
                             onPreviewKeyEvent = dockHost::cancelDragOnEscape,
                         ) {
-                            CompositionLocalProvider(
-                                LocalViewModelStoreOwner provides viewModelStoreOwner,
-                                LocalSkin provides skin,
-                                LocalDesktopDockHost provides dockHost,
-                                // A copy that cannot open the system clipboard must not take the
-                                // app down with it; see [SafeClipboard].
-                                LocalClipboard provides rememberSafeClipboard(),
-                            ) {
-                                if (crashReportingConsent == null && !crashNoticeClosed && gameState == games.first()) {
-                                    DesktopCrashReportingNotice(
-                                        crashReporting = appContainer.crashReporting,
-                                        onDismiss = { crashNoticeClosed = true },
+                            val safeClipboard = rememberSafeClipboard()
+                            Column(Modifier.fillMaxSize()) {
+                                if (group.tabs.size > 1) {
+                                    GameTabStrip(
+                                        tabs = group.tabs,
+                                        activeTab = activeTab,
+                                        onSelect = { group.selectTab(it) },
+                                        onClose = { closeTab(it) },
+                                        onAdd = { group.addTab(newTabGameState()) },
                                     )
                                 }
-                                WarlockApp(
-                                    title = title,
-                                    warlockVersion = version ?: "Development",
-                                    appContainer = appContainer,
-                                    gameState = gameState,
-                                    games = games,
-                                    openNewWindow = {
-                                        // A manually opened window shows the dashboard; never auto-connect into it.
-                                        games.add(GameState().apply { autoConnectAttempted = true })
-                                    },
-                                    showUpdateDialog = { showUpdateDialog = true },
-                                    sgeSettings = gameState.sgeSettings ?: standardSgeDefaults,
-                                )
+                                Box(Modifier.weight(1f).fillMaxWidth()) {
+                                    key(activeTab) {
+                                        CompositionLocalProvider(
+                                            LocalViewModelStoreOwner provides group.viewModelStoreOwner(activeTab),
+                                            LocalSkin provides skin,
+                                            LocalDesktopDockHost provides dockHost,
+                                            // A copy that cannot open the system clipboard must not
+                                            // take the app down with it; see [SafeClipboard].
+                                            LocalClipboard provides safeClipboard,
+                                        ) {
+                                            if (crashReportingConsent == null &&
+                                                !crashNoticeClosed &&
+                                                activeTab === allGames.firstOrNull()
+                                            ) {
+                                                DesktopCrashReportingNotice(
+                                                    crashReporting = appContainer.crashReporting,
+                                                    onDismiss = { crashNoticeClosed = true },
+                                                )
+                                            }
+                                            WarlockApp(
+                                                title = title,
+                                                warlockVersion = version ?: "Development",
+                                                appContainer = appContainer,
+                                                gameState = activeTab,
+                                                games = allGames,
+                                                openNewWindow = { addGroup(newTabGameState()) },
+                                                openNewTab = { group.addTab(newTabGameState()) },
+                                                showUpdateDialog = { showUpdateDialog = true },
+                                                sgeSettings = activeTab.sgeSettings ?: standardSgeDefaults,
+                                            )
+                                        }
+                                    }
+                                }
                                 LaunchedEffect(windowState, bounds) {
                                     if ((bounds?.positionX == null) == (bounds?.positionY == null)) return@LaunchedEffect
                                     var platform: WindowPosition? = null

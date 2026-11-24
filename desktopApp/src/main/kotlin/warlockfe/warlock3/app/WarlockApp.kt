@@ -38,6 +38,7 @@ fun DecoratedWindowScope.WarlockApp(
     // Every open window, so the memory view can account for the whole app rather than just this one.
     games: List<GameState>,
     openNewWindow: () -> Unit,
+    openNewTab: () -> Unit,
     showUpdateDialog: () -> Unit,
     sgeSettings: SgeSettings,
 ) {
@@ -138,6 +139,7 @@ fun DecoratedWindowScope.WarlockApp(
         reconnect = { (gameState.screen as? GameScreen.ConnectedGameState)?.viewModel?.reconnect() },
         goToDashboard = goToDashboard,
         openNewWindow = openNewWindow,
+        openNewTab = openNewTab,
         showSettingsDialog = {
             settingsInitialPage = SettingsPage.General
             settingsWindowTarget = null
