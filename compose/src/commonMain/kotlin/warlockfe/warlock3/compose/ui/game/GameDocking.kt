@@ -331,6 +331,9 @@ internal class GameDockSession {
         val layout: String,
         val spots: String?,
         val change: Long,
+        // The policy it was captured with: a retry after a failed write must not turn an untouched
+        // default into a replacing write just because an observer has since latched an edit.
+        val onlyIfAbsent: Boolean,
     )
 
     /** Whether a change is waiting out its debounce; a close captures the live state anyway. */
@@ -351,6 +354,9 @@ internal class GameDockSession {
                     DockingPersistence.encode(captured),
                     dockSpotsToSave(spots) ?: pendingSave?.spots,
                     ++observedChanges,
+                    // The live edit decision now, not whatever an observer has had time to latch:
+                    // a move beats both, and a default must stay conditional while nothing moved.
+                    storedLayout == null && !hasUserEdit && !hasUserEditSinceBaseline(captured),
                 ).also { pendingSave = it }
             }.debounce(saveDebounce)
             .collect { arrangement ->
@@ -358,13 +364,14 @@ internal class GameDockSession {
                     // A close wrote this change, or a newer one, already.
                     if (arrangement.change <= flushedChanges) return@collect
                     // A failed save keeps the change pending, so closing retries it once storage
-                    // recovers, rather than recording a write that never landed as saved.
-                    if (!writeLayout(arrangement.layout, saveLayout, saveLayoutIfAbsent)) return@collect
-                    storedLayout = arrangement.layout
+                    // recovers, rather than recording a write that never landed as saved. Both
+                    // parts have to land before the capture counts as written.
+                    if (!writeLayout(arrangement.layout, arrangement.onlyIfAbsent, saveLayout, saveLayoutIfAbsent)) return@collect
                     if (arrangement.spots != null && !saveSpots(arrangement.spots)) {
                         spots.markDirty()
                         return@collect
                     }
+                    if (!arrangement.onlyIfAbsent) storedLayout = arrangement.layout
                     if (pendingSave === arrangement) pendingSave = null
                     flushedChanges = arrangement.change
                 }
@@ -372,16 +379,17 @@ internal class GameDockSession {
     }
 
     /**
-     * Writes [layout] as an initial default when nothing is stored and this session never edited the
-     * dock: an if-absent write, so an untouched tab closing after another tab's first save cannot put
-     * its defaults over that save. Every other arrangement is the user's and replaces what is there.
+     * Writes [layout] with the policy the change was captured under. An untouched default is an
+     * if-absent write, so a tab that only shows what it restored cannot put its copy over one another
+     * tab saved. Every other arrangement is the user's and replaces what is there.
      */
     private suspend fun writeLayout(
         layout: String,
+        onlyIfAbsent: Boolean,
         saveLayout: suspend (String) -> Boolean,
         saveLayoutIfAbsent: suspend (String) -> Boolean,
     ): Boolean =
-        if (storedLayout == null && !hasUserEdit) {
+        if (onlyIfAbsent) {
             saveLayoutIfAbsent(layout)
         } else {
             saveLayout(layout)
@@ -413,27 +421,33 @@ internal class GameDockSession {
                 val written = observedChanges
                 val layout = DockingPersistence.encode(live)
                 val spotsToSave = dockSpotsToSave(spots) ?: pendingSave?.spots
+                val onlyIfAbsent = storedLayout == null && !edited
+                // Retain the whole arrangement before writing: encoding spends the spot change, so
+                // a write that fails must leave both parts pending rather than losing the spots it
+                // just took with its return. A newer capture recorded meanwhile keeps its place.
+                pendingSave =
+                    pendingSave
+                        ?.takeIf { it.change > written }
+                        ?.let { if (it.spots == null) it.copy(spots = spotsToSave) else it }
+                        ?: PendingArrangement(layout, spotsToSave, written, onlyIfAbsent)
                 if (layout != storedLayout) {
-                    if (!writeLayout(layout, saveLayout, saveLayoutIfAbsent)) return
-                    storedLayout = layout
+                    if (!writeLayout(layout, onlyIfAbsent, saveLayout, saveLayoutIfAbsent)) return
                 }
-                if (spotsToSave != null && !saveSpots(spotsToSave)) {
-                    spots.markDirty()
-                    return
-                }
+                if (spotsToSave != null && !saveSpots(spotsToSave)) return
+                if (!onlyIfAbsent) storedLayout = layout
                 pendingSave = pendingSave?.takeIf { it.change > written }
                 flushedChanges = written
                 return
             }
             val arrangement = pendingSave ?: return
             if (arrangement.layout != storedLayout) {
-                if (!writeLayout(arrangement.layout, saveLayout, saveLayoutIfAbsent)) return
-                storedLayout = arrangement.layout
+                if (!writeLayout(arrangement.layout, arrangement.onlyIfAbsent, saveLayout, saveLayoutIfAbsent)) return
             }
             if (arrangement.spots != null && !saveSpots(arrangement.spots)) {
                 spots.markDirty()
                 return
             }
+            if (!arrangement.onlyIfAbsent) storedLayout = arrangement.layout
             if (pendingSave === arrangement) pendingSave = null
             flushedChanges = arrangement.change
         }
@@ -1135,6 +1149,10 @@ internal fun dockSpotsToSave(spots: DockSpotMemory): String? = if (spots.isDirty
  */
 internal class DockSpotMemory {
     private val spots = mutableMapOf<String, RememberedSpot>()
+
+    // Spots this session spent or forgot before the restore: a live removal, which the saved copy
+    // must not put back underneath it.
+    private val removed = mutableSetOf<String>()
     private var dirty = false
 
     /**
@@ -1147,6 +1165,7 @@ internal class DockSpotMemory {
         spot: RememberedSpot?,
     ) {
         if (spot == null) return
+        removed.remove(name)
         if (spots[name] != spot) dirty = true
         // Re-inserted rather than replaced, so the map runs least- to most-recently recorded and
         // [trim] drops whichever nobody has touched in longest.
@@ -1157,6 +1176,7 @@ internal class DockSpotMemory {
 
     /** Drops [name]'s spot outright, for a window that is not coming back. */
     fun forget(name: String) {
+        removed += name
         if (spots.remove(name) != null) dirty = true
     }
 
@@ -1175,7 +1195,11 @@ internal class DockSpotMemory {
     fun peek(name: String): RememberedSpot? = spots[name]
 
     /** Spends a spot: it is good for the reopen that follows the close it came from, and no more. */
-    fun spend(name: String): RememberedSpot? = spots.remove(name)?.also { dirty = true }
+    fun spend(name: String): RememberedSpot? =
+        spots.remove(name)?.also {
+            removed += name
+            dirty = true
+        }
 
     fun encode(): String {
         dirty = false
@@ -1190,6 +1214,10 @@ internal class DockSpotMemory {
      * What storage already holds is not a change to write: marking it dirty would make an untouched
      * tab rewrite its restored spots on close, over newer ones another tab saved for the same
      * character. A spot recorded before the restore keeps the dirty flag [remember] gave it.
+     *
+     * The saved copy goes behind this session's entries rather than beside them: [trim] drops from
+     * the front, so a full saved record must not evict a spot this session has just recorded, nor
+     * put back one it has already spent.
      */
     fun restore(saved: String?) {
         if (saved.isNullOrBlank()) return
@@ -1197,13 +1225,15 @@ internal class DockSpotMemory {
             runCatching { json.decodeFromString<Map<String, JsonElement>>(saved) }
                 .onFailure { Logger.w(it) { "Discarding unreadable dock spots" } }
                 .getOrNull() ?: return
+        val live = spots.toMap()
+        spots.clear()
         entries.forEach { (name, element) ->
-            if (name in spots) return@forEach
+            if (name in live || name in removed) return@forEach
             runCatching { json.decodeFromJsonElement<StoredSpot>(element).toSpot() }
-                .onSuccess { spot ->
-                    spot?.let { spots[name] = it }
-                }.onFailure { Logger.w(it) { "Discarding unreadable dock spot for $name" } }
+                .onSuccess { spot -> spot?.let { spots[name] = it } }
+                .onFailure { Logger.w(it) { "Discarding unreadable dock spot for $name" } }
         }
+        spots.putAll(live)
         trim(markDirty = false)
     }
 

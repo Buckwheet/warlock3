@@ -1214,6 +1214,35 @@ class GameDockingTest {
         assertTrue(encoded.contains("thoughts"))
     }
 
+    /**
+     * A full saved record goes behind this session's entries, not in front of them: restoring must
+     * neither evict a spot the tab just recorded nor put back one it has already spent.
+     */
+    @Test
+    fun aRestoreKeepsLiveSpotsAheadOfTheSavedCopy() {
+        val saved =
+            DockSpotMemory().apply {
+                remember("gone", RememberedSpot(listOf("logons"), DockRegion.East, 0.5f))
+                repeat(127) { remember("saved$it", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f)) }
+            }
+        val spots =
+            DockSpotMemory().apply {
+                remember("gone", RememberedSpot(listOf("logons"), DockRegion.West, 0.5f))
+                spend("gone")
+                restore(saved.encode())
+            }
+        assertNull(spots.peek("gone"), "a spot spent before the restore must not come back from the saved copy")
+
+        val full =
+            DockSpotMemory().apply {
+                repeat(128) { remember("full$it", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f)) }
+            }
+        spots.remember("live", RememberedSpot(listOf("logons"), DockRegion.North, 0.5f))
+        spots.restore(full.encode())
+
+        assertNotNull(spots.peek("live"), "a full saved record must not evict a spot this session recorded")
+    }
+
     /** A save that did not land hands the change back, so the close flush writes it again. */
     @Test
     fun aFailedSaveMakesTheSpotsWorthWritingAgain() {
@@ -1344,5 +1373,132 @@ class GameDockingTest {
                 true
             }, { true }, { true })
             assertEquals(listOf(moved), writes, "the untouched tab must not replay the arrangement it restored")
+        }
+
+    /**
+     * Two tabs both start without a saved arrangement. The first tab's close stores one; the second
+     * then moves and closes before any observer has latched the edit. Its live move must replace the
+     * first tab's record rather than be dropped as an unedited if-absent default.
+     */
+    @Test
+    fun aMoveTheObserverHasNotSeenStillReplacesAnotherTabsRecord() =
+        runTest {
+            val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
+            val first = newState().also { reconcile(it, open, register(it), DockSpotMemory()) }
+            val second = newState().also { reconcile(it, open, register(it), DockSpotMemory()) }
+            val firstSession =
+                GameDockSession().apply {
+                    state = first
+                    markProgrammaticLayout()
+                    restoreFinished.complete(Unit)
+                }
+            val secondSession =
+                GameDockSession().apply {
+                    state = second
+                    markProgrammaticLayout()
+                    restoreFinished.complete(Unit)
+                }
+            var stored: String? = null
+            val save: suspend (String) -> Boolean = {
+                stored = it
+                true
+            }
+            val saveIfAbsent: suspend (String) -> Boolean = {
+                if (stored == null) stored = it
+                true
+            }
+
+            first.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East)
+            firstSession.flushPendingArrangement(save, { true }, saveIfAbsent)
+            assertEquals(DockingPersistence.encode(first.captureLayout()), stored, "the first tab creates the record")
+
+            second.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.North)
+            secondSession.flushPendingArrangement(save, { true }, saveIfAbsent)
+
+            assertEquals(
+                DockingPersistence.encode(second.captureLayout()),
+                stored,
+                "the move must replace the record the first tab created",
+            )
+        }
+
+    /**
+     * An if-absent write that storage kept because another tab has a record did not store this tab's
+     * copy. A later programmatic change must stay conditional, not replace that record.
+     */
+    @Test
+    fun aKeptAbsentDefaultDoesNotBecomeAReplacingWrite() =
+        runTest {
+            val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
+            val first = newState().also { reconcile(it, open, register(it), DockSpotMemory()) }
+            val second = newState().also { reconcile(it, open, register(it), DockSpotMemory()) }
+            val firstSession =
+                GameDockSession().apply {
+                    state = first
+                    markProgrammaticLayout()
+                    restoreFinished.complete(Unit)
+                }
+            val secondSession =
+                GameDockSession().apply {
+                    state = second
+                    markProgrammaticLayout()
+                    restoreFinished.complete(Unit)
+                }
+            var stored: String? = null
+            val save: suspend (String) -> Boolean = {
+                stored = it
+                true
+            }
+            val saveIfAbsent: suspend (String) -> Boolean = {
+                if (stored == null) stored = it
+                true
+            }
+
+            first.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East)
+            firstSession.flushPendingArrangement(save, { true }, saveIfAbsent)
+            val firstSave = assertNotNull(stored)
+
+            // The second tab shows the default it restored from nothing; storage keeps the record.
+            secondSession.flushPendingArrangement(save, { true }, saveIfAbsent)
+            assertEquals(firstSave, stored)
+
+            secondSession.programmaticLayout { second.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.North) }
+            secondSession.flushPendingArrangement(save, { true }, saveIfAbsent)
+
+            assertEquals(firstSave, stored, "a change this tab never stored must not replace another tab's record")
+        }
+
+    /**
+     * A close that encodes the spots and then fails its layout write must keep them for the retry:
+     * encoding spends the change, so a return would otherwise drop the move the close was saving.
+     */
+    @Test
+    fun aCloseRetriesTheSpotsItEncodedBeforeTheLayoutWriteFailed() =
+        runTest {
+            val state = newState()
+            val session = GameDockSession().apply { this.state = state }
+            val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
+            reconcile(state, open, register(state), session.spots)
+            session.markProgrammaticLayout()
+            session.restoreFinished.complete(Unit)
+            reconcile(state, open - "thoughts", register(state), session.spots)
+
+            var layoutWrites = 0
+            var savedSpots: String? = null
+            session.flushPendingArrangement({
+                layoutWrites++
+                false
+            }, { true }, { true })
+            session.flushPendingArrangement({
+                layoutWrites++
+                true
+            }, {
+                savedSpots = it
+                true
+            }, { true })
+
+            assertEquals(2, layoutWrites, "the close must retry the layout it failed to store")
+            assertNotNull(savedSpots, "the retry must still have the spots the failed attempt encoded")
+            assertNotNull(DockSpotMemory().apply { restore(savedSpots) }.peek("thoughts"))
         }
 }
