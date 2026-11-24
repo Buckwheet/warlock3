@@ -5,9 +5,11 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.viewmodel.ViewModelStoreProvider
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -24,11 +26,21 @@ import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.WindowBounds
+import warlockfe.warlock3.compose.storeKey
 import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
 
 /** One game window's view-model store, held outside the window, which has no host of its own. */
 internal class GameWindowViewModelStoreOwner : ViewModelStoreOwner {
     override val viewModelStore = ViewModelStore()
+}
+
+/** Reports that its store was released, which for a destination is when that store's view models clear. */
+private class StoreClearProbe : ViewModel() {
+    val cleared = CompletableDeferred<Unit>()
+
+    override fun onCleared() {
+        cleared.complete(Unit)
+    }
 }
 
 /** The games of one window as tabs, at most one active; each tab owns its view-model store. */
@@ -56,11 +68,21 @@ internal class GameWindowGroup(
 
     val activeDockHost: DesktopDockHost get() = dockHost(activeTab)
 
-    fun clearStore(game: GameState) {
+    /** Starts closing [game]; the returned signal fires when a mounted destination's store is released. */
+    fun clearStore(game: GameState): List<CompletableDeferred<Unit>> {
         game.beginClose() // before the clear can let a cancelled login publish a game
-        navigationStores.remove(game)?.clearAllKeys()
+        val provider = navigationStores.remove(game)
+        val released = listOfNotNull(provider?.let { p -> p.trackClear(game.screen.storeKey()) })
+        provider?.clearAllKeys()
         stores.remove(game)?.viewModelStore?.clear()
+        return released
     }
+
+    private fun ViewModelStoreProvider.trackClear(key: Any): CompletableDeferred<Unit> =
+        StoreClearProbe().let { probe ->
+            getOrCreate(key).put(probe, probe)
+            probe.cleared
+        }
 
     fun reconcileDestinations(
         tab: GameState,
@@ -117,10 +139,11 @@ internal class GameWindowGroup(
     suspend fun closeTabs(close: suspend (GameState) -> Unit) {
         closing = true
         val toClose = tabs.toList()
-        toClose.forEach { clearStore(it) }
+        val released = toClose.flatMap { clearStore(it) }
         toClose.forEach { close(it) }
         toClose.forEach { it.closeLogins() }
         toClose.forEach { it.awaitConnects() }
+        released.forEach { it.await() }
         tabs.toList().forEach { closeTab(it) }
     }
 }
@@ -158,11 +181,12 @@ internal class WindowGroupCloser(
     ) {
         val group = groups.firstOrNull { tab in it.tabs } ?: return
         group.selectNeighbourOf(tab) // before the closing tab takes the active content with it
-        group.clearStore(tab) // stop a wizard before deciding what connection it left
+        val released = group.clearStore(tab) // stop a wizard before deciding what connection it left
         closeConnection(tab) // cancel any login job and close what it published
         tab.closeLogins() // and let a destination's login release the socket it still holds
         tab.awaitConnects() // and let an admitted login finish discarding its client
         group.bounds.forget(tab) // save its last geometry, then stop retaining the closed tab
+        released.forEach { it.await() } // its mounted destination's store clears once composition lets go
         finish { if (group.closeTab(tab)) groups.remove(group) }
     }
 

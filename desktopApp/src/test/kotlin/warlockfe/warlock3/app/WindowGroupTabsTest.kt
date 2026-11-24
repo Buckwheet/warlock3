@@ -2,9 +2,12 @@ package warlockfe.warlock3.app
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -14,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.onNodeWithTag
@@ -48,6 +52,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -105,6 +110,27 @@ import kotlin.test.assertNotSame
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+
+/** Renders production's own File menu item and Dashboard action as plain clickable test surfaces. */
+@Composable
+private fun TestTitleBar(
+    menus: List<AppMenu>,
+    goToDashboard: () -> Unit,
+) {
+    val disconnect = menus.flatMap { it.items }.filterIsInstance<AppMenuItem>().first { it.label == "Disconnect" }
+    Column(Modifier.fillMaxSize()) {
+        ActionBox("dashboard", Modifier.weight(1f).fillMaxWidth(), goToDashboard)
+        // Only a live Disconnect renders, so its presence asserts the production item is enabled.
+        if (disconnect.enabled) ActionBox("disconnect", Modifier.weight(1f).fillMaxWidth(), disconnect.onClick)
+    }
+}
+
+@Composable
+private fun ActionBox(
+    tag: String,
+    modifier: Modifier = Modifier,
+    action: () -> Unit,
+) = Box(modifier.testTag(tag).clickable { action() })
 
 @OptIn(ExperimentalTestApi::class)
 class WindowGroupTabsTest {
@@ -290,9 +316,9 @@ class WindowGroupTabsTest {
             assertNull(group.bounds.restore(second, "A") { null }.bounds) // and it is no longer retained
         }
 
-    /** The wizard's store is the production one; its login finishes after the tab leaves composition. */
+    /** The wizard's store is the production one, and a group close waits for its mounted store. */
     @Test
-    fun `a login finished while its tab was in the background is not revived by the dashboard`() =
+    fun `a finished background login is not revived, and a close clears the mounted wizard first`() =
         androidx.compose.ui.test.v2.runComposeUiTest {
             Dispatchers.setMain(Edt) // lifecycle-aware navigation checks its host thread
             withGameApp("warlock-wizard-tab") { container ->
@@ -300,30 +326,20 @@ class WindowGroupTabsTest {
                     val tab = GameState()
                     val other = GameState()
                     val group = GameWindowGroup(1, tab).apply { addTab(other, select = false) }
+                    val clients = mutableListOf<GatedSgeClient>()
+                    val closeJob = SupervisorJob()
                     try {
                         val settings = SgeSettings("localhost", 1, ByteArray(0), secure = true)
-                        val sgeClient = GatedSgeClient(SimuGameCredentials("127.0.0.1", server.port, "key"))
                         val sgeFactory =
-                            SgeViewModelFactory(
-                                clientSettingRepository = container.clientSettings,
-                                accountRepository = container.accountRepository,
-                                connectionRepository = container.connectionRepository,
-                                warlockClientFactory = container.warlockClientFactory,
-                                sgeClientFactory =
-                                    object : SgeClientFactory {
-                                        override fun create(): SgeClient = sgeClient
-                                    },
-                                gameViewModelFactory = container.gameViewModelFactory,
-                                windowRegistryFactory = container.windowRegistryFactory,
-                                ioDispatcher = Dispatchers.Unconfined,
-                                selectorManager = container.selectorManager,
-                            )
+                            wizardFactory(container) {
+                                GatedSgeClient(SimuGameCredentials("127.0.0.1", server.port, "key")).also { clients += it }
+                            }
                         val active = mutableStateOf(tab)
                         val wizards = mutableListOf<SgeViewModel>()
                         var openWizard: (() -> Unit)? = null
                         setContent {
                             TrackTabDestinations(group)
-                            if (active.value === tab) {
+                            if (active.value === tab && !tab.closing) {
                                 MainScreen(
                                     sgeViewModelFactory = sgeFactory,
                                     dashboardViewModelFactory = container.dashboardViewModelFactory,
@@ -343,6 +359,7 @@ class WindowGroupTabsTest {
                         openWizard.invoke()
                         waitForIdle()
                         val wizard = wizards.single()
+                        val sgeClient = clients.single()
                         // Log in through the mounted wizard itself, and hold its answer open.
                         assertSame(SgeViewState.SgeAccountSelector, wizard.state.value)
                         wizard.accountSelected(AccountEntity("user", "pass"))
@@ -364,7 +381,15 @@ class WindowGroupTabsTest {
                         waitForIdle()
                         assertEquals(2, wizards.size)
                         assertNotSame(wizard, wizards.last()) // the finished wizard's store was cleared
+                        // A group close must wait for the still-mounted wizard's store: its clear
+                        // closes the login socket, which has to happen before the group leaves.
+                        val groups = checkingGroups { assertTrue(clients.last().closed, "the wizard closed before removal") }
+                        groups += group
+                        CoroutineScope(closeJob + Edt).launch { WindowGroupCloser(groups, Any(), {}, {}).closeGroup(group) {} }
+                        waitUntil(timeoutMillis = 5_000) { groups.isEmpty() }
                     } finally {
+                        clients.forEach { it.release.complete(Unit) }
+                        closeJob.cancelAndJoin()
                         (tab.screen as? GameScreen.ConnectedGameState)?.let { runBlocking { it.viewModel.close() } }
                         group.clearStore(tab)
                         group.clearStore(other)
@@ -471,6 +496,8 @@ class WindowGroupTabsTest {
     ) : SgeClient {
         val loggingIn = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
+        var closed = false
+            private set
         override val eventFlow = MutableSharedFlow<SgeEvent>()
 
         override suspend fun connect(settings: SgeSettings) = true
@@ -497,7 +524,9 @@ class WindowGroupTabsTest {
             connection: StoredConnection,
         ): AutoConnectResult = AutoConnectResult.Failure("offline")
 
-        override fun close() = Unit
+        override fun close() {
+            closed = true
+        }
     }
 
     /** A game server the wizard can dial: accepting the socket and holding it open is all it needs. */
@@ -528,54 +557,30 @@ class WindowGroupTabsTest {
     @Test
     fun `a tab switch while the dashboard close is suspended still leaves the game`() =
         androidx.compose.ui.test.v2.runComposeUiTest {
-            Dispatchers.setMain(Edt)
-            withGameApp("warlock-tab-dashboard") { container ->
-                val registry = container.windowRegistryFactory.create()
-                val client = QuitGatedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
-                val tab = GameState()
-                val group = GameWindowGroup(1, tab).apply { addTab(GameState(), select = false) }
-                val scope = CoroutineScope(SupervisorJob() + Edt)
-                val actions = WindowGroupActions(mutableListOf(group), Any(), scope, {}, {})
-                setContent {
-                    LaunchedEffect(Unit) { container.gameViewModelFactory.connect(client, "key", registry, tab) }
-                    if (group.activeTab === tab) {
-                        Box(Modifier.fillMaxSize().testTag("dashboard").clickable { actions.goToDashboard(tab) })
-                    }
-                }
-                waitUntil(timeoutMillis = 5_000) { tab.screen is GameScreen.ConnectedGameState }
-                onNodeWithTag("dashboard").performClick()
-                waitUntil(timeoutMillis = 5_000) { client.quitting.isCompleted }
-                group.selectTab(group.tabs.last()) // the tab's UI leaves composition while close is suspended
-                waitForIdle()
-                onNodeWithTag("dashboard").assertDoesNotExist()
-                assertFalse(client.disconnected.value)
-                client.release.complete(Unit)
-                waitUntil(timeoutMillis = 5_000) { tab.screen === GameScreen.Dashboard && client.disconnected.value }
-                scope.cancel()
-            }
+            gatedClose("warlock-tab-dashboard", "dashboard") { tab -> assertSame(GameScreen.Dashboard, tab.screen) }
         }
 
-    // The File menu's Disconnect is group-scoped: mounting the production app, clicking the menu
-    // item, and switching tabs while its close is suspended still finishes the close.
-    @Test
-    fun `a tab switch while a menu disconnect is suspended still closes the game`() =
-        androidx.compose.ui.test.v2.runComposeUiTest {
-            Dispatchers.setMain(Edt)
-            withGameApp("warlock-tab-disconnect") { container ->
-                val registry = container.windowRegistryFactory.create()
-                val client = QuitGatedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
-                val tab = GameState()
-                val other = GameState()
-                val group = GameWindowGroup(1, tab).apply { addTab(other, select = false) }
-                val scope = CoroutineScope(SupervisorJob() + Edt)
-                val actions = WindowGroupActions(mutableListOf(group), Any(), scope, {}, {})
+    // Mounts the production app and lets [click] run its real action through the title-bar renderer.
+    private suspend fun ComposeUiTest.gatedClose(
+        name: String,
+        click: String,
+        verify: (GameState) -> Unit,
+    ) {
+        Dispatchers.setMain(Edt)
+        withGameApp(name) { container ->
+            val registry = container.windowRegistryFactory.create()
+            val client = QuitGatedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
+            val tab = GameState()
+            val other = GameState()
+            val group = GameWindowGroup(1, tab).apply { addTab(other, select = false) }
+            val job = SupervisorJob()
+            val actions = WindowGroupActions(mutableListOf(group), Any(), CoroutineScope(job + Edt), {}, {})
+            val windowScope =
+                object : DecoratedWindowScope {
+                    override val state = DecoratedWindowState.of()
+                }
+            try {
                 runBlocking { container.gameViewModelFactory.connect(client, "key", registry, tab) }
-                assertIs<GameScreen.ConnectedGameState>(tab.screen)
-                val windowScope =
-                    object : DecoratedWindowScope {
-                        override val state = DecoratedWindowState.of()
-                    }
-                var fileDisconnect: AppMenuItem? = null
                 setContent {
                     if (group.activeTab === tab) {
                         windowScope.WarlockApp(
@@ -586,37 +591,62 @@ class WindowGroupTabsTest {
                             games = group.tabs,
                             openNewWindow = {},
                             openNewTab = {},
-                            goToDashboard = {},
+                            goToDashboard = { actions.goToDashboard(tab) },
                             disconnect = { actions.disconnect(tab) },
                             showUpdateDialog = {},
                             sgeSettings = SgeSettings("localhost", 1, ByteArray(0), secure = false),
                             viewModelStoreProvider = group.navigationProvider(tab),
-                            // The production File menu item, built by WarlockApp itself. Jewel's
-                            // widgets ship class file 69, which this test JVM cannot load, so only
-                            // the rendering is replaced, with a plain clickable surface.
-                            menusContent = { menus ->
-                                val disconnect =
-                                    menus.flatMap { it.items }.filterIsInstance<AppMenuItem>().first { it.label == "Disconnect" }
-                                fileDisconnect = disconnect
-                                Box(Modifier.fillMaxSize().testTag("disconnect").clickable { disconnect.onClick() })
-                            },
+                            // The production File menu item and Dashboard binding, rendered plainly:
+                            // Jewel's widgets ship a class file this test JVM cannot load.
+                            titleBarContent = { menus, dashboard -> TestTitleBar(menus, dashboard) },
                             content = {},
                         )
                     }
                 }
                 waitForIdle()
-                assertTrue(assertNotNull(fileDisconnect).enabled) // the connected tab's Disconnect is live
-                onNodeWithTag("disconnect").performClick()
+                onNodeWithTag(click).performClick()
                 waitUntil(timeoutMillis = 5_000) { client.quitting.isCompleted }
                 group.selectTab(other) // the tab's UI leaves composition while close is suspended
                 waitForIdle()
+                onNodeWithTag(click).assertDoesNotExist()
                 assertFalse(client.disconnected.value)
                 client.release.complete(Unit)
                 waitUntil(timeoutMillis = 5_000) { client.disconnected.value }
-                assertIs<GameScreen.ConnectedGameState>(tab.screen) // the game closed, not its tab
-                scope.cancel()
+                verify(tab)
+            } finally {
+                // Let a gated quit finish, stop the close, and close the client even if an assertion failed.
+                client.release.complete(Unit)
+                job.cancelAndJoin()
+                runCatching { client.close() }
             }
         }
+    }
+
+    // The File menu's Disconnect is group-scoped: the menu item leaves the GameScreen connected.
+    @Test
+    fun `a tab switch while a menu disconnect is suspended still closes the game`() =
+        androidx.compose.ui.test.v2.runComposeUiTest {
+            gatedClose("warlock-tab-disconnect", "disconnect") { tab -> assertIs<GameScreen.ConnectedGameState>(tab.screen) }
+        }
+
+    private fun wizardFactory(
+        container: AppContainer,
+        create: () -> SgeClient,
+    ): SgeViewModelFactory =
+        SgeViewModelFactory(
+            clientSettingRepository = container.clientSettings,
+            accountRepository = container.accountRepository,
+            connectionRepository = container.connectionRepository,
+            warlockClientFactory = container.warlockClientFactory,
+            sgeClientFactory =
+                object : SgeClientFactory {
+                    override fun create(): SgeClient = create()
+                },
+            gameViewModelFactory = container.gameViewModelFactory,
+            windowRegistryFactory = container.windowRegistryFactory,
+            ioDispatcher = Dispatchers.Unconfined,
+            selectorManager = container.selectorManager,
+        )
 
     /** A reconnect replaces the connection in place: release the old panes before the new publishes. */
     @Test

@@ -13,12 +13,6 @@ internal class AppMenuItem(
     val onClick: () -> Unit,
 )
 
-internal fun disconnectMenuItem(
-    isConnected: Boolean,
-    disconnected: Boolean,
-    disconnect: () -> Unit,
-): AppMenuItem = AppMenuItem("Disconnect", enabled = isConnected && !disconnected, onClick = disconnect)
-
 /** The File menu, defined once so the actions it carries are exactly the title bar's. */
 internal fun fileMenu(
     isConnected: Boolean,
@@ -51,6 +45,6 @@ internal fun fileMenu(
                 AppMenuItem("Import wrayth settings...", onClick = importWraythSettings),
                 AppMenuItem("Settings...", onClick = showSettings),
                 null,
-                disconnectMenuItem(isConnected, disconnected, disconnect),
+                AppMenuItem("Disconnect", enabled = isConnected && !disconnected, onClick = disconnect),
             ),
     )
