@@ -1,6 +1,7 @@
 package warlockfe.warlock3.compose.ui.game
 
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshots.Snapshot
 import com.seanproctor.docking.model.AnchorId
 import com.seanproctor.docking.model.DockNode
 import com.seanproctor.docking.model.DockRegion
@@ -14,6 +15,9 @@ import com.seanproctor.docking.state.DockState
 import com.seanproctor.docking.state.DockTarget
 import com.seanproctor.docking.state.DockableSpec
 import com.seanproctor.docking.ui.platformDockCapabilities
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runTest
 import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.core.window.WindowInfo
 import warlockfe.warlock3.core.window.WindowLocation
@@ -1172,4 +1176,32 @@ class GameDockingTest {
         assertNotNull(dockSpotsToSave(spots))
         assertNull(dockSpotsToSave(spots), "nothing moved, so there is nothing to write")
     }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun aLateSaveKeepsTheNewerArrangementAndItsSpot() =
+        runTest {
+            val state = newState()
+            val session = GameDockSession().apply { this.state = state }
+            val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
+            reconcile(state, open, register(state), session.spots)
+            var savedSpots: String? = null
+            val release = CompletableDeferred<Unit>()
+            backgroundScope.launch {
+                session.saveArrangement({ release.await() }, { savedSpots = it })
+            }
+            testScheduler.runCurrent()
+            reconcile(state, open - "thoughts", register(state), session.spots)
+            Snapshot.sendApplyNotifications()
+            testScheduler.advanceTimeBy(1_001)
+            state.setSplitProportion((state.layout.mainWindow.root as DockNode.Split).id, 0.4f)
+            Snapshot.sendApplyNotifications()
+            testScheduler.runCurrent()
+            release.complete(Unit)
+            testScheduler.runCurrent()
+            savedSpots = null
+            assertTrue(session.hasPendingSave, "the older write must not clear the newer capture")
+            session.flushPendingArrangement({}, { savedSpots = it })
+            assertNotNull(DockSpotMemory().apply { restore(savedSpots) }.peek("thoughts"))
+        }
 }

@@ -209,6 +209,9 @@ internal class GameDockSession {
     @Volatile
     private var pendingSave: PendingArrangement? = null
 
+    // How long a change waits before its save. A test stretches it to prove which path wrote.
+    internal var saveDebounce = 1.seconds
+
     private data class PendingArrangement(
         val layout: String,
         val spots: String?,
@@ -225,16 +228,14 @@ internal class GameDockSession {
         val state = state ?: return
         snapshotFlow { state.layout }
             .drop(1)
-            // Captured ahead of the debounce, so [flushPendingArrangement] can save a change the
-            // collection's cancellation would otherwise take with it.
             .map {
-                PendingArrangement(DockingPersistence.encode(state.captureLayout()), dockSpotsToSave(spots))
+                PendingArrangement(DockingPersistence.encode(state.captureLayout()), dockSpotsToSave(spots) ?: pendingSave?.spots)
                     .also { pendingSave = it }
-            }.debounce(1.seconds)
+            }.debounce(saveDebounce)
             .collect { arrangement ->
                 saveLayout(arrangement.layout)
                 arrangement.spots?.let { saveSpots(it) }
-                pendingSave = null
+                if (pendingSave === arrangement) pendingSave = null
             }
     }
 
@@ -243,10 +244,13 @@ internal class GameDockSession {
         saveLayout: suspend (String) -> Unit,
         saveSpots: suspend (String) -> Unit,
     ) {
-        val arrangement = pendingSave ?: return
-        saveLayout(arrangement.layout)
-        arrangement.spots?.let { saveSpots(it) }
-        pendingSave = null
+        // A capture can land while a write is suspended, so keep writing until none is newer.
+        do {
+            val arrangement = pendingSave ?: return
+            saveLayout(arrangement.layout)
+            arrangement.spots?.let { saveSpots(it) }
+            if (pendingSave === arrangement) pendingSave = null
+        } while (pendingSave != null)
     }
 }
 

@@ -57,6 +57,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNotSame
 import kotlin.test.assertSame
+import kotlin.time.Duration.Companion.hours
 
 /**
  * The docking bridge runs on the connection's own scope so a tab switch must not disturb it: the
@@ -189,6 +190,7 @@ class GameDockingBridgeTest {
                 val gameState = GameState()
                 runBlocking { container.gameViewModelFactory.connect(client, "key", registry, gameState) }
                 val model = assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel
+                model.dockSession.saveDebounce = 1.hours
                 model.openWindow("thoughts")
 
                 val shown = mutableStateOf(true)
@@ -208,7 +210,6 @@ class GameDockingBridgeTest {
 
                 shown.value = false
                 waitForIdle()
-                // Close the now-inactive tab well inside the one-second save debounce.
                 runBlocking { model.close() }
 
                 val saved = runBlocking { container.characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) }
