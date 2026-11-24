@@ -4,6 +4,9 @@ import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.WindowBounds
@@ -12,6 +15,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotSame
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -119,26 +123,48 @@ class TabbedWindowStateTest {
     }
 
     @Test
-    fun `each tab restores its own bounds, and a switch keeps the outgoing character's pending ones`() =
+    fun `a suspended restore never saves the outgoing geometry under the incoming character`() =
         runBlocking {
-            val launched = GameState().apply { initialBounds = WindowBounds(width = 1000) }
-            val later = GameState()
-            val group = GameWindowGroup(id = 1, initialTab = launched).apply { addTab(later, select = false) }
             val saved = mutableMapOf<String, MainWindowBounds>()
-            val pending = PendingWindowBounds { id, bounds -> saved[id] = bounds }
-            val resized = MainWindowBounds(0, 0, 900, 700)
-            pending.sample("A" to resized)
-            pending.sample("B" to MainWindowBounds(0, 0, 500, 400)) // switching writes A at once
-            assertEquals(resized, saved["A"])
-            // Back to A before its debounce fired: its pending sample, not an old saved size, restores it.
-            assertEquals(900, restoredWindowSize(null, pending.pending("A"), DpSize(640.dp, 480.dp)).width.value.toInt())
-            pending.flush("B" to MainWindowBounds(0, 0, 500, 400))
-            assertEquals(500, saved["B"]?.width)
+            val bounds = TabWindowBounds { id, value -> saved[id] = value }
+            val a = MainWindowBounds(10, 10, 900, 700)
+            val b = MainWindowBounds(20, 20, 500, 400)
+            val bLoaded = CompletableDeferred<MainWindowBounds?>()
+            val bReading = CompletableDeferred<Unit>()
 
-            // A tab's own launch overrides still win over anything saved for its character.
-            assertEquals(1000, restoredWindowSize(group.launchBounds, saved["A"], DpSize(640.dp, 480.dp)).width.value.toInt())
-            group.selectTab(later)
-            assertEquals(1000, group.launchBounds?.width) // the window keeps its launch size
-            assertEquals(500, restoredWindowSize(null, saved["B"], DpSize(1000.dp, 700.dp)).width.value.toInt())
+            bounds.restore("A") { null }
+            bounds.resume("A")
+            bounds.sample("A" to a)
+
+            // Switch to B: its restore has not read B's bounds yet, so nothing may own the window.
+            val reading =
+                launch {
+                    bounds.restore("B") {
+                        bReading.complete(Unit)
+                        bLoaded.await()
+                    }
+                    bounds.resume("B")
+                }
+            bReading.await()
+            assertEquals(a, saved["A"]) // the outgoing geometry was written under its own id
+            bounds.sample("B" to a)
+            bounds.flush("B" to a)
+            assertNull(saved["B"]) // the incoming character cannot claim the old window
+
+            // Back to A before B's read finishes: A's pending geometry, and B keeps nothing.
+            reading.cancelAndJoin()
+            assertEquals(a, bounds.restore("A") { null })
+            bounds.resume("A")
+            assertEquals(a, saved["A"])
+            assertNull(saved["B"])
+
+            // Sampling belongs to B only once its restore has applied the geometry.
+            assertEquals(b, bounds.restore("B") { b })
+            bounds.resume("B")
+            bounds.sample("B" to b)
+            bounds.flush("B" to b)
+            assertEquals(b, saved["B"])
+            // A tab's launch bounds still win over anything saved for its character.
+            assertEquals(1000, restoredWindowSize(WindowBounds(width = 1000), b, DpSize(640.dp, 480.dp)).width.value.toInt())
         }
 }

@@ -36,9 +36,24 @@ fun WarlockDialog(
     onCloseRequest: () -> Unit,
     width: Dp = 400.dp,
     height: Dp = 300.dp,
+    // The native dialog; a test replaces it to see whether the guard below released a request.
+    host: @Composable (content: @Composable () -> Unit) -> Unit = { content ->
+        NucleusDialog(title, onCloseRequest, width, height, content)
+    },
     content: @Composable () -> Unit,
 ) {
     if (!LocalWindowActive.current) return
+    host(content)
+}
+
+@Composable
+private fun NucleusDialog(
+    title: String,
+    onCloseRequest: () -> Unit,
+    width: Dp,
+    height: Dp,
+    content: @Composable () -> Unit,
+) {
     // A Tao dialog, opened through the application scope so any composable can show one.
     LocalNucleusApplicationScope.current.DecoratedDialog(
         title = title,

@@ -42,6 +42,7 @@ dependencies {
     implementation(libs.nucleus.core.runtime)
 
     testImplementation(kotlin("test"))
+    testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(compose.desktop.currentOs)
     testImplementation(libs.compose.ui.test)
 }

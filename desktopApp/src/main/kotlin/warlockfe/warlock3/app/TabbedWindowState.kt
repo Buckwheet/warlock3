@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
 import warlockfe.warlock3.compose.model.GameState
+import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
 
 /** One game window's view-model store, held outside the window, which has no host of its own. */
 internal class GameWindowViewModelStoreOwner : ViewModelStoreOwner {
@@ -131,3 +132,44 @@ internal class WindowGroupCloser(
 
 /** A tab that opens on the dashboard and never auto-connects, for "New tab" and "New window". */
 internal fun newTabGameState(): GameState = GameState().apply { autoConnectAttempted = true }
+
+/** Each character's last geometry; [restore] saves the outgoing one and [resume] starts sampling. */
+internal class TabWindowBounds(
+    private val save: suspend (String, MainWindowBounds) -> Unit,
+) {
+    private val latest = mutableMapOf<String, MainWindowBounds>()
+
+    /** The character the geometry on screen belongs to; null while restoring, or on the dashboard. */
+    var owner: String? = null
+        private set
+
+    /** Writes the outgoing character's last geometry and returns [characterId]'s remembered bounds. */
+    suspend fun restore(
+        characterId: String?,
+        load: suspend (String) -> MainWindowBounds?,
+    ): MainWindowBounds? {
+        owner?.let { id -> latest[id]?.let { write(id, it) } }
+        owner = null
+        return characterId?.let { latest[it] ?: load(it) }
+    }
+
+    /** Attributes later samples to [characterId], once the geometry on screen has been applied. */
+    fun resume(characterId: String?) {
+        owner = characterId
+    }
+
+    fun sample(sampled: Pair<String, MainWindowBounds>?) {
+        if (sampled != null && sampled.first == owner) latest[sampled.first] = sampled.second
+    }
+
+    suspend fun flush(sampled: Pair<String, MainWindowBounds>?) {
+        if (sampled != null && latest[sampled.first] == sampled.second) write(sampled.first, sampled.second)
+    }
+
+    private suspend fun write(
+        characterId: String,
+        bounds: MainWindowBounds,
+    ) {
+        if (bounds.width >= 240 && bounds.height >= 240) save(characterId, bounds)
+    }
+}

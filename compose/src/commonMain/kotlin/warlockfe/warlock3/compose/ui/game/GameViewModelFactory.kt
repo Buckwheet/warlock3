@@ -56,41 +56,36 @@ class GameViewModelFactory(
         gameState: GameState,
         reconnect: (suspend () -> Unit)? = null,
     ) {
-        val viewModel =
-            create(client, windowRegistry, reconnect) { stoppedScripts ->
-                // By now the reconnect has put its game on screen, unless it failed to an error.
-                (gameState.screen as? GameScreen.ConnectedGameState)
-                    ?.viewModel
-                    ?.reportScriptsStoppedByReconnect(stoppedScripts)
-            }
-        publish(gameState, { client.connect(key) }, { gameState.setScreen(GameScreen.ConnectedGameState(viewModel)) }) {
-            viewModel.discard()
+        // Register before building the view model, which takes the client: a tab that closes while
+        // the view model is being constructed must wait for this login's cleanup, not see no login.
+        if (!gameState.beginConnect()) {
+            // Closed before this login registered; the client and registry are ours to release.
+            client.close()
+            windowRegistry.close()
+            return
         }
-    }
-
-    companion object {
-        /** Registers a login before [start] and releases it only after [show]/[discard] cleanup, so
-         *  teardown awaiting [GameState.awaitConnects] cannot remove the tab first. */
-        suspend fun publish(
-            gameState: GameState,
-            start: suspend () -> Unit,
-            show: suspend () -> Unit,
-            discard: () -> Unit,
-        ) {
-            if (!gameState.beginConnect()) return discard()
-            var shown = false
+        var shown = false
+        try {
+            val viewModel =
+                create(client, windowRegistry, reconnect) { stoppedScripts ->
+                    // By now the reconnect has put its game on screen, unless it failed to an error.
+                    (gameState.screen as? GameScreen.ConnectedGameState)
+                        ?.viewModel
+                        ?.reportScriptsStoppedByReconnect(stoppedScripts)
+                }
             try {
-                start()
+                client.connect(key)
                 withContext(NonCancellable) {
                     if (!gameState.closing) {
-                        show()
+                        gameState.setScreen(GameScreen.ConnectedGameState(viewModel))
                         shown = true
                     }
                 }
             } finally {
-                if (!shown) discard()
-                gameState.endConnect()
+                if (!shown) viewModel.discard()
             }
+        } finally {
+            gameState.endConnect()
         }
     }
 
