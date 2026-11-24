@@ -346,6 +346,94 @@ class TabbedWindowStateTest {
         }
 
     @Test
+    fun `a cold restore flushes a closing tab's captured resize before reading the character`() =
+        runBlocking {
+            withTimeout(5_000) {
+                val (first, second) = List(2) { GameState() }
+                val saved = mutableMapOf<String, MainWindowBounds>()
+                val bounds = TabWindowBounds { id, value -> saved[id] = value }
+                val group = GameWindowGroup(1, first, bounds).apply { addTab(second, select = false) }
+                val old = MainWindowBounds(10, 10, 900, 700)
+                val resized = MainWindowBounds(20, 20, 1100, 800)
+                bounds.bind { resized } // the user resized; the observer has not sampled it yet
+                val placed = bounds.restore(first, "A", { null }) { old }
+                assertTrue(bounds.commit(first, placed, { true }, "A") {})
+                bounds.resume(first, "A", placed)
+                bounds.sample((first to "A") to old)
+                val closing = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                val close =
+                    launch {
+                        WindowGroupCloser(mutableListOf(group), Any(), {}, {}).closeTab(first) {
+                            closing.complete(Unit)
+                            release.await() // A's cleanup is held open: its captured resize is unwritten
+                        }
+                    }
+                closing.await()
+                assertNull(bounds.owner) // the close froze A's geometry before selecting its neighbour
+                // B shares A's character and reads cold while A's captured write is still owed.
+                val restoringSecond = bounds.restore(second, "A", { null }) { saved["A"] ?: old }
+                assertEquals(resized, restoringSecond.bounds) // A's resize reached the record first
+                assertTrue(bounds.commit(second, restoringSecond, { true }, "A") {})
+                bounds.resume(second, "A", restoringSecond)
+                bounds.sample((second to "A") to (restoringSecond.bounds ?: old))
+                bounds.flush((second to "A") to (restoringSecond.bounds ?: old))
+                release.complete(Unit)
+                close.join()
+                assertEquals(resized, saved["A"]) // A's captured dimensions are what the character keeps
+            }
+        }
+
+    @Test
+    fun `a restore released while its tab closes never takes the frozen window`() =
+        runBlocking {
+            withTimeout(5_000) {
+                val tab = GameState()
+                val bounds = TabWindowBounds { _, _ -> }
+                val group = GameWindowGroup(1, tab, bounds)
+                val windowState = WindowState(size = DpSize(640.dp, 480.dp), position = WindowPosition(50.dp, 60.dp))
+                val loading = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                val effect =
+                    launch(Dispatchers.Default) {
+                        placeTabWindow(
+                            bounds,
+                            windowState,
+                            tab,
+                            "A",
+                            {
+                                loading.complete(Unit)
+                                release.await()
+                                MainWindowBounds(10, 10, 900, 700)
+                            },
+                            // The pre-fix selection check still names this tab: only the freeze can refuse.
+                            { group.activeTab === tab },
+                            { null },
+                        )
+                    }
+                loading.await()
+                // The last-tab close freezes the window, then suspends in its connection cleanup.
+                val closing = CompletableDeferred<Unit>()
+                val cleanup = CompletableDeferred<Unit>()
+                val close =
+                    launch {
+                        WindowGroupCloser(mutableListOf(group), Any(), {}, {}).closeGroup(group) {
+                            closing.complete(Unit)
+                            cleanup.await()
+                        }
+                    }
+                closing.await()
+                release.complete(Unit) // the restore finishes before the close does
+                effect.join()
+                assertNull(bounds.owner) // it did not restart sampling
+                assertEquals(DpSize(640.dp, 480.dp), windowState.size) // nor move the window
+                assertEquals(WindowPosition(50.dp, 60.dp), windowState.position)
+                cleanup.complete(Unit)
+                close.join()
+            }
+        }
+
+    @Test
     fun `a restore superseded while it loads neither applies its bounds nor takes the window`() =
         runBlocking {
             val (first, second, third) = List(3) { GameState() }

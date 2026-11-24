@@ -329,6 +329,9 @@ internal class TabWindowBounds(
     private val liveBounds = mutableMapOf<GameState, WindowBounds>()
     private var displaying: GameState? = null
 
+    // Tabs whose close has frozen the window's geometry: a restore still in flight must not take it.
+    private val frozen = mutableSetOf<GameState>()
+
     // The window's live geometry, read synchronously by a close before the tab switch can move it.
     private var geometry: (() -> MainWindowBounds?)? = null
 
@@ -355,6 +358,7 @@ internal class TabWindowBounds(
      * Sampling stops here: after the switch the window no longer shows this tab.
      */
     fun capture(tab: GameState) {
+        frozen += tab // teardown owns this tab now: a restore it still owes must not reclaim the window
         val current = owner
         if (current != null && current.first === tab) {
             geometry?.invoke()?.let { sampled ->
@@ -411,7 +415,11 @@ internal class TabWindowBounds(
         // A retired tab's save may still be writing this character's record; read behind that lock.
         val restored =
             characterId?.let { id ->
-                latest[tab to id]?.first ?: saveLock(id).withLock { load(id) }
+                latest[tab to id]?.first ?: saveLock(id).withLock {
+                    // A closing tab on this character may still owe its captured resize: write it first.
+                    flushCharacterLocked(id)
+                    load(id)
+                }
             }
         currentCoroutineContext().ensureActive()
         if (token != restoring) return RestoredBounds(null, token, null)
@@ -419,8 +427,8 @@ internal class TabWindowBounds(
         return RestoredBounds(restored, token, launchBoundsFor(tab), characterId?.let { appliedLaunch[tab] }, liveBounds[tab])
     }
 
-    /** True while [restored] is the restore the window is still waiting for. */
-    fun isCurrent(restored: RestoredBounds): Boolean = restored.token == restoring
+    /** True while [restored] is the restore the window is still waiting for, and its tab still may take it. */
+    fun isCurrent(restored: RestoredBounds): Boolean = restored.token == restoring && (restoringTab?.let { it !in frozen } ?: true)
 
     /** The record a placed window's capture can form: both position axes known. */
     private fun WindowBounds.asSavedBounds(): MainWindowBounds? {
@@ -453,7 +461,7 @@ internal class TabWindowBounds(
         pendingAxis: WindowBounds? = null,
         change: () -> Unit,
     ): Boolean {
-        if (!isActive() || !isCurrent(restored) || restoringTab !== tab) return false
+        if (!isActive() || tab in frozen || !isCurrent(restored) || restoringTab !== tab) return false
         change()
         // A lone CLI axis is not on screen yet: keep it until the platform's placement write lands.
         val unfinished = pendingAxis != null
@@ -488,13 +496,25 @@ internal class TabWindowBounds(
 
     /** Serializes saves per character and drops a sample another tab has superseded. */
     private suspend fun saveLatest(owner: BoundsOwner) {
-        saveLock(owner.second).withLock {
-            val (bounds, seq) = latest[owner] ?: return
-            if (seq <= (lastSaved[owner.second] ?: 0L)) return
-            if (bounds.width >= 240 && bounds.height >= 240) {
-                save(owner.second, bounds)
-                lastSaved[owner.second] = seq
-            }
+        saveLock(owner.second).withLock { saveLatestLocked(owner) }
+    }
+
+    /** Writes [owner]'s sample with its character's save lock already held. */
+    private suspend fun saveLatestLocked(owner: BoundsOwner) {
+        val (bounds, seq) = latest[owner] ?: return
+        if (seq <= (lastSaved[owner.second] ?: 0L)) return
+        if (bounds.width >= 240 && bounds.height >= 240) {
+            save(owner.second, bounds)
+            lastSaved[owner.second] = seq
         }
+    }
+
+    /**
+     * Writes any sample still owed to [characterId] before a cold read of its record. A closing tab
+     * captures its resize before its socket cleanup finishes, so a neighbour on the same character
+     * must read that capture rather than the record it predates.
+     */
+    private suspend fun flushCharacterLocked(characterId: String) {
+        latest.keys.filter { it.second == characterId }.forEach { saveLatestLocked(it) }
     }
 }

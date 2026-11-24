@@ -548,7 +548,7 @@ private class WarlockCommand : CliktCommand() {
                                         tab = activeTab,
                                         characterId = characterId,
                                         load = appContainer.characterSettingsRepository::getMainWindowBounds,
-                                        isActive = { group.activeTab === activeTab },
+                                        isActive = { !group.closing && !activeTab.closing && group.activeTab === activeTab },
                                         platform = {
                                             nucleusWindow.boundsOnScreen()?.let { WindowPosition(it.x.dp, it.y.dp) }
                                         },
