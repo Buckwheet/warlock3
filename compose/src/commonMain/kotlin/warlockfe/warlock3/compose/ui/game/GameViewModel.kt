@@ -52,6 +52,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
@@ -554,6 +555,25 @@ class GameViewModel(
     val reconnecting: StateFlow<Boolean> = _reconnecting.asStateFlow()
 
     private var reconnectJob: Job? = null
+
+    // The tab a reconnect replaced this model on waits for its retirement: a close must not finish,
+    // and the last window must not exit, while this dock is still stopping. Cross-thread, one-shot.
+    private val retirementAction = MutableStateFlow<(() -> Unit)?>(null)
+    private val retirementRequested = MutableStateFlow(false)
+    private val retired = MutableStateFlow(false)
+
+    internal fun onRetired(action: () -> Unit) {
+        retirementAction.value = action
+        retirementRequested.value = true
+        // The teardown can already have finished - a close is the fallback that completes it - so
+        // attaching late must not leave the tab waiting forever.
+        if (retired.value) fireRetirement()
+    }
+
+    private fun fireRetirement() {
+        retired.value = true
+        retirementAction.getAndUpdate { null }?.invoke()
+    }
 
     val menuData = client.menuData
 
@@ -1885,7 +1905,10 @@ class GameViewModel(
         viewModelScope.cancel()
         // A Disconnect leaves the tab and its dock on screen, editable: its own scope keeps restoring
         // and saving until the tab closes, so the close waits for it to stop before returning.
-        if (!keepDockSession) dockSession.releaseAndJoin()
+        if (!keepDockSession) {
+            dockSession.releaseAndJoin()
+            fireRetirement()
+        }
     }
 
     /**
@@ -1897,6 +1920,7 @@ class GameViewModel(
         dockSession.release()
         client.close()
         windowRegistry.close()
+        fireRetirement()
     }
 
     /** Tear down this game's client and window registry without touching any reconnect in flight. */
@@ -1936,36 +1960,48 @@ class GameViewModel(
         reconnectJob =
             viewModelScope.launch {
                 try {
-                    action()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    // The connect paths report their own failures as an error screen, so getting here
-                    // means nothing replaced this one: keep it, and its client, so the user can retry.
-                    logger.e(e) { "Reconnect failed" }
-                    return@launch
-                } finally {
-                    _reconnecting.value = false
-                }
-                // The reconnect installed a fresh game screen (or an error); release this (old)
-                // client, and stop this view model's work, since nothing shows it any more. The
-                // client's scripts go with it, which the user should hear about on the new screen.
-                val stoppedScripts =
-                    scriptManager.runningScripts.value.values
-                        .map { it.instance.name }
-                try {
-                    closeClient()
-                    if (stoppedScripts.isNotEmpty()) onReconnectStoppedScripts(stoppedScripts)
-                } finally {
-                    // The dock's observer and saves live on a scope of their own, which cancelling
-                    // viewModelScope does not reach: finish them here so a replaced model leaves no
-                    // restore or save running behind the screen that took its place.
-                    withContext(NonCancellable) {
-                        dockSession.releaseAndJoin()
-                        viewModelScope.cancel()
+                    try {
+                        action()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // The connect paths report their own failures as an error screen, so getting
+                        // here means nothing replaced this one: keep it, and its client, so the user
+                        // can retry.
+                        logger.e(e) { "Reconnect failed" }
+                        return@launch
+                    } finally {
+                        _reconnecting.value = false
                     }
+                    // The reconnect installed a fresh game screen (or an error); release this (old)
+                    // client, and stop this view model's work, since nothing shows it any more. The
+                    // client's scripts go with it, which the user should hear about on the new screen.
+                    val stoppedScripts =
+                        scriptManager.runningScripts.value.values
+                            .map { it.instance.name }
+                    try {
+                        closeClient()
+                        if (stoppedScripts.isNotEmpty()) onReconnectStoppedScripts(stoppedScripts)
+                    } finally {
+                        stopForRetirement()
+                    }
+                } finally {
+                    // A reconnect cancelled just after it published its replacement never reaches the
+                    // block above, but the tab that took its place still waits for this model. A
+                    // failed action requested no retirement and leaves this model alone for a retry.
+                    if (retirementRequested.value) stopForRetirement()
                 }
             }
+    }
+
+    /** Stops the dock's own observer and saves, then completes the replaced tab's retirement. */
+    private suspend fun stopForRetirement() {
+        if (retired.value) return
+        withContext(NonCancellable) {
+            dockSession.releaseAndJoin()
+            viewModelScope.cancel()
+        }
+        fireRetirement()
     }
 
     fun getCurrentTime(): Instant = client.getCurrentTime()

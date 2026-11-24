@@ -180,6 +180,7 @@ internal class GameWindowGroup(
         toClose.forEach { close(it) }
         toClose.forEach { it.closeLogins() }
         toClose.forEach { it.awaitConnects() }
+        toClose.forEach { it.awaitRetirements() }
         released.forEach { it.await() }
         // Finalize every tab's bounds as a single close does, waiting out a save a switch started:
         // the window may leave and the app exit only once each character's record is written.
@@ -226,6 +227,7 @@ internal class WindowGroupCloser(
         closeConnection(tab) // cancel any login job and close what it published
         tab.closeLogins() // and let a destination's login release the socket it still holds
         tab.awaitConnects() // and let an admitted login finish discarding its client
+        tab.awaitRetirements() // and let a reconnect's replaced model finish stopping its dock
         group.bounds.forget(tab) // save its last geometry, then stop retaining the closed tab
         released.forEach { it.await() } // its mounted destination's store clears once composition lets go
         finish { if (group.closeTab(tab)) groups.remove(group) }

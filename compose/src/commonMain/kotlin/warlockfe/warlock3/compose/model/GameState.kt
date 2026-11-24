@@ -45,6 +45,16 @@ class GameState {
 
     fun endConnect() = connects.update { if (it >= 0) (it - 1).coerceAtLeast(0) else (it + 1).coerceAtMost(-1) }
 
+    // Replacements this tab published whose predecessor is still tearing its dock down. The factory
+    // has already ended its connect count, so a close waiting only on [connects] could exit early.
+    private val retirements = MutableStateFlow(0)
+
+    fun beginRetire() = retirements.update { it + 1 }
+
+    fun endRetire() = retirements.update { (it - 1).coerceAtLeast(0) }
+
+    suspend fun awaitRetirements() = retirements.first { it == 0 }
+
     private val logins = mutableSetOf<Job>()
 
     fun trackLogin(scope: CoroutineScope) {
@@ -72,7 +82,16 @@ class GameState {
                 (screen as? GameScreen.ConnectedGameState)?.viewModel?.discard()
                 return@withContext
             }
+            val previous = this@GameState.screen
             this@GameState.screen = screen
+            // A reconnect publishes its replacement before the old model stops its dock, and the
+            // factory's connect count has already dropped that model. Track it on the tab.
+            val oldModel = (previous as? GameScreen.ConnectedGameState)?.viewModel
+            val newModel = (screen as? GameScreen.ConnectedGameState)?.viewModel
+            if (oldModel != null && oldModel !== newModel && oldModel.reconnecting.value) {
+                beginRetire()
+                oldModel.onRetired { endRetire() }
+            }
         }
     }
 }

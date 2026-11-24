@@ -986,6 +986,73 @@ class WindowGroupTabsTest {
             }
         }
 
+    /**
+     * A reconnect publishes its replacement before the old model has stopped its dock. Closing the
+     * tab - or the window - must still wait for that retirement before the last window exits.
+     */
+    @Test
+    fun `closing a tab or window after a reconnect waits for the replaced model's retirement`() =
+        listOf(false, true).forEach(::assertCloseWaitsForRetirement)
+
+    private fun assertCloseWaitsForRetirement(closeWindow: Boolean) =
+        runBlocking {
+            Dispatchers.setMain(Edt)
+            withGameApp(if (closeWindow) "warlock-group-retire" else "warlock-tab-retire") { container ->
+                val tab = GameState()
+                val group = GameWindowGroup(1, tab)
+                val groups = mutableListOf<GameWindowGroup>(group)
+                val registry = container.windowRegistryFactory.create()
+                val oldClient =
+                    QuitGatedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
+                lateinit var reconnect: suspend () -> Unit
+                reconnect = {
+                    val registry = container.windowRegistryFactory.create()
+                    container.gameViewModelFactory.connect(
+                        ConnectedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default))),
+                        "key",
+                        registry,
+                        tab,
+                        reconnect = reconnect,
+                    )
+                }
+                var exiting = false
+                val closeConnection: suspend (GameState) -> Unit = { state ->
+                    (state.screen as? GameScreen.ConnectedGameState)?.viewModel?.close()
+                }
+                try {
+                    container.gameViewModelFactory.connect(oldClient, "key", registry, tab, reconnect = reconnect)
+                    val oldModel = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
+                    oldModel.reconnect()
+                    withTimeout(5_000) { oldClient.quitting.await() }
+                    assertNotSame(oldModel, assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel)
+
+                    val closing = CompletableDeferred<Unit>()
+                    val close =
+                        CoroutineScope(Dispatchers.Default).launch {
+                            val closer = WindowGroupCloser(groups, Any(), {}, { exiting = true })
+                            if (closeWindow) closer.closeGroup(group, closeConnection) else closer.closeTab(tab, closeConnection)
+                            closing.complete(Unit)
+                        }
+                    assertNull(
+                        withTimeoutOrNull(300) { closing.await() },
+                        "the close must wait for the replaced model's retirement",
+                    )
+                    assertTrue(group in groups)
+                    assertFalse(exiting)
+
+                    oldClient.release.complete(Unit)
+                    withTimeout(5_000) { closing.await() }
+                    close.join()
+                    assertTrue(groups.isEmpty())
+                    assertTrue(exiting)
+                } finally {
+                    oldClient.release.complete(Unit)
+                    (tab.screen as? GameScreen.ConnectedGameState)?.viewModel?.let { runCatching { it.close() } }
+                    group.clearStore(tab)
+                }
+            }
+        }
+
     private fun dockState(
         name: String,
         bounds: WindowBounds,

@@ -85,6 +85,9 @@ import kotlin.time.Duration.Companion.seconds
 
 const val MAIN_WINDOW_NAME = "main"
 
+// How the docking library spells a floating window in the persisted layout.
+private const val FLOATING_WINDOW_KIND = "floating"
+
 // A side column's share of the window when it opens at the root, and a top/bottom band's share of
 // the main text area: rough ports of the old fixed-dp docks into split proportions. Only the
 // default for a window with no saved dock spot; from then on the layout JSON remembers.
@@ -210,6 +213,9 @@ internal class GameDockSession {
     // The restore runs once per connection, not once per composition.
     var restoreStarted = false
 
+    // The user-edit observer likewise: one per connection, on the dock's own scope.
+    var editObserverStarted = false
+
     // The arrangement a change made, captured before its debounced save. A tab can be moved, left,
     // and closed inside that second, and closing cancels the collection: without this the move
     // would go with it.
@@ -235,17 +241,72 @@ internal class GameDockSession {
     @Volatile
     private var lastProgrammaticLayout: PersistedApplicationLayout? = null
 
+    // True once the user has rearranged the dock themselves. Sticky, so a later reconcile cannot
+    // fold an earlier move into its baseline and make a close skip saving it.
+    @Volatile
+    var hasUserEdit: Boolean = false
+        private set
+
+    // Detached windows programmatic work opened without bounds. The platform then places their OS
+    // window, so a bounds-only difference there is not the user's; any structural change is. Replaced
+    // wholesale rather than mutated, since the close reads it from its own thread.
+    @Volatile
+    private var autoDetachedIds: Set<String> = emptySet()
+
+    @Volatile
+    private var inProgrammaticLayout = false
+
     /** Records the arrangement the dock is in as programmatic, for the builder's initial layout. */
     fun markProgrammaticLayout() {
         lastProgrammaticLayout = state?.captureLayout()
     }
 
-    /** Runs a layout pass and records its result only when it changed the arrangement. */
+    /** Runs a layout pass and records its result, keeping any user edit made before it as an edit. */
     fun programmaticLayout(block: () -> Unit) {
         val before = state?.captureLayout()
-        block()
+        // A move made since the last baseline must not be folded into the one this pass records.
+        if (hasUserEditSinceBaseline(before)) hasUserEdit = true
+        inProgrammaticLayout = true
+        try {
+            block()
+        } finally {
+            inProgrammaticLayout = false
+        }
         val after = state?.captureLayout()
-        if (after != before) lastProgrammaticLayout = after
+        val known = before?.windows?.mapTo(mutableSetOf()) { it.id }.orEmpty()
+        val autoDetached = autoDetachedIds.toMutableSet()
+        after?.windows?.forEach { window ->
+            if (window.kind == FLOATING_WINDOW_KIND && window.bounds == null && window.id !in known) {
+                autoDetached += window.id
+            }
+        }
+        autoDetachedIds = autoDetached
+        lastProgrammaticLayout = after
+    }
+
+    /** Latches a user edit when the live arrangement shows one, unless a pass of ours made it. */
+    fun noteLiveLayout(current: PersistedApplicationLayout?) {
+        if (!inProgrammaticLayout && hasUserEditSinceBaseline(current)) hasUserEdit = true
+    }
+
+    /**
+     * Whether [current] differs from the arrangement programmatic work left in a way only the user
+     * could have caused. Bounds changes on a window we detached ourselves are the platform's.
+     */
+    internal fun hasUserEditSinceBaseline(current: PersistedApplicationLayout?): Boolean {
+        val baseline = lastProgrammaticLayout ?: return false
+        if (current == null || current.version != baseline.version) return current != null
+        if (current.windows.size != baseline.windows.size) return true
+        val previous = baseline.windows.associateBy { it.id }
+        return current.windows.any { window ->
+            val was = previous[window.id] ?: return@any true
+            val moved =
+                window.kind != was.kind ||
+                    window.root != was.root ||
+                    window.maximizedDockable != was.maximizedDockable ||
+                    window.maximizedSavedRoot != was.maximizedSavedRoot
+            moved || (window.bounds != was.bounds && window.id !in autoDetachedIds)
+        }
     }
 
     fun release() = sessionJob.cancel()
@@ -313,9 +374,11 @@ internal class GameDockSession {
         saveMutex.withLock {
             val dock = state
             // Compare the live arrangement with the programmatic one here rather than trusting what
-            // an observer recorded: a move can beat both the observer and the close.
+            // an observer recorded: a move can beat both the observer and the close. A sticky edit
+            // latch carries an earlier move across the reconciles that followed it.
             val live = dock?.captureLayout()
-            if (dock != null && live != null && (restoreFinished.isCompleted || live != lastProgrammaticLayout)) {
+            val edited = hasUserEdit || hasUserEditSinceBaseline(live)
+            if (dock != null && live != null && (restoreFinished.isCompleted || edited)) {
                 // Captured inside the lock, so a write the debounced collector already started
                 // cannot land after this newer one. The change count is read before the capture: a
                 // change the observer records after it is left for the debounced writer.
@@ -509,6 +572,19 @@ internal fun rememberGameDockState(
         snapshotFlow { state.activeDockable }
             .filterNotNull()
             .collect { viewModel.selectWindow(it.value) }
+    }
+
+    // The dock's own layout observer, started once per connection: a change the user makes is
+    // latched so a later reconcile cannot fold it into the baseline that pass records. It runs on
+    // the dock's scope, so a tab switch neither resets it nor loses an edit made before it.
+    LaunchedEffect(state) {
+        launch(dock.scope.coroutineContext) {
+            if (dock.editObserverStarted) return@launch
+            dock.editObserverStarted = true
+            snapshotFlow { state.layout }.collect {
+                dock.noteLiveLayout(state.captureLayout())
+            }
+        }
     }
 
     LaunchedEffect(state, viewModel) {
