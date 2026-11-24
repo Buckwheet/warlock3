@@ -1237,4 +1237,40 @@ class GameDockingTest {
             session.flushPendingArrangement({}, { savedSpots = it })
             assertNotNull(DockSpotMemory().apply { restore(savedSpots) }.peek("thoughts"))
         }
+
+    /**
+     * Two tabs can restore the same character's arrangement. Closing both must leave the layout the
+     * first one wrote: the untouched tab has nothing of its own to save, and replaying what it
+     * restored would undo the move.
+     */
+    @Test
+    fun closingAnUntouchedTabDoesNotOverwriteTheArrangementAnotherTabSaved() =
+        runTest {
+            val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
+            val first = newState().also { reconcile(it, open, register(it), DockSpotMemory()) }
+            val second = newState().also { reconcile(it, open, register(it), DockSpotMemory()) }
+            val firstSession =
+                GameDockSession().apply {
+                    state = first
+                    recordStoredLayout()
+                    restoreFinished.complete(Unit)
+                }
+            val secondSession =
+                GameDockSession().apply {
+                    state = second
+                    recordStoredLayout()
+                    restoreFinished.complete(Unit)
+                }
+            // The user moves a pane in the first tab; the second has not changed anything.
+            first.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East)
+
+            val writes = mutableListOf<String>()
+            firstSession.flushPendingArrangement({ writes += it }, {})
+            assertEquals(1, writes.size, "the moved tab writes its arrangement")
+            val moved = writes.single()
+            assertNotEquals(DockingPersistence.encode(second.captureLayout()), moved)
+
+            secondSession.flushPendingArrangement({ writes += it }, {})
+            assertEquals(listOf(moved), writes, "the untouched tab must not replay the arrangement it restored")
+        }
 }

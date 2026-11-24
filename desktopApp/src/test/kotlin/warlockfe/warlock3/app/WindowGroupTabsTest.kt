@@ -982,7 +982,8 @@ class WindowGroupTabsTest {
 
     /**
      * A close can suspend in its teardown; the panes its tab tore off must leave the moment it
-     * starts, or they stay interactive after the close has flushed the layout they belong to.
+     * starts, or they stay interactive after the close has flushed the layout they belong to. The
+     * quit itself is what is held, so the pane must go before the connection's close returns.
      */
     @Test
     fun `a close unmounts its tab's detached panes before the teardown finishes`() =
@@ -997,22 +998,24 @@ class WindowGroupTabsTest {
                 val groups = mutableListOf<GameWindowGroup>(group)
                 var model: GameViewModel? = null
                 var paneMounted = false
-                val teardownReached = CompletableDeferred<Unit>()
-                val letTeardownFinish = CompletableDeferred<Unit>()
                 var exiting = false
+                val registry = container.windowRegistryFactory.create()
+                // The quit suspends, so the tab's actual close is still running when the pane must go.
+                val client = QuitGatedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
                 try {
-                    val registry = container.windowRegistryFactory.create()
-                    val client = ConnectedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
                     setContent {
                         val viewModel = (tab.screen as? GameScreen.ConnectedGameState)?.viewModel
                         GroupDetachedWindows(group, group.activeTab, viewModel) { connected, dockHost ->
                             val state = dockHost.stateFor(connected)
                             if (state != null) {
-                                DisposableEffect(connected) {
-                                    paneMounted = true
-                                    onDispose { paneMounted = false }
+                                FloatingDockWindows(state) { pane ->
+                                    // Inside the pane itself: a wrapper effect would pass even if the
+                                    // renderer emitted no floating window at all.
+                                    DisposableEffect(pane) {
+                                        paneMounted = true
+                                        onDispose { paneMounted = false }
+                                    }
                                 }
-                                FloatingDockWindows(state) { }
                             }
                         }
                     }
@@ -1028,28 +1031,28 @@ class WindowGroupTabsTest {
                         val closer = WindowGroupCloser(groups, Any(), {}, { exiting = true })
                         val closeConnection: suspend (GameState) -> Unit = { state ->
                             (state.screen as? GameScreen.ConnectedGameState)?.viewModel?.close()
-                            teardownReached.complete(Unit)
-                            letTeardownFinish.await()
                         }
                         if (closeWindow) closer.closeGroup(group, closeConnection) else closer.closeTab(tab, closeConnection)
                         closing.complete(Unit)
                     }
-                    // The close is now suspended in teardown, having marked the tab or the window closing.
-                    waitUntil(timeoutMillis = 5_000) { teardownReached.isCompleted }
+                    // The close is now suspended in the connection's quit, having marked the tab or
+                    // the window closing.
+                    waitUntil(timeoutMillis = 5_000) { client.quitting.isCompleted }
                     waitForIdle()
-                    assertFalse(closing.isCompleted, "the teardown was not held")
+                    assertFalse(closing.isCompleted, "the quit was not held")
                     assertFalse(paneMounted, "the detached pane stayed mounted while the close was still running")
                     assertTrue(group in groups)
                     assertFalse(exiting)
 
-                    letTeardownFinish.complete(Unit)
+                    client.release.complete(Unit)
                     waitUntil(timeoutMillis = 5_000) { closing.isCompleted }
                     assertTrue(groups.isEmpty())
                     assertTrue(exiting)
                 } finally {
-                    letTeardownFinish.complete(Unit)
+                    client.release.complete(Unit)
                     model?.let { runBlocking { it.close() } }
                     group.clearStore(tab)
+                    runCatching { client.close() }
                     runBlocking { container.close() }
                 }
             }

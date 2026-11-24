@@ -12,9 +12,9 @@ import kotlinx.coroutines.sync.withLock
  * writes that finish out of order leave the older version in the store with nothing to correct it,
  * and the user sees their most recent change quietly reverted.
  *
- * Nothing here tracks what has already been written, so a value can be written twice - [save] is
- * expected to be an idempotent upsert. That is deliberate: remembering what landed would let a
- * failed write drop a value that a later flush would otherwise have stored.
+ * Nothing here replays a value once it has been written: a successful save clears it, so a later
+ * flush cannot put an older value back over a newer one another owner stored in the meantime. A
+ * failed save leaves it pending, so a flush still stores what the failed write dropped.
  */
 internal class LatestValueWriter<T : Any>(
     private val save: suspend (T) -> Unit,
@@ -33,6 +33,9 @@ internal class LatestValueWriter<T : Any>(
         mutex.withLock {
             val value = pending ?: return
             save(value)
+            // Written: keep a newer value a queued write recorded meanwhile, but do not replay this
+            // one on a later flush.
+            if (pending === value) pending = null
         }
     }
 }

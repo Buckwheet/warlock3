@@ -237,6 +237,17 @@ internal class GameDockSession {
     @Volatile
     private var lastProgrammaticLayout: PersistedApplicationLayout? = null
 
+    // The arrangement storage holds: what the restore applied, then every layout this session wrote.
+    // A close writes only a difference, so a tab that never changed anything cannot replay the
+    // arrangement it restored over a newer one another tab saved for the same character.
+    @Volatile
+    private var storedLayout: String? = null
+
+    /** Records the arrangement the restore applied as already stored; only later changes are owed. */
+    fun recordStoredLayout() {
+        storedLayout = state?.captureLayout()?.let(DockingPersistence::encode)
+    }
+
     // True once the user rearranged the dock themselves; sticky, so a later reconcile cannot fold
     // an earlier move into its baseline.
     @Volatile
@@ -346,6 +357,7 @@ internal class GameDockSession {
                     // A close wrote this change, or a newer one, already.
                     if (arrangement.change <= flushedChanges) return@collect
                     saveLayout(arrangement.layout)
+                    storedLayout = arrangement.layout
                     arrangement.spots?.let { saveSpots(it) }
                     if (pendingSave === arrangement) pendingSave = null
                 }
@@ -356,7 +368,9 @@ internal class GameDockSession {
      * Writes the arrangement a close would otherwise take with it. Once the restore has finished, or
      * the live dock shows a move, that is read live: a move on the way out can still be waiting for
      * snapshotFlow. With the restore still pending and nothing moved, only a recorded change is
-     * written, so the default dock cannot replace the character's saved arrangement.
+     * written, so the default dock cannot replace the character's saved arrangement. Either way only
+     * a layout storage does not already hold is written: an untouched tab restoring the same
+     * character must not replay its older arrangement over one another tab has since saved.
      */
     suspend fun flushPendingArrangement(
         saveLayout: suspend (String) -> Unit,
@@ -374,14 +388,20 @@ internal class GameDockSession {
                 val written = observedChanges
                 val layout = DockingPersistence.encode(live)
                 val spotsToSave = dockSpotsToSave(spots) ?: pendingSave?.spots
-                saveLayout(layout)
+                if (layout != storedLayout) {
+                    saveLayout(layout)
+                    storedLayout = layout
+                }
                 spotsToSave?.let { saveSpots(it) }
                 pendingSave = pendingSave?.takeIf { it.change > written }
                 flushedChanges = written
                 return
             }
             val arrangement = pendingSave ?: return
-            saveLayout(arrangement.layout)
+            if (arrangement.layout != storedLayout) {
+                saveLayout(arrangement.layout)
+                storedLayout = arrangement.layout
+            }
             arrangement.spots?.let { saveSpots(it) }
             if (pendingSave === arrangement) pendingSave = null
             flushedChanges = arrangement.change
@@ -590,9 +610,12 @@ internal fun rememberGameDockState(
                 // Before the restore, so the reconcile inside it can already put a window the
                 // character closed in an earlier session back where they left it.
                 spots.restore(runCatching { viewModel.loadDockSpots() }.getOrNull())
-                applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots)
+                val restored = applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots)
                 // The arrangement is the character's now: a later user move is what differs from it.
                 dock.markProgrammaticLayout()
+                // Only an arrangement storage actually returned is already saved; a first session's
+                // default layout is still this session's to write on close.
+                if (restored) dock.recordStoredLayout()
                 restoreFinished.complete(Unit)
                 dock.saveArrangement(viewModel::saveDockLayout, viewModel::saveDockSpots)
             }
@@ -694,6 +717,9 @@ internal fun DockedWindow(
  * undocks everything the arrangement names that is not in the set - and the debounced save then
  * writes the wreckage over the arrangement a second later. That is why the caller waits on
  * [GameViewModel.awaitWindowsRestored] before getting here.
+ *
+ * Returns whether [saved] named an arrangement that was read back, which is when storage already
+ * holds the result; a session with no saved layout (or an unreadable one) still owes its default.
  */
 internal fun applyRestoredLayout(
     state: DockState,
@@ -701,7 +727,8 @@ internal fun applyRestoredLayout(
     openWindows: Map<String, OpenGameWindow>,
     registerWindow: (String, AnchorId?) -> Unit,
     spots: DockSpotMemory,
-) {
+): Boolean {
+    var restored = false
     if (saved != null) {
         runCatching { DockingPersistence.decode(saved) }
             .onSuccess {
@@ -713,6 +740,7 @@ internal fun applyRestoredLayout(
                     // which is also how a layout detached on the desktop opens on a phone.
                     mergeFloatingWindows = !platformDockCapabilities.floatingWindows,
                 )
+                restored = true
             }.onFailure { Logger.w(it) { "Discarding unreadable dock layout" } }
     }
     // A restore replaces the layout the builder made, so a character whose JSON was saved before
@@ -727,6 +755,7 @@ internal fun applyRestoredLayout(
     // re-docks anything a late restore displaced, when the bounded wait in the bridge gave up and
     // laid windows out first.
     reconcile(state, openWindows, registerWindow, spots)
+    return restored
 }
 
 /**
