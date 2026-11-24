@@ -213,12 +213,10 @@ internal class GameDockSession {
     // The restore runs once per connection, not once per composition.
     var restoreStarted = false
 
-    // The user-edit observer likewise: one per connection, on the dock's own scope.
     var editObserverStarted = false
 
-    // The arrangement a change made, captured before its debounced save. A tab can be moved, left,
-    // and closed inside that second, and closing cancels the collection: without this the move
-    // would go with it.
+    // The arrangement a change made, captured before its debounced save: a tab can be moved, left,
+    // and closed inside that second, and closing cancels the collection.
     @Volatile
     private var pendingSave: PendingArrangement? = null
 
@@ -228,33 +226,33 @@ internal class GameDockSession {
     // How long the restore waits for the character's saved windows. A test shortens it.
     internal var characterWait = CHARACTER_WAIT
 
-    // The dock's own lifetime, not the connection's: a Disconnect leaves this tab and its dock on
-    // screen, editable, so the restore and save collection stop only when the tab closes.
+    // The dock's own lifetime, not the connection's: a Disconnect leaves this tab editable, so the
+    // restore and save collection stop only when the tab closes.
     private val sessionJob = SupervisorJob()
     val scope: CoroutineScope by lazy { CoroutineScope(sessionJob + Dispatchers.Main.immediate) }
 
-    // The arrangement programmatic work - the builder, a restore, a reconcile - last produced. A live
-    // layout that differs from it is the user's own move, which a close must save even while the
-    // restore is still pending; otherwise closing then would write the untouched defaults over the
-    // character's saved arrangement. Read from the close's own thread, so the writes from the dock's
-    // scope must be visible there.
+    // The arrangement programmatic work - builder, restore, reconcile - last produced. A live layout
+    // that differs is the user's own move, which a close must save even during the pending restore.
+    // Written on the dock's scope, read from the close's own thread.
     @Volatile
     private var lastProgrammaticLayout: PersistedApplicationLayout? = null
 
-    // True once the user has rearranged the dock themselves. Sticky, so a later reconcile cannot
-    // fold an earlier move into its baseline and make a close skip saving it.
+    // True once the user rearranged the dock themselves; sticky, so a later reconcile cannot fold
+    // an earlier move into its baseline.
     @Volatile
     var hasUserEdit: Boolean = false
         private set
 
-    // Detached windows programmatic work opened without bounds. The platform then places their OS
-    // window, so a bounds-only difference there is not the user's; any structural change is. Replaced
-    // wholesale rather than mutated, since the close reads it from its own thread.
+    // Detached windows programmatic work opened without bounds, where the platform places their OS
+    // window: a bounds-only difference there is not the user's, though a structural change is.
     @Volatile
     private var autoDetachedIds: Set<String> = emptySet()
 
+    // True for the whole pass, including recording its baseline: a test waits for this to clear so
+    // it acts only between passes, and an observer on another thread never sees a half-recorded one.
     @Volatile
-    private var inProgrammaticLayout = false
+    var inProgrammaticLayout: Boolean = false
+        private set
 
     /** Records the arrangement the dock is in as programmatic, for the builder's initial layout. */
     fun markProgrammaticLayout() {
@@ -263,25 +261,24 @@ internal class GameDockSession {
 
     /** Runs a layout pass and records its result, keeping any user edit made before it as an edit. */
     fun programmaticLayout(block: () -> Unit) {
-        val before = state?.captureLayout()
-        // A move made since the last baseline must not be folded into the one this pass records.
-        if (hasUserEditSinceBaseline(before)) hasUserEdit = true
         inProgrammaticLayout = true
         try {
+            val before = state?.captureLayout()
+            if (hasUserEditSinceBaseline(before)) hasUserEdit = true
             block()
+            val after = state?.captureLayout()
+            val known = before?.windows?.mapTo(mutableSetOf()) { it.id }.orEmpty()
+            val autoDetached = autoDetachedIds.toMutableSet()
+            after?.windows?.forEach { window ->
+                if (window.kind == FLOATING_WINDOW_KIND && window.bounds == null && window.id !in known) {
+                    autoDetached += window.id
+                }
+            }
+            autoDetachedIds = autoDetached
+            lastProgrammaticLayout = after
         } finally {
             inProgrammaticLayout = false
         }
-        val after = state?.captureLayout()
-        val known = before?.windows?.mapTo(mutableSetOf()) { it.id }.orEmpty()
-        val autoDetached = autoDetachedIds.toMutableSet()
-        after?.windows?.forEach { window ->
-            if (window.kind == FLOATING_WINDOW_KIND && window.bounds == null && window.id !in known) {
-                autoDetached += window.id
-            }
-        }
-        autoDetachedIds = autoDetached
-        lastProgrammaticLayout = after
     }
 
     /** Latches a user edit when the live arrangement shows one, unless a pass of ours made it. */
@@ -289,10 +286,7 @@ internal class GameDockSession {
         if (!inProgrammaticLayout && hasUserEditSinceBaseline(current)) hasUserEdit = true
     }
 
-    /**
-     * Whether [current] differs from the arrangement programmatic work left in a way only the user
-     * could have caused. Bounds changes on a window we detached ourselves are the platform's.
-     */
+    /** Whether [current] differs from the programmatic arrangement in a way only the user could cause. */
     internal fun hasUserEditSinceBaseline(current: PersistedApplicationLayout?): Boolean {
         val baseline = lastProgrammaticLayout ?: return false
         if (current == null || current.version != baseline.version) return current != null
@@ -316,9 +310,8 @@ internal class GameDockSession {
     // Serializes the debounced writer against the final write a close makes, so they cannot interleave.
     private val saveMutex = Mutex()
 
-    // Numbers the captures the debounced writer takes. A close records the number it wrote, so a
-    // capture taken before that write - snapshotFlow delivers asynchronously - is not put back on
-    // top of it, while a later close still captures the live arrangement.
+    // Numbers the captures the debounced writer takes: a close records the number it wrote, so an
+    // older capture is not put back on top of it.
     @Volatile
     private var observedChanges = 0L
     private var flushedChanges = 0L
@@ -361,11 +354,9 @@ internal class GameDockSession {
 
     /**
      * Writes the arrangement a close would otherwise take with it. Once the restore has finished, or
-     * the live dock shows an arrangement programmatic work did not leave, that is read from the live
-     * dock state rather than from the change the collector recorded: a move made on the way out can
-     * still be waiting for snapshotFlow to deliver it, and the close stops that collection before it
-     * ever would. A close while the restore is still pending and nothing was moved writes only a
-     * recorded change, so it cannot replace the character's saved arrangement with the defaults.
+     * the live dock shows a move, that is read live: a move on the way out can still be waiting for
+     * snapshotFlow. With the restore still pending and nothing moved, only a recorded change is
+     * written, so the default dock cannot replace the character's saved arrangement.
      */
     suspend fun flushPendingArrangement(
         saveLayout: suspend (String) -> Unit,
@@ -373,27 +364,22 @@ internal class GameDockSession {
     ) {
         saveMutex.withLock {
             val dock = state
-            // Compare the live arrangement with the programmatic one here rather than trusting what
-            // an observer recorded: a move can beat both the observer and the close. A sticky edit
-            // latch carries an earlier move across the reconciles that followed it.
+            // Compare live with programmatic here, not with what an observer recorded: a move can
+            // beat both, and the sticky latch carries an earlier one across later reconciles.
             val live = dock?.captureLayout()
             val edited = hasUserEdit || hasUserEditSinceBaseline(live)
             if (dock != null && live != null && (restoreFinished.isCompleted || edited)) {
-                // Captured inside the lock, so a write the debounced collector already started
-                // cannot land after this newer one. The change count is read before the capture: a
-                // change the observer records after it is left for the debounced writer.
+                // Inside the lock, so a started write cannot land after this one; a change recorded
+                // after the capture is left to the debounced writer.
                 val written = observedChanges
                 val layout = DockingPersistence.encode(live)
                 val spotsToSave = dockSpotsToSave(spots) ?: pendingSave?.spots
                 saveLayout(layout)
                 spotsToSave?.let { saveSpots(it) }
-                // A capture the observer took while the write was suspended is newer than it.
                 pendingSave = pendingSave?.takeIf { it.change > written }
                 flushedChanges = written
                 return
             }
-            // Not restored yet: the live layout is still the defaults, so only a recorded change is
-            // worth writing.
             val arrangement = pendingSave ?: return
             saveLayout(arrangement.layout)
             arrangement.spots?.let { saveSpots(it) }
@@ -437,10 +423,8 @@ internal fun rememberGameDockState(
     val openWindows: Map<String, OpenGameWindow> = openGameWindows(main, windows)
     val currentOpenWindows: State<Map<String, OpenGameWindow>> = rememberUpdatedState(openWindows)
 
-    // The open set as the view model has it right now, rather than as of the last composition.
-    // Reconciles run from coroutines that can outpace recomposition - the first one after a restore
-    // reliably does - and reconciling against a stale, still-empty set undocks the whole restored
-    // arrangement. The composition-lagged state above stays as the recomposition trigger only.
+    // The open set as the view model has it now: reconciles can outpace recomposition, and a stale,
+    // still-empty set would undock the whole restored arrangement.
     fun liveOpenWindows(): Map<String, OpenGameWindow> = openGameWindows(viewModel.mainWindowUiState.value, viewModel.windowUiStates.value)
 
     // Snapshot-state mirror read by the dockable specs' lambdas (title, actions, content), so a
@@ -459,7 +443,6 @@ internal fun rememberGameDockState(
         }
     }
 
-    // The specs outlive this composition, so they read the callbacks from the session.
     dock.trailingActions = trailingActions
     dock.windowContent = windowContent
     dock.tabActions = tabActions
@@ -574,9 +557,8 @@ internal fun rememberGameDockState(
             .collect { viewModel.selectWindow(it.value) }
     }
 
-    // The dock's own layout observer, started once per connection: a change the user makes is
-    // latched so a later reconcile cannot fold it into the baseline that pass records. It runs on
-    // the dock's scope, so a tab switch neither resets it nor loses an edit made before it.
+    // The dock's own layout observer, one per connection, on the dock's scope: a change the user
+    // makes is latched so a later reconcile cannot fold it into that pass's baseline.
     LaunchedEffect(state) {
         launch(dock.scope.coroutineContext) {
             if (dock.editObserverStarted) return@launch

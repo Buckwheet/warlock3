@@ -33,6 +33,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -127,7 +128,7 @@ class GameDockingBridgeTest {
 
     /** A connected client with a character and two windows, without opening a socket. */
     private class ScriptedClient(
-        delegate: WarlockClient,
+        private val delegate: WarlockClient,
         character: String? = "char-1",
         windows: List<WindowInfo> =
             listOf(
@@ -139,7 +140,15 @@ class GameDockingBridgeTest {
         override val characterId = MutableStateFlow<String?>(character)
         override val windowInfo = MutableStateFlow(windows)
 
+        var closed = false
+            private set
+
         override suspend fun connect(key: String) = Unit
+
+        override fun close() {
+            closed = true
+            delegate.close()
+        }
     }
 
     private fun anchorOf(
@@ -223,14 +232,12 @@ class GameDockingBridgeTest {
                 )
                 assertEquals(WindowLocation.RIGHT.anchor, anchorOf(restored.layout, "thoughts"))
 
-                // Coming back shows the same live arrangement, not a layout reset to the defaults.
                 shown.value = true
                 waitForIdle()
                 val returned = assertNotNull(dock)
                 assertSame(initial, returned)
                 assertEquals(WindowLocation.RIGHT.anchor, currentAnchorOf(returned.layout.mainWindow.root!!, "thoughts"))
             } finally {
-                // The game's collectors and the container's selector must stop before the database closes.
                 viewModel?.let { runBlocking { it.close() } }
                 container?.let { runBlocking { it.close() } }
                 database.close()
@@ -239,10 +246,8 @@ class GameDockingBridgeTest {
         }
 
     /**
-     * A close is what stops the connection's save collection, so it must write the live arrangement:
-     * the move may still be waiting for the observer, and the long debounce means nothing else can.
-     * Here the dock restore is still pending and its UI work is held too, so neither the restore nor
-     * any observer has seen the move by the time the close runs.
+     * A close stops the save collection, so it must write the live arrangement: the move may still be
+     * waiting for the observer, and the long debounce means nothing else can.
      */
     @Test
     fun `closing an inactive tab before the debounce stores the pane it moved`() =
@@ -256,8 +261,7 @@ class GameDockingBridgeTest {
             try {
                 container = appContainer(database)
                 val registry = container.windowRegistryFactory.create()
-                // No character yet: the dock's restore stays pending, so only the fallback layout
-                // runs. It uses the default spot, which the move below changes.
+                // No character yet, so only the fallback layout runs, which the move below changes.
                 val client =
                     ScriptedClient(
                         container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)),
@@ -285,10 +289,10 @@ class GameDockingBridgeTest {
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
                 val initial = assertNotNull(dock)
                 assertFalse(gameModel.dockSession.restoreFinished.isCompleted, "the restore must still be pending")
+                // Let the open-set pass record its baseline before the move, or it would absorb it.
+                waitUntil(timeoutMillis = 5_000) { !gameModel.dockSession.inProgrammaticLayout }
 
-                // Hold the connection's main-dispatcher work first, so no observer can record the
-                // move before the close flushes. Without the hold a close that only wrote what was
-                // recorded would pass.
+                // Hold the main dispatcher, so no observer records the move before the close flushes.
                 edt.hold()
                 runOnIdle { initial.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East) }
                 shown.value = false
@@ -296,10 +300,8 @@ class GameDockingBridgeTest {
                 assertTrue(leftComposition, "the tab must have left composition before the close")
                 assertFalse(gameModel.dockSession.hasPendingSave, "nothing may have recorded the move")
 
-                // The close reaches its flush with the restore and the observer still held, so it
-                // has to compare the live layout itself. It then waits for the dock's own scope to
-                // stop, and that scope is dispatched on the held UI thread - so the test releases it
-                // once the write has landed rather than before the close starts.
+                // With the restore and observer held, the close must compare the live layout itself.
+                // It then waits for the UI-dispatched dock scope, so release it once the write lands.
                 client.characterId.value = "char-1"
                 val closing = CompletableDeferred<Unit>()
                 CoroutineScope(Dispatchers.Default).launch {
@@ -322,8 +324,7 @@ class GameDockingBridgeTest {
                 )
                 assertEquals(WindowLocation.RIGHT.anchor, anchorOf(restored.layout, "thoughts"))
             } finally {
-                // A failure before the close under test must not leave its collectors running here.
-                // Release first: the close now waits for the dock's own (UI-dispatched) scope.
+                // Release first: every close waits for the dock's own (UI-dispatched) scope.
                 edt.release()
                 model?.let { runBlocking { it.close() } }
                 container?.let { runBlocking { it.close() } }
@@ -333,9 +334,8 @@ class GameDockingBridgeTest {
         }
 
     /**
-     * File -> Disconnect leaves the tab open with its dock, and the user can still rearrange it before
-     * closing the tab. Here it lands while the dock restore still waits for the character's saved
-     * windows: the tab's close is a second close that must write what the user rearranged there.
+     * A Disconnect leaves the tab and dock editable; a move made there, during the pending restore,
+     * must still reach storage from the tab's close.
      */
     @Test
     fun `a tab closed after a disconnect during the dock restore stores the pane it moved`() =
@@ -358,7 +358,6 @@ class GameDockingBridgeTest {
                 gameModel.dockSession.characterWait = 100.milliseconds
                 gameModel.openWindow("thoughts")
 
-                // Hold the connection's work, so the Disconnect lands before the dock restore runs.
                 edt.hold()
                 var dock: DockState? = null
                 setContent {
@@ -370,7 +369,6 @@ class GameDockingBridgeTest {
                 assertFalse(gameModel.dockSession.restoreStarted, "the disconnect must land before the restore runs")
                 edt.release()
 
-                // The fallback arrangement the disconnected tab lays out once the restore gives up.
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
                 runOnIdle { assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East) }
                 waitUntil(timeoutMillis = 5_000) { gameModel.dockSession.hasPendingSave }
@@ -389,11 +387,8 @@ class GameDockingBridgeTest {
         }
 
     /**
-     * A close while the dock restore is still pending must leave the character's saved arrangement
-     * alone. The live dock is still the defaults at that point, so writing it - which a Disconnect
-     * followed by a tab close used to do - would erase what the restore has not read yet. The
-     * restore is held through both closes: it never gets the chance to apply the saved arrangement,
-     * so the only safe outcome is that the seed is still there afterwards.
+     * A close during the pending restore must leave the saved arrangement alone: the live dock is
+     * still the defaults, and writing it would erase what the restore has not read yet.
      */
     @Test
     fun `closing during the dock restore preserves the character's saved arrangement`() =
@@ -414,12 +409,10 @@ class GameDockingBridgeTest {
                 model = gameModel
                 gameModel.openWindow("thoughts")
 
-                // The arrangement the pending restore would put back: thoughts on the right.
                 val seeded = seededLayout()
                 runBlocking { container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, seeded) }
                 gameModel.dockSession.characterWait = 100.milliseconds
 
-                // Hold the dock's own dispatcher, so the restore never gets past its first dispatch.
                 edt.hold()
                 setContent {
                     rememberGameDockState(gameModel, trailingActions = { _, _ -> }, windowContent = { })
@@ -427,8 +420,7 @@ class GameDockingBridgeTest {
                 waitForIdle()
                 assertFalse(gameModel.dockSession.restoreFinished.isCompleted, "the restore must still be pending")
 
-                // File -> Disconnect leaves the tab up with its untouched default dock. That first
-                // close must not write those defaults over the arrangement still waiting to load.
+                // A Disconnect must not write the default dock over the arrangement still loading.
                 runBlocking { withTimeout(5_000) { gameModel.close(keepDockSession = true) } }
                 assertEquals(
                     seeded,
@@ -436,9 +428,8 @@ class GameDockingBridgeTest {
                     "a disconnect during the pending restore must not write the default dock",
                 )
 
-                // Close the tab while the restore is still held, so it cannot have applied the saved
-                // arrangement. The close cancels and joins the dock's scope, which needs the held
-                // dispatcher to finish, so release it once the flush has decided not to write.
+                // Close the tab while the restore is still held; release its dispatcher once the
+                // flush has decided not to write.
                 val closing = CompletableDeferred<Unit>()
                 CoroutineScope(Dispatchers.Default).launch {
                     gameModel.close()
@@ -467,9 +458,8 @@ class GameDockingBridgeTest {
         }
 
     /**
-     * The platform places a fallback-opened detached window itself. That bounds update alone must not
-     * read as an edit, or a close during the pending restore would write the fallback arrangement over
-     * the character's saved one.
+     * The platform places a fallback-opened detached window. That bounds update alone must not read as
+     * an edit, or a close during the pending restore would write the fallback arrangement over it.
      */
     @Test
     fun `a detached pane the platform places during the pending restore leaves the saved layout alone`() =
@@ -482,7 +472,6 @@ class GameDockingBridgeTest {
             try {
                 container = appContainer(database)
                 val registry = container.windowRegistryFactory.create()
-                // No character: the restore waits forever, so only the fallback layout runs.
                 val client =
                     ScriptedClient(
                         container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)),
@@ -506,19 +495,30 @@ class GameDockingBridgeTest {
                 waitForIdle()
                 waitUntil(timeoutMillis = 5_000) { dock?.layout?.floatingWindows?.isNotEmpty() == true }
                 assertFalse(gameModel.dockSession.restoreFinished.isCompleted, "the restore must still be pending")
+                // The open-set pass records this window as platform-placed before the platform moves it.
+                waitUntil(timeoutMillis = 5_000) { !gameModel.dockSession.inProgrammaticLayout }
 
-                // The platform places the detached window; no user input is involved.
                 val floating = assertNotNull(dock).layout.floatingWindows.single()
                 runOnIdle { assertNotNull(dock).setWindowBounds(floating.id, WindowBounds(40f, 50f, 520f, 400f)) }
                 waitForIdle()
 
-                // Freeze the dock so the restore stays pending, and give the writer its character.
                 edt.hold()
                 client.characterId.value = "char-1"
                 runBlocking { withTimeout(5_000) { gameModel.close(keepDockSession = true) } }
                 assertEquals(seeded, runBlocking { savedLayout(container) }, "the placement must not write the fallback dock")
+
+                // Close while held: the flush decides before the close cancels and joins the dock.
+                val closing = CompletableDeferred<Unit>()
+                CoroutineScope(Dispatchers.Default).launch {
+                    gameModel.close()
+                    closing.complete(Unit)
+                }
+                waitUntil(timeoutMillis = 5_000) {
+                    gameModel.dockSession.scope.coroutineContext[Job]
+                        ?.isCancelled == true
+                }
                 edt.release()
-                runBlocking { withTimeout(5_000) { gameModel.close() } }
+                runBlocking { withTimeout(5_000) { closing.await() } }
                 model = null
                 assertEquals(seeded, runBlocking { savedLayout(container) }, "the close must leave the saved arrangement intact")
             } finally {
@@ -531,8 +531,8 @@ class GameDockingBridgeTest {
         }
 
     /**
-     * A reconcile that opens another window must not absorb an earlier user move into its programmatic
-     * baseline. The restore is still pending on close, so only the separate edit latch saves the move.
+     * A reconcile must not absorb an earlier user move into its baseline: with the restore pending,
+     * only the separate edit latch saves the move.
      */
     @Test
     fun `a move before a reconcile during the pending restore is saved when the tab closes`() =
@@ -545,7 +545,6 @@ class GameDockingBridgeTest {
             try {
                 container = appContainer(database)
                 val registry = container.windowRegistryFactory.create()
-                // No character: the restore stays pending while the fallback lays the windows out.
                 val client =
                     ScriptedClient(
                         container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)),
@@ -561,8 +560,7 @@ class GameDockingBridgeTest {
                 runBlocking { container.gameViewModelFactory.connect(client, "key", registry, gameState) }
                 val gameModel = assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel
                 model = gameModel
-                // The saved arrangement differs from both the default and the move below, so only a
-                // close that wrote the user's move can produce the expected anchor.
+                // Only a close that wrote the move can produce the expected anchor.
                 runBlocking { container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, seededLayout()) }
                 gameModel.dockSession.characterWait = 100.milliseconds
                 gameModel.openWindow("thoughts")
@@ -575,24 +573,39 @@ class GameDockingBridgeTest {
                 waitForIdle()
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
                 assertFalse(gameModel.dockSession.restoreFinished.isCompleted, "the restore must still be pending")
+                // Let the open-set pass record its baseline before the move, or it would absorb it.
+                waitUntil(timeoutMillis = 5_000) { !gameModel.dockSession.inProgrammaticLayout }
 
-                // A real user move, while the restore is pending...
-                runOnIdle {
+                // Move on the dock's own thread, serialized with any later pass.
+                withContext(edt) {
                     assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.North)
                 }
                 // ...then a reconcile that opens another window; it must not fold the move in.
                 gameModel.openWindow("room")
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("room")) == true }
+                waitUntil(timeoutMillis = 5_000) { gameModel.dockSession.hasUserEdit }
 
-                // Freeze the dock so the restore stays pending; only the close's decision can save.
+                // The close is the first operation that can save the move: flush, then join the held scope.
                 edt.hold()
                 client.characterId.value = "char-1"
-                runBlocking { withTimeout(5_000) { gameModel.close(keepDockSession = true) } }
-                val moved = savedAnchor(assertNotNull(container), "thoughts")
-                assertEquals(WindowLocation.CENTER.anchor, moved, "the move must survive the close")
+                val closing = CompletableDeferred<Unit>()
+                CoroutineScope(Dispatchers.Default).launch {
+                    gameModel.close()
+                    closing.complete(Unit)
+                }
+                waitUntil(timeoutMillis = 5_000) {
+                    gameModel.dockSession.scope.coroutineContext[Job]
+                        ?.isCancelled == true
+                }
                 edt.release()
-                runBlocking { withTimeout(5_000) { gameModel.close() } }
+                runBlocking { withTimeout(5_000) { closing.await() } }
                 model = null
+
+                assertEquals(
+                    WindowLocation.CENTER.anchor,
+                    savedAnchor(assertNotNull(container), "thoughts"),
+                    "the move must survive the close",
+                )
             } finally {
                 edt.release()
                 model?.let { runBlocking { it.close() } }
@@ -603,9 +616,8 @@ class GameDockingBridgeTest {
         }
 
     /**
-     * A Disconnect writes the arrangement as it stands, and the dock stays editable afterwards. A
-     * move made there must still reach storage from the tab's close - not be skipped as a duplicate
-     * of the write the disconnect already made.
+     * A move made after a Disconnect must still reach storage from the tab's close, not be skipped
+     * as a duplicate of the write the disconnect already made.
      */
     @Test
     fun `a tab closed after a disconnect stores a pane moved while disconnected`() =
@@ -639,7 +651,6 @@ class GameDockingBridgeTest {
                 val initial = assertNotNull(dock)
                 assertEquals(WindowLocation.LEFT.anchor, currentAnchorOf(initial.layout.mainWindow.root!!, "thoughts"))
 
-                // Disconnect: the first close writes the arrangement as it stands.
                 runBlocking { gameModel.close(keepDockSession = true) }
                 assertEquals(
                     WindowLocation.LEFT.anchor,
@@ -647,8 +658,7 @@ class GameDockingBridgeTest {
                     "the disconnect must have written the arrangement",
                 )
 
-                // Rearrange the kept-alive dock; the debounce is held, so only the final close can
-                // save the move.
+                // The debounce is held, so only the final close can save the move.
                 runOnIdle { assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East) }
                 runBlocking { gameModel.close() }
                 model = null
@@ -667,10 +677,8 @@ class GameDockingBridgeTest {
         }
 
     /**
-     * A reconnect replaces this model, and the dock's observer and saves live on a scope of their
-     * own. Nothing would stop them when viewModelScope is cancelled, so reconnect must cancel and
-     * wait for that scope before it retires the model - and the tab tracks that retirement, because
-     * the factory's connect count has already dropped the replaced model by then.
+     * A reconnect's dock scope outlives viewModelScope, so reconnect must cancel and wait for it
+     * before retiring the model; the tab tracks that retirement for a close.
      */
     @Test
     fun `reconnect awaits the replaced model's dock job and the tab's retirement`() =
@@ -681,8 +689,7 @@ class GameDockingBridgeTest {
                 openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
             var container: AppContainer? = null
             var model: GameViewModel? = null
-            // A job on the dock's scope and one on the model's own. The dock's finally holds the
-            // join open, so the model's cannot finish unless reconnect skipped the wait.
+            // The dock's finally holds its join open, so the model's cannot finish unless waited for.
             val dockStopping = CompletableDeferred<Unit>()
             val letDockFinish = CompletableDeferred<Unit>()
             val modelStopped = CompletableDeferred<Unit>()
@@ -691,7 +698,6 @@ class GameDockingBridgeTest {
                 val registry = container.windowRegistryFactory.create()
                 val client = ScriptedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
                 val gameState = GameState()
-                // A real reconnect: the action dials again and publishes its replacement on the tab.
                 lateinit var reconnect: suspend () -> Unit
                 reconnect = {
                     val nextRegistry = assertNotNull(container).windowRegistryFactory.create()
@@ -737,16 +743,14 @@ class GameDockingBridgeTest {
                 assertNotSame(gameModel, replacement)
                 model = replacement
                 assertFalse(modelStopped.isCompleted, "reconnect must wait for the dock job, not just cancel it")
-                // The retirement must outlive the factory's connect count: it stays open until the
-                // old dock's own finalizer has run.
+                // Retirement outlives the connect count: it stays open until the dock's finalizer runs.
                 assertNull(withTimeoutOrNull(300) { gameState.awaitRetirements() })
 
                 letDockFinish.complete(Unit)
                 runBlocking { withTimeout(5_000) { modelStopped.await() } }
                 runBlocking { withTimeout(5_000) { gameState.awaitRetirements() } }
             } finally {
-                // Let the dock job's finally out even when an assertion above failed, so the close
-                // below can still join it.
+                // Let the dock job's finally out even when an assertion failed, so close can join it.
                 letDockFinish.complete(Unit)
                 model?.let { runBlocking { it.close() } }
                 container?.let { runBlocking { it.close() } }
@@ -755,7 +759,59 @@ class GameDockingBridgeTest {
             }
         }
 
-    // Both dock sessions number their first floating window `float-1`; the tab must scope it.
+    /**
+     * A reconnect cancelled by its action after publishing never reaches the release in its own
+     * block: the cancellation path must close the old client before the retirement a close waits on.
+     */
+    @Test
+    fun `a reconnect cancelled after publishing releases the old client before it retires`() =
+        runComposeUiTest {
+            Dispatchers.setMain(edt)
+            val dir = Files.createTempDirectory("warlock-dock-cancelled-reconnect")
+            val database =
+                openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
+            var container: AppContainer? = null
+            var model: GameViewModel? = null
+            try {
+                container = appContainer(database)
+                val registry = container.windowRegistryFactory.create()
+                val client = ScriptedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
+                val gameState = GameState()
+                val published = CompletableDeferred<Unit>()
+                lateinit var reconnect: suspend () -> Unit
+                reconnect = {
+                    val nextRegistry = assertNotNull(container).windowRegistryFactory.create()
+                    container.gameViewModelFactory.connect(
+                        ScriptedClient(container.warlockClientFactory.createClient(nextRegistry, NetworkSocket(Dispatchers.Default))),
+                        "key",
+                        nextRegistry,
+                        gameState,
+                        reconnect = reconnect,
+                    )
+                    published.complete(Unit)
+                    // Cancelled after the replacement is published, so the release after it never runs.
+                    awaitCancellation()
+                }
+                runBlocking { container.gameViewModelFactory.connect(client, "key", registry, gameState, reconnect = reconnect) }
+                val oldModel = assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel
+                oldModel.reconnect()
+                runBlocking { withTimeout(5_000) { published.await() } }
+                val replacement = assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel
+                model = replacement
+                assertNotSame(oldModel, replacement)
+
+                oldModel.viewModelScope.cancel()
+                runBlocking { withTimeout(5_000) { gameState.awaitRetirements() } }
+
+                assertTrue(client.closed, "the cancelled reconnect must release the old client before retirement")
+            } finally {
+                model?.let { runBlocking { it.close() } }
+                container?.let { runBlocking { it.close() } }
+                database.close()
+                dir.toFile().deleteRecursively()
+            }
+        }
+
     @Test
     fun `switching tabs with the same floating window id keeps their geometry apart`() =
         runComposeUiTest {

@@ -97,10 +97,9 @@ internal class GameWindowGroup(
         tab: GameState,
         previous: GameScreen,
     ) {
-        // Navigation 3 retires a mounted tab's left destinations as their exit transitions end.
-        // Clearing one here would arm its store, so a destination reopened before that transition
-        // could be cleared on a later switch: only a tab composition has released is reconciled
-        // here, and its keys stay in the close wait set until the store actually clears.
+        // Navigation 3 retires a mounted tab's left destinations as their exit transitions end;
+        // clearing one here would arm its store for a premature clear. Only an unmounted tab is
+        // reconciled, and its keys stay in the close wait set until the store actually clears.
         if (tab !in mountedTabs) {
             navigationStores[tab]?.clearLeftDestinations(previous, tab.screen)
         }
@@ -121,10 +120,7 @@ internal class GameWindowGroup(
         if (mountedTabs.remove(tab)) retireDestinations(tab)
     }
 
-    /**
-     * Retires the destinations a tab left before it went off screen, where no exit transition can.
-     * The retired keys remain in the close wait set: a deferred clear still has to finish first.
-     */
+    /** Retires a tab's left destinations once no exit transition can; their clears still have to finish. */
     private fun retireDestinations(tab: GameState) {
         if (tab in mountedTabs) return
         val provider = navigationStores[tab] ?: return
@@ -172,7 +168,6 @@ internal class GameWindowGroup(
         return tabs.isEmpty()
     }
 
-    // Closes the tabs held when closing began; one added while close suspends is refused.
     suspend fun closeTabs(close: suspend (GameState) -> Unit) {
         closing = true
         val toClose = tabs.toList()
@@ -182,8 +177,8 @@ internal class GameWindowGroup(
         toClose.forEach { it.awaitConnects() }
         toClose.forEach { it.awaitRetirements() }
         released.forEach { it.await() }
-        // Finalize every tab's bounds as a single close does, waiting out a save a switch started:
-        // the window may leave and the app exit only once each character's record is written.
+        // Finalize every tab's bounds, waiting out a save a switch started: the app exits only once
+        // each character's record is written.
         toClose.forEach { bounds.forget(it) }
         tabs.toList().forEach { closeTab(it) }
     }
@@ -237,9 +232,8 @@ internal class WindowGroupCloser(
         group: GameWindowGroup,
         closeConnection: suspend (GameState) -> Unit,
     ) {
-        // The window may leave before the observer samples its resize. A selection change takes effect
-        // before the newly selected tab's restore takes the window, so the geometry on screen still
-        // belongs to the tab `owner` names, not to the one activeTab does.
+        // The window may leave before the observer samples its resize, and a selection change lands
+        // before the new tab's restore, so the geometry still belongs to `owner`, not activeTab.
         group.bounds.capture(group.bounds.owner?.first ?: group.activeTab)
         group.closeTabs(closeConnection)
         finish { groups.remove(group) }
@@ -255,7 +249,6 @@ internal class WindowGroupCloser(
     }
 }
 
-// Group-scoped tab actions: a close must finish after its tab's UI leaves composition.
 internal class WindowGroupActions(
     groups: MutableList<GameWindowGroup>,
     admissionLock: Any,
@@ -298,9 +291,8 @@ internal fun newTabGameState(): GameState = GameState().apply { autoConnectAttem
 internal typealias BoundsOwner = Pair<GameState, String>
 
 /**
- * A restore's outcome and its claim on the window. The geometry is applied and its owner assigned
- * only while [token] is the latest: a switch or close supersedes an older restore, including one
- * suspended in the outgoing tab's save.
+ * A restore's outcome and claim on the window: geometry is applied only while [token] is the latest,
+ * so a switch or close supersedes an older restore, even one suspended in the outgoing save.
  */
 internal class RestoredBounds internal constructor(
     val bounds: MainWindowBounds?,
@@ -366,14 +358,9 @@ internal class TabWindowBounds(
         this.geometry = geometry
     }
 
-    /**
-     * Freezes [tab]'s on-screen geometry before its close selects a neighbour, since that switch can
-     * let the neighbour's restore overwrite the shared window before the observer samples a resize.
-     * Sampling stops here: after the switch the window no longer shows this tab.
-     */
+    /** Freezes [tab]'s on-screen geometry before its close selects a neighbour, which could overwrite it. */
     fun capture(tab: GameState) {
-        // Teardown owns this tab now: a restore it still owes must not reclaim the window. The close
-        // marks the tab closing before it can suspend, and `closing` refuses the commit from then on.
+        // Teardown owns the tab: a restore it still owes must not reclaim the window.
         if (tab === restoringTab) restoring++
         val current = owner
         if (current != null && current.first === tab) {
@@ -401,9 +388,8 @@ internal class TabWindowBounds(
     }
 
     /**
-     * Gives the window to [tab], saving what the outgoing tab last showed. That save outlives
-     * cancellation; the caller checks [isCurrent] before applying anything, since a later switch
-     * has superseded it.
+     * Gives the window to [tab], saving what the outgoing tab last showed. The caller checks
+     * [isCurrent] before applying anything: a later switch supersedes this restore.
      */
     suspend fun restore(
         tab: GameState,
@@ -411,7 +397,6 @@ internal class TabWindowBounds(
         geometry: () -> WindowBounds? = { null },
         load: suspend (String) -> MainWindowBounds?,
     ): RestoredBounds {
-        // A closing tab has no claim on the window, and keeping its restore current would retain it.
         if (tab.closing) return RestoredBounds(null, restoring, null)
         val token = ++restoring
         restoringTab = tab
@@ -420,8 +405,7 @@ internal class TabWindowBounds(
         displaying?.let { shown ->
             geometry()?.let { live ->
                 liveBounds[shown] = live
-                // The observer may not have sampled a resize this capture already reflects: the
-                // outgoing character's record must keep the geometry its tab returns to.
+                // The observer may not have sampled this resize; the outgoing record must keep it.
                 if (outgoing != null && outgoing.first === shown) {
                     live.asSavedBounds()?.let { sampled ->
                         if (latest[outgoing]?.first != sampled) latest[outgoing] = sampled to ++sequence
@@ -437,7 +421,6 @@ internal class TabWindowBounds(
         val restored =
             characterId?.let { id ->
                 latest[tab to id]?.first ?: saveLock(id).withLock {
-                    // A closing tab on this character may still owe its captured resize: write it first.
                     flushCharacterLocked(id)
                     load(id)
                 }
@@ -532,9 +515,8 @@ internal class TabWindowBounds(
     }
 
     /**
-     * Writes any sample still owed to [characterId] before a cold read of its record. A closing tab
-     * captures its resize before its socket cleanup finishes, so a neighbour on the same character
-     * must read that capture rather than the record it predates.
+     * Writes any sample still owed to [characterId] before a cold read of its record: a neighbour on
+     * the same character must see a closing tab's captured resize, not the record it predates.
      */
     private suspend fun flushCharacterLocked(characterId: String) {
         latest.keys.filter { it.second == characterId }.forEach { saveLatestLocked(it) }

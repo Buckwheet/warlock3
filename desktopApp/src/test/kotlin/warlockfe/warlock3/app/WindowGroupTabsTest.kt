@@ -49,6 +49,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
@@ -60,6 +61,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
@@ -244,7 +246,6 @@ class WindowGroupTabsTest {
                     WindowGroupCloser(groups, Any(), {}, { exited.set(true) }).closeGroup(group) {}
                 }
             try {
-                // The group must finalize its tabs' bounds before it is removed and the app exits.
                 assertNull(withTimeoutOrNull(1_000) { closing.join() })
                 assertEquals(listOf(group), groups)
                 assertFalse(exited.get())
@@ -258,7 +259,6 @@ class WindowGroupTabsTest {
             assertTrue(exited.get())
         }
 
-    // The screen can leave a destination before Compose applies the change; its store is still mounted.
     @Test
     fun `a close after leaving the wizard waits for the destination store still mounted`() =
         androidx.compose.ui.test.v2.runComposeUiTest {
@@ -311,7 +311,6 @@ class WindowGroupTabsTest {
             }
         }
 
-    // A selected tab's UI can stay mounted while another is selected; only composition releases it.
     @Test
     fun `a wizard reopened mid-exit keeps its store and client across a tab switch`() =
         androidx.compose.ui.test.v2.runComposeUiTest {
@@ -814,7 +813,6 @@ class WindowGroupTabsTest {
         }
     }
 
-    // The Dashboard action is group-scoped: it must finish after the tab's UI unmounts mid-close.
     @Test
     fun `a tab switch while the dashboard close is suspended still leaves the game`() =
         androidx.compose.ui.test.v2.runComposeUiTest {
@@ -885,7 +883,6 @@ class WindowGroupTabsTest {
         }
     }
 
-    // The File menu's Disconnect is group-scoped: the menu item leaves the GameScreen connected.
     @Test
     fun `a tab switch while a menu disconnect is suspended still closes the game`() =
         androidx.compose.ui.test.v2.runComposeUiTest {
@@ -940,7 +937,6 @@ class WindowGroupTabsTest {
                     val group = GameWindowGroup(1, tab)
                     val host = group.dockHost(tab)
                     val windows = mutableMapOf<Any, WindowState>()
-                    // Main's detached-window gate: only the connection that published the panes draws them.
                     setContent {
                         val viewModel = (tab.screen as? GameScreen.ConnectedGameState)?.viewModel
                         val state = viewModel?.let(host::stateFor)
@@ -958,7 +954,6 @@ class WindowGroupTabsTest {
                     assertEquals(320.dp, assertNotNull(windows[first.viewModel]).size.width) // its floating pane drew
                     assertEquals(1, assertNotNull(host.stateFor(first.viewModel)).layout.floatingWindows.size)
 
-                    // The replacement is the current connection while the host still holds the old pane.
                     runBlocking { container.gameViewModelFactory.connect(client(), "key", registry, tab) }
                     val second = assertIs<GameScreen.ConnectedGameState>(tab.screen)
                     secondModel = second.viewModel
@@ -979,7 +974,6 @@ class WindowGroupTabsTest {
                     assertEquals(480.dp, assertNotNull(windows[second.viewModel]).size.width) // its own pane renders
                     assertNull(host.stateFor(first.viewModel)) // the old connection never draws them again
                 } finally {
-                    // Close every connection the test made, even when an assertion stopped it early.
                     val current = (tab.screen as? GameScreen.ConnectedGameState)?.viewModel
                     listOfNotNull(firstModel, secondModel, current).distinct().forEach { model -> runBlocking { model.close() } }
                 }
@@ -1003,7 +997,7 @@ class WindowGroupTabsTest {
                 val groups = mutableListOf<GameWindowGroup>(group)
                 val registry = container.windowRegistryFactory.create()
                 val oldClient =
-                    QuitGatedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
+                    ConnectedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
                 lateinit var reconnect: suspend () -> Unit
                 reconnect = {
                     val registry = container.windowRegistryFactory.create()
@@ -1019,11 +1013,24 @@ class WindowGroupTabsTest {
                 val closeConnection: suspend (GameState) -> Unit = { state ->
                     (state.screen as? GameScreen.ConnectedGameState)?.viewModel?.close()
                 }
+                // The old dock's NonCancellable finalizer holds the join open; retirement and the close wait.
+                val dockStopping = CompletableDeferred<Unit>()
+                val letDockFinish = CompletableDeferred<Unit>()
                 try {
                     container.gameViewModelFactory.connect(oldClient, "key", registry, tab, reconnect = reconnect)
                     val oldModel = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
+                    oldModel.launchInDockScope {
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            withContext(NonCancellable) {
+                                dockStopping.complete(Unit)
+                                letDockFinish.await()
+                            }
+                        }
+                    }
                     oldModel.reconnect()
-                    withTimeout(5_000) { oldClient.quitting.await() }
+                    withTimeout(5_000) { dockStopping.await() }
                     assertNotSame(oldModel, assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel)
 
                     val closing = CompletableDeferred<Unit>()
@@ -1040,13 +1047,13 @@ class WindowGroupTabsTest {
                     assertTrue(group in groups)
                     assertFalse(exiting)
 
-                    oldClient.release.complete(Unit)
+                    letDockFinish.complete(Unit)
                     withTimeout(5_000) { closing.await() }
                     close.join()
                     assertTrue(groups.isEmpty())
                     assertTrue(exiting)
                 } finally {
-                    oldClient.release.complete(Unit)
+                    letDockFinish.complete(Unit)
                     (tab.screen as? GameScreen.ConnectedGameState)?.viewModel?.let { runCatching { it.close() } }
                     group.clearStore(tab)
                 }

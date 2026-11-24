@@ -27,6 +27,7 @@ import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -561,6 +562,10 @@ class GameViewModel(
     private val retirementAction = MutableStateFlow<(() -> Unit)?>(null)
     private val retirementRequested = MutableStateFlow(false)
     private val retired = MutableStateFlow(false)
+
+    // Released once, whichever path gets here first. A reconnect cancelled after publishing must
+    // release the old client and registry before it signals the retirement a close waits on.
+    private val clientReleased = MutableStateFlow(false)
 
     internal fun onRetired(action: () -> Unit) {
         retirementAction.value = action
@@ -1882,6 +1887,12 @@ class GameViewModel(
 
     internal val dockSession by lazy { GameDockSession() }
 
+    /**
+     * Observational test seam: runs [block] on the dock scope, where a test holds its finalizer open
+     * to prove a close waits for the dock to stop.
+     */
+    fun launchInDockScope(block: suspend CoroutineScope.() -> Unit): Job = dockSession.scope.launch(block = block)
+
     suspend fun close(keepDockSession: Boolean = false) {
         // Write any arrangement the bridge has recorded but whose debounce has not handed over yet:
         // a tab can be moved, left, and closed inside that second, and closing is what cancels the
@@ -1925,6 +1936,8 @@ class GameViewModel(
 
     /** Tear down this game's client and window registry without touching any reconnect in flight. */
     private suspend fun closeClient() {
+        // The tab's retirement must not be signalled before this release has run.
+        if (!clientReleased.compareAndSet(expect = false, update = true)) return
         // Scripts run on the app's scope, not this view model's, so they would carry on against a
         // closed client - a waitfor that can never match, or a loop sending into nothing.
         scriptManager.runningScripts.value.values
@@ -1959,6 +1972,7 @@ class GameViewModel(
         _reconnecting.value = true
         reconnectJob =
             viewModelScope.launch {
+                var released = false
                 try {
                     try {
                         action()
@@ -1980,16 +1994,22 @@ class GameViewModel(
                         scriptManager.runningScripts.value.values
                             .map { it.instance.name }
                     try {
+                        released = true
                         closeClient()
                         if (stoppedScripts.isNotEmpty()) onReconnectStoppedScripts(stoppedScripts)
                     } finally {
                         stopForRetirement()
                     }
                 } finally {
-                    // A reconnect cancelled just after it published its replacement never reaches the
-                    // block above, but the tab that took its place still waits for this model. A
-                    // failed action requested no retirement and leaves this model alone for a retry.
-                    if (retirementRequested.value) stopForRetirement()
+                    // A reconnect cancelled after publishing never reaches the block above; the tab
+                    // now waits for this model, so release the old client before retiring. A failed
+                    // action requested none and leaves this model for a retry.
+                    if (retirementRequested.value) {
+                        if (!released) {
+                            withContext(NonCancellable) { closeClient() }
+                        }
+                        stopForRetirement()
+                    }
                 }
             }
     }

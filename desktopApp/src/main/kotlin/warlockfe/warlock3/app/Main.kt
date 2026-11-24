@@ -438,14 +438,12 @@ private class WarlockCommand : CliktCommand() {
                             remember {
                                 val x = launchBounds?.positionX
                                 val y = launchBounds?.positionY
-                                // A lone axis waits for the platform's other one; Unspecified is NaN to Tao.
                                 WindowState(
                                     width = (launchBounds?.width ?: initialWidth).dp,
                                     height = (launchBounds?.height ?: initialHeight).dp,
                                     position = if (x != null && y != null) WindowPosition(x.dp, y.dp) else WindowPosition.PlatformDefault,
                                 )
                             }
-                        // A close reads the live geometry before its switch moves the window.
                         remember(windowState) { bounds.bind { windowState.currentBounds() } }
                         val subtitle by activeTab.getTitle().collectAsState("loading")
                         val title = "Warlock - $subtitle"
@@ -574,8 +572,7 @@ private class WarlockCommand : CliktCommand() {
                             }
                         }
                         // The windows torn off this window's dock, alongside it rather than inside
-                        // it. Draws nothing until the user detaches something, and never the panes
-                        // of a connection this one replaced.
+                        // it, and never the panes of a connection this one replaced.
                         val dockHost = group.activeDockHost
                         val dockViewModel = connectedScreen?.viewModel
                         if (dockViewModel != null && dockHost.hasStateFrom(dockViewModel)) {
@@ -1036,10 +1033,8 @@ internal fun restoredWindowSize(
     pinned: WindowBounds? = null,
     live: WindowBounds? = null,
 ): DpSize {
-    // Per axis: the launch override, then the live value of an axis already on screen (the launch
-    // itself, or the user's edit before a switch), then the character's saved record, and only then
-    // the geometry the outgoing tab left in the shared window. A tab returning to the window shows
-    // the size it last had, even before its character is known.
+    // Per axis: launch override, then the live value of an axis already on screen, then the
+    // character's record, then what the outgoing tab left - so a returning tab keeps its size.
     val width =
         launch?.width?.dp
             ?: pinned?.width?.let { live?.width?.dp ?: current.width }
@@ -1063,8 +1058,7 @@ internal fun restoredWindowPosition(
     live: WindowBounds? = null,
 ): WindowPosition? {
     val onScreen = current as? WindowPosition.Absolute
-    // As with the size: a launched axis keeps its live value, then the character's record, and only
-    // an axis the record lacks falls back to what the outgoing tab left on screen.
+    // As with the size: launched axis, then the character's record, then the outgoing tab's value.
     val x =
         launch?.positionX
             ?: pinned?.positionX?.let { live?.positionX ?: onScreen?.x?.value?.toInt() ?: it }
@@ -1106,16 +1100,14 @@ internal suspend fun placeTabWindow(
             restoredWindowPosition(launch, restored.bounds, pinned, windowState.position, restored.liveBounds)?.let {
                 windowState.position = it
             }
-            // A tab publishes (and saves) its bounds only once its position is complete: an axis
-            // still waiting for the platform would otherwise be persisted as a fabricated zero.
+            // Publish only once the position is complete; a waiting axis would persist a fabricated zero.
             if (pendingAxis == null) bounds.resume(tab, characterId, restored)
         }
     if (!applied) return // a later switch already claimed the window
     val completed = platformAxisPosition(pendingAxis, { windowState.position }, platform) ?: return
     bounds.commit(tab, restored, isActive, characterId) {
         windowState.position = completed
-        // The commit that supplies the missing axis also makes the window samplable, and this is
-        // the commit that clears the pending axis.
+        // This commit supplies the missing axis, so it also clears the pending one.
         bounds.resume(tab, characterId, restored)
     }
 }

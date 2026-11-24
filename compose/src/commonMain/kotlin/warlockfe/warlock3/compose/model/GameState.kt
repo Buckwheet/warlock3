@@ -45,8 +45,7 @@ class GameState {
 
     fun endConnect() = connects.update { if (it >= 0) (it - 1).coerceAtLeast(0) else (it + 1).coerceAtMost(-1) }
 
-    // Replacements this tab published whose predecessor is still tearing its dock down. The factory
-    // has already ended its connect count, so a close waiting only on [connects] could exit early.
+    // Replacements whose predecessor still tears its dock down, past the factory's connect count.
     private val retirements = MutableStateFlow(0)
 
     fun beginRetire() = retirements.update { it + 1 }
