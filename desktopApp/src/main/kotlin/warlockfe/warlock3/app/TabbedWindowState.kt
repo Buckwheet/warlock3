@@ -54,7 +54,17 @@ internal class GameWindowGroup(
     }
 
     fun selectTab(game: GameState) {
-        if (game in tabs) activeTab = game
+        if (game in tabs && !game.closing) activeTab = game
+    }
+
+    /** Selects the neighbour a close of [game] leaves active, before [game] leaves composition. */
+    fun selectNeighbourOf(game: GameState) {
+        val index = tabs.indexOf(game)
+        if (game !== activeTab || index < 0) return
+        activeTab =
+            tabs.drop(index + 1).firstOrNull { !it.closing }
+                ?: tabs.take(index).lastOrNull { !it.closing }
+                ?: game
     }
 
     /** Removes [game]'s tab and clears its store; its neighbour takes over. True when the group is empty. */
@@ -64,8 +74,11 @@ internal class GameWindowGroup(
         tabs.removeAt(index)
         clearStore(game)
         dockHosts.remove(game)
-        if (game === activeTab && tabs.isNotEmpty()) {
-            activeTab = tabs[index.coerceAtMost(tabs.lastIndex)]
+        if (game === activeTab) {
+            activeTab =
+                tabs.getOrNull(index)?.takeUnless { it.closing }
+                    ?: tabs.take(index).lastOrNull { !it.closing }
+                    ?: game
         }
         return tabs.isEmpty()
     }
@@ -94,16 +107,12 @@ internal class WindowGroupCloser(
         closeConnection: suspend (GameState) -> Unit,
     ) {
         val group = groups.firstOrNull { tab in it.tabs } ?: return
+        group.selectNeighbourOf(tab) // before the closing tab takes the active content with it
         group.clearStore(tab) // stop a wizard before deciding what connection it left
         closeConnection(tab) // cancel any login job and close what it published
         tab.closeLogins() // and let a destination's login release the socket it still holds
         tab.awaitConnects() // and let an admitted login finish discarding its client
-        val empty =
-            synchronized(lock) {
-                if (group.closeTab(tab)) groups.remove(group)
-                groups.isEmpty().also { if (it) refuseAdmission() }
-            }
-        if (empty) exitApplication()
+        finish { if (group.closeTab(tab)) groups.remove(group) }
     }
 
     suspend fun closeGroup(
@@ -111,9 +120,13 @@ internal class WindowGroupCloser(
         closeConnection: suspend (GameState) -> Unit,
     ) {
         group.closeTabs(closeConnection)
+        finish { groups.remove(group) }
+    }
+
+    private fun finish(remove: () -> Unit) {
         val empty =
             synchronized(lock) {
-                groups.remove(group)
+                remove()
                 groups.isEmpty().also { if (it) refuseAdmission() }
             }
         if (empty) exitApplication()
@@ -122,37 +135,46 @@ internal class WindowGroupCloser(
 
 internal fun newTabGameState(): GameState = GameState().apply { autoConnectAttempted = true }
 
+/** A window's geometry belongs to one tab of one character: two tabs on the same character are distinct. */
+internal typealias BoundsOwner = Pair<GameState, String>
+
 internal class TabWindowBounds(
     private val save: suspend (String, MainWindowBounds) -> Unit,
 ) {
-    private val latest = mutableMapOf<String, MainWindowBounds>()
+    private val latest = mutableMapOf<BoundsOwner, MainWindowBounds>()
 
-    /** The character the geometry on screen belongs to; null while restoring, or on the dashboard. */
-    var owner: String? by mutableStateOf<String?>(null)
+    /** The tab and character the geometry on screen belongs to; null while restoring, or on the dashboard. */
+    var owner: BoundsOwner? by mutableStateOf<BoundsOwner?>(null)
         private set
 
-    fun observe(geometry: () -> MainWindowBounds): Flow<Pair<String, MainWindowBounds>?> = snapshotFlow { owner?.let { it to geometry() } }
+    fun observe(geometry: () -> MainWindowBounds): Flow<Pair<BoundsOwner, MainWindowBounds>?> =
+        snapshotFlow { owner?.let { it to geometry() } }
 
-    /** Writes the outgoing character's last geometry and returns [characterId]'s remembered bounds. */
+    /** Writes the outgoing tab's last geometry and returns [tab]'s remembered bounds for [characterId]. */
     suspend fun restore(
+        tab: GameState,
         characterId: String?,
         load: suspend (String) -> MainWindowBounds?,
     ): MainWindowBounds? {
-        owner?.let { id -> latest[id]?.let { write(id, it) } }
+        owner?.let { o -> latest[o]?.let { write(o.second, it) } }
         owner = null
-        return characterId?.let { latest[it] ?: load(it) }
+        val id = characterId ?: return null
+        return latest[tab to id] ?: load(id)
     }
 
-    fun resume(characterId: String?) {
-        owner = characterId
+    fun resume(
+        tab: GameState,
+        characterId: String?,
+    ) {
+        owner = characterId?.let { tab to it }
     }
 
-    fun sample(sampled: Pair<String, MainWindowBounds>?) {
+    fun sample(sampled: Pair<BoundsOwner, MainWindowBounds>?) {
         if (sampled != null && sampled.first == owner) latest[sampled.first] = sampled.second
     }
 
-    suspend fun flush(sampled: Pair<String, MainWindowBounds>?) {
-        if (sampled != null && latest[sampled.first] == sampled.second) write(sampled.first, sampled.second)
+    suspend fun flush(sampled: Pair<BoundsOwner, MainWindowBounds>?) {
+        if (sampled != null && latest[sampled.first] == sampled.second) write(sampled.first.second, sampled.second)
     }
 
     private suspend fun write(

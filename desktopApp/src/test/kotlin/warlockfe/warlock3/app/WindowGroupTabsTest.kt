@@ -80,12 +80,23 @@ class WindowGroupTabsTest {
         return GameWindowGroup(1, tabs[0]).apply { addTab(tabs[1], select = false) } to tabs
     }
 
+    private fun checkingGroups(check: () -> Unit): MutableList<GameWindowGroup> =
+        object : ArrayList<GameWindowGroup>() {
+            override fun remove(element: GameWindowGroup) = super.remove(element).also { check() }
+        }
+
     @Test
     fun `a suspended close clears stores, closes connections, and refuses tabs joined meanwhile`() =
         runBlocking {
             val (group, tabs) = twoTabs()
             val (first, second) = tabs
             assertSame(GameScreen.Dashboard, newTabGameState().screen)
+            assertSame(group.dockHost(first), group.dockHost(first))
+            assertNotSame(group.dockHost(first), group.dockHost(second))
+            assertSame(group.dockHost(first), group.activeDockHost)
+            group.selectTab(second)
+            assertSame(group.dockHost(second), group.activeDockHost)
+            group.selectTab(first)
             val models = tabs.associateWith { group.tracking(it) }
             val live = mutableSetOf(first)
             val late = GameState()
@@ -110,17 +121,6 @@ class WindowGroupTabsTest {
             job.join()
             assertTrue(group.tabs.isEmpty())
         }
-
-    @Test
-    fun `each tab has its own dock host and the active tab picks it`() {
-        val (group, tabs) = twoTabs()
-        val (first, second) = tabs
-        assertSame(group.dockHost(first), group.dockHost(first))
-        assertNotSame(group.dockHost(first), group.dockHost(second))
-        assertSame(group.dockHost(first), group.activeDockHost)
-        group.selectTab(second)
-        assertSame(group.dockHost(second), group.activeDockHost)
-    }
 
     @Test
     fun `a hidden tab keeps its store, cannot take focus, and defers its dialog until selected`() =
@@ -198,6 +198,28 @@ class WindowGroupTabsTest {
             assertEquals(2, created) // composing it again would start another login
         }
 
+    @Test
+    fun `a suspended close selects a live neighbour and keeps the strip usable`() =
+        runBlocking {
+            val (group, tabs) = twoTabs()
+            val (first, second) = tabs
+            group.selectTab(second)
+            val closing = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val groups = mutableListOf(group)
+            val job =
+                launch { WindowGroupCloser(groups, Any(), {}, {}).closeTab(second) { closing.complete(Unit).also { release.await() } } }
+            closing.await()
+            assertTrue(second.closing)
+            assertSame(first, group.activeTab) // selected before the closed tab left composition
+            assertEquals(listOf(first, second), group.tabs.toList()) // so the strip still lists both tabs
+            group.selectTab(second)
+            assertSame(first, group.activeTab) // and a closing tab cannot be selected again
+            release.complete(Unit)
+            job.join()
+            assertEquals(listOf(first), group.tabs.toList())
+        }
+
     @AfterTest
     fun tearDown() = Dispatchers.resetMain()
 
@@ -233,10 +255,7 @@ class WindowGroupTabsTest {
         var closed = false
             private set
 
-        override suspend fun connect(key: String) {
-            connecting.complete(Unit)
-            awaitCancellation()
-        }
+        override suspend fun connect(key: String) = connecting.complete(Unit).let { awaitCancellation() }
 
         override fun close() {
             closed = true
@@ -250,12 +269,7 @@ class WindowGroupTabsTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))
             val io = StandardTestDispatcher(testScheduler)
             val dir = Files.createTempDirectory("warlock-tab-close")
-            val database =
-                openPrefsDatabase(
-                    directory = Path(dir.toString()),
-                    fileSystem = SystemFileSystem,
-                    builderFactory = { Room.databaseBuilder<PrefsDatabase>(name = it) },
-                )
+            val database = openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
             try {
                 val container = appContainer(database, io)
                 val registry = container.windowRegistryFactory.create()
@@ -263,21 +277,35 @@ class WindowGroupTabsTest {
                 val tab = GameState()
                 // Its store clear cancels the login without joining it; the factory says when it is done.
                 val login =
-                    CoroutineScope(SupervisorJob() + io).launch {
-                        container.gameViewModelFactory.connect(client, "key", registry, tab)
-                    }
+                    CoroutineScope(
+                        SupervisorJob() + io,
+                    ).launch { container.gameViewModelFactory.connect(client, "key", registry, tab) }
                 client.connecting.await()
                 login.cancel()
-                val groups =
-                    object : ArrayList<GameWindowGroup>() {
-                        override fun remove(element: GameWindowGroup) =
-                            super.remove(element).also {
-                                assertTrue(client.closed, "the factory released the client before removal")
-                            }
-                    }
+                val groups = checkingGroups { assertTrue(client.closed, "the factory released the client before removal") }
                 groups += GameWindowGroup(1, tab)
                 WindowGroupCloser(groups, Any(), {}, {}).closeTab(tab) {}
                 assertTrue(groups.isEmpty())
+
+                // A destination login tracked on its view model scope, held before it registers with
+                // the factory: only closeLogins can stop it, and its client must close before removal.
+                val tracked = GameState()
+                val live =
+                    GatedClient(container.warlockClientFactory.createClient(container.windowRegistryFactory.create(), NetworkSocket(io)))
+                val holder = object : ViewModel() {}
+                tracked.trackLogin(holder.viewModelScope)
+                holder.viewModelScope.launch {
+                    try {
+                        live.connect("key")
+                    } finally {
+                        live.close()
+                    }
+                }
+                live.connecting.await()
+                val trackedGroups = checkingGroups { assertTrue(live.closed, "the tracked login released its client before removal") }
+                trackedGroups += GameWindowGroup(2, tracked)
+                WindowGroupCloser(trackedGroups, Any(), {}, {}).closeTab(tracked) {}
+                assertTrue(trackedGroups.isEmpty())
             } finally {
                 database.close()
                 dir.toFile().deleteRecursively()

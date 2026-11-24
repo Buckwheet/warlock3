@@ -306,8 +306,7 @@ private class WarlockCommand : CliktCommand() {
 
                 suspend fun closeConnection(tab: GameState) {
                     loginJobs.remove(tab)?.cancelAndJoin()
-                    val current = (tab.screen as? GameScreen.ConnectedGameState)?.viewModel ?: return
-                    runCatching { current.close() }
+                    (tab.screen as? GameScreen.ConnectedGameState)?.let { runCatching { it.viewModel.close() } }
                 }
 
                 fun closeTab(tab: GameState) = scope.launch { closeMutex.withLock { closer.closeTab(tab, ::closeConnection) } }
@@ -520,12 +519,24 @@ private class WarlockCommand : CliktCommand() {
                                                     ) {
                                                         group.tabs.forEach { tab ->
                                                             val tabTitle by tab.getTitle().collectAsState("loading")
-                                                            val alpha = if (tab === activeTab) 0.12f else 0f
                                                             Row(
                                                                 Modifier
-                                                                    .background(LocalContentColor.current.copy(alpha = alpha))
-                                                                    .clickable { group.selectTab(tab) }
-                                                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                                                                    .background(
+                                                                        LocalContentColor.current.copy(
+                                                                            alpha =
+                                                                                if (tab ===
+                                                                                    activeTab
+                                                                                ) {
+                                                                                    0.12f
+                                                                                } else {
+                                                                                    0f
+                                                                                },
+                                                                        ),
+                                                                    ).clickable {
+                                                                        group.selectTab(
+                                                                            tab,
+                                                                        )
+                                                                    }.padding(horizontal = 6.dp, vertical = 4.dp),
                                                                 verticalAlignment = Alignment.CenterVertically,
                                                             ) {
                                                                 Text(tabTitle, maxLines = 1)
@@ -555,10 +566,10 @@ private class WarlockCommand : CliktCommand() {
                                 }
                                 LaunchedEffect(windowState, activeTab, characterId, activeBounds) {
                                     val load = appContainer.characterSettingsRepository::getMainWindowBounds
-                                    val saved = bounds.restore(characterId, load)
+                                    val saved = bounds.restore(activeTab, characterId, load)
                                     windowState.size = restoredWindowSize(activeBounds, saved, windowState.size)
                                     restoredWindowPosition(activeBounds, saved)?.let { windowState.position = it }
-                                    bounds.resume(characterId) // nothing owns the window before this
+                                    bounds.resume(activeTab, characterId) // nothing owns the window before this
                                 }
                                 LaunchedEffect(windowState) {
                                     snapshotFlow { windowState.size }

@@ -132,8 +132,9 @@ class TabbedWindowStateTest {
     }
 
     @Test
-    fun `a suspended restore never saves the outgoing geometry under the incoming character`() =
+    fun `a suspended restore never saves the outgoing geometry under the incoming tab`() =
         runBlocking {
+            val (first, second) = List(2) { GameState() }
             val saved = mutableMapOf<String, MainWindowBounds>()
             val bounds = TabWindowBounds { id, value -> saved[id] = value }
             val a = MainWindowBounds(10, 10, 900, 700)
@@ -143,7 +144,7 @@ class TabbedWindowStateTest {
             val bReading = CompletableDeferred<Unit>()
 
             fun apply() = Snapshot.sendApplyNotifications()
-            val emitted = mutableListOf<Pair<String, MainWindowBounds>?>()
+            val emitted = mutableListOf<Pair<BoundsOwner, MainWindowBounds>?>()
             val observer =
                 launch(Dispatchers.Unconfined) {
                     bounds.observe { geometry }.collect {
@@ -151,41 +152,41 @@ class TabbedWindowStateTest {
                         bounds.sample(it)
                     }
                 }
-
-            bounds.restore("A") { null }
-            bounds.resume("A")
+            bounds.restore(first, "A") { null }
+            bounds.resume(first, "A")
             apply()
-            assertEquals(listOf(null, "A" to a), emitted) // a change of owner alone emits
+            assertEquals(listOf(null, (first to "A") to a), emitted) // a change of owner alone emits
 
             val reading =
                 launch {
-                    bounds.restore("B") {
+                    bounds.restore(second, "A") {
                         bReading.complete(Unit)
                         bLoaded.await()
                     }
-                    bounds.resume("B")
+                    bounds.resume(second, "A")
                 }
             bReading.await()
             apply()
             assertEquals(a, saved["A"]) // the outgoing geometry was written under its own id
-            bounds.sample("B" to a) // the observer would never attribute this to B
-            bounds.flush("B" to a)
-            assertNull(saved["B"]) // the incoming character cannot claim the old window
+            bounds.sample((second to "A") to a) // the observer would never attribute this to the second tab
+            bounds.flush((second to "A") to a)
+            assertEquals(a, saved["A"]) // the incoming tab cannot claim the outgoing tab's window
 
             reading.cancelAndJoin()
-            assertEquals(a, bounds.restore("A") { null })
-            bounds.resume("A")
+            assertEquals(a, bounds.restore(first, "A") { null })
+            bounds.resume(first, "A")
             apply()
             assertEquals(a, saved["A"])
-            assertNull(saved["B"])
 
-            // Sampling belongs to B only once its restore has applied the geometry.
+            // The second tab's geometry is kept for the second tab, though it shares A's character.
             geometry = b
-            assertEquals(b, bounds.restore("B") { b })
-            bounds.resume("B")
+            assertEquals(b, bounds.restore(second, "A") { b })
+            bounds.resume(second, "A")
             apply()
-            bounds.flush("B" to b)
-            assertEquals(b, saved["B"])
+            bounds.sample((second to "A") to b)
+            bounds.flush((second to "A") to b)
+            assertEquals(b, saved["A"])
+            assertEquals(a, bounds.restore(first, "A") { null }) // the first tab still gets its own bounds
             // A tab's launch bounds still win over anything saved for its character.
             assertEquals(1000, restoredWindowSize(WindowBounds(width = 1000), b, DpSize(640.dp, 480.dp)).width.value.toInt())
             observer.cancelAndJoin()
@@ -213,15 +214,24 @@ class TabbedWindowStateTest {
             // The geometry follows the collected id, as Main.kt's restore effect does.
             val saved = mutableMapOf<String, MainWindowBounds>()
             val bounds = TabWindowBounds { id, value -> saved[id] = value }
-            bounds.resume("A") // A owned the window while it was on screen
-            bounds.sample("A" to MainWindowBounds(10, 10, 900, 700))
-            assertNull(bounds.restore(collected) { null })
+            val launch = WindowBounds(width = 1000)
+            val firstBounds = MainWindowBounds(10, 10, 900, 700)
+            bounds.resume(first, "A") // A owned the window while it was on screen
+            bounds.sample((first to "A") to firstBounds)
+            assertNull(bounds.restore(second, collected) { null })
             assertNull(bounds.owner)
-            assertEquals(MainWindowBounds(10, 10, 900, 700), saved["A"])
+            assertEquals(firstBounds, saved["A"])
+            // The incoming tab's explicit launch width wins even while its character is unknown.
+            assertEquals(1000, restoredWindowSize(launch, firstBounds, DpSize(640.dp, 480.dp)).width.value.toInt())
 
-            secondCharacter.value = GameCharacter("B", "TEST", "B")
+            secondCharacter.value = GameCharacter("A", "TEST", "A") // the same character as the first tab
             waitForIdle()
-            assertEquals("B", collected)
-            assertEquals(MainWindowBounds(20, 20, 500, 400), bounds.restore(collected) { MainWindowBounds(20, 20, 500, 400) })
+            assertEquals("A", collected)
+            val secondBounds = bounds.restore(second, collected) { MainWindowBounds(20, 20, 500, 400) }
+            assertEquals(1000, restoredWindowSize(launch, secondBounds, DpSize(640.dp, 480.dp)).width.value.toInt())
+            bounds.resume(second, "A")
+            bounds.sample((second to "A") to MainWindowBounds(30, 30, 600, 500))
+            // Switching back restores the first tab's own geometry, not the second tab's.
+            assertEquals(firstBounds, bounds.restore(first, "A") { null })
         }
 }
