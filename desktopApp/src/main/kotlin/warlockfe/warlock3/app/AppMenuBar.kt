@@ -12,3 +12,9 @@ internal class AppMenuItem(
     val enabled: Boolean = true,
     val onClick: () -> Unit,
 )
+
+internal fun disconnectMenuItem(
+    isConnected: Boolean,
+    disconnected: Boolean,
+    disconnect: () -> Unit,
+): AppMenuItem = AppMenuItem("Disconnect", enabled = isConnected && !disconnected, onClick = disconnect)

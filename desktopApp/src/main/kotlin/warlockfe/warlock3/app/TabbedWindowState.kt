@@ -63,8 +63,7 @@ internal class GameWindowGroup(
         previous: GameScreen,
     ) {
         navigationStores[tab]?.clearLeftDestinations(previous, tab.screen)
-        // A reconnect replaces the connection on the same tab: its predecessor's panes must go even
-        // though the tab is still on a game screen, before the replacement view publishes its own.
+        // A reconnect replaces the connection on the same tab: release its predecessor's panes first.
         val replaced = (previous as? GameScreen.ConnectedGameState)?.viewModel
         if (replaced != null && replaced !== (tab.screen as? GameScreen.ConnectedGameState)?.viewModel) {
             dockHosts[tab]?.release(replaced)
@@ -128,11 +127,7 @@ internal class WindowGroupCloser(
     private val refuseAdmission: () -> Unit,
     private val exitApplication: () -> Unit,
 ) {
-    /**
-     * Leaves a connected game for the dashboard on the group's close path, not the tab's
-     * composition: switching to another tab unmounts that composition, and a close still saving
-     * its arrangement must finish before the game screen can go.
-     */
+    /** Leaves a connected game for the dashboard on the group's close path, not the tab's composition. */
     suspend fun goToDashboard(
         tab: GameState,
         closeConnection: suspend (GameState) -> Unit,
@@ -144,10 +139,7 @@ internal class WindowGroupCloser(
         if (!tab.closing && tab.screen === screen) tab.setScreen(GameScreen.Dashboard)
     }
 
-    /**
-     * The File menu's Disconnect: closes the connection on the group's close path, not the tab's
-     * composition, so switching tabs cannot cancel a close that is still saving its arrangement.
-     */
+    /** The File menu's Disconnect: closes the connection on the group's close path, not the tab's. */
     suspend fun disconnect(
         tab: GameState,
         closeConnection: suspend (GameState) -> Unit,
@@ -259,8 +251,9 @@ internal class TabWindowBounds(
         characterId: String?,
         load: suspend (String) -> MainWindowBounds?,
     ): MainWindowBounds? {
-        owner?.let { saveLatest(it) }
-        owner = null
+        val outgoing = owner
+        owner = null // stop sampling before the write can suspend
+        outgoing?.let { saveLatest(it) }
         // Its launch geometry is applied now, even if no character can name the window yet.
         placed += tab
         val id = characterId ?: return null
@@ -285,10 +278,7 @@ internal class TabWindowBounds(
         }
     }
 
-    /**
-     * Serializes saves per character and drops a sample another tab has superseded: a close can
-     * suspend long enough for a neighbour on the same character to save newer geometry first.
-     */
+    /** Serializes saves per character and drops a sample another tab has superseded. */
     private suspend fun saveLatest(owner: BoundsOwner) {
         val lock = synchronized(saveLocks) { saveLocks.getOrPut(owner.second) { Mutex() } }
         lock.withLock {

@@ -165,7 +165,7 @@ internal fun DecoratedWindowScope.TitleBarView(
                                 AppMenuItem("Import wrayth settings...", onClick = importWraythSettings),
                                 AppMenuItem("Settings...", onClick = showSettingsDialog),
                                 null,
-                                AppMenuItem("Disconnect", enabled = isConnected && !disconnected, onClick = disconnect),
+                                disconnectMenuItem(isConnected, disconnected, disconnect),
                             ),
                     ),
                     AppMenu(

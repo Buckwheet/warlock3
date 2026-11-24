@@ -145,15 +145,11 @@ class TabbedWindowStateTest {
 
             fun apply() = Snapshot.sendApplyNotifications()
             val emitted = mutableListOf<Pair<BoundsOwner, MainWindowBounds>?>()
-            val observer =
-                launch(Dispatchers.Unconfined) {
-                    bounds.observe { geometry }.collect { emitted += it.also(bounds::sample) }
-                }
+            val observer = launch(Dispatchers.Unconfined) { bounds.observe { geometry }.collect { emitted += it.also(bounds::sample) } }
             bounds.restore(first, "A") { null }
             bounds.resume(first, "A")
             apply()
             assertEquals(listOf(null, (first to "A") to a), emitted) // a change of owner alone emits
-
             val reading =
                 launch {
                     bounds.restore(second, "A") {
@@ -174,7 +170,6 @@ class TabbedWindowStateTest {
             bounds.resume(first, "A")
             apply()
             assertEquals(a, saved["A"])
-
             geometry = b
             assertEquals(b, bounds.restore(second, "A") { b })
             bounds.resume(second, "A")
@@ -186,6 +181,32 @@ class TabbedWindowStateTest {
             assertEquals(1000, restoredWindowSize(WindowBounds(width = 1000), b, DpSize(640.dp, 480.dp)).width.value.toInt())
             assertNull(bounds.launchBoundsFor(first)) // but a tab with live geometry keeps it when reselected
             observer.cancelAndJoin()
+        }
+
+    @Test
+    fun `a resize while the outgoing tab's save is held stays with the incoming tab`() =
+        runBlocking {
+            val (first, second) = List(2) { GameState() }
+            val started = CompletableDeferred<Unit>()
+            val held = CompletableDeferred<Unit>()
+            val writes = mutableListOf<MainWindowBounds>()
+            val bounds =
+                TabWindowBounds { _, value ->
+                    writes += value
+                    started.complete(Unit)
+                    held.await()
+                }
+            val old = MainWindowBounds(10, 10, 900, 700)
+            val resized = MainWindowBounds(20, 20, 1000, 800)
+            bounds.resume(first, "A")
+            bounds.sample((first to "A") to old)
+            val switching = launch(Dispatchers.Default) { bounds.restore(second, "B") { null } }
+            started.await()
+            bounds.sample((first to "A") to resized) // a resize while the outgoing tab's write is held
+            held.complete(Unit)
+            switching.join()
+            assertEquals(listOf(old), writes)
+            assertEquals(old, bounds.restore(first, "A") { null }) // its retained geometry is still its own
         }
 
     @OptIn(ExperimentalTestApi::class)
@@ -217,7 +238,6 @@ class TabbedWindowStateTest {
             assertNull(bounds.owner)
             assertEquals(firstBounds, saved["A"])
             assertEquals(1000, restoredWindowSize(secondLaunch, firstBounds, DpSize(640.dp, 480.dp)).width.value.toInt())
-
             secondCharacter.value = GameCharacter("A", "TEST", "A") // the same character as the first tab
             waitForIdle()
             assertEquals("A", collected)
@@ -251,7 +271,6 @@ class TabbedWindowStateTest {
             bounds.sample((first to "A") to older)
             val olderSave = launch { bounds.flush((first to "A") to older) }
             started.await()
-
             bounds.resume(second, "A")
             bounds.sample((second to "A") to newer)
             val newerSave = launch { bounds.flush((second to "A") to newer) }

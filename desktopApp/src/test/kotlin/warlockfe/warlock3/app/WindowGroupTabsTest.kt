@@ -282,12 +282,7 @@ class WindowGroupTabsTest {
             assertNull(group.bounds.restore(second, "A") { null }) // and it is no longer retained
         }
 
-    /**
-     * The wizard's store is the one the production navigation decorator creates, not a key this
-     * test guesses: a login the mounted wizard starts is still in flight when its tab leaves
-     * composition, and finishing it in the background is what makes the dashboard's next wizard a
-     * new one instead of the finished one brought back.
-     */
+    /** The wizard's store is the production one; its login finishes after the tab leaves composition. */
     @Test
     fun `a login finished while its tab was in the background is not revived by the dashboard`() =
         androidx.compose.ui.test.v2.runComposeUiTest {
@@ -295,8 +290,11 @@ class WindowGroupTabsTest {
             val dir = Files.createTempDirectory("warlock-wizard-tab")
             val database = openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
             StubGameServer().use { server ->
+                val container = appContainer(database, Dispatchers.Default)
+                val tab = GameState()
+                val other = GameState()
+                val group = GameWindowGroup(1, tab).apply { addTab(other, select = false) }
                 try {
-                    val container = appContainer(database, Dispatchers.Default)
                     val settings = SgeSettings("localhost", 1, ByteArray(0), secure = true)
                     val sgeClient = GatedSgeClient(SimuGameCredentials("127.0.0.1", server.port, "key"))
                     val sgeFactory =
@@ -314,9 +312,6 @@ class WindowGroupTabsTest {
                             ioDispatcher = Dispatchers.Unconfined,
                             selectorManager = container.selectorManager,
                         )
-                    val tab = GameState()
-                    val other = GameState()
-                    val group = GameWindowGroup(1, tab).apply { addTab(other, select = false) }
                     val active = mutableStateOf(tab)
                     val wizards = mutableListOf<SgeViewModel>()
                     var openWizard: (() -> Unit)? = null
@@ -349,7 +344,6 @@ class WindowGroupTabsTest {
                     val game = SgeGame("Test", "TEST", null)
                     wizard.gameSelected(game) // the wizard names the character while the login is held
                     wizard.characterSelected(game, SgeCharacter("Hero", "hero"))
-
                     active.value = other // the tab's navigation host leaves composition
                     waitForIdle()
                     sgeClient.release.complete(Unit) // the wizard's own coroutine finishes the login
@@ -358,7 +352,6 @@ class WindowGroupTabsTest {
                     runBlocking { loggedIn.close() }
                     runBlocking { tab.setScreen(GameScreen.Dashboard) } // the user leaves the game
                     waitForIdle()
-
                     active.value = tab
                     waitForIdle()
                     openWizard.invoke()
@@ -366,6 +359,10 @@ class WindowGroupTabsTest {
                     assertEquals(2, wizards.size)
                     assertNotSame(wizard, wizards.last()) // the finished wizard's store was cleared
                 } finally {
+                    (tab.screen as? GameScreen.ConnectedGameState)?.let { runBlocking { it.viewModel.close() } }
+                    group.clearStore(tab)
+                    group.clearStore(other)
+                    runBlocking { container.close() }
                     database.close()
                     dir.toFile().deleteRecursively()
                 }
@@ -447,10 +444,7 @@ class WindowGroupTabsTest {
         }
     }
 
-    /**
-     * An SGE server whose login answer waits for the test, then names the game connection to open.
-     * The wizard itself runs the rest of the login, so its view-model scope must survive the wait.
-     */
+    /** An SGE server whose login answer waits for the test, then names the game connection to open. */
     private class GatedSgeClient(
         private val game: SimuGameCredentials,
     ) : SgeClient {
@@ -564,15 +558,16 @@ class WindowGroupTabsTest {
                 setContent {
                     LaunchedEffect(Unit) { container.gameViewModelFactory.connect(client, "key", registry, tab) }
                     if (group.activeTab === tab) {
-                        Box(Modifier.fillMaxSize().testTag("disconnect").clickable { actions.disconnect(tab) })
+                        Box(Modifier.fillMaxSize().testTag("game"))
                     }
                 }
                 waitUntil(timeoutMillis = 5_000) { tab.screen is GameScreen.ConnectedGameState }
-                onNodeWithTag("disconnect").performClick()
+                // The production File menu's own Disconnect item, wired to the group-scoped action.
+                disconnectMenuItem(isConnected = true, disconnected = false) { actions.disconnect(tab) }.onClick()
                 waitUntil(timeoutMillis = 5_000) { client.quitting.isCompleted }
                 group.selectTab(group.tabs.last()) // the tab's UI leaves composition while close is suspended
                 waitForIdle()
-                onNodeWithTag("disconnect").assertDoesNotExist()
+                onNodeWithTag("game").assertDoesNotExist()
                 assertFalse(client.disconnected.value)
                 client.release.complete(Unit)
                 waitUntil(timeoutMillis = 5_000) { client.disconnected.value }
@@ -584,11 +579,7 @@ class WindowGroupTabsTest {
             }
         }
 
-    /**
-     * A reconnect replaces the connection in place, so the tab stays on a game screen while its view
-     * model changes: the old panes must be released rather than handed to the new connection, and
-     * only the owner that published a state may draw it.
-     */
+    /** A reconnect replaces the connection in place: release the old panes before the new publishes. */
     @Test
     fun `a replaced connection's detached panes are released before the new one publishes`() =
         androidx.compose.ui.test.v2.runComposeUiTest {
