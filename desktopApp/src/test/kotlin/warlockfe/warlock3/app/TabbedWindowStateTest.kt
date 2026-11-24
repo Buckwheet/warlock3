@@ -476,10 +476,33 @@ class TabbedWindowStateTest {
             val second = GameState()
             val bounds = TabWindowBounds { _, _ -> }
             assertEquals(1000, bounds.launchBoundsFor(first)?.width)
-            bounds.restore(first, null) { null } // the dashboard has no character to save geometry against
+            val restored = bounds.restore(first, null) { null } // the dashboard has no character to save geometry against
+            assertEquals(1000, restored.launchBounds?.width) // offered with the placement ...
+            assertTrue(bounds.commit(first, restored, { true }) { }) // ... and consumed by it
             bounds.resume(first, null)
             bounds.restore(second, null) { null }
             bounds.resume(second, null)
             assertNull(bounds.launchBoundsFor(first))
+        }
+
+    @Test
+    fun `identifying a character after a launch resize keeps the live geometry`() =
+        runBlocking {
+            val tab = GameState().apply { initialBounds = WindowBounds(width = 1000) }
+            val bounds = TabWindowBounds { _, _ -> }
+            var size = DpSize(640.dp, 480.dp)
+            val launch = bounds.restore(tab, null) { null } // the dashboard, before a character names the window
+            assertTrue(bounds.commit(tab, launch, { true }) { size = restoredWindowSize(launch.launchBounds, launch.bounds, size) })
+            assertEquals(1000, size.width.value.toInt())
+            size = DpSize(900.dp, 700.dp) // the user resizes the dashboard
+            val identified = bounds.restore(tab, "char-1") { null } // the login names it, with no saved record
+            assertNull(identified.launchBounds) // the launch width was consumed by the placement
+            assertTrue(
+                bounds.commit(tab, identified, { true }) {
+                    size =
+                        restoredWindowSize(identified.launchBounds, identified.bounds, size)
+                },
+            )
+            assertEquals(900, size.width.value.toInt())
         }
 }

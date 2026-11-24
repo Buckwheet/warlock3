@@ -26,7 +26,7 @@ import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.WindowBounds
-import warlockfe.warlock3.compose.storeKey
+import warlockfe.warlock3.compose.storeKeys
 import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
 
 /** One game window's view-model store, held outside the window, which has no host of its own. */
@@ -57,12 +57,19 @@ internal class GameWindowGroup(
     val launchBounds = initialTab.initialBounds
     private val stores = mutableMapOf<GameState, GameWindowViewModelStoreOwner>()
     private val navigationStores = mutableMapOf<GameState, ViewModelStoreProvider>()
+    private val mountedKeys = mutableMapOf<GameState, MutableSet<Any>>()
     private val dockHosts = mutableMapOf<GameState, DesktopDockHost>()
 
     fun viewModelStoreOwner(game: GameState): ViewModelStoreOwner = stores.getOrPut(game) { GameWindowViewModelStoreOwner() }
 
-    fun navigationProvider(game: GameState): ViewModelStoreProvider =
-        navigationStores.getOrPut(game) { ViewModelStoreProvider(viewModelStoreOwner(game)) }
+    fun navigationProvider(game: GameState): ViewModelStoreProvider {
+        val provider = navigationStores.getOrPut(game) { ViewModelStoreProvider(viewModelStoreOwner(game)) }
+        // The whole back stack is mounted while this screen shows; a close must await every one of
+        // these stores, including a destination the screen has already left but Compose has not.
+        val keys = mountedKeys.getOrPut(game) { mutableSetOf() }
+        game.screen.storeKeys().forEach { keys += it }
+        return provider
+    }
 
     fun dockHost(game: GameState): DesktopDockHost = dockHosts.getOrPut(game) { DesktopDockHost() }
 
@@ -72,7 +79,8 @@ internal class GameWindowGroup(
     fun clearStore(game: GameState): List<CompletableDeferred<Unit>> {
         game.beginClose() // before the clear can let a cancelled login publish a game
         val provider = navigationStores.remove(game)
-        val released = listOfNotNull(provider?.let { p -> p.trackClear(game.screen.storeKey()) })
+        val keys = mountedKeys.remove(game).orEmpty() + game.screen.storeKeys()
+        val released = keys.mapNotNull { provider?.trackClear(it) }
         provider?.clearAllKeys()
         stores.remove(game)?.viewModelStore?.clear()
         return released
@@ -254,6 +262,8 @@ internal typealias BoundsOwner = Pair<GameState, String>
 internal class RestoredBounds internal constructor(
     val bounds: MainWindowBounds?,
     internal val token: Long,
+    /** The launch overrides this restore offers; null once its tab has taken the window. */
+    val launchBounds: WindowBounds?,
 )
 
 internal class TabWindowBounds(
@@ -303,7 +313,7 @@ internal class TabWindowBounds(
         owner = null // stop sampling before the write can suspend
         outgoing?.let { withContext(NonCancellable) { saveLatest(it) } }
         currentCoroutineContext().ensureActive()
-        if (token != restoring) return RestoredBounds(null, token) // a later restore claimed the window
+        if (token != restoring) return RestoredBounds(null, token, null) // a later restore claimed the window
         // A retired tab's save can still be writing this character's record; read behind that lock so
         // a cold restore never loads geometry that write has not stored yet.
         val restored =
@@ -311,10 +321,10 @@ internal class TabWindowBounds(
                 latest[tab to id]?.first ?: saveLock(id).withLock { load(id) }
             }
         currentCoroutineContext().ensureActive()
-        if (token != restoring) return RestoredBounds(null, token)
-        // Its launch geometry is applied now, even if no character can name the window yet.
-        placed += tab
-        return RestoredBounds(restored, token)
+        if (token != restoring) return RestoredBounds(null, token, null)
+        // Its launch geometry is offered with the restore; the caller's commit consumes it, since
+        // only then is the window actually placed (a later identification keeps the live geometry).
+        return RestoredBounds(restored, token, launchBoundsFor(tab))
     }
 
     /** True while [restored] is the restore the window is still waiting for. */
@@ -342,6 +352,7 @@ internal class TabWindowBounds(
     ): Boolean {
         if (!isActive() || !isCurrent(restored) || restoringTab !== tab) return false
         change()
+        placed += tab // the window is placed, so a later restore for it keeps the live geometry
         return true
     }
 

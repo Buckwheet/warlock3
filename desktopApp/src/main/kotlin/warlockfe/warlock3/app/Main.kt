@@ -434,8 +434,6 @@ private class WarlockCommand : CliktCommand() {
                         val activeTab = group.activeTab
                         val bounds = group.bounds
                         val launchBounds = group.launchBounds
-                        // CLI geometry belongs to a tab's first placement; a switch keeps its live geometry.
-                        val activeBounds = remember(activeTab) { bounds.launchBoundsFor(activeTab) }
                         val windowState =
                             remember {
                                 val x = launchBounds?.positionX
@@ -535,7 +533,7 @@ private class WarlockCommand : CliktCommand() {
                                         )
                                     }
                                 }
-                                LaunchedEffect(windowState, activeTab, characterId, activeBounds) {
+                                LaunchedEffect(windowState, activeTab, characterId) {
                                     val load = appContainer.characterSettingsRepository::getMainWindowBounds
                                     val restored = bounds.restore(activeTab, characterId, load)
                                     val isActive = { group.activeTab === activeTab }
@@ -544,8 +542,11 @@ private class WarlockCommand : CliktCommand() {
                                     val applied =
                                         bounds.commit(activeTab, restored, isActive) {
                                             windowState.size =
-                                                restoredWindowSize(activeBounds, restored.bounds, windowState.size)
-                                            restoredWindowPosition(activeBounds, restored.bounds)?.let { windowState.position = it }
+                                                restoredWindowSize(restored.launchBounds, restored.bounds, windowState.size)
+                                            restoredWindowPosition(
+                                                restored.launchBounds,
+                                                restored.bounds,
+                                            )?.let { windowState.position = it }
                                             bounds.resume(activeTab, characterId, restored) // nothing owns the window before this
                                         }
                                     if (!applied) return@LaunchedEffect
@@ -553,7 +554,7 @@ private class WarlockCommand : CliktCommand() {
                                     // outlive the tab's selection, so its write goes through the same guard.
                                     val fallback =
                                         platformAxisPosition(
-                                            activeBounds,
+                                            restored.launchBounds,
                                             { windowState.position },
                                             { nucleusWindow.boundsOnScreen()?.let { WindowPosition(it.x.dp, it.y.dp) } },
                                         ) ?: return@LaunchedEffect

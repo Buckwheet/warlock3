@@ -164,3 +164,6 @@ fun ViewModelStoreProvider.clearLeftDestinations(
 }
 
 fun GameScreen.storeKey(): Any = navigationKeys().last().storeKey()
+
+/** Every destination store this screen mounts, including the screens below it in the back stack. */
+fun GameScreen.storeKeys(): List<Any> = navigationKeys().map { it.storeKey() }

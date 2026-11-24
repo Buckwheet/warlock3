@@ -105,14 +105,17 @@ class GameDockingBridgeTest {
             val dir = Files.createTempDirectory("warlock-dock-bridge")
             val database =
                 openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
+            var container: AppContainer? = null
+            var viewModel: GameViewModel? = null
             try {
-                val container = appContainer(database)
+                container = appContainer(database)
                 val registry = container.windowRegistryFactory.create()
                 val client = ScriptedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
                 val gameState = GameState()
                 runBlocking { container.gameViewModelFactory.connect(client, "key", registry, gameState) }
-                val viewModel = assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel
-                viewModel.openWindow("thoughts")
+                val gameModel = assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel
+                viewModel = gameModel
+                gameModel.openWindow("thoughts")
 
                 val shown = mutableStateOf(true)
                 var dock: DockState? = null
@@ -120,7 +123,7 @@ class GameDockingBridgeTest {
                     if (shown.value) {
                         val state =
                             rememberGameDockState(
-                                viewModel = viewModel,
+                                viewModel = gameModel,
                                 trailingActions = { _, _ -> },
                                 windowContent = { },
                             )
@@ -157,8 +160,10 @@ class GameDockingBridgeTest {
                 val returned = assertNotNull(dock)
                 assertSame(initial, returned)
                 assertEquals(WindowLocation.RIGHT.anchor, currentAnchorOf(returned.layout.mainWindow.root!!, "thoughts"))
-                runBlocking { viewModel.close() }
             } finally {
+                // The game's collectors and the container's selector must stop before the database closes.
+                viewModel?.let { runBlocking { it.close() } }
+                container?.let { runBlocking { it.close() } }
                 database.close()
                 dir.toFile().deleteRecursively()
             }
