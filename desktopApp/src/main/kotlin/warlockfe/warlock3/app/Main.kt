@@ -439,7 +439,6 @@ private class WarlockCommand : CliktCommand() {
                 windowGroups.forEach { group ->
                     key(group.id) {
                         val activeTab = group.activeTab
-                        // The window opens at the first tab's launch bounds; each tab's own apply when selected.
                         val launchBounds = group.launchBounds
                         val activeBounds = activeTab.initialBounds
                         val windowState =
@@ -493,8 +492,7 @@ private class WarlockCommand : CliktCommand() {
                             Column(Modifier.fillMaxSize()) {
                                 CompositionLocalProvider(
                                     LocalSkin provides skin,
-                                    // A copy that cannot open the system clipboard must not take
-                                    // the app down with it; see [SafeClipboard].
+                                    // A copy that cannot open the system clipboard must not crash us.
                                     LocalClipboard provides safeClipboard,
                                 ) {
                                     TabbedContent(group.tabs, activeTab, group::viewModelStoreOwner, group::dockHost) { tab ->
@@ -561,13 +559,11 @@ private class WarlockCommand : CliktCommand() {
                                 }
                                 LaunchedEffect(windowState, connectedCharacter?.id, activeBounds) {
                                     val characterId = connectedCharacter?.id
-                                    // Read while nothing owns the window: it still shows the outgoing
-                                    // tab's geometry, which must not be saved under the incoming one.
+                                    // Nothing owns the window yet: the outgoing tab's geometry is on screen.
                                     val saved =
                                         pendingBounds.restore(characterId) { id ->
                                             appContainer.characterSettingsRepository.getMainWindowBounds(id)
                                         }
-                                    // The selected tab's overrides win field by field; a partial saved one leaves the rest.
                                     windowState.size = restoredWindowSize(activeBounds, saved, windowState.size)
                                     restoredWindowPosition(activeBounds, saved)?.let { windowState.position = it }
                                     pendingBounds.resume(characterId)
@@ -586,23 +582,17 @@ private class WarlockCommand : CliktCommand() {
                                             }
                                         }.launchIn(this)
 
-                                    snapshotFlow {
-                                        // Only geometry already attributed to a character is saved.
-                                        val characterId = pendingBounds.owner
-                                        val position = windowState.position
-                                        val size = windowState.size
-                                        if (characterId != null) {
-                                            characterId to
-                                                MainWindowBounds(
-                                                    x = position.x.value.toInt(),
-                                                    y = position.y.value.toInt(),
-                                                    width = size.width.value.toInt(),
-                                                    height = size.height.value.toInt(),
-                                                )
-                                        } else {
-                                            null
-                                        }
-                                    }.onEach { pendingBounds.sample(it) }
+                                    pendingBounds
+                                        .observe {
+                                            val position = windowState.position
+                                            val size = windowState.size
+                                            MainWindowBounds(
+                                                x = position.x.value.toInt(),
+                                                y = position.y.value.toInt(),
+                                                width = size.width.value.toInt(),
+                                                height = size.height.value.toInt(),
+                                            )
+                                        }.onEach { pendingBounds.sample(it) }
                                         .debounce(2.seconds)
                                         .onEach { pendingBounds.flush(it) }
                                         .launchIn(this)

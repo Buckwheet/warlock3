@@ -4,8 +4,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
+import kotlinx.coroutines.flow.Flow
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
@@ -26,7 +28,6 @@ internal class GameWindowGroup(
     var closing by mutableStateOf(false)
         private set
 
-    /** Bounds the window opened at: the first tab's launch overrides, fixed for the group's life. */
     val launchBounds = initialTab.initialBounds
 
     private val stores = mutableMapOf<GameState, GameWindowViewModelStoreOwner>()
@@ -35,19 +36,15 @@ internal class GameWindowGroup(
     /** The store of [game]'s tab, created the first time the tab's content asks for it. */
     fun viewModelStoreOwner(game: GameState): ViewModelStoreOwner = stores.getOrPut(game) { GameWindowViewModelStoreOwner() }
 
-    /** [game]'s dock host, so one tab's detached panes never mix with another's. */
     fun dockHost(game: GameState): DesktopDockHost = dockHosts.getOrPut(game) { DesktopDockHost() }
 
-    /** The host of the tab on screen, for detached windows and drag cancellation. */
     val activeDockHost: DesktopDockHost get() = dockHost(activeTab)
 
-    /** Clears [game]'s store, stopping any login it runs, and keeps the tab. */
     fun clearStore(game: GameState) {
         game.beginClose() // before the clear can let a cancelled login publish a game
         stores.remove(game)?.viewModelStore?.clear()
     }
 
-    /** Adds a tab unless the window is closing, when a tab nobody will tear down must not appear. */
     fun addTab(
         game: GameState,
         select: Boolean = true,
@@ -77,8 +74,7 @@ internal class GameWindowGroup(
     /** Closes every tab and clears each tab's store, as closing the window does. */
     fun closeAll() = tabs.toList().forEach { closeTab(it) }
 
-    // Closes the tabs held when closing began; one added while close suspends is refused. Stores are
-    // cleared before any connection closes, then each connection closes, then admitted logins finish.
+    // Closes the tabs held when closing began; one added while close suspends is refused.
     suspend fun closeTabs(close: suspend (GameState) -> Unit) {
         closing = true
         val toClose = tabs.toList()
@@ -140,8 +136,11 @@ internal class TabWindowBounds(
     private val latest = mutableMapOf<String, MainWindowBounds>()
 
     /** The character the geometry on screen belongs to; null while restoring, or on the dashboard. */
-    var owner: String? = null
+    var owner: String? by mutableStateOf<String?>(null)
         private set
+
+    /** Emits the geometry attributed to a character, again whenever the character changes. */
+    fun observe(geometry: () -> MainWindowBounds): Flow<Pair<String, MainWindowBounds>?> = snapshotFlow { owner?.let { it to geometry() } }
 
     /** Writes the outgoing character's last geometry and returns [characterId]'s remembered bounds. */
     suspend fun restore(

@@ -2,11 +2,15 @@ package warlockfe.warlock3.compose.desktop.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.unit.dp
 import org.jetbrains.jewel.foundation.theme.JewelTheme
 import org.jetbrains.jewel.ui.component.Text
 import warlockfe.warlock3.compose.LocalTabVisible
@@ -49,14 +53,28 @@ fun DesktopMainScreen(
             if (LocalTabVisible.current) DesktopSgeWizard(viewModel = viewModel, onCancel = onCancel)
         },
         gameContent = { viewModel, _ ->
-            // Dashboard navigation lives in the desktop title bar (see TitleBarView), so the game
-            // view no longer needs the navigate-to-dashboard callback.
-            if (LocalTabVisible.current) DesktopGameView(viewModel = viewModel, sideBarVisible = sideBarVisible)
+            // Dashboard navigation lives in the desktop title bar (see TitleBarView).
+            // Kept composed while hidden: a switch must not drop its live dock arrangement.
+            TabGameContent(visible = LocalTabVisible.current) {
+                DesktopGameView(viewModel = viewModel, sideBarVisible = sideBarVisible)
+            }
         },
         errorContent = { message, onDismiss ->
             if (LocalTabVisible.current) DesktopErrorScreen(message = message, onDismiss = onDismiss)
         },
     )
+}
+
+/** Keeps [content] composed but clipped to nothing while its tab is hidden. */
+@Composable
+fun TabGameContent(
+    visible: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    Box(modifier.then(if (visible) Modifier.fillMaxSize() else Modifier.size(0.dp).clipToBounds())) {
+        content()
+    }
 }
 
 @Composable

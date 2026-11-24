@@ -1,10 +1,15 @@
 package warlockfe.warlock3.app
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -129,14 +134,25 @@ class TabbedWindowStateTest {
             val bounds = TabWindowBounds { id, value -> saved[id] = value }
             val a = MainWindowBounds(10, 10, 900, 700)
             val b = MainWindowBounds(20, 20, 500, 400)
+            var geometry by mutableStateOf(a)
             val bLoaded = CompletableDeferred<MainWindowBounds?>()
             val bReading = CompletableDeferred<Unit>()
 
+            fun apply() = Snapshot.sendApplyNotifications()
+            val emitted = mutableListOf<Pair<String, MainWindowBounds>?>()
+            val observer =
+                launch(Dispatchers.Unconfined) {
+                    bounds.observe { geometry }.collect {
+                        emitted += it
+                        bounds.sample(it)
+                    }
+                }
+
             bounds.restore("A") { null }
             bounds.resume("A")
-            bounds.sample("A" to a)
+            apply()
+            assertEquals(listOf(null, "A" to a), emitted) // a change of owner alone emits
 
-            // Switch to B: its restore has not read B's bounds yet, so nothing may own the window.
             val reading =
                 launch {
                     bounds.restore("B") {
@@ -146,25 +162,28 @@ class TabbedWindowStateTest {
                     bounds.resume("B")
                 }
             bReading.await()
+            apply()
             assertEquals(a, saved["A"]) // the outgoing geometry was written under its own id
-            bounds.sample("B" to a)
+            bounds.sample("B" to a) // the observer would never attribute this to B
             bounds.flush("B" to a)
             assertNull(saved["B"]) // the incoming character cannot claim the old window
 
-            // Back to A before B's read finishes: A's pending geometry, and B keeps nothing.
             reading.cancelAndJoin()
             assertEquals(a, bounds.restore("A") { null })
             bounds.resume("A")
+            apply()
             assertEquals(a, saved["A"])
             assertNull(saved["B"])
 
             // Sampling belongs to B only once its restore has applied the geometry.
+            geometry = b
             assertEquals(b, bounds.restore("B") { b })
             bounds.resume("B")
-            bounds.sample("B" to b)
+            apply()
             bounds.flush("B" to b)
             assertEquals(b, saved["B"])
             // A tab's launch bounds still win over anything saved for its character.
             assertEquals(1000, restoredWindowSize(WindowBounds(width = 1000), b, DpSize(640.dp, 480.dp)).width.value.toInt())
+            observer.cancelAndJoin()
         }
 }

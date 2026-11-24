@@ -26,7 +26,6 @@ class GameState {
     var exitOnDisconnect: Boolean = false
     var loginInProgress by mutableStateOf(false)
 
-    /** Set while this tab is closing; a game that connects after that is torn down, not shown. */
     var closing by mutableStateOf(false)
         private set
 
@@ -39,7 +38,6 @@ class GameState {
         connects.update { if (it < 0) it else -(it + 1) }
     }
 
-    /** Registers a login that is still connecting; false once the tab is closing. */
     fun beginConnect(): Boolean {
         while (true) {
             val current = connects.value
@@ -50,7 +48,16 @@ class GameState {
 
     fun endConnect() = connects.update { if (it >= 0) (it - 1).coerceAtLeast(0) else (it + 1).coerceAtMost(-1) }
 
-    /** Waits for admitted logins to finish their cleanup before teardown; none is abandoned. */
+    /** Runs a login registered before it acquires resources, so teardown waits for its cleanup. */
+    suspend fun runLogin(block: suspend () -> Unit) {
+        if (!beginConnect()) return
+        try {
+            block()
+        } finally {
+            endConnect()
+        }
+    }
+
     suspend fun awaitConnects() = connects.first { it == -1 }
 
     /** This window's SGE settings, including any overrides forwarded with its launch. */

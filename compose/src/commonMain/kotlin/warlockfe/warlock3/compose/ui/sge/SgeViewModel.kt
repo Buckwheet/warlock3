@@ -150,7 +150,11 @@ class SgeViewModel(
             }
     }
 
-    private suspend fun connectToGame(credentials: SimuGameCredentials) {
+    // Register before the socket exists: closing the wizard cancels this job, and teardown must
+    // wait for the attempt to release what it owns before the tab is removed.
+    private suspend fun connectToGame(credentials: SimuGameCredentials) = gameState.runLogin { connectGameSocket(credentials) }
+
+    private suspend fun connectGameSocket(credentials: SimuGameCredentials) {
         withContext(ioDispatcher) {
             try {
                 val streamRegistry = windowRegistryFactory.create()

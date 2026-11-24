@@ -4,6 +4,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -20,36 +21,23 @@ import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.rememberViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.rememberViewModelStoreProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.room3.Room
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
-import kotlinx.coroutines.withContext
-import kotlinx.io.files.Path
-import kotlinx.io.files.SystemFileSystem
-import warlockfe.warlock3.compose.AppContainer
-import warlockfe.warlock3.compose.crash.CrashReporter
-import warlockfe.warlock3.compose.crash.CrashReporting
 import warlockfe.warlock3.compose.desktop.shim.WarlockDialog
+import warlockfe.warlock3.compose.desktop.ui.TabGameContent
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
-import warlockfe.warlock3.compose.openPrefsDatabase
-import warlockfe.warlock3.core.client.WarlockClient
-import warlockfe.warlock3.core.client.WarlockSocket
-import warlockfe.warlock3.core.prefs.PrefsDatabase
-import warlockfe.warlock3.core.util.SoundPlayer
-import warlockfe.warlock3.core.util.WarlockDirs
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -97,8 +85,7 @@ class WindowGroupTabsTest {
                     }
                 }
             closingSecond.await()
-            // The first tab's connection closed before the second one held the close open.
-            assertTrue(live.isEmpty())
+            assertTrue(live.isEmpty()) // the first connection closed before the second held it
             group.addTab(late)
             assertFalse(late in group.tabs)
             release.complete(Unit)
@@ -135,7 +122,6 @@ class WindowGroupTabsTest {
                         models[tab] = viewModel { TrackingViewModel() }
                     }
                     if (requestedBy.value === tab) {
-                        // The production dialog's own guard decides whether the host opens.
                         WarlockDialog(title = "Request", onCloseRequest = {}, host = { openedFor = tab }) { error("hidden") }
                     }
                     val requester = remember { FocusRequester() }
@@ -194,67 +180,12 @@ class WindowGroupTabsTest {
             assertEquals(2, created) // composing it again would start another login
         }
 
-    private class GatedClient(
-        private val client: WarlockClient,
-        private val started: CompletableDeferred<Unit>,
-        private val release: CompletableDeferred<Unit>,
-    ) : WarlockClient by client {
-        override suspend fun connect(key: String) {
-            started.complete(Unit)
-            withContext(NonCancellable) { release.await() }
-        }
-    }
-
     @Test
-    fun `tab teardown waits for the login it owns to close its client`() =
-        runBlocking {
-            Dispatchers.setMain(StandardTestDispatcher())
-            val dir = Path(Files.createTempDirectory("warlock-tabs").toString())
-            val container =
-                AppContainer(
-                    database = openPrefsDatabase(dir, SystemFileSystem) { name -> Room.databaseBuilder<PrefsDatabase>(name = name) },
-                    warlockDirs = WarlockDirs(dir.toString(), Path(dir, "data").toString(), dir.toString(), dir.toString()),
-                    fileSystem = SystemFileSystem,
-                    soundPlayer =
-                        object : SoundPlayer {
-                            override suspend fun playSound(filename: String): String? = null
-                        },
-                    warlockProxyFactory = { throw UnsupportedOperationException() },
-                    crashReporting =
-                        CrashReporting(
-                            dir.toString(),
-                            Path(dir, "data").toString(),
-                            SystemFileSystem,
-                            object : CrashReporter {
-                                override fun start(onReport: (eventId: String, json: String) -> Unit) = Unit
-
-                                override fun stop() = Unit
-                            },
-                        ),
-                )
+    fun `a store-owned login finishes releasing its socket before its tab is removed`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
             try {
                 var socketClosed = false
-                val socket =
-                    object : WarlockSocket {
-                        override val isClosed get() = socketClosed
-
-                        override suspend fun connect(
-                            host: String,
-                            port: Int,
-                        ) = Unit
-
-                        override suspend fun readLine(): String? = null
-
-                        override suspend fun readAvailable(min: Int): String? = null
-
-                        override fun ready() = true
-
-                        override suspend fun write(text: String) = Unit
-
-                        override fun close() = run { socketClosed = true }
-                    }
-                val registry = container.windowRegistryFactory.create()
-                val client = container.warlockClientFactory.createClient(registry, socket)
                 val tab = GameState()
                 val groups =
                     object : ArrayList<GameWindowGroup>() {
@@ -262,27 +193,49 @@ class WindowGroupTabsTest {
                             super.remove(element).also { assertTrue(socketClosed, "cleanup finished before removal") }
                     }
                 groups += GameWindowGroup(1, tab)
+                val model = groups[0].tracking(tab)
                 val started = CompletableDeferred<Unit>()
                 val release = CompletableDeferred<Unit>()
-                val login = launch { container.gameViewModelFactory.connect(GatedClient(client, started, release), "key", registry, tab) }
-                started.await()
-                val closing = CompletableDeferred<Unit>()
-                val closer = WindowGroupCloser(groups, Any(), {}, {})
-                val close =
-                    launch {
-                        closer.closeTab(tab) {
-                            closing.complete(Unit)
-                            login.cancelAndJoin()
+                // A dashboard or wizard login owns its socket before GameViewModelFactory.connect.
+                model.viewModelScope.launch {
+                    tab.runLogin {
+                        started.complete(Unit)
+                        try {
+                            release.await()
+                        } finally {
+                            socketClosed = true
                         }
                     }
-                closing.await()
-                assertFalse(close.isCompleted) // the handoff has not been released
-                release.complete(Unit)
-                close.join()
-                assertTrue(socketClosed && groups.isEmpty())
+                }
+                started.await()
+                // No cancelAndJoin: clearing the store cancels the login; the closer must await it.
+                WindowGroupCloser(groups, Any(), {}, {}).closeTab(tab) {}
+                assertTrue(socketClosed)
+                assertTrue(groups.isEmpty())
             } finally {
                 Dispatchers.resetMain()
-                container.database.close()
             }
+        }
+
+    @Test
+    fun `a hidden tab keeps its game view composed so its dock state survives a switch`() =
+        runComposeUiTest {
+            val visible = mutableStateOf(true)
+            var created = 0
+            var disposed = 0
+            setContent {
+                TabGameContent(visible.value) {
+                    remember { created++ }
+                    DisposableEffect(Unit) { onDispose { disposed++ } }
+                }
+            }
+            waitForIdle()
+            assertEquals(1, created)
+            visible.value = false
+            waitForIdle()
+            visible.value = true
+            waitForIdle()
+            assertEquals(1, created) // the live dock arrangement and its debounced save survive
+            assertEquals(0, disposed)
         }
 }
