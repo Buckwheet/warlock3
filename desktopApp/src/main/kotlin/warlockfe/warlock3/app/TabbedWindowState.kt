@@ -235,7 +235,10 @@ internal class WindowGroupCloser(
         group: GameWindowGroup,
         closeConnection: suspend (GameState) -> Unit,
     ) {
-        group.bounds.capture(group.activeTab) // the window may leave before the observer samples its resize
+        // The window may leave before the observer samples its resize. A selection change takes effect
+        // before the newly selected tab's restore takes the window, so the geometry on screen still
+        // belongs to the tab `owner` names, not to the one activeTab does.
+        group.bounds.capture(group.bounds.owner?.first ?: group.activeTab)
         group.closeTabs(closeConnection)
         finish { groups.remove(group) }
     }

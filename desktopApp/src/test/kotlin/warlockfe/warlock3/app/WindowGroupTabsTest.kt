@@ -554,6 +554,27 @@ class WindowGroupTabsTest {
             assertNull(group.bounds.restore(second, "A") { null }.bounds) // and it is no longer retained
         }
 
+    @Test
+    fun `a resize on the tab a switch is leaving is saved when the window closes`() =
+        runBlocking {
+            val saved = mutableMapOf<String, MainWindowBounds>()
+            val bounds = TabWindowBounds { id, value -> saved[id] = value }
+            val (group, tabs) = twoTabs(bounds)
+            val (first, second) = tabs
+            var shown = MainWindowBounds(10, 10, 900, 700)
+            bounds.bind { shown }
+            bounds.resume(first, "A")
+            bounds.sample((first to "A") to MainWindowBounds(10, 10, 900, 700)) // the observer's last sample
+            // The first tab is resized, then the second is selected: that selection takes effect before
+            // the second tab's restore takes the window, so the first still owns the geometry on screen.
+            shown = MainWindowBounds(10, 10, 1100, 800)
+            group.selectTab(second)
+            val groups = mutableListOf(group)
+            WindowGroupCloser(groups, Any(), {}, {}).closeGroup(group) {}
+            assertEquals(MainWindowBounds(10, 10, 1100, 800), saved["A"]) // the resize, not the stale sample
+            assertTrue(groups.isEmpty())
+        }
+
     /** The wizard's store is the production one, and a group close waits for its mounted store. */
     @Test
     fun `a finished background login is not revived, and a close clears the mounted wizard first`() =
