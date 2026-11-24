@@ -1861,9 +1861,12 @@ class GameViewModel(
     internal val dockSession by lazy { GameDockSession() }
 
     suspend fun close() {
-        // Write any arrangement the bridge's debounce has not saved yet. This runs here rather than
-        // from the composition because callers await close() before tearing the window down (and,
-        // on the last window, before exiting the process), so the write is ordered ahead of both.
+        // Write any arrangement the bridge has recorded but whose debounce has not handed over yet:
+        // a tab can be moved, left, and closed inside that second, and closing is what cancels the
+        // collection that would have saved it. This runs here rather than from the composition
+        // because callers await close() before tearing the window down (and, on the last window,
+        // before exiting the process), so the write is ordered ahead of both.
+        dockSession.flushPendingArrangement(::saveDockLayout, ::saveDockSpots)
         dockLayoutWriter.flush()
         dockSpotsWriter.flush()
         phoneTabOrderWriter.flush()

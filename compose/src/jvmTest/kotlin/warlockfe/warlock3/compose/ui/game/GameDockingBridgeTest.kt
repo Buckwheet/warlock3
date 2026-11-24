@@ -169,6 +169,62 @@ class GameDockingBridgeTest {
             }
         }
 
+    /**
+     * A close is what stops the connection's save collection, so a move it recorded must have been
+     * captured before its debounce: closing the tab that was switched away from, inside that second,
+     * must still leave the new arrangement stored.
+     */
+    @Test
+    fun `closing an inactive tab before the debounce stores the pane it moved`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            val dir = Files.createTempDirectory("warlock-dock-close")
+            val database =
+                openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
+            var container: AppContainer? = null
+            try {
+                container = appContainer(database)
+                val registry = container.windowRegistryFactory.create()
+                val client = ScriptedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
+                val gameState = GameState()
+                runBlocking { container.gameViewModelFactory.connect(client, "key", registry, gameState) }
+                val model = assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel
+                model.openWindow("thoughts")
+
+                val shown = mutableStateOf(true)
+                var dock: DockState? = null
+                setContent {
+                    if (shown.value) {
+                        val state = rememberGameDockState(model, trailingActions = { _, _ -> }, windowContent = { })
+                        SideEffect { dock = state }
+                    }
+                }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
+                val initial = assertNotNull(dock)
+                runOnIdle { initial.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East) }
+                // The move must reach the bridge, as it does before the user leaves the tab.
+                waitUntil(timeoutMillis = 5_000) { model.dockSession.hasPendingSave }
+
+                shown.value = false
+                waitForIdle()
+                // Close the now-inactive tab well inside the one-second save debounce.
+                runBlocking { model.close() }
+
+                val saved = runBlocking { container.characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) }
+                val restored = DockState(initialLayout = gameDockLayout())
+                restored.restoreLayout(
+                    DockingPersistence.decode(assertNotNull(saved, "the move must survive the close")),
+                    mergeFloatingWindows = !platformDockCapabilities.floatingWindows,
+                )
+                assertEquals(WindowLocation.RIGHT.anchor, anchorOf(restored.layout, "thoughts"))
+            } finally {
+                container?.let { runBlocking { it.close() } }
+                database.close()
+                dir.toFile().deleteRecursively()
+            }
+        }
+
     // Both dock sessions number their first floating window `float-1`; the tab must scope it.
     @Test
     fun `switching tabs with the same floating window id keeps their geometry apart`() =

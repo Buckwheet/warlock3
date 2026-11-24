@@ -73,6 +73,7 @@ import warlockfe.warlock3.compose.ui.window.WindowView
 import warlockfe.warlock3.compose.util.LocalBaseStyle
 import warlockfe.warlock3.core.text.toStyleDefinition
 import warlockfe.warlock3.core.window.WindowLocation
+import kotlin.concurrent.Volatile
 import kotlin.time.Duration.Companion.seconds
 
 const val MAIN_WINDOW_NAME = "main"
@@ -202,6 +203,20 @@ internal class GameDockSession {
     // The restore runs once per connection, not once per composition.
     var restoreStarted = false
 
+    // The arrangement a change made, captured before its debounced save. A tab can be moved, left,
+    // and closed inside that second, and closing cancels the collection: without this the move
+    // would go with it.
+    @Volatile
+    private var pendingSave: PendingArrangement? = null
+
+    private data class PendingArrangement(
+        val layout: String,
+        val spots: String?,
+    )
+
+    /** Whether a change is waiting out its debounce; a close can flush it before that ends. */
+    internal val hasPendingSave: Boolean get() = pendingSave != null
+
     @OptIn(FlowPreview::class)
     suspend fun saveArrangement(
         saveLayout: suspend (String) -> Unit,
@@ -210,11 +225,28 @@ internal class GameDockSession {
         val state = state ?: return
         snapshotFlow { state.layout }
             .drop(1)
-            .debounce(1.seconds)
-            .collect {
-                saveLayout(DockingPersistence.encode(state.captureLayout()))
-                dockSpotsToSave(spots)?.let { saveSpots(it) }
+            // Captured ahead of the debounce, so [flushPendingArrangement] can save a change the
+            // collection's cancellation would otherwise take with it.
+            .map {
+                PendingArrangement(DockingPersistence.encode(state.captureLayout()), dockSpotsToSave(spots))
+                    .also { pendingSave = it }
+            }.debounce(1.seconds)
+            .collect { arrangement ->
+                saveLayout(arrangement.layout)
+                arrangement.spots?.let { saveSpots(it) }
+                pendingSave = null
             }
+    }
+
+    /** Saves an arrangement recorded but still waiting out its debounce, if there is one. */
+    suspend fun flushPendingArrangement(
+        saveLayout: suspend (String) -> Unit,
+        saveSpots: suspend (String) -> Unit,
+    ) {
+        val arrangement = pendingSave ?: return
+        saveLayout(arrangement.layout)
+        arrangement.spots?.let { saveSpots(it) }
+        pendingSave = null
     }
 }
 
