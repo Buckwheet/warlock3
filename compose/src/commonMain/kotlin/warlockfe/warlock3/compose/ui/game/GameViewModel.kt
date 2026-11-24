@@ -1860,7 +1860,7 @@ class GameViewModel(
 
     internal val dockSession by lazy { GameDockSession() }
 
-    suspend fun close() {
+    suspend fun close(keepDockSession: Boolean = false) {
         // Write any arrangement the bridge has recorded but whose debounce has not handed over yet:
         // a tab can be moved, left, and closed inside that second, and closing is what cancels the
         // collection that would have saved it. This runs here rather than from the composition
@@ -1881,6 +1881,10 @@ class GameViewModel(
         // No ViewModelStore owns this view model (it lives in GameState), so nothing will clear it
         // for us: without this, every collector it started would outlive the game.
         viewModelScope.cancel()
+        // A Disconnect leaves the tab and its dock on screen, editable: its own scope keeps restoring
+        // and saving until the tab closes.
+        dockSession.keptAlive = keepDockSession
+        if (!keepDockSession) dockSession.release()
     }
 
     /**
@@ -1889,6 +1893,7 @@ class GameViewModel(
      */
     internal fun discard() {
         viewModelScope.cancel()
+        dockSession.release()
         client.close()
         windowRegistry.close()
     }

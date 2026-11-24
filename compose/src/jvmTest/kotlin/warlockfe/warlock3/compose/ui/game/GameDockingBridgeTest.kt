@@ -9,6 +9,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowState
 import androidx.room3.Room
 import com.seanproctor.docking.desktop.FloatingDockWindows
+import com.seanproctor.docking.model.AnchorId
 import com.seanproctor.docking.model.DockLayout
 import com.seanproctor.docking.model.DockNode
 import com.seanproctor.docking.model.DockRegion
@@ -61,12 +62,13 @@ import kotlin.test.assertNotSame
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.milliseconds
 
 /**
- * The docking bridge runs on the connection's own scope so a tab switch must not disturb it: the
- * arrangement survives its UI leaving composition, and the debounced save still reaches storage.
- * Driven through [rememberGameDockState] and a real [GameViewModel] rather than a hand-built
- * [GameDockSession], so a bridge that cancelled its job on unmount would fail here.
+ * The docking bridge runs on the dock's own scope so a tab switch must not disturb it, and neither
+ * must a Disconnect: the arrangement survives its UI leaving composition, and the debounced save
+ * still reaches storage. Driven through [rememberGameDockState] and a real [GameViewModel] rather
+ * than a hand-built [GameDockSession], so a bridge that cancelled its job on unmount fails here.
  */
 @OptIn(ExperimentalTestApi::class)
 class GameDockingBridgeTest {
@@ -133,6 +135,20 @@ class GameDockingBridgeTest {
         name: String,
     ) = currentAnchorOf(layout.mainWindow.root!!, name)
 
+    /** Where the stored arrangement puts [name], read without consuming the write. */
+    private suspend fun savedAnchor(
+        container: AppContainer?,
+        name: String,
+    ): AnchorId? {
+        val saved = assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY)
+        val state = DockState(initialLayout = gameDockLayout())
+        state.restoreLayout(
+            DockingPersistence.decode(assertNotNull(saved, "the close must have stored an arrangement")),
+            mergeFloatingWindows = !platformDockCapabilities.floatingWindows,
+        )
+        return anchorOf(state.layout, name)
+    }
+
     @Test
     fun `a tab switch before the debounce keeps the moved pane and saves it`() =
         runComposeUiTest {
@@ -156,12 +172,7 @@ class GameDockingBridgeTest {
                 var dock: DockState? = null
                 setContent {
                     if (shown.value) {
-                        val state =
-                            rememberGameDockState(
-                                viewModel = gameModel,
-                                trailingActions = { _, _ -> },
-                                windowContent = { },
-                            )
+                        val state = rememberGameDockState(gameModel, trailingActions = { _, _ -> }, windowContent = { })
                         SideEffect { dock = state }
                     }
                 }
@@ -205,9 +216,8 @@ class GameDockingBridgeTest {
         }
 
     /**
-     * A close is what stops the connection's save collection, so the close itself must write the
-     * live arrangement: the move may still be waiting for the bridge's observer when the tab goes,
-     * and the long debounce below means nothing else can write it.
+     * A close is what stops the connection's save collection, so it must write the live arrangement:
+     * the move may still be waiting for the observer, and the long debounce means nothing else can.
      */
     @Test
     fun `closing an inactive tab before the debounce stores the pane it moved`() =
@@ -268,8 +278,7 @@ class GameDockingBridgeTest {
                 )
                 assertEquals(WindowLocation.RIGHT.anchor, anchorOf(restored.layout, "thoughts"))
             } finally {
-                // A failure before the close under test must not leave its collectors, client, or
-                // window registry running against the database this tears down.
+                // A failure before the close under test must not leave its collectors running here.
                 model?.let { runBlocking { it.close() } }
                 edt.release()
                 container?.let { runBlocking { it.close() } }
@@ -279,16 +288,15 @@ class GameDockingBridgeTest {
         }
 
     /**
-     * File -> Disconnect closes the connection and leaves the tab open with its dock. That first
-     * close is a final write for the arrangement as it stood, and the user can still rearrange the
-     * disconnected tab before closing it. The tab close is a second close of the same view model,
-     * and must write the arrangement it finds then rather than treat the first close as the end.
+     * File -> Disconnect leaves the tab open with its dock, and the user can still rearrange it before
+     * closing the tab. Here it lands while the dock restore still waits for the character's saved
+     * windows: the tab's close is a second close that must write what the user rearranged there.
      */
     @Test
-    fun `a tab closed after a disconnect stores the pane it moved while disconnected`() =
+    fun `a tab closed after a disconnect during the dock restore stores the pane it moved`() =
         runComposeUiTest {
             Dispatchers.setMain(edt)
-            val dir = Files.createTempDirectory("warlock-dock-disconnect")
+            val dir = Files.createTempDirectory("warlock-dock-restore")
             val database =
                 openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
             var container: AppContainer? = null
@@ -302,47 +310,32 @@ class GameDockingBridgeTest {
                 val gameModel = assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel
                 model = gameModel
                 gameModel.dockSession.saveDebounce = 1.hours
+                gameModel.dockSession.characterWait = 100.milliseconds
                 gameModel.openWindow("thoughts")
 
+                // Hold the connection's work, so the Disconnect lands before the dock restore runs.
+                edt.hold()
                 var dock: DockState? = null
                 setContent {
                     val state = rememberGameDockState(gameModel, trailingActions = { _, _ -> }, windowContent = { })
                     SideEffect { dock = state }
                 }
                 waitForIdle()
+                runBlocking { gameModel.close(keepDockSession = true) }
+                assertFalse(gameModel.dockSession.restoreStarted, "the disconnect must land before the restore runs")
+                edt.release()
+
+                // The fallback arrangement the disconnected tab lays out once the restore gives up.
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
-                val initial = assertNotNull(dock)
-                assertEquals(WindowLocation.LEFT.anchor, currentAnchorOf(initial.layout.mainWindow.root!!, "thoughts"))
-
-                // Read where the stored arrangement puts the window, without consuming the write.
-                fun savedAnchor() =
-                    anchorOf(
-                        DockState(initialLayout = gameDockLayout())
-                            .apply {
-                                restoreLayout(
-                                    DockingPersistence.decode(
-                                        assertNotNull(
-                                            runBlocking { container.characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) },
-                                        ),
-                                    ),
-                                    mergeFloatingWindows = !platformDockCapabilities.floatingWindows,
-                                )
-                            }.layout,
-                        "thoughts",
-                    )
-
-                // Disconnect: the connection is closed but the tab and its dock stay up.
-                runBlocking { gameModel.close() }
-                assertEquals(WindowLocation.LEFT.anchor, savedAnchor())
-
-                // Rearrange the disconnected tab, then close it: this second close must save it.
-                runOnIdle { initial.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East) }
+                runOnIdle { assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East) }
+                waitUntil(timeoutMillis = 5_000) { gameModel.dockSession.hasPendingSave }
                 runBlocking { gameModel.close() }
                 model = null
 
-                assertEquals(WindowLocation.RIGHT.anchor, savedAnchor(), "the post-disconnect move must survive the tab close")
+                assertEquals(WindowLocation.RIGHT.anchor, savedAnchor(assertNotNull(container), "thoughts"))
             } finally {
                 model?.let { runBlocking { it.close() } }
+                edt.release()
                 container?.let { runBlocking { it.close() } }
                 database.close()
                 dir.toFile().deleteRecursively()

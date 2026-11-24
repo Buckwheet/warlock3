@@ -272,14 +272,18 @@ internal class WindowGroupActions(
         loginJobs[tab] = job
     }
 
-    private suspend fun closeConnection(tab: GameState) {
+    private suspend fun closeConnection(
+        tab: GameState,
+        keepDockSession: Boolean = false,
+    ) {
         loginJobs.remove(tab)?.cancelAndJoin()
-        (tab.screen as? GameScreen.ConnectedGameState)?.let { runCatching { it.viewModel.close() } }
+        (tab.screen as? GameScreen.ConnectedGameState)?.let { runCatching { it.viewModel.close(keepDockSession) } }
     }
 
     fun closeTab(tab: GameState) = scope.launch { closeMutex.withLock { closer.closeTab(tab, ::closeConnection) } }
 
-    fun disconnect(tab: GameState) = scope.launch { closeMutex.withLock { closer.disconnect(tab, ::closeConnection) } }
+    fun disconnect(tab: GameState) =
+        scope.launch { closeMutex.withLock { closer.disconnect(tab) { closeConnection(it, keepDockSession = true) } } }
 
     fun goToDashboard(tab: GameState) = scope.launch { closeMutex.withLock { closer.goToDashboard(tab, ::closeConnection) } }
 

@@ -311,8 +311,7 @@ class WindowGroupTabsTest {
             }
         }
 
-    // A selected tab's UI can stay mounted while the group selects another; only composition can
-    // say the wizard has left, and a premature clear would close its client as the tab leaves.
+    // A selected tab's UI can stay mounted while another is selected; only composition releases it.
     @Test
     fun `a wizard reopened mid-exit keeps its store and client across a tab switch`() =
         androidx.compose.ui.test.v2.runComposeUiTest {
@@ -391,8 +390,7 @@ class WindowGroupTabsTest {
                     assertFalse(wizardClient.closed, "the reopened wizard's client closed")
                     assertEquals(1, clients.size)
                     assertEquals(1, wizards.size) // the reopened wizard reused its own view model
-                    // Another tab is selected while the exit transition runs: the production observer
-                    // must wait for composition, and the reopened wizard keeps its store and client.
+                    // Another tab is selected while the exit transition runs: composition gates the clear.
                     group.selectTab(other)
                     mainClock.advanceTimeBy(2_000) // the tab leaves composition
                     waitForIdle()
@@ -566,8 +564,7 @@ class WindowGroupTabsTest {
             bounds.bind { shown }
             bounds.resume(first, "A")
             bounds.sample((first to "A") to MainWindowBounds(10, 10, 900, 700)) // the observer's last sample
-            // The first tab is resized, then the second is selected: that selection takes effect before
-            // the second tab's restore takes the window, so the first still owns the geometry on screen.
+            // Resized, then the second tab selected before its restore can take the shared window.
             shown = MainWindowBounds(10, 10, 1100, 800)
             group.selectTab(second)
             val groups = mutableListOf(group)

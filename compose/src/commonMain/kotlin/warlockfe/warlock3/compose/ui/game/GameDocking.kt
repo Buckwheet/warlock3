@@ -22,7 +22,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.viewModelScope
 import co.touchlab.kermit.Logger
 import com.seanproctor.docking.layout.dockLayout
 import com.seanproctor.docking.model.AnchorId
@@ -47,7 +46,11 @@ import com.seanproctor.docking.state.DockingSettings
 import com.seanproctor.docking.state.EmptyAnchorVisibility
 import com.seanproctor.docking.ui.platformDockCapabilities
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -214,14 +217,26 @@ internal class GameDockSession {
     // How long a change waits before its save. A test stretches it to prove which path wrote.
     internal var saveDebounce = 1.seconds
 
-    // Serializes the debounced writer against the final write a close makes, so the two cannot
-    // interleave and leave the older arrangement stored.
+    // How long the restore waits for the character's saved windows. A test shortens it.
+    internal var characterWait = CHARACTER_WAIT
+
+    // The dock's own lifetime, not the connection's: a Disconnect leaves this tab and its dock on
+    // screen, editable, so the restore and save collection stop only when the tab closes.
+    private val sessionJob = SupervisorJob()
+    val scope: CoroutineScope by lazy { CoroutineScope(sessionJob + Dispatchers.Main.immediate) }
+
+    // Set by a close that leaves the tab open; the dock on screen is then what a later close saves.
+    @Volatile
+    internal var keptAlive = false
+
+    fun release() = sessionJob.cancel()
+
+    // Serializes the debounced writer against the final write a close makes, so they cannot interleave.
     private val saveMutex = Mutex()
 
     // Numbers the captures the debounced writer takes. A close records the number it wrote, so a
     // capture taken before that write - snapshotFlow delivers asynchronously - is not put back on
-    // top of it, while a later close still captures the live arrangement: a tab can be disconnected,
-    // rearranged with its dock still open, and closed.
+    // top of it, while a later close still captures the live arrangement.
     @Volatile
     private var observedChanges = 0L
     private var flushedChanges = 0L
@@ -262,10 +277,10 @@ internal class GameDockSession {
     }
 
     /**
-     * Writes the arrangement a close would otherwise take with it. Once the restore has finished
-     * that is read from the live dock state, not from the change the collector recorded: a move made
-     * on the way out can still be waiting for snapshotFlow to deliver it, and the close stops that
-     * collection before it ever would.
+     * Writes the arrangement a close would otherwise take with it. Once the restore has finished, or
+     * a Disconnect kept the dock on screen, that is read from the live dock state rather than from
+     * the change the collector recorded: a move made on the way out can still be waiting for
+     * snapshotFlow to deliver it, and the close stops that collection before it ever would.
      */
     suspend fun flushPendingArrangement(
         saveLayout: suspend (String) -> Unit,
@@ -273,7 +288,7 @@ internal class GameDockSession {
     ) {
         saveMutex.withLock {
             val dock = state
-            if (restoreFinished.isCompleted && dock != null) {
+            if ((restoreFinished.isCompleted || keptAlive) && dock != null) {
                 // Captured inside the lock, so a write the debounced collector already started
                 // cannot land after this newer one. The change count is read before the capture: a
                 // change the observer records after it is left for the debounced writer.
@@ -282,16 +297,17 @@ internal class GameDockSession {
                 val spotsToSave = dockSpotsToSave(spots) ?: pendingSave?.spots
                 saveLayout(layout)
                 spotsToSave?.let { saveSpots(it) }
-                pendingSave = null
+                // A capture the observer took while the write was suspended is newer than it.
+                pendingSave = pendingSave?.takeIf { it.change > written }
                 flushedChanges = written
                 return
             }
-            // Not restored yet: the live layout is still the defaults, so only a change the bridge
-            // recorded is worth writing.
+            // Not restored yet: the live layout is still the defaults, so only a recorded change is
+            // worth writing.
             val arrangement = pendingSave ?: return
             saveLayout(arrangement.layout)
             arrangement.spots?.let { saveSpots(it) }
-            pendingSave = null
+            if (pendingSave === arrangement) pendingSave = null
             flushedChanges = arrangement.change
         }
     }
@@ -466,8 +482,9 @@ internal fun rememberGameDockState(
     LaunchedEffect(state, viewModel) {
         val restoreFinished = dock.restoreFinished
         coroutineScope {
-            // On the connection's scope: a switch must not reload an old arrangement or drop a save.
-            launch(viewModel.viewModelScope.coroutineContext) {
+            // On the dock's own scope: a switch must not reload an old arrangement or drop a save, and
+            // a Disconnect must not cancel the restore of a dock that stays on screen.
+            launch(dock.scope.coroutineContext) {
                 if (dock.restoreStarted) return@launch
                 dock.restoreStarted = true
                 viewModel.connectedCharacterId.filterNotNull().first()
@@ -475,10 +492,9 @@ internal fun rememberGameDockState(
                 // nothing orders the two. Wait for its list before reconciling: the reconcile below
                 // undocks every window the saved arrangement names that is not open, so running it
                 // against a list that has not been filled in yet throws the arrangement away and
-                // then saves the wreckage over it a second later. Bounded like the gate below, so a
-                // restore that never finishes cannot strand the layout unrestored.
-                if (withTimeoutOrNull(CHARACTER_WAIT) { viewModel.awaitWindowsRestored() } == null) {
-                    Logger.w { "Window restore still running after $CHARACTER_WAIT; docking against it" }
+                // then saves the wreckage over it a second later. Bounded like the gate below.
+                if (withTimeoutOrNull(dock.characterWait) { viewModel.awaitWindowsRestored() } == null) {
+                    Logger.w { "Window restore still running after ${dock.characterWait}; docking against it" }
                 }
                 val saved = runCatching { viewModel.loadDockLayout() }.getOrNull()
                 // Before the restore, so the reconcile inside it can already put a window the
@@ -490,10 +506,9 @@ internal fun rememberGameDockState(
             }
             // Hold the first layout pass for the restore, so early windows do not flash into
             // default spots only to be replaced - but only for a bounded moment, so a session
-            // whose character is identified slowly (or never) still lays out. A restore landing
-            // after the timeout reconciles again above.
+            // whose character is identified slowly (or never) still lays out.
             launch {
-                withTimeoutOrNull(CHARACTER_WAIT) { restoreFinished.await() }
+                withTimeoutOrNull(dock.characterWait) { restoreFinished.await() }
                 reconcile(state, liveOpenWindows(), ::registerWindow, spots)
                 merge(
                     snapshotFlow { currentOpenWindows.value }.map { },

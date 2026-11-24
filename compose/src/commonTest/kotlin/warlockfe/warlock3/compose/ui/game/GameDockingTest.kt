@@ -1204,4 +1204,37 @@ class GameDockingTest {
             session.flushPendingArrangement({}, { savedSpots = it })
             assertNotNull(DockSpotMemory().apply { restore(savedSpots) }.peek("thoughts"))
         }
+
+    /** A spot the tab's close records while its write is suspended must survive for the tab's own close. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun aSpotCapturedWhileACloseWriteSuspendsIsNotClearedByIt() =
+        runTest {
+            val state = newState()
+            val session = GameDockSession().apply { this.state = state }
+            session.restoreFinished.complete(Unit)
+            val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
+            reconcile(state, open, register(state), session.spots)
+            backgroundScope.launch { session.saveArrangement({}, {}) }
+            testScheduler.runCurrent()
+            val writing = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            backgroundScope.launch {
+                session.flushPendingArrangement({
+                    writing.complete(Unit)
+                    release.await()
+                }, {})
+            }
+            testScheduler.runCurrent()
+            assertTrue(writing.isCompleted, "the close must be suspended in its write")
+            reconcile(state, open - "thoughts", register(state), session.spots)
+            Snapshot.sendApplyNotifications()
+            testScheduler.runCurrent()
+            release.complete(Unit)
+            testScheduler.runCurrent()
+            var savedSpots: String? = null
+            assertTrue(session.hasPendingSave, "the capture the close did not write must survive it")
+            session.flushPendingArrangement({}, { savedSpots = it })
+            assertNotNull(DockSpotMemory().apply { restore(savedSpots) }.peek("thoughts"))
+        }
 }
