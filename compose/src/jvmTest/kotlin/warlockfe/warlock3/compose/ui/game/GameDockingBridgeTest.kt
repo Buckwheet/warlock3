@@ -53,6 +53,7 @@ import kotlin.coroutines.CoroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNotSame
@@ -171,9 +172,9 @@ class GameDockingBridgeTest {
         }
 
     /**
-     * A close is what stops the connection's save collection, so a move it recorded must have been
-     * captured before its debounce: closing the tab that was switched away from, inside that second,
-     * must still leave the new arrangement stored.
+     * A close is what stops the connection's save collection, so the close itself must write the
+     * live arrangement: the move may still be waiting for the bridge's observer when the tab goes,
+     * and the long debounce below means nothing else can write it.
      */
     @Test
     fun `closing an inactive tab before the debounce stores the pane it moved`() =
@@ -183,21 +184,23 @@ class GameDockingBridgeTest {
             val database =
                 openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
             var container: AppContainer? = null
+            var model: GameViewModel? = null
             try {
                 container = appContainer(database)
                 val registry = container.windowRegistryFactory.create()
                 val client = ScriptedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
                 val gameState = GameState()
                 runBlocking { container.gameViewModelFactory.connect(client, "key", registry, gameState) }
-                val model = assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel
-                model.dockSession.saveDebounce = 1.hours
-                model.openWindow("thoughts")
+                val gameModel = assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel
+                model = gameModel
+                gameModel.dockSession.saveDebounce = 1.hours
+                gameModel.openWindow("thoughts")
 
                 val shown = mutableStateOf(true)
                 var dock: DockState? = null
                 setContent {
                     if (shown.value) {
-                        val state = rememberGameDockState(model, trailingActions = { _, _ -> }, windowContent = { })
+                        val state = rememberGameDockState(gameModel, trailingActions = { _, _ -> }, windowContent = { })
                         SideEffect { dock = state }
                     }
                 }
@@ -205,12 +208,13 @@ class GameDockingBridgeTest {
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
                 val initial = assertNotNull(dock)
                 runOnIdle { initial.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East) }
-                // The move must reach the bridge, as it does before the user leaves the tab.
-                waitUntil(timeoutMillis = 5_000) { model.dockSession.hasPendingSave }
 
+                // Close without waiting for the bridge's observer to record the move: the close has
+                // to read the live layout itself, since the debounced writer never gets the chance.
+                assertFalse(gameModel.dockSession.hasPendingSave, "the observer must not have recorded the move yet")
                 shown.value = false
-                waitForIdle()
-                runBlocking { model.close() }
+                runBlocking { gameModel.close() }
+                model = null
 
                 val saved = runBlocking { container.characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) }
                 val restored = DockState(initialLayout = gameDockLayout())
@@ -220,6 +224,9 @@ class GameDockingBridgeTest {
                 )
                 assertEquals(WindowLocation.RIGHT.anchor, anchorOf(restored.layout, "thoughts"))
             } finally {
+                // A failure before the close under test must not leave its collectors, client, or
+                // window registry running against the database this tears down.
+                model?.let { runBlocking { it.close() } }
                 container?.let { runBlocking { it.close() } }
                 database.close()
                 dir.toFile().deleteRecursively()

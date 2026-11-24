@@ -59,6 +59,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -212,12 +214,21 @@ internal class GameDockSession {
     // How long a change waits before its save. A test stretches it to prove which path wrote.
     internal var saveDebounce = 1.seconds
 
+    // Serializes the debounced writer against the final write a close makes, so the two cannot
+    // interleave and leave the older arrangement stored.
+    private val saveMutex = Mutex()
+
+    // Set once a close has written the final arrangement. The debounced writer can still be holding
+    // a capture taken before that write - snapshotFlow delivers asynchronously - and must not put it
+    // back on top of it.
+    private var flushedOnClose = false
+
     private data class PendingArrangement(
         val layout: String,
         val spots: String?,
     )
 
-    /** Whether a change is waiting out its debounce; a close can flush it before that ends. */
+    /** Whether a change is waiting out its debounce; a close captures the live state anyway. */
     internal val hasPendingSave: Boolean get() = pendingSave != null
 
     @OptIn(FlowPreview::class)
@@ -233,24 +244,47 @@ internal class GameDockSession {
                     .also { pendingSave = it }
             }.debounce(saveDebounce)
             .collect { arrangement ->
-                saveLayout(arrangement.layout)
-                arrangement.spots?.let { saveSpots(it) }
-                if (pendingSave === arrangement) pendingSave = null
+                saveMutex.withLock {
+                    if (flushedOnClose) return@collect
+                    saveLayout(arrangement.layout)
+                    arrangement.spots?.let { saveSpots(it) }
+                    if (pendingSave === arrangement) pendingSave = null
+                }
             }
     }
 
-    /** Saves an arrangement recorded but still waiting out its debounce, if there is one. */
+    /**
+     * Writes the arrangement a close would otherwise take with it. Once the restore has finished
+     * that is read from the live dock state, not from the change the collector recorded: a move made
+     * on the way out can still be waiting for snapshotFlow to deliver it, and the close stops that
+     * collection before it ever would.
+     */
     suspend fun flushPendingArrangement(
         saveLayout: suspend (String) -> Unit,
         saveSpots: suspend (String) -> Unit,
     ) {
-        // A capture can land while a write is suspended, so keep writing until none is newer.
-        do {
+        saveMutex.withLock {
+            if (flushedOnClose) return
+            val dock = state
+            if (restoreFinished.isCompleted && dock != null) {
+                // Captured inside the lock, so a write the debounced collector already started
+                // cannot land after this newer one.
+                val layout = DockingPersistence.encode(dock.captureLayout())
+                val spotsToSave = dockSpotsToSave(spots) ?: pendingSave?.spots
+                saveLayout(layout)
+                spotsToSave?.let { saveSpots(it) }
+                pendingSave = null
+                flushedOnClose = true
+                return
+            }
+            // Not restored yet: the live layout is still the defaults, so only a change the bridge
+            // recorded is worth writing.
             val arrangement = pendingSave ?: return
             saveLayout(arrangement.layout)
             arrangement.spots?.let { saveSpots(it) }
-            if (pendingSave === arrangement) pendingSave = null
-        } while (pendingSave != null)
+            pendingSave = null
+            flushedOnClose = true
+        }
     }
 }
 
