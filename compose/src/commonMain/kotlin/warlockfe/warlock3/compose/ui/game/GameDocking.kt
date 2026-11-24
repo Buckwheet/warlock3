@@ -230,13 +230,10 @@ internal class GameDockSession {
     // The arrangement programmatic work - the builder, a restore, a reconcile - last produced. A live
     // layout that differs from it is the user's own move, which a close must save even while the
     // restore is still pending; otherwise closing then would write the untouched defaults over the
-    // character's saved arrangement.
-    private var lastProgrammaticLayout: PersistedApplicationLayout? = null
-
-    // Whether the user has moved anything since the programmatic work last wrote the arrangement.
+    // character's saved arrangement. Read from the close's own thread, so the writes from the dock's
+    // scope must be visible there.
     @Volatile
-    internal var hasUserEdit = false
-        private set
+    private var lastProgrammaticLayout: PersistedApplicationLayout? = null
 
     /** Records the arrangement the dock is in as programmatic, for the builder's initial layout. */
     fun markProgrammaticLayout() {
@@ -249,11 +246,6 @@ internal class GameDockSession {
         block()
         val after = state?.captureLayout()
         if (after != before) lastProgrammaticLayout = after
-    }
-
-    /** Marks [captured] as the user's own arrangement when programmatic work did not leave it. */
-    fun noteLayout(captured: PersistedApplicationLayout) {
-        if (captured != lastProgrammaticLayout) hasUserEdit = true
     }
 
     fun release() = sessionJob.cancel()
@@ -289,7 +281,6 @@ internal class GameDockSession {
             .drop(1)
             .map {
                 val captured = state.captureLayout()
-                noteLayout(captured)
                 PendingArrangement(
                     DockingPersistence.encode(captured),
                     dockSpotsToSave(spots) ?: pendingSave?.spots,
@@ -309,7 +300,7 @@ internal class GameDockSession {
 
     /**
      * Writes the arrangement a close would otherwise take with it. Once the restore has finished, or
-     * a user edit shows the live dock is no longer the untouched defaults, that is read from the live
+     * the live dock shows an arrangement programmatic work did not leave, that is read from the live
      * dock state rather than from the change the collector recorded: a move made on the way out can
      * still be waiting for snapshotFlow to deliver it, and the close stops that collection before it
      * ever would. A close while the restore is still pending and nothing was moved writes only a
@@ -321,12 +312,15 @@ internal class GameDockSession {
     ) {
         saveMutex.withLock {
             val dock = state
-            if ((restoreFinished.isCompleted || hasUserEdit) && dock != null) {
+            // Compare the live arrangement with the programmatic one here rather than trusting what
+            // an observer recorded: a move can beat both the observer and the close.
+            val live = dock?.captureLayout()
+            if (dock != null && live != null && (restoreFinished.isCompleted || live != lastProgrammaticLayout)) {
                 // Captured inside the lock, so a write the debounced collector already started
                 // cannot land after this newer one. The change count is read before the capture: a
                 // change the observer records after it is left for the debounced writer.
                 val written = observedChanges
-                val layout = DockingPersistence.encode(dock.captureLayout())
+                val layout = DockingPersistence.encode(live)
                 val spotsToSave = dockSpotsToSave(spots) ?: pendingSave?.spots
                 saveLayout(layout)
                 spotsToSave?.let { saveSpots(it) }
@@ -515,15 +509,6 @@ internal fun rememberGameDockState(
         snapshotFlow { state.activeDockable }
             .filterNotNull()
             .collect { viewModel.selectWindow(it.value) }
-    }
-
-    // A layout programmatic work did not leave behind is the user's own. Watched from the first
-    // composition rather than from the end of the restore, so a move made while the restore is
-    // still pending is still one a close saves.
-    LaunchedEffect(state, dock) {
-        launch(dock.scope.coroutineContext) {
-            snapshotFlow { state.layout }.collect { dock.noteLayout(state.captureLayout()) }
-        }
     }
 
     LaunchedEffect(state, viewModel) {

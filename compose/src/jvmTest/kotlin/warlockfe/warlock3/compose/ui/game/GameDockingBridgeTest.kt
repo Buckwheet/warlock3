@@ -30,6 +30,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -125,9 +126,10 @@ class GameDockingBridgeTest {
     /** A connected client with a character and two windows, without opening a socket. */
     private class ScriptedClient(
         delegate: WarlockClient,
+        character: String? = "char-1",
     ) : WarlockClient by delegate {
         override val eventFlow = MutableSharedFlow<ClientEvent>(extraBufferCapacity = 16)
-        override val characterId = MutableStateFlow<String?>("char-1")
+        override val characterId = MutableStateFlow<String?>(character)
         override val windowInfo =
             MutableStateFlow(
                 listOf(
@@ -234,6 +236,8 @@ class GameDockingBridgeTest {
     /**
      * A close is what stops the connection's save collection, so it must write the live arrangement:
      * the move may still be waiting for the observer, and the long debounce means nothing else can.
+     * Here the dock restore is still pending and its UI work is held too, so neither the restore nor
+     * any observer has seen the move by the time the close runs.
      */
     @Test
     fun `closing an inactive tab before the debounce stores the pane it moved`() =
@@ -247,12 +251,19 @@ class GameDockingBridgeTest {
             try {
                 container = appContainer(database)
                 val registry = container.windowRegistryFactory.create()
-                val client = ScriptedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
+                // No character yet: the dock's restore stays pending, so only the fallback layout
+                // runs. It uses the default spot, which the move below changes.
+                val client =
+                    ScriptedClient(
+                        container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)),
+                        character = null,
+                    )
                 val gameState = GameState()
                 runBlocking { container.gameViewModelFactory.connect(client, "key", registry, gameState) }
                 val gameModel = assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel
                 model = gameModel
                 gameModel.dockSession.saveDebounce = 1.hours
+                gameModel.dockSession.characterWait = 100.milliseconds
                 gameModel.openWindow("thoughts")
 
                 val shown = mutableStateOf(true)
@@ -268,22 +279,23 @@ class GameDockingBridgeTest {
                 waitForIdle()
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
                 val initial = assertNotNull(dock)
+                assertFalse(gameModel.dockSession.restoreFinished.isCompleted, "the restore must still be pending")
 
-                // Hold the connection's main-dispatcher work first, so the bridge's observer - the
-                // only thing that records a move for the debounced save - cannot run until the
-                // close has flushed. Without the hold the observer would be free to record the move
-                // while the tab unmounts, and a close that only wrote what was recorded would pass.
+                // Hold the connection's main-dispatcher work first, so no observer can record the
+                // move before the close flushes. Without the hold a close that only wrote what was
+                // recorded would pass.
                 edt.hold()
                 runOnIdle { initial.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East) }
                 shown.value = false
                 waitForIdle()
                 assertTrue(leftComposition, "the tab must have left composition before the close")
-                assertFalse(gameModel.dockSession.hasPendingSave, "the held observer must not have recorded the move")
+                assertFalse(gameModel.dockSession.hasPendingSave, "nothing may have recorded the move")
 
-                // The close reaches its flush with the observer still held, so it has to read the
-                // live layout itself: nothing recorded the move for it. It then waits for the dock's
-                // own scope to stop, and that scope is dispatched on the held UI thread - so the
-                // test releases it once the write has landed rather than before the close starts.
+                // The close reaches its flush with the restore and the observer still held, so it
+                // has to compare the live layout itself. It then waits for the dock's own scope to
+                // stop, and that scope is dispatched on the held UI thread - so the test releases it
+                // once the write has landed rather than before the close starts.
+                client.characterId.value = "char-1"
                 val closing = CompletableDeferred<Unit>()
                 CoroutineScope(Dispatchers.Default).launch {
                     gameModel.close()
@@ -373,7 +385,9 @@ class GameDockingBridgeTest {
     /**
      * A close while the dock restore is still pending must leave the character's saved arrangement
      * alone. The live dock is still the defaults at that point, so writing it - which a Disconnect
-     * followed by a tab close used to do - would erase what the restore has not read yet.
+     * followed by a tab close used to do - would erase what the restore has not read yet. The
+     * restore is held through both closes: it never gets the chance to apply the saved arrangement,
+     * so the only safe outcome is that the seed is still there afterwards.
      */
     @Test
     fun `closing during the dock restore preserves the character's saved arrangement`() =
@@ -416,17 +430,26 @@ class GameDockingBridgeTest {
                     "a disconnect during the pending restore must not write the default dock",
                 )
 
-                // Let the restore run, then close the tab: that close saves what the restore put
-                // back, which is the seeded arrangement rather than the defaults.
+                // Close the tab while the restore is still held, so it cannot have applied the saved
+                // arrangement. The close cancels and joins the dock's scope, which needs the held
+                // dispatcher to finish, so release it once the flush has decided not to write.
+                val closing = CompletableDeferred<Unit>()
+                CoroutineScope(Dispatchers.Default).launch {
+                    gameModel.close()
+                    closing.complete(Unit)
+                }
+                waitUntil(timeoutMillis = 5_000) {
+                    gameModel.dockSession.scope.coroutineContext[Job]
+                        ?.isCancelled == true
+                }
                 edt.release()
-                waitUntil(timeoutMillis = 5_000) { gameModel.dockSession.restoreFinished.isCompleted }
-                runBlocking { gameModel.close() }
+                runBlocking { withTimeout(5_000) { closing.await() } }
                 model = null
 
                 assertEquals(
-                    WindowLocation.RIGHT.anchor,
-                    savedAnchor(assertNotNull(container), "thoughts"),
-                    "the restored arrangement must be what the tab's close stores",
+                    seeded,
+                    runBlocking { container.characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) },
+                    "closing the tab during the pending restore must leave the saved arrangement intact",
                 )
             } finally {
                 edt.release()
