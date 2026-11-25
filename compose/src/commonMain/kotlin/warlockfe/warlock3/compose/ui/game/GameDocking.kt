@@ -285,10 +285,12 @@ internal class GameDockSession {
             if (hasUserEditSinceBaseline(before)) hasUserEdit = true
             block()
             val after = state?.captureLayout()
-            val known = before?.windows?.mapTo(mutableSetOf()) { it.id }.orEmpty()
             val autoDetached = autoDetachedIds.toMutableSet()
             after?.windows?.forEach { window ->
-                if (window.kind == FLOATING_WINDOW_KIND && window.bounds == null && window.id !in known) {
+                // Any detached window left without bounds is waiting for the platform to place it -
+                // including one an earlier fallback pass already knew by id, which is how a restore
+                // that reuses a fallback window's id stays automatic when the platform places it.
+                if (window.kind == FLOATING_WINDOW_KIND && window.bounds == null) {
                     autoDetached += window.id
                 }
             }
@@ -803,9 +805,13 @@ internal fun rememberGameDockState(
                 // Before the restore, so the reconcile inside it can already put a window the
                 // character closed in an earlier session back where they left it.
                 spots.restore(runCatching { viewModel.loadDockSpots() }.getOrNull())
-                val restored = applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots)
-                // The arrangement is the character's now: a later user move is what differs from it.
-                dock.markProgrammaticLayout()
+                var restored = false
+                // As a programmatic pass, so a detached pane the reconcile opens is recorded as
+                // waiting for the platform to place it: its initial bounds are not a user move, and
+                // must not let this tab save its restored arrangement over a newer one.
+                dock.programmaticLayout {
+                    restored = applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots)
+                }
                 // Only an arrangement storage actually returned is already saved; a first session's
                 // default layout is still this session's to write on close.
                 if (restored && saved != null) dock.recordStoredLayout(saved)

@@ -850,17 +850,22 @@ class GameDockingBridgeTest {
                     container.characterSettingsRepository.save("char-1", DOCK_SPOTS_KEY, seededSpots)
                 }
 
-                val untouchedTab = connectTab(container)
+                // A window the seeded arrangement does not name, announced detached: the untouched
+                // tab's restore-time reconcile opens it in a window of its own, without bounds.
+                val untouchedTab =
+                    connectTab(container, windows = announcedWindows + info("equipment", WindowLocation.DETACHED))
                 val movedTab = connectTab(container)
                 untouched = untouchedTab
                 moved = movedTab
                 // Long enough that a capture's wait is observable, short enough to let it run.
                 untouchedTab.dockSession.saveDebounce = 500.milliseconds
                 movedTab.dockSession.saveDebounce = 20.milliseconds
-                // Both tabs restore the same windows, so neither reconcile changes anything: the
-                // untouched tab's only claim on the records is the copy it loaded.
+                // Both tabs restore the same saved arrangement, so neither reconcile changes it: the
+                // untouched tab's only claims on the records are the copy it loaded and the detached
+                // pane its game had open, which the arrangement does not name.
                 untouchedTab.openWindow("thoughts")
                 untouchedTab.openWindow("logons")
+                untouchedTab.openWindow("equipment")
                 movedTab.openWindow("thoughts")
                 movedTab.openWindow("logons")
 
@@ -878,6 +883,14 @@ class GameDockingBridgeTest {
                     untouchedTab.dockSession.restoreFinished.isCompleted &&
                         !untouchedTab.dockSession.inProgrammaticLayout
                 }
+                // The restore-time reconcile opened the detached pane the arrangement does not
+                // name; it has no bounds until the platform places its OS window.
+                var detached: DockWindow? = null
+                waitUntil(timeoutMillis = 5_000) {
+                    detached = dock?.layout?.floatingWindows?.singleOrNull()
+                    detached != null
+                }
+                assertNull(assertNotNull(detached).bounds)
 
                 shown.value = movedTab
                 waitForIdle()
@@ -910,6 +923,22 @@ class GameDockingBridgeTest {
                     "the saved arrangement must hold the user's move",
                 )
                 assertTrue(assertNotNull(savedSpots).contains("logons"), "the closed window's spot must be in the saved spots")
+
+                // The platform now places the detached pane the untouched tab opened during its
+                // restore. That bounds change alone is not an edit: were it one, the tab's
+                // debounced write would replace the arrangement the moved tab just stored.
+                runOnIdle {
+                    assertNotNull(untouchedTab.dockSession.state)
+                        .setWindowBounds(assertNotNull(detached).id, WindowBounds(40f, 50f, 520f, 400f))
+                }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) { untouchedTab.dockSession.hasPendingSave }
+                waitUntil(timeoutMillis = 5_000) { !untouchedTab.dockSession.hasPendingSave }
+                assertEquals(
+                    savedLayout,
+                    runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) },
+                    "placing the detached pane must not replace the newer arrangement",
+                )
 
                 // The changed tab leaves first: what it stored is the state both assertions must see.
                 shown.value = null
