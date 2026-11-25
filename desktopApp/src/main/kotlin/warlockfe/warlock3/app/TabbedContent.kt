@@ -44,9 +44,8 @@ internal fun TabbedContent(
 }
 
 /**
- * Draws the panes [activeTab] has torn off [group]'s dock, and nothing once either it or the window
- * starts closing. A close suspends in its teardown; a pane still mounted could be moved after the
- * close has already flushed the layout it belongs to.
+ * Draws the panes [activeTab] has torn off [group]'s dock, and nothing once either it or the window starts closing. A close suspends in its
+ * teardown; a pane still mounted could be moved after the close has already flushed the layout it belongs to.
  */
 @Composable
 internal fun GroupDetachedWindows(

@@ -34,9 +34,9 @@ suspend fun persistToDatabase(
 /**
  * [persistToDatabase], reporting whether the write actually reached storage.
  *
- * Most callers only need the failure reported, but a caller that holds the value until it is known
- * to be stored cannot guess: a write that failed leaves the old value in the database with nothing
- * to correct it, so it has to keep the value and retry rather than treat a returned call as a save.
+ * Most callers only need the failure reported, but a caller that holds the value until it is known to be stored cannot guess: a write that
+ * failed leaves the old value in the database with nothing to correct it, so it has to keep the value and retry rather than treat a
+ * returned call as a save.
  */
 suspend fun persistToDatabaseResult(
     problems: SettingsProblems,
@@ -58,9 +58,8 @@ suspend fun persistToDatabaseResult(
     }
 
 /**
- * [persistToDatabaseResult] for a write that reports its own outcome, such as a compare-and-set
- * whose "did not match" is an ordinary result rather than a failure. Only a thrown error, which
- * leaves the outcome unknown and so must be retried, becomes [failed].
+ * [persistToDatabaseResult] for a write that reports its own outcome, such as a compare-and-set whose "did not match" is an ordinary result
+ * rather than a failure. Only a thrown error, which leaves the outcome unknown and so must be retried, becomes [failed].
  */
 suspend fun <T> persistToDatabaseOutcome(
     problems: SettingsProblems,

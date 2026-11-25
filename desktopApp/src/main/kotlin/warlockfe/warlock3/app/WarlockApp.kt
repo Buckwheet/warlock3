@@ -51,9 +51,8 @@ internal fun DecoratedWindowScope.WarlockApp(
     tabStrip: @Composable () -> Unit = {},
     // The tab's navigation stores; they outlive this UI leaving composition for another tab.
     viewModelStoreProvider: ViewModelStoreProvider? = null,
-    // Mounts the title bar's window actions through a test renderer instead of the native window
-    // chrome, which Jewel's class file needs a newer JVM than the tests run on. It is handed
-    // production's own bindings, so clicking them exercises the real wiring.
+    // Mounts the title bar's window actions through a test renderer instead of the native window chrome, which Jewel's class file needs a
+    // newer JVM than the tests run on. It is handed production's own bindings, so clicking them exercises the real wiring.
     titleBarContent: (@Composable (menus: List<AppMenu>, goToDashboard: () -> Unit) -> Unit)? = null,
     // Mounts the app's wiring with plain content: the navigation host also needs the desktop UI stack.
     content: (@Composable () -> Unit)? = null,

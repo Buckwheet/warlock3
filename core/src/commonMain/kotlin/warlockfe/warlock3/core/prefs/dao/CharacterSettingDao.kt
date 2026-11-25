@@ -28,17 +28,15 @@ interface CharacterSettingDao {
     suspend fun save(characterSetting: CharacterSettingEntity)
 
     /**
-     * Stores a value only when the character has none for that key yet, returning the row id, or -1
-     * when an existing value was kept. A first session's defaults use this so they cannot replace
-     * what another session has since saved.
+     * Stores a value only when the character has none for that key yet, returning the row id, or -1 when an existing value was kept. A
+     * first session's defaults use this so they cannot replace what another session has since saved.
      */
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIfAbsent(characterSetting: CharacterSettingEntity): Long
 
     /**
-     * Replaces the value only while it still equals [expected], returning the number of rows changed
-     * (zero when another session has stored a different value since). An automatic save uses this
-     * so it cannot overwrite what another session wrote.
+     * Replaces the value only while it still equals [expected], returning the number of rows changed (zero when another session has stored
+     * a different value since). An automatic save uses this so it cannot overwrite what another session wrote.
      */
     @Query("UPDATE CharacterSetting SET value = :value WHERE `key` = :key AND characterId = :characterId AND value = :expected")
     suspend fun updateIfMatches(

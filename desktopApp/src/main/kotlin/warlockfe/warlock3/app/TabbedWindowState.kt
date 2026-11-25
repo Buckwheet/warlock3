@@ -97,9 +97,8 @@ internal class GameWindowGroup(
         tab: GameState,
         previous: GameScreen,
     ) {
-        // Navigation 3 retires a mounted tab's left destinations as their exit transitions end;
-        // clearing one here would arm its store for a premature clear. Only an unmounted tab is
-        // reconciled, and its keys stay in the close wait set until the store actually clears.
+        // Navigation 3 retires a mounted tab's left destinations as their exit transitions end; clearing one here would arm its store for a
+        // premature clear. Only an unmounted tab is reconciled, and its keys stay in the close wait set until the store actually clears.
         if (tab !in mountedTabs) {
             navigationStores[tab]?.clearLeftDestinations(previous, tab.screen)
         }
@@ -177,8 +176,7 @@ internal class GameWindowGroup(
         toClose.forEach { it.awaitConnects() }
         toClose.forEach { it.awaitRetirements() }
         released.forEach { it.await() }
-        // Finalize every tab's bounds, waiting out a save a switch started: the app exits only once
-        // each character's record is written.
+        // Finalize every tab's bounds, waiting out a save a switch started: the app exits only once each character's record is written.
         toClose.forEach { bounds.forget(it) }
         tabs.toList().forEach { closeTab(it) }
     }
@@ -291,8 +289,8 @@ internal fun newTabGameState(): GameState = GameState().apply { autoConnectAttem
 internal typealias BoundsOwner = Pair<GameState, String>
 
 /**
- * A restore's outcome and claim on the window: geometry is applied only while [token] is the latest,
- * so a switch or close supersedes an older restore, even one suspended in the outgoing save.
+ * A restore's outcome and claim on the window: geometry is applied only while [token] is the latest, so a switch or close supersedes an
+ * older restore, even one suspended in the outgoing save.
  */
 internal class RestoredBounds internal constructor(
     val bounds: MainWindowBounds?,
@@ -388,8 +386,8 @@ internal class TabWindowBounds(
     }
 
     /**
-     * Gives the window to [tab], saving what the outgoing tab last showed. The caller checks
-     * [isCurrent] before applying anything: a later switch supersedes this restore.
+     * Gives the window to [tab], saving what the outgoing tab last showed. The caller checks [isCurrent] before applying anything: a later
+     * switch supersedes this restore.
      */
     suspend fun restore(
         tab: GameState,
@@ -454,9 +452,8 @@ internal class TabWindowBounds(
     }
 
     /**
-     * Applies [change] to the window only while [tab] still owns it. A tab switch can land between a
-     * restore's wait and its write, before recomposition cancels the effect, so [isActive] is checked
-     * here as part of the same decision rather than left to the caller.
+     * Applies [change] to the window only while [tab] still owns it. A tab switch can land between a restore's wait and its write, before
+     * recomposition cancels the effect, so [isActive] is checked here as part of the same decision rather than left to the caller.
      */
     fun commit(
         tab: GameState,
@@ -515,8 +512,8 @@ internal class TabWindowBounds(
     }
 
     /**
-     * Writes any sample still owed to [characterId] before a cold read of its record: a neighbour on
-     * the same character must see a closing tab's captured resize, not the record it predates.
+     * Writes any sample still owed to [characterId] before a cold read of its record: a neighbour on the same character must see a closing
+     * tab's captured resize, not the record it predates.
      */
     private suspend fun flushCharacterLocked(characterId: String) {
         latest.keys.filter { it.second == characterId }.forEach { saveLatestLocked(it) }

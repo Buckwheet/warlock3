@@ -37,16 +37,15 @@ internal class LatestValueWriter<T : Any>(
             // Keep the value a failure leaves behind: the store still holds the older version, and
             // nothing else will correct it unless a later flush retries.
             if (!save(value)) return false
-            // Written: keep a newer value a queued write recorded meanwhile, but do not replay this
-            // one on a later flush.
+            // Written: keep a newer value a queued write recorded meanwhile, but do not replay this one on a later flush.
             if (pending === value) pending = null
             return true
         }
     }
 
     /**
-     * Forgets the recorded value without writing it, for a caller that has just stored a current
-     * value another way: replaying a pending one would be a replacing write over that decision.
+     * Forgets the recorded value without writing it, for a caller that has just stored a current value another way: replaying a pending one
+     * would be a replacing write over that decision.
      */
     suspend fun forgetPending() {
         mutex.withLock { pending = null }

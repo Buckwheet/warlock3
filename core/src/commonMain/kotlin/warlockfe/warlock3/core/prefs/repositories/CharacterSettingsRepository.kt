@@ -30,9 +30,8 @@ data class MainWindowBounds(
 )
 
 /**
- * The outcome of a conditional save: [Applied] means storage took the value, [Conflicted] means it
- * still held a different one and was left alone (also a completed write, but not this one), and
- * [Failed] means storage could not be reached, so the value is still owed.
+ * The outcome of a conditional save: [Applied] means storage took the value, [Conflicted] means it still held a different one and was left
+ * alone (also a completed write, but not this one), and [Failed] means storage could not be reached, so the value is still owed.
  */
 enum class ConditionalWriteResult { Applied, Conflicted, Failed }
 
@@ -72,9 +71,8 @@ class CharacterSettingsRepository(
     }
 
     /**
-     * [save], reporting whether the value reached storage. A caller that keeps the value until it is
-     * stored (the debounced auto-saves) needs to know, or a failed write is mistaken for a committed
-     * one and never retried.
+     * [save], reporting whether the value reached storage. A caller that keeps the value until it is stored (the debounced auto-saves)
+     * needs to know, or a failed write is mistaken for a committed one and never retried.
      */
     suspend fun saveResult(
         characterId: String,
@@ -97,9 +95,9 @@ class CharacterSettingsRepository(
         }
 
     /**
-     * Stores [value] only when the character has no value for [key] yet. Two sessions that both
-     * started without a saved record can otherwise stack their initial defaults over whatever the
-     * other has since saved; true also when an existing value was kept, which is a successful no-op.
+     * Stores [value] only when the character has no value for [key] yet. Two sessions that both started without a saved record can
+     * otherwise stack their initial defaults over whatever the other has since saved; true also when an existing value was kept, which is a
+     * successful no-op.
      */
     suspend fun saveIfAbsent(
         characterId: String,
@@ -108,9 +106,8 @@ class CharacterSettingsRepository(
     ): Boolean = saveIfMatches(characterId, key, null, value) != ConditionalWriteResult.Failed
 
     /**
-     * Stores [value] only while the character's value for [key] still equals [expected] (`null`:
-     * there is no record), so an automatic write cannot replace what another session has stored
-     * since. [ConditionalWriteResult.Conflicted] says the record differs and was left alone;
+     * Stores [value] only while the character's value for [key] still equals [expected] (`null`: there is no record), so an automatic write
+     * cannot replace what another session has stored since. [ConditionalWriteResult.Conflicted] says the record differs and was left alone;
      * [ConditionalWriteResult.Failed] says storage could not be reached and the write is still owed.
      */
     suspend fun saveIfMatches(

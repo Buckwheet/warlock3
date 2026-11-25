@@ -977,8 +977,8 @@ internal class SgeLaunchSettings(
 }
 
 /**
- * The window's geometry as the bounds store keeps it, sampled from what it actually shows. Null
- * until the platform places the window: a fabricated (0, 0) must not reach a saved record.
+ * The window's geometry as the bounds store keeps it, sampled from what it actually shows. Null until the platform places the window: a
+ * fabricated (0, 0) must not reach a saved record.
  */
 internal fun WindowState.currentBounds(): MainWindowBounds? {
     val size = this.size
@@ -992,10 +992,9 @@ internal fun WindowState.currentBounds(): MainWindowBounds? {
 }
 
 /**
- * What the outgoing tab was showing, captured when another tab takes the window. Unlike
- * [currentBounds], the size is sampled even before the platform places the window: a tab whose
- * lone launch axis is still pending must return to its own size, not the one the next tab shows.
- * Position axes stay null in that case rather than becoming a fabricated zero.
+ * What the outgoing tab was showing, captured when another tab takes the window. Unlike [currentBounds], the size is sampled even before
+ * the platform places the window: a tab whose lone launch axis is still pending must return to its own size, not the one the next tab
+ * shows. Position axes stay null in that case rather than becoming a fabricated zero.
  */
 internal fun WindowState.shownBounds(): WindowBounds {
     val size = this.size
@@ -1071,9 +1070,9 @@ internal fun restoredWindowPosition(
 }
 
 /**
- * Places [tab] in [windowState] from its saved record, its unapplied launch overrides, then the
- * platform's own axis for a lone CLI position. Overrides are consumed only by the write that
- * applies them, so an identification restarting this keeps the live size and the requested axis.
+ * Places [tab] in [windowState] from its saved record, its unapplied launch overrides, then the platform's own axis for a lone CLI
+ * position. Overrides are consumed only by the write that applies them, so an identification restarting this keeps the live size and the
+ * requested axis.
  */
 internal suspend fun placeTabWindow(
     bounds: TabWindowBounds,
@@ -1116,10 +1115,9 @@ internal fun WindowBounds.withPlatformAxis(native: WindowPosition): WindowPositi
 }
 
 /**
- * The launch position with its omitted axis filled from the platform's placement. A lone CLI axis
- * waits up to two seconds for the window to be placed; null means there is no axis to complete.
- * The wait can outrun the caller's ownership of the window, so the caller commits the result
- * through [TabWindowBounds.commit].
+ * The launch position with its omitted axis filled from the platform's placement. A lone CLI axis waits up to two seconds for the window to
+ * be placed; null means there is no axis to complete. The wait can outrun the caller's ownership of the window, so the caller commits the
+ * result through [TabWindowBounds.commit].
  */
 internal suspend fun platformAxisPosition(
     launch: WindowBounds?,

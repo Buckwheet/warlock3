@@ -140,8 +140,8 @@ private fun ActionBox(
 ) = Box(modifier.testTag(tag).clickable { action() })
 
 /**
- * Production's MainScreen with the content the tab tests observe: the dashboard's connect action and
- * the wizard's view model. Everything else is the app's own wiring, so the scenes stay real.
+ * Production's MainScreen with the content the tab tests observe: the dashboard's connect action and the wizard's view model. Everything
+ * else is the app's own wiring, so the scenes stay real.
  */
 @Composable
 private fun GroupMainScreen(
@@ -1011,9 +1011,9 @@ class WindowGroupTabsTest {
         }
 
     /**
-     * A close can suspend in its teardown; the panes its tab tore off must leave the moment it
-     * starts, or they stay interactive after the close has flushed the layout they belong to. The
-     * quit itself is what is held, so the pane must go before the connection's close returns.
+     * A close can suspend in its teardown; the panes its tab tore off must leave the moment it starts, or they stay interactive after the
+     * close has flushed the layout they belong to. The quit itself is what is held, so the pane must go before the connection's close
+     * returns.
      */
     @Test
     fun `a close unmounts its tab's detached panes before the teardown finishes`() =
@@ -1065,8 +1065,7 @@ class WindowGroupTabsTest {
                         if (closeWindow) closer.closeGroup(group, closeConnection) else closer.closeTab(tab, closeConnection)
                         closing.complete(Unit)
                     }
-                    // The close is now suspended in the connection's quit, having marked the tab or
-                    // the window closing.
+                    // The close is now suspended in the connection's quit, having marked the tab or the window closing.
                     waitUntil(timeoutMillis = 5_000) { client.quitting.isCompleted }
                     waitForIdle()
                     assertFalse(closing.isCompleted, "the quit was not held")
@@ -1110,8 +1109,8 @@ class WindowGroupTabsTest {
         }
 
     /**
-     * A reconnect publishes its replacement before the old model has stopped its dock. Closing the
-     * tab - or the window - must still wait for that retirement before the last window exits.
+     * A reconnect publishes its replacement before the old model has stopped its dock. Closing the tab - or the window - must still wait
+     * for that retirement before the last window exits.
      */
     @Test
     fun `closing a tab or window after a reconnect waits for the replaced model's retirement`() =
@@ -1196,9 +1195,9 @@ class WindowGroupTabsTest {
         }
 
     /**
-     * A socket that drops during the parting quit cancels the connection's close. The tab's scope and
-     * its dock still have to stop before the closer drops the tab, so the cleanup runs in a finally:
-     * were it skipped, the closer would remove the tab out from under work it still owns.
+     * A socket that drops during the parting quit cancels the connection's close. The tab's scope and its dock still have to stop before
+     * the closer drops the tab, so the cleanup runs in a finally: were it skipped, the closer would remove the tab out from under work it
+     * still owns.
      */
     @Test
     fun `a close interrupted by the parting quit still stops the tab's dock before removal`() =

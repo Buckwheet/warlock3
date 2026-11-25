@@ -121,8 +121,8 @@ class DatabaseWriteFailureTest {
         }
 
     /**
-     * A caller holding a value until it is stored cannot take a returned call as success: the
-     * failure is swallowed here, so only the reported result can tell it the write did not land.
+     * A caller holding a value until it is stored cannot take a returned call as success: the failure is swallowed here, so only the
+     * reported result can tell it the write did not land.
      */
     @Test
     fun aFailedCharacterSettingWriteReportsThatItDidNotLand() =

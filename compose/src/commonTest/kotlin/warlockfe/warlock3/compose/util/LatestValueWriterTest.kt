@@ -101,9 +101,8 @@ class LatestValueWriterTest {
         }
 
     /**
-     * SQLite failures are reported to the user rather than thrown, so a save that returns false is
-     * the only sign the store still holds the older value. Holding the value is what lets the close
-     * flush retry it once storage recovers.
+     * SQLite failures are reported to the user rather than thrown, so a save that returns false is the only sign the store still holds the
+     * older value. Holding the value is what lets the close flush retry it once storage recovers.
      */
     @Test
     fun aFailedSaveLeavesTheValueForALaterFlush() =
