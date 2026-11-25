@@ -82,17 +82,10 @@ import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
-/**
- * The docking bridge runs on the dock's own scope so a tab switch must not disturb it, and neither must a Disconnect: the arrangement
- * survives its UI leaving composition, and the debounced save still reaches storage. Driven through [rememberGameDockState] and a real
- * [GameViewModel] rather than a hand-built [GameDockSession], so a bridge that cancelled its job on unmount fails here.
- */
+/** The bridge, driven through [rememberGameDockState] and a real [GameViewModel] so a job cancelled on unmount fails here. */
 @OptIn(ExperimentalTestApi::class)
 class GameDockingBridgeTest {
-    /**
-     * The desktop UI thread, where the view model's main-dispatcher work runs. [hold] keeps dispatches back, so a test can say exactly how
-     * far that work has got when a later step runs.
-     */
+    /** The desktop UI thread; [hold] queues dispatches so a test controls how far the view model's work has got. */
     private class Edt : CoroutineDispatcher() {
         private val lock = Any()
         private var held = false
@@ -236,10 +229,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /**
-     * A close stops the save collection, so it must write the live arrangement: the move may still be waiting for the observer, and the
-     * long debounce means nothing else can.
-     */
+    /** A close stops the save collection, so it must write the live arrangement a long debounce would have held. */
     @Test
     fun `closing an inactive tab before the debounce stores the pane it moved`() =
         runComposeUiTest {
@@ -304,8 +294,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /** A close cancelled while its settings flush waits for the save lock must still stop the client,
-     * the view-model scope and the dock. */
+    /** A close cancelled while its flush waits for the save lock must still stop the client and the dock. */
     @Test
     fun `a close cancelled while the dock flush waits still stops the client and the dock`() =
         runBlocking {
@@ -340,10 +329,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /**
-     * A Disconnect leaves the tab and dock editable; a move made there, during the pending restore, must still reach storage from the tab's
-     * close.
-     */
+    /** A Disconnect leaves the tab editable; its close must still store a move made during the pending restore. */
     @Test
     fun `a tab closed after a disconnect during the dock restore stores the pane it moved`() =
         runComposeUiTest {
@@ -369,10 +355,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /**
-     * A close during the pending restore must leave the saved arrangement alone: the live dock is still the defaults, and writing it would
-     * erase what the restore has not read yet.
-     */
+    /** A close during the pending restore must leave the saved arrangement alone, not write the fallback dock. */
     @Test
     fun `closing during the dock restore preserves the character's saved arrangement`() =
         runComposeUiTest {
@@ -410,10 +393,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /**
-     * The platform places a fallback-opened detached window. That bounds update alone must not read as an edit, or a close during the
-     * pending restore would write the fallback arrangement over it.
-     */
+    /** The platform placing a fallback-opened detached window is not an edit; a close must not write the fallback over it. */
     @Test
     fun `a detached pane the platform places during the pending restore leaves the saved layout alone`() =
         runComposeUiTest {
@@ -455,10 +435,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /**
-     * A reconcile must not absorb an earlier user move into its baseline: with the restore pending, only the separate edit latch saves the
-     * move.
-     */
+    /** A reconcile must not absorb an earlier user move into its baseline while the restore is pending. */
     @Test
     fun `a move before a reconcile during the pending restore is saved when the tab closes`() =
         runComposeUiTest {
@@ -514,10 +491,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /**
-     * A move made after a Disconnect must still reach storage from the tab's close, not be skipped as a duplicate of the write the
-     * disconnect already made.
-     */
+    /** A move made after a Disconnect must still reach storage from the tab's close, not read as a duplicate. */
     @Test
     fun `a tab closed after a disconnect stores a pane moved while disconnected`() =
         runComposeUiTest {
@@ -551,10 +525,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /**
-     * A reconnect's dock scope outlives viewModelScope, so reconnect must cancel and wait for it before retiring the model; the tab tracks
-     * that retirement for a close.
-     */
+    /** A reconnect must cancel and join the dock scope that outlives viewModelScope before retiring the model. */
     @Test
     fun `reconnect awaits the replaced model's dock job and the tab's retirement`() =
         runComposeUiTest {
@@ -633,10 +604,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /**
-     * A reconnect cancelled by its action after publishing never reaches the release in its own block: the cancellation path must close the
-     * old client before the retirement a close waits on.
-     */
+    /** A cancelled reconnect must still close the old client before the retirement a close waits on. */
     @Test
     fun `a reconnect cancelled after publishing releases the old client before it retires`() =
         runComposeUiTest {
@@ -674,10 +642,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /**
-     * Two tabs on one character both restore the same saved arrangement and spots. Only the tab that actually changed something may save;
-     * the untouched one, closing last, must not replay the older copy it loaded over what the other tab has since stored.
-     */
+    /** Two tabs restore the same records; only the tab that changed something may save, including the one closing last. */
     @Test
     fun `closing an untouched tab leaves another tab's saved arrangement and spots alone`() =
         runComposeUiTest {
@@ -799,10 +764,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /**
-     * A spot change the restore made stays automatic: the user's resize makes the arrangement theirs to replace, but must not promote the
-     * spot set waiting beside it over a newer record.
-     */
+    /** A user resize must not promote the automatic spot change waiting beside it over a newer record. */
     @Test
     fun `a user resize does not promote a pending automatic spot change`() =
         runComposeUiTest {
@@ -870,10 +832,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /**
-     * A sidebar close can land just before a tab switch disposes the reconciliation collector. Closing the background tab then has only its
-     * old dock tree, so the close must reconcile the live open list itself; the spot it records is the user's, replacing the newer record.
-     */
+    /** A sidebar close before a tab switch leaves only the old dock tree; the background tab's close must reconcile the open list itself. */
     @Test
     fun `a sidebar close before the tab switch is kept by the background tab's close`() =
         runComposeUiTest {
@@ -925,10 +884,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /**
-     * The tab is still mounted, so its own reconcile collector would notice the sidebar close - but only on the next frame. The production
-     * closer runs first and teardown then stops that collector, so the close itself has to take the pane out and record its spot.
-     */
+    /** A mounted tab's close runs before its reconcile collector, so it must take the pane out and record its spot itself. */
     @Test
     fun `a sidebar close before a mounted tab closes still stores its spot`() =
         runComposeUiTest {
@@ -973,19 +929,19 @@ class GameDockingBridgeTest {
                 runBlocking { assertNotNull(dock).close(DockableId("thoughts")) }
                 assertFalse(dock.isOpen(DockableId("thoughts")), "the header close must remove the pane")
                 closeWhileHeld(tab)
-                val stored = assertNotNull(runBlocking { container.characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) })
-                assertTrue(stored.contains("thoughts"), "the closed pane's spot must reach storage")
-                assertTrue(stored.contains("room"), "the close must keep the saved spots it has not read")
+                val spots = DockSpotMemory().apply { restore(assertNotNull(savedSpots())) }
+                assertNotNull(spots.peek("thoughts"), "the closed pane's spot must reach storage")
+                assertNotNull(spots.peek("room"), "the close must keep the saved spots it has not read")
                 assertEquals(seeded, savedLayout(container), "the fallback arrangement must not replace the saved one")
             }
         }
 
     /**
-     * A move beside a close during the pending restore takes the full-layout path. It must merge the spots already stored before it
-     * captures its own set, or the partial set erases the spots the restore has not read.
+     * A close then a move before the library observes either: the close absorbs only its own removal, so the move takes the full-layout
+     * path, which must merge the spots already stored before it captures its own set.
      */
     @Test
-    fun `a move beside a close during the pending restore keeps an unrelated saved spot`() =
+    fun `a move after a close during the pending restore keeps an unrelated saved spot`() =
         runComposeUiTest {
             dockTest("warlock-dock-restore-move-close") {
                 val seeded = seededLayoutWithLogons()
@@ -994,18 +950,18 @@ class GameDockingBridgeTest {
                 seed(seeded, savedSpots)
                 var client: ScriptedClient? = null
                 val (tab, dock) = pendingRestoreTab { client = it }
-                // The user moves one pane, then closes another while the restore still holds the stored spots unread.
-                runOnIdle { dock.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.North) }
-                waitForIdle()
                 edt.hold()
                 assertNotNull(client).characterId.value = "char-1"
-                tab.closeWindow("logons")
+                // The dock header closes one pane, then the user moves the other: both land before the held dock observes anything.
+                runBlocking { assertNotNull(dock).close(DockableId("logons")) }
+                assertFalse(dock.isOpen(DockableId("logons")), "the header close must remove the pane")
+                assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.North)
                 closeWhileHeld(tab)
 
                 assertEquals(WindowLocation.CENTER.anchor, savedAnchor(container, "thoughts"), "the move must survive the close")
-                val stored = assertNotNull(runBlocking { container.characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) })
-                assertTrue(stored.contains("logons"), "the newly closed pane's spot must reach storage")
-                assertTrue(stored.contains("room"), "the saved spot the restore has not read must survive")
+                val spots = DockSpotMemory().apply { restore(assertNotNull(savedSpots())) }
+                assertNotNull(spots.peek("logons"), "the newly closed pane's spot must reach storage")
+                assertNotNull(spots.peek("room"), "the saved spot the restore has not read must survive")
             }
         }
 
@@ -1042,10 +998,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /**
-     * Both close handlers remove their pane before reconcile can see it - the dock button's `canClose` and a floating window's own close -
-     * so each records the spot itself, as the user's replacing change, over the newer set another tab saved.
-     */
+    /** Both close handlers remove their pane before reconcile, so each records the spot itself as the user's replacing change. */
     @Test
     fun `both close handlers record their pane's spot over another tab's newer one`() =
         runComposeUiTest {
@@ -1083,10 +1036,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /**
-     * The untouched tab's debounced save, not its close, must decline here: its restore spent a spot, the platform's placement captures
-     * that change, and storage holds newer records by then.
-     */
+    /** An untouched tab's debounced save must decline once another tab's newer records are stored. */
     @Test
     fun `an untouched tab's debounced save leaves another tab's newer records alone`() =
         runComposeUiTest {
@@ -1139,9 +1089,8 @@ class GameDockingBridgeTest {
         }
 
     /**
-     * A pane the restore opened detached has no bounds until the platform places its OS window. That placement is automatic, but a resize
-     * the user makes afterwards is an edit: the exemption must expire at the placement, or the conditional write would drop the resize in
-     * favour of the older arrangement this tab restored while another tab was saving a newer one.
+     * A restored detached pane's first placement is automatic, but a resize afterwards is an edit: the exemption must expire there, or the
+     * conditional write drops the resize.
      */
     @Test
     fun `a resize of a detached pane after its first placement persists over another tab's save`() =
@@ -1247,10 +1196,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /**
-     * Both tabs start before the character has a saved arrangement. The first tab's move creates the record, and closing another window
-     * leaves it a spot as well; the untouched tab closing afterwards must not put its defaults or its empty spot set over either.
-     */
+    /** Without a saved record, the first tab's move and spot must survive the untouched tab closing last. */
     @Test
     fun `an untouched tab that started without a saved layout leaves another tab's first save alone`() =
         runComposeUiTest {
@@ -1329,10 +1275,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /**
-     * A settings write that fails is reported, not thrown, so the debounced save cannot tell from a returned call whether it landed. The
-     * change has to stay pending, or the close flush skips the retry and the user's last move never reaches a store that has recovered.
-     */
+    /** A settings write that fails is reported, not thrown, so the change must stay pending for the close to retry. */
     @Test
     fun `a failed debounced save is written by the close once storage recovers`() =
         runComposeUiTest {
@@ -1372,10 +1315,8 @@ class GameDockingBridgeTest {
         }
 
     /**
-     * The dock session is the only retry owner for the layout: a move whose write failed may be retried while it is still the arrangement
-     * the user sees, but not after they have moved back to the stored layout. The failure happens in the debounced writer itself, as on a
-     * real disk, and closing used to flush a separate writer that still held that superseded move, putting it back over the undo. With no
-     * second owner, the close after storage recovers leaves the stored arrangement exactly as it was.
+     * The dock session is the only retry owner: a failed move is not replayed once the user has undone it, and the close leaves the stored
+     * arrangement as it was.
      */
     @Test
     fun `a failed move the user undid is not replayed when the tab closes after storage recovers`() =
@@ -1454,10 +1395,8 @@ class GameDockingBridgeTest {
         }
 
     /**
-     * A layout write can land while the spots write beside it fails. Storage holds that arrangement then, so the session has to know it
-     * does: when the user returns to the earlier arrangement and closes the tab, the close must write the undo instead of skipping it as
-     * already stored and leaving the orphaned move behind. The spots that never landed are still owed, and the close retries them once
-     * storage has recovered.
+     * A layout whose spots write failed is in storage: when the user returns to the earlier arrangement, the close must write the undo and
+     * retry the spots.
      */
     @Test
     fun `a layout written before its failed spots is replaced by the undo the close writes`() =
@@ -1575,13 +1514,13 @@ class GameDockingBridgeTest {
             spots?.let { container.characterSettingsRepository.save("char-1", DOCK_SPOTS_KEY, it) }
         }
 
+        /** The shared character's stored spots, read without consuming the write. */
+        fun savedSpots(): String? = runBlocking { container.characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) }
+
         /** Waits for [condition] within the tests' timeout. */
         fun ComposeUiTest.waitFor(condition: () -> Boolean) = waitUntil(timeoutMillis = 5_000) { condition() }
 
-        /**
-         * Closes [tab] while the dispatcher is held. The dock is awaited without pumping frames, so
-         * a recomposition cannot reconcile the closes the close itself is applying.
-         */
+        /** Closes [tab] while held, without pumping frames, so no recomposition reconciles the close itself. */
         fun ComposeUiTest.closeWhileHeld(tab: GameViewModel) {
             val closing = closeLater(tab)
             val job = tab.dockSession.scope.coroutineContext[Job]
@@ -1639,10 +1578,7 @@ class GameDockingBridgeTest {
         return closing
     }
 
-    /**
-     * Runs [body] against a fresh prefs database and container, torn down after it, with main set to [edt]. The body is still written
-     * inside the test's own Compose receiver, so its UI steps read as they did inline.
-     */
+    /** Runs [body] on a fresh prefs database and container, with main set to [edt], and tears them down after it. */
     private suspend fun dockTest(
         prefix: String,
         body: suspend DockFixture.() -> Unit,
@@ -1714,10 +1650,7 @@ class GameDockingBridgeTest {
         )
     }
 
-    /**
-     * Stops the container's own scope - initialization and the settings watchers run on it, and [AppContainer.close] leaves it running -
-     * then closes the container, before the database it uses is closed.
-     */
+    /** Stops the container's own scope, then closes it, before the database it uses is closed. */
     private fun closeContainer(container: AppContainer?) {
         container ?: return
         runBlocking {

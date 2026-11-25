@@ -300,8 +300,8 @@ internal class GameDockSession {
         state: DockState,
         name: String,
     ) {
-        advanceBaselinePastClose(state, listOf(name))
         recordClosed(state, name)
+        removeClosedPanes(state, listOf(name))
     }
 
     /** [recordUserClose] for every pane of a floating window that is about to disappear. */
@@ -310,8 +310,8 @@ internal class GameDockSession {
         windowId: WindowId,
     ) {
         val names = dockableNamesOf(state, windowId)
-        advanceBaselinePastClose(state, names)
         names.forEach { recordClosed(state, it) }
+        removeClosedPanes(state, names)
     }
 
     private fun recordClosed(
@@ -322,22 +322,20 @@ internal class GameDockSession {
         userIntent.consumeClosed(name, spots.remember(name, rememberedSpotOf(state, name)))
     }
 
-    /** Records panes a header/floating close is removing: once they are gone, the live arrangement
-     * becomes the baseline again, keeping any move latched first as the edit the close saves. */
-    private fun advanceBaselinePastClose(
+    /** Removes the panes a close is taking out of the tree and records the result as the baseline: a
+     * move made before this point was latched first, while one made afterwards still reads as an edit. */
+    private fun removeClosedPanes(
         state: DockState,
         names: List<String>,
     ) {
+        // Latched first, so a prior move stays the edit this close saves rather than being folded in.
         if (hasUserEditSinceBaseline(state.captureLayout())) hasUserEdit = true
-        pendingClose = state to names.toSet()
-    }
-
-    /** Adopts the live arrangement once [advanceBaselinePastClose]'s panes have left the tree. */
-    private fun adoptBaselineAfterClose(current: PersistedApplicationLayout?) {
-        val (state, names) = pendingClose ?: return
-        if (current == null || names.any { state.isOpen(DockableId(it)) }) return
-        pendingClose = null
-        lastProgrammaticLayout = current
+        val windowsBefore = state.layout.windows.mapTo(mutableSetOf()) { it.id.value }
+        names.forEach { state.undock(DockableId(it)) }
+        closeEmptyDetachedWindows(state)
+        lastProgrammaticLayout = state.captureLayout()
+        // A floating window this close emptied no longer waits for the platform to place it.
+        autoDetachedIds = autoDetachedIds - (windowsBefore - state.layout.windows.mapTo(mutableSetOf()) { it.id.value })
     }
 
     /**
@@ -383,10 +381,6 @@ internal class GameDockSession {
     // which a close must save even during the pending restore. Written on the dock's scope, read from the close's own thread.
     @Volatile
     private var lastProgrammaticLayout: PersistedApplicationLayout? = null
-
-    // The dock a header/floating close is removing panes from, until they have left its tree.
-    @Volatile
-    private var pendingClose: Pair<DockState, Set<String>>? = null
 
     // The arrangement storage holds: what the restore applied, then every layout this session wrote. A close writes only a difference, so a
     // tab that never changed anything cannot replay the arrangement it restored over a newer one another tab saved for the same character.
@@ -489,7 +483,6 @@ internal class GameDockSession {
 
     /** Whether [current] differs from the programmatic arrangement in a way only the user could cause. */
     internal fun hasUserEditSinceBaseline(current: PersistedApplicationLayout?): Boolean {
-        adoptBaselineAfterClose(current)
         absorbPlatformPlacement(current)
         val baseline = lastProgrammaticLayout ?: return false
         if (current == null || current.version != baseline.version) return current != null
@@ -797,8 +790,11 @@ internal class GameDockSession {
      * Merges the spots storage already holds behind this tab's pending ones, before a write encodes
      * them, while the restore has not read that record: only a change the user made may replace it.
      */
-    private suspend fun mergeSavedSpotsBeforeFlush(loadSpots: suspend () -> String?) {
-        if (restoreFinished.isCompleted || !spots.isDirty() || storedSpots != null) return
+    private suspend fun mergeSavedSpotsBeforeFlush(
+        loadSpots: suspend () -> String?,
+        restorePending: Boolean,
+    ) {
+        if (!restorePending || !spots.isDirty() || storedSpots != null) return
         val carried = pendingSave?.spots?.takeIf { it.version > confirmedSpotsVersion }
         if (!pendingUserSpotEdit && carried?.policy != WritePolicy.Replace) return
         val saved = runCatching { loadSpots() }.getOrNull()
@@ -828,11 +824,14 @@ internal class GameDockSession {
             // beat both, and the sticky latch carries an earlier one across later reconciles.
             val live = dock?.captureLayout()
             val edited = hasUserEdit || hasUserEditSinceBaseline(live)
+            // The phase this capture belongs to: a restore that finishes while the spot read below
+            // suspends must not promote this captured fallback layout into a write.
+            val restorePending = !restoreFinished.isCompleted
             // Before either path captures a spot set: the full-layout path encodes its spots too,
             // and a move beside a close during the pending restore must not erase saved spots the
             // restore has not read.
-            mergeSavedSpotsBeforeFlush(loadSpots)
-            if (dock != null && live != null && (restoreFinished.isCompleted || edited)) {
+            mergeSavedSpotsBeforeFlush(loadSpots, restorePending)
+            if (dock != null && live != null && (!restorePending || edited)) {
                 // Inside the lock, so a started write cannot land after this one; a change recorded
                 // after the capture is left to the debounced writer.
                 val written = observedChanges
@@ -861,7 +860,7 @@ internal class GameDockSession {
             }
             // The restore has not read the saved spots, so its fallback arrangement must not be written.
             // The user's close is independent: write its spots alone, merged behind the saved record.
-            if (dock != null && !restoreFinished.isCompleted && !edited && spots.isDirty()) {
+            if (dock != null && restorePending && !edited && spots.isDirty()) {
                 val spotsToSave = capturedSpots() ?: return
                 if (!storeSpots(spotsToSave, saveSpots, saveSpotsIfMatches)) {
                     spots.markDirty()

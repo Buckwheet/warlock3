@@ -1438,12 +1438,55 @@ class GameDockingTest {
             assertNotNull(DockSpotMemory().apply { restore(savedSpots) }.peek("thoughts"))
         }
 
-    /**
-     * A layout capture taken while a spots write is suspended inherits that turn's pending spots. Once the write lands, that set is stored,
-     * so a later capture must retire it rather than replay it over the newer spots another tab may have saved in the meantime. The capture
-     * that inherits it waits out its own debounce with that payload in hand, so the writer has to recheck the version when it finally runs,
-     * not trust the capture it queued. Failures stay pending, so the payload - not [DockSpotMemory.markDirty] - is what a retry writes.
-     */
+    /** A flush that began during the restore stays on its spots-only path even if restoration finishes while its spot read suspends. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun aRestoreFinishingDuringTheSpotReadLeavesTheFallbackLayoutAlone() =
+        runTest {
+            val state = newState()
+            val session = GameDockSession().apply { this.state = state }
+            val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
+            reconcile(state, open, register(state), session.spots)
+            session.markProgrammaticLayout()
+            // The user's close is recorded as their own replacing spot change, as a close flush does.
+            session.noteUserWindowClosed("thoughts")
+            session.programmaticLayout { session.applyPendingPaneCloses(state) }
+            val reading = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            var layoutWrites = 0
+            var savedSpots: String? = null
+            backgroundScope.launch {
+                session.flushPendingArrangement(
+                    {
+                        layoutWrites += 1
+                        true
+                    },
+                    {
+                        savedSpots = it
+                        true
+                    },
+                    acceptConditional,
+                    loadSpots = {
+                        reading.complete(Unit)
+                        release.await()
+                        DockSpotMemory().apply { remember("room", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f)) }.encode()
+                    },
+                )
+            }
+            testScheduler.runCurrent()
+            assertTrue(reading.isCompleted, "the flush must be suspended in its spot read")
+            // Restoration finishes while the read is in flight; the flush captured its fallback layout before it.
+            session.restoreFinished.complete(Unit)
+            release.complete(Unit)
+            testScheduler.runCurrent()
+
+            assertEquals(0, layoutWrites, "the restore must keep the fallback arrangement out of storage")
+            val restored = DockSpotMemory().apply { restore(savedSpots) }
+            assertNotNull(restored.peek("thoughts"), "the closed pane's spot must be written")
+            assertNotNull(restored.peek("room"), "the saved spot read during the flush must survive")
+        }
+
+    /** A capture taken during a spots write must retire the set that write confirms, not replay it over newer spots. */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
     fun aCaptureDuringASpotsWriteDoesNotReplayTheSpotsItConfirms() =
