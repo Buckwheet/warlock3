@@ -306,6 +306,31 @@ internal class GameDockSession {
         }
     }
 
+    /**
+     * Applies [saved] as the session's restore pass, recording storage's copy and the detached panes
+     * the pass opens without bounds: their first placement is the platform's, not a user edit.
+     *
+     * A test calls this without the fallback reconcile the bridge runs afterwards, so the
+     * registration it asserts is this pass's own and not a later pass's.
+     */
+    internal fun restoreArrangement(
+        state: DockState,
+        saved: String?,
+        openWindows: Map<String, OpenGameWindow>,
+        registerWindow: (String, AnchorId?) -> Unit,
+    ): Boolean {
+        var restored = false
+        // As a programmatic pass, so a detached pane the reconcile opens is recorded as waiting for
+        // the platform to place it: its initial bounds are not a user move.
+        programmaticLayout {
+            restored = applyRestoredLayout(state, saved, openWindows, registerWindow, spots)
+        }
+        // Only an arrangement storage actually returned is already saved; a first session's default
+        // layout is still this session's to write on close.
+        if (restored && saved != null) recordStoredLayout(saved)
+        return restored
+    }
+
     /** Latches a user edit when the live arrangement shows one, unless a pass of ours made it. */
     fun noteLiveLayout(current: PersistedApplicationLayout?) {
         if (!inProgrammaticLayout && hasUserEditSinceBaseline(current)) hasUserEdit = true
@@ -845,16 +870,11 @@ internal fun rememberGameDockState(
                 // Before the restore, so the reconcile inside it can already put a window the
                 // character closed in an earlier session back where they left it.
                 spots.restore(runCatching { viewModel.loadDockSpots() }.getOrNull())
-                var restored = false
                 // As a programmatic pass, so a detached pane the reconcile opens is recorded as
                 // waiting for the platform to place it: its initial bounds are not a user move, and
-                // must not let this tab save its restored arrangement over a newer one.
-                dock.programmaticLayout {
-                    restored = applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots)
-                }
-                // Only an arrangement storage actually returned is already saved; a first session's
-                // default layout is still this session's to write on close.
-                if (restored && saved != null) dock.recordStoredLayout(saved)
+                // must not let this tab save its restored arrangement over a newer one. Only an
+                // arrangement storage actually returned is already saved.
+                dock.restoreArrangement(state, saved, liveOpenWindows(), ::registerWindow)
                 restoreFinished.complete(Unit)
                 dock.saveArrangement(
                     viewModel::saveDockLayout,

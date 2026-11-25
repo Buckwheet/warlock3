@@ -796,11 +796,9 @@ class GameDockingTest {
                 newState().also { reconcile(it, announced, register(it), DockSpotMemory()) }.captureLayout(),
             )
         val session = GameDockSession().apply { this.state = state }
-        // Only the restore pass runs: the later reconcile the bridge makes is left out, so this
-        // cannot pass on a registration some other pass performed.
-        session.programmaticLayout {
-            applyRestoredLayout(state, saved, windows, register(state), session.spots)
-        }
+        // Production's restore pass, without the fallback reconcile the bridge runs after it: the
+        // placement below cannot pass on a registration some later pass made.
+        assertTrue(session.restoreArrangement(state, saved, windows, register(state)))
         val detached = assertNotNull(state.layout.floatingWindows.singleOrNull())
         assertNull(detached.bounds, "the restore must leave the platform to place the new pane")
 
@@ -809,6 +807,14 @@ class GameDockingTest {
         assertFalse(
             session.hasUserEditSinceBaseline(state.captureLayout()),
             "the first placement of a pane the restore opened must not look like a user edit",
+        )
+
+        // A real move still is one, so the assertion above is not passing merely because the restore
+        // recorded no baseline at all.
+        state.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.North)
+        assertTrue(
+            session.hasUserEditSinceBaseline(state.captureLayout()),
+            "the restore must have recorded the baseline the placement was measured against",
         )
     }
 
