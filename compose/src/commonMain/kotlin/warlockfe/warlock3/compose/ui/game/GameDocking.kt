@@ -78,6 +78,7 @@ import warlockfe.warlock3.compose.ui.window.StreamWindowData
 import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.compose.ui.window.WindowView
 import warlockfe.warlock3.compose.util.LocalBaseStyle
+import warlockfe.warlock3.core.prefs.repositories.ConditionalWriteResult
 import warlockfe.warlock3.core.text.toStyleDefinition
 import warlockfe.warlock3.core.window.WindowLocation
 import kotlin.concurrent.Volatile
@@ -345,13 +346,26 @@ internal class GameDockSession {
         val version: Long,
     )
 
+    /**
+     * What a written layout may replace. [Replace] is the user's own move; [Conditional] writes only
+     * while storage still holds [expected] (null: no record), so an automatic change - the default
+     * dock, or a pane the game opened - cannot put this tab's copy over what another tab saved.
+     */
+    private sealed interface WritePolicy {
+        data object Replace : WritePolicy
+
+        data class Conditional(
+            val expected: String?,
+        ) : WritePolicy
+    }
+
     private data class PendingArrangement(
         val layout: String,
         val spots: PendingSpots?,
         val change: Long,
         // The policy it was captured with: a retry after a failed write must not turn an untouched
         // default into a replacing write just because an observer has since latched an edit.
-        val onlyIfAbsent: Boolean,
+        val policy: WritePolicy,
     )
 
     // The layout storage last accepted, and under which policy. [storedLayout] stays null for an
@@ -362,16 +376,19 @@ internal class GameDockSession {
 
     private data class ConfirmedLayout(
         val layout: String,
-        val onlyIfAbsent: Boolean,
+        val policy: WritePolicy,
     )
 
-    /** Whether storage already took [layout] under [onlyIfAbsent], so only the spots beside it are owed. */
+    /** The policy for a capture: a user move replaces, an automatic change stays conditional. */
+    private fun policyFor(edited: Boolean): WritePolicy = if (edited) WritePolicy.Replace else WritePolicy.Conditional(storedLayout)
+
+    /** Whether storage already took [layout] under [policy], so only the spots beside it are owed. */
     private fun layoutStored(
         layout: String,
-        onlyIfAbsent: Boolean,
+        policy: WritePolicy,
     ): Boolean =
         layout == storedLayout ||
-            confirmedLayout?.let { it.layout == layout && it.onlyIfAbsent == onlyIfAbsent } == true
+            confirmedLayout?.let { it.layout == layout && it.policy == policy } == true
 
     /**
      * The spots a new capture carries: a newly dirty set is encoded once at a fresh version, and
@@ -414,7 +431,7 @@ internal class GameDockSession {
     suspend fun saveArrangement(
         saveLayout: suspend (String) -> Boolean,
         saveSpots: suspend (String) -> Boolean,
-        saveLayoutIfAbsent: suspend (String) -> Boolean,
+        saveLayoutIfMatches: suspend (String?, String) -> ConditionalWriteResult,
     ) {
         val state = state ?: return
         snapshotFlow { state.layout }
@@ -426,20 +443,21 @@ internal class GameDockSession {
                     capturedSpots(),
                     ++observedChanges,
                     // The live edit decision now, not whatever an observer has had time to latch:
-                    // a move beats both, and a default must stay conditional while nothing moved.
-                    storedLayout == null && !hasUserEdit && !hasUserEditSinceBaseline(captured),
+                    // a move replaces, and an automatic change - a default, or a pane the game
+                    // opened - stays conditional on the record this session believes is stored.
+                    policyFor(hasUserEdit || hasUserEditSinceBaseline(captured)),
                 ).also { pendingSave = it }
             }.debounce(saveDebounce)
             .collect { arrangement ->
                 saveMutex.withLock {
                     // Only what storage still lacks. A layout a close already confirmed is skipped
                     // even for a capture queued before that close: writing it would put the
-                    // superseded arrangement back over the one the close stored. A conditional write
-                    // leaves [storedLayout] null, so ask [layoutStored] instead - a duplicate of an
-                    // if-absent write that fails again would take the spots owed beside it down.
+                    // superseded arrangement back over the one the close stored. A conflict leaves
+                    // [storedLayout] unchanged, so ask [layoutStored] instead - a duplicate write
+                    // against the same record would fail again and take the spots owed beside it down.
                     val writeNeeded =
                         arrangement.change > flushedLayoutChanges &&
-                            !layoutStored(arrangement.layout, arrangement.onlyIfAbsent)
+                            !layoutStored(arrangement.layout, arrangement.policy)
                     // The newest set still owed, read now: a write that finished while this one waited
                     // out its debounce may already have stored the capture's own set, and a close may
                     // hold a newer one - the retry writes that, not what this capture happened to
@@ -451,19 +469,16 @@ internal class GameDockSession {
                     // A failed save keeps the change pending, so closing retries it once storage
                     // recovers, rather than recording a write that never landed as saved.
                     if (writeNeeded &&
-                        !writeLayout(arrangement.layout, arrangement.onlyIfAbsent, saveLayout, saveLayoutIfAbsent)
+                        !storeLayout(arrangement.layout, arrangement.policy, saveLayout, saveLayoutIfMatches)
                     ) {
                         return@collect
                     }
-                    // The layout reached storage, so record it now, before the spots write: a failed
-                    // spots write must leave only them pending, or a user undoing back to the earlier
-                    // arrangement would compare equal to what this session still calls stored and the
-                    // close would skip writing the undo, leaving this arrangement in the database.
-                    if (writeNeeded) {
-                        confirmedLayout = ConfirmedLayout(arrangement.layout, arrangement.onlyIfAbsent)
-                        if (!arrangement.onlyIfAbsent) storedLayout = arrangement.layout
-                        flushedLayoutChanges = maxOf(flushedLayoutChanges, arrangement.change)
-                    }
+                    // The layout write completed - stored, or declined in favour of another tab's
+                    // record - so record it now, before the spots write: a failed spots write must
+                    // leave only them pending, or a user undoing back to the earlier arrangement
+                    // would compare equal to what this session still calls stored and the close
+                    // would skip writing the undo, leaving this arrangement in the database.
+                    if (writeNeeded) flushedLayoutChanges = maxOf(flushedLayoutChanges, arrangement.change)
                     if (spotsToSave != null && !saveSpots(spotsToSave.payload)) return@collect
                     if (pendingSave === arrangement) pendingSave = null
                     // After the pending set is cleared, so confirmation only scrubs a newer capture.
@@ -477,35 +492,54 @@ internal class GameDockSession {
     }
 
     /**
-     * Writes [layout] with the policy the change was captured under. An untouched default is an
-     * if-absent write, so a tab that only shows what it restored cannot put its copy over one another
-     * tab saved. Every other arrangement is the user's and replaces what is there.
+     * Writes [layout] with the policy it was captured under, then records the outcome. A user move
+     * replaces what is there; anything automatic is written only while storage still holds the
+     * record this session read or last wrote, so a tab showing the default it restored - or one
+     * whose reconcile opened a pane the game announced - cannot replace a newer arrangement another
+     * tab saved. A conflict is a completed write too: storage kept another tab's record, so this
+     * session records that it owes nothing for this layout rather than retrying over it.
+     *
+     * False only when storage could not be reached, leaving the change pending for the retry.
      */
-    private suspend fun writeLayout(
+    private suspend fun storeLayout(
         layout: String,
-        onlyIfAbsent: Boolean,
+        policy: WritePolicy,
         saveLayout: suspend (String) -> Boolean,
-        saveLayoutIfAbsent: suspend (String) -> Boolean,
-    ): Boolean =
-        if (onlyIfAbsent) {
-            saveLayoutIfAbsent(layout)
-        } else {
-            saveLayout(layout)
+        saveLayoutIfMatches: suspend (String?, String) -> ConditionalWriteResult,
+    ): Boolean {
+        val outcome =
+            when (policy) {
+                WritePolicy.Replace -> {
+                    if (saveLayout(layout)) ConditionalWriteResult.Applied else ConditionalWriteResult.Failed
+                }
+
+                is WritePolicy.Conditional -> {
+                    saveLayoutIfMatches(policy.expected, layout)
+                }
+            }
+        when (outcome) {
+            ConditionalWriteResult.Failed -> return false
+            ConditionalWriteResult.Applied -> storedLayout = layout
+            ConditionalWriteResult.Conflicted -> Unit
         }
+        confirmedLayout = ConfirmedLayout(layout, policy)
+        return true
+    }
 
     /**
      * Writes the arrangement a close would otherwise take with it. Once the restore has finished, or
      * the live dock shows a move, that is read live: a move on the way out can still be waiting for
      * snapshotFlow. With the restore still pending and nothing moved, only a recorded change is
      * written, so the default dock cannot replace the character's saved arrangement. Either way only
-     * a layout storage does not already hold is written, and a default write is conditional on there
-     * still being no record: an untouched tab must not replay its older arrangement over one another
-     * tab has since saved.
+     * a layout storage does not already hold is written, and an automatic change is conditional on
+     * the record this session still believes is stored: an untouched tab - or one whose reconcile
+     * opened a pane the game announced - must not replace an arrangement another tab has since
+     * saved.
      */
     suspend fun flushPendingArrangement(
         saveLayout: suspend (String) -> Boolean,
         saveSpots: suspend (String) -> Boolean,
-        saveLayoutIfAbsent: suspend (String) -> Boolean,
+        saveLayoutIfMatches: suspend (String?, String) -> ConditionalWriteResult,
     ) {
         saveMutex.withLock {
             val dock = state
@@ -519,7 +553,7 @@ internal class GameDockSession {
                 val written = observedChanges
                 val layout = DockingPersistence.encode(live)
                 val spotsToSave = capturedSpots()
-                val onlyIfAbsent = storedLayout == null && !edited
+                val policy = policyFor(edited)
                 // Retain the whole arrangement before writing: encoding spends the spot change, so
                 // a write that fails must leave both parts pending rather than losing the spots it
                 // just took with its return. A newer capture recorded meanwhile keeps its place,
@@ -528,15 +562,13 @@ internal class GameDockSession {
                     pendingSave
                         ?.takeIf { it.change > written }
                         ?.let { it.copy(spots = newerSpots(it.spots, spotsToSave)) }
-                        ?: PendingArrangement(layout, spotsToSave, written, onlyIfAbsent)
-                if (!layoutStored(layout, onlyIfAbsent)) {
-                    if (!writeLayout(layout, onlyIfAbsent, saveLayout, saveLayoutIfAbsent)) return
+                        ?: PendingArrangement(layout, spotsToSave, written, policy)
+                if (!layoutStored(layout, policy) && !storeLayout(layout, policy, saveLayout, saveLayoutIfMatches)) {
+                    return
                 }
-                confirmedLayout = ConfirmedLayout(layout, onlyIfAbsent)
                 // Storage holds the layout now, whichever branch wrote it: say so before the spots,
                 // so their failure leaves only them pending for the retry - and so a capture queued
                 // before this close cannot write its older arrangement while that retry is owed.
-                if (!onlyIfAbsent) storedLayout = layout
                 flushedLayoutChanges = maxOf(flushedLayoutChanges, written)
                 if (spotsToSave != null && !saveSpots(spotsToSave.payload)) return
                 pendingSave = pendingSave?.takeIf { it.change > written }
@@ -544,13 +576,13 @@ internal class GameDockSession {
                 return
             }
             val arrangement = pendingSave ?: return
-            if (!layoutStored(arrangement.layout, arrangement.onlyIfAbsent)) {
-                if (!writeLayout(arrangement.layout, arrangement.onlyIfAbsent, saveLayout, saveLayoutIfAbsent)) return
+            if (!layoutStored(arrangement.layout, arrangement.policy) &&
+                !storeLayout(arrangement.layout, arrangement.policy, saveLayout, saveLayoutIfMatches)
+            ) {
+                return
             }
-            confirmedLayout = ConfirmedLayout(arrangement.layout, arrangement.onlyIfAbsent)
             // Recorded before the spots write, so a spots failure cannot let a later undo look
             // already stored and be skipped by the close that follows.
-            if (!arrangement.onlyIfAbsent) storedLayout = arrangement.layout
             flushedLayoutChanges = maxOf(flushedLayoutChanges, arrangement.change)
             val spots = arrangement.spots
             if (spots != null && !saveSpots(spots.payload)) return
@@ -772,7 +804,7 @@ internal fun rememberGameDockState(
                 dock.saveArrangement(
                     viewModel::saveDockLayout,
                     viewModel::saveDockSpots,
-                    viewModel::saveDefaultDockLayoutIfAbsent,
+                    viewModel::saveDockLayoutIfMatches,
                 )
             }
             // Hold the first layout pass for the restore, so early windows do not flash into

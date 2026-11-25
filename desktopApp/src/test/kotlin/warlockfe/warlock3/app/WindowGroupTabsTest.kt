@@ -783,39 +783,48 @@ class WindowGroupTabsTest {
     private class StubGameServer : AutoCloseable {
         private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
         private val accepted = mutableListOf<Socket>()
+        private val readers = mutableListOf<Thread>()
+        private val acceptThread: Thread
         val port: Int = server.localPort
 
         /** Completes once the client's handshake lines have landed, so a close cannot race their write. */
         val handshakeReceived = CompletableDeferred<Unit>()
 
         init {
-            thread(isDaemon = true, name = "stub-game-server") {
-                runCatching {
-                    while (true) {
-                        val socket = server.accept()
-                        synchronized(accepted) { accepted += socket }
-                        thread(isDaemon = true) {
-                            runCatching {
-                                val input = socket.getInputStream()
-                                val buffer = ByteArray(256)
-                                var lines = 0
-                                while (lines < 2) { // the key and the client's feature line
-                                    val read = input.read(buffer)
-                                    if (read < 0) break
-                                    for (i in 0 until read) if (buffer[i] == '\n'.code.toByte()) lines++
+            acceptThread =
+                thread(isDaemon = true, name = "stub-game-server") {
+                    runCatching {
+                        while (true) {
+                            val socket = server.accept()
+                            synchronized(accepted) { accepted += socket }
+                            val reader =
+                                thread(isDaemon = true) {
+                                    runCatching {
+                                        val input = socket.getInputStream()
+                                        val buffer = ByteArray(256)
+                                        var lines = 0
+                                        while (lines < 2) { // the key and the client's feature line
+                                            val read = input.read(buffer)
+                                            if (read < 0) break
+                                            for (i in 0 until read) if (buffer[i] == '\n'.code.toByte()) lines++
+                                        }
+                                        handshakeReceived.complete(Unit)
+                                        input.readBytes() // keep the socket open for the game session
+                                    }
                                 }
-                                handshakeReceived.complete(Unit)
-                                input.readBytes() // keep the socket open for the game session
-                            }
+                            synchronized(readers) { readers += reader }
                         }
                     }
                 }
-            }
         }
 
         override fun close() {
             runCatching { server.close() }
+            // Join the accept thread before draining: a socket it has accepted but not yet recorded
+            // would otherwise escape the close. Its readers exit once their sockets close below.
+            runCatching { acceptThread.join(5_000) }
             synchronized(accepted) { accepted.forEach { runCatching { it.close() } } }
+            synchronized(readers) { readers.forEach { runCatching { it.join(5_000) } } }
         }
     }
 

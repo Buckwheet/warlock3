@@ -56,3 +56,26 @@ suspend fun persistToDatabaseResult(
             false
         }
     }
+
+/**
+ * [persistToDatabaseResult] for a write that reports its own outcome, such as a compare-and-set
+ * whose "did not match" is an ordinary result rather than a failure. Only a thrown error, which
+ * leaves the outcome unknown and so must be retried, becomes [failed].
+ */
+suspend fun <T> persistToDatabaseOutcome(
+    problems: SettingsProblems,
+    what: String,
+    failed: T,
+    write: suspend () -> T,
+): T =
+    withContext(NonCancellable) {
+        try {
+            write().also { problems.recordSuccess() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            logger.e(e) { "Failed to save $what" }
+            problems.recordSaveFailure(what = what, reason = e.describeForUser())
+            failed
+        }
+    }

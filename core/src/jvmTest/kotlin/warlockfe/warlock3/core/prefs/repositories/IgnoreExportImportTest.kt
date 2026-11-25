@@ -187,6 +187,13 @@ private object EmptyCharacterSettingDao : CharacterSettingDao {
 
     override suspend fun insertIfAbsent(characterSetting: CharacterSettingEntity): Long = -1
 
+    override suspend fun updateIfMatches(
+        characterId: String,
+        key: String,
+        expected: String,
+        value: String,
+    ): Int = 0
+
     override suspend fun delete(
         key: String,
         characterId: String,

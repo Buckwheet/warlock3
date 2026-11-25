@@ -110,6 +110,7 @@ import warlockfe.warlock3.core.prefs.repositories.AliasRepository
 import warlockfe.warlock3.core.prefs.repositories.CharacterSettingsRepository
 import warlockfe.warlock3.core.prefs.repositories.ClientSettingRepository
 import warlockfe.warlock3.core.prefs.repositories.CommandHistoryRepository
+import warlockfe.warlock3.core.prefs.repositories.ConditionalWriteResult
 import warlockfe.warlock3.core.prefs.repositories.ConnectionRepository
 import warlockfe.warlock3.core.prefs.repositories.DEFAULT_MAX_TYPE_AHEAD
 import warlockfe.warlock3.core.prefs.repositories.MAX_TYPE_AHEAD_KEY
@@ -1735,13 +1736,16 @@ class GameViewModel(
         } ?: false
 
     /**
-     * Writes the default arrangement for a character that has none yet, without replacing one
-     * another tab saved in the meantime. True also when the existing record was kept, which is a
-     * successful no-op: either way this tab has nothing further to say about the arrangement.
+     * Writes the arrangement only while storage still holds [expected] (`null`: no record yet), so
+     * an automatic change - the default dock, or a pane the game opened - cannot replace one another
+     * tab saved in the meantime. A conflict says this tab has nothing further to say about it.
      */
-    suspend fun saveDefaultDockLayoutIfAbsent(layout: String): Boolean {
-        val characterId = client.characterId.value ?: return false
-        return characterSettingsRepository.saveIfAbsent(characterId, DOCK_LAYOUT_KEY, layout)
+    suspend fun saveDockLayoutIfMatches(
+        expected: String?,
+        layout: String,
+    ): ConditionalWriteResult {
+        val characterId = client.characterId.value ?: return ConditionalWriteResult.Failed
+        return characterSettingsRepository.saveIfMatches(characterId, DOCK_LAYOUT_KEY, expected, layout)
     }
 
     /** Shared handling for a clickable game-text action (command link or menu). */
@@ -1892,7 +1896,7 @@ class GameViewModel(
         // collection that would have saved it. This runs here rather than from the composition
         // because callers await close() before tearing the window down (and, on the last window,
         // before exiting the process), so the write is ordered ahead of both.
-        dockSession.flushPendingArrangement(::saveDockLayout, ::saveDockSpots, ::saveDefaultDockLayoutIfAbsent)
+        dockSession.flushPendingArrangement(::saveDockLayout, ::saveDockSpots, ::saveDockLayoutIfMatches)
         phoneTabOrderWriter.flush()
         // If a reconnect is still in flight (e.g. the user returned to the dashboard while it was
         // running), cancel it first so the in-progress attempt is unwound: cancellation runs the

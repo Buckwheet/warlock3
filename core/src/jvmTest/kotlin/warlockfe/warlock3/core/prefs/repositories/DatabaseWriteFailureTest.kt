@@ -366,6 +366,13 @@ private object FailingCharacterSettingDao : CharacterSettingDao {
 
     override suspend fun insertIfAbsent(characterSetting: CharacterSettingEntity): Long = unwritable()
 
+    override suspend fun updateIfMatches(
+        characterId: String,
+        key: String,
+        expected: String,
+        value: String,
+    ): Int = unwritable()
+
     override suspend fun delete(
         key: String,
         characterId: String,

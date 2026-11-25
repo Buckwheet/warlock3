@@ -9,6 +9,7 @@ import warlockfe.warlock3.core.prefs.config.toBaseStyleLayer
 import warlockfe.warlock3.core.prefs.dao.CharacterSettingDao
 import warlockfe.warlock3.core.prefs.models.CharacterSettingEntity
 import warlockfe.warlock3.core.prefs.persistToDatabase
+import warlockfe.warlock3.core.prefs.persistToDatabaseOutcome
 import warlockfe.warlock3.core.prefs.persistToDatabaseResult
 import warlockfe.warlock3.core.text.FontConfig
 import warlockfe.warlock3.core.text.StyleLayer
@@ -27,6 +28,13 @@ data class MainWindowBounds(
     val width: Int,
     val height: Int,
 )
+
+/**
+ * The outcome of a conditional save: [Applied] means storage took the value, [Conflicted] means it
+ * still held a different one and was left alone (also a completed write, but not this one), and
+ * [Failed] means storage could not be reached, so the value is still owed.
+ */
+enum class ConditionalWriteResult { Applied, Conflicted, Failed }
 
 /**
  * Per-character settings. The two user-editable scalars ([MAX_TYPE_AHEAD_KEY],
@@ -97,18 +105,43 @@ class CharacterSettingsRepository(
         characterId: String,
         key: String,
         value: String,
-    ): Boolean =
+    ): Boolean = saveIfMatches(characterId, key, null, value) != ConditionalWriteResult.Failed
+
+    /**
+     * Stores [value] only while the character's value for [key] still equals [expected] (`null`:
+     * there is no record), so an automatic write cannot replace what another session has stored
+     * since. [ConditionalWriteResult.Conflicted] says the record differs and was left alone;
+     * [ConditionalWriteResult.Failed] says storage could not be reached and the write is still owed.
+     */
+    suspend fun saveIfMatches(
+        characterId: String,
+        key: String,
+        expected: String?,
+        value: String,
+    ): ConditionalWriteResult =
         when (key) {
             MAX_TYPE_AHEAD_KEY, SCRIPT_COMMAND_PREFIX_KEY -> {
-                save(characterId, key, value)
-                true
+                // The TOML settings have no conditional write: compare the current value first,
+                // then save, which is as close as their read-modify-write store gets.
+                if (get(characterId, key) != expected) {
+                    ConditionalWriteResult.Conflicted
+                } else {
+                    save(characterId, key, value)
+                    ConditionalWriteResult.Applied
+                }
             }
 
             else -> {
-                persistToDatabaseResult(settingsProblems, "this character's settings") {
-                    characterSettingsQueries.insertIfAbsent(
-                        CharacterSettingEntity(characterId = characterId, key = key, value = value),
-                    )
+                persistToDatabaseOutcome(settingsProblems, "this character's settings", ConditionalWriteResult.Failed) {
+                    val applied =
+                        if (expected == null) {
+                            characterSettingsQueries.insertIfAbsent(
+                                CharacterSettingEntity(characterId = characterId, key = key, value = value),
+                            ) != -1L
+                        } else {
+                            characterSettingsQueries.updateIfMatches(characterId, key, expected, value) > 0
+                        }
+                    if (applied) ConditionalWriteResult.Applied else ConditionalWriteResult.Conflicted
                 }
             }
         }

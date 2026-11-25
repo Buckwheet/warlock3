@@ -35,6 +35,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -236,7 +237,7 @@ class GameDockingBridgeTest {
                 assertEquals(WindowLocation.RIGHT.anchor, currentAnchorOf(returned.layout.mainWindow.root!!, "thoughts"))
             } finally {
                 viewModel?.let { runBlocking { it.close() } }
-                container?.let { runBlocking { it.close() } }
+                closeContainer(container)
                 database.close()
                 dir.toFile().deleteRecursively()
             }
@@ -324,7 +325,7 @@ class GameDockingBridgeTest {
                 // Release first: every close waits for the dock's own (UI-dispatched) scope.
                 edt.release()
                 model?.let { runBlocking { it.close() } }
-                container?.let { runBlocking { it.close() } }
+                closeContainer(container)
                 database.close()
                 dir.toFile().deleteRecursively()
             }
@@ -377,7 +378,7 @@ class GameDockingBridgeTest {
                 // Release first: the close below waits for the dock's own (UI-dispatched) scope.
                 edt.release()
                 model?.let { runBlocking { it.close() } }
-                container?.let { runBlocking { it.close() } }
+                closeContainer(container)
                 database.close()
                 dir.toFile().deleteRecursively()
             }
@@ -448,7 +449,7 @@ class GameDockingBridgeTest {
             } finally {
                 edt.release()
                 model?.let { runBlocking { it.close() } }
-                container?.let { runBlocking { it.close() } }
+                closeContainer(container)
                 database.close()
                 dir.toFile().deleteRecursively()
             }
@@ -521,7 +522,7 @@ class GameDockingBridgeTest {
             } finally {
                 edt.release()
                 model?.let { runBlocking { it.close() } }
-                container?.let { runBlocking { it.close() } }
+                closeContainer(container)
                 database.close()
                 dir.toFile().deleteRecursively()
             }
@@ -610,7 +611,7 @@ class GameDockingBridgeTest {
             } finally {
                 edt.release()
                 model?.let { runBlocking { it.close() } }
-                container?.let { runBlocking { it.close() } }
+                closeContainer(container)
                 database.close()
                 dir.toFile().deleteRecursively()
             }
@@ -671,7 +672,7 @@ class GameDockingBridgeTest {
                 )
             } finally {
                 model?.let { runBlocking { it.close() } }
-                container?.let { runBlocking { it.close() } }
+                closeContainer(container)
                 database.close()
                 dir.toFile().deleteRecursively()
             }
@@ -754,7 +755,7 @@ class GameDockingBridgeTest {
                 // Let the dock job's finally out even when an assertion failed, so close can join it.
                 letDockFinish.complete(Unit)
                 model?.let { runBlocking { it.close() } }
-                container?.let { runBlocking { it.close() } }
+                closeContainer(container)
                 database.close()
                 dir.toFile().deleteRecursively()
             }
@@ -807,7 +808,7 @@ class GameDockingBridgeTest {
                 assertTrue(client.closed, "the cancelled reconnect must release the old client before retirement")
             } finally {
                 model?.let { runBlocking { it.close() } }
-                container?.let { runBlocking { it.close() } }
+                closeContainer(container)
                 database.close()
                 dir.toFile().deleteRecursively()
             }
@@ -845,9 +846,8 @@ class GameDockingBridgeTest {
                 val movedTab = connectTab(container)
                 untouched = untouchedTab
                 moved = movedTab
-                // The untouched tab never gets its own debounced save: whatever it holds when it
-                // closes is what its close would write.
-                untouchedTab.dockSession.saveDebounce = 1.hours
+                // Long enough that a capture's wait is observable, short enough to let it run.
+                untouchedTab.dockSession.saveDebounce = 500.milliseconds
                 movedTab.dockSession.saveDebounce = 20.milliseconds
                 // Both tabs restore the same windows, so neither reconcile changes anything: the
                 // untouched tab's only claim on the records is the copy it loaded.
@@ -896,7 +896,23 @@ class GameDockingBridgeTest {
                 runBlocking { withTimeout(5_000) { movedTab.close() } }
                 moved = null
 
-                // The untouched tab closes afterwards, with nothing new to say about either record.
+                // The untouched tab comes back on screen and the game opens a pane: an automatic
+                // reconcile, not a user edit. Both its debounced write and its close stay
+                // conditional on the copy it restored, so neither replaces the moved tab's record.
+                shown.value = untouchedTab
+                waitForIdle()
+                runOnIdle { untouchedTab.openWindow("room") }
+                waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("room")) == true }
+                waitUntil(timeoutMillis = 5_000) { untouchedTab.dockSession.hasPendingSave }
+                waitUntil(timeoutMillis = 5_000) { !untouchedTab.dockSession.hasPendingSave }
+                assertEquals(
+                    savedLayout,
+                    runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) },
+                    "an automatic pane change must not replace the newer arrangement",
+                )
+
+                shown.value = null
+                waitForIdle()
                 runBlocking { withTimeout(5_000) { untouchedTab.close() } }
                 untouched = null
 
@@ -913,7 +929,7 @@ class GameDockingBridgeTest {
             } finally {
                 untouched?.let { runBlocking { it.close() } }
                 moved?.let { runBlocking { it.close() } }
-                container?.let { runBlocking { it.close() } }
+                closeContainer(container)
                 database.close()
                 dir.toFile().deleteRecursively()
             }
@@ -1015,7 +1031,7 @@ class GameDockingBridgeTest {
             } finally {
                 untouched?.let { runBlocking { it.close() } }
                 moved?.let { runBlocking { it.close() } }
-                container?.let { runBlocking { it.close() } }
+                closeContainer(container)
                 database.close()
                 dir.toFile().deleteRecursively()
             }
@@ -1082,7 +1098,7 @@ class GameDockingBridgeTest {
                 )
             } finally {
                 model?.let { runBlocking { it.close() } }
-                container?.let { runBlocking { it.close() } }
+                closeContainer(container)
                 database.close()
                 dir.toFile().deleteRecursively()
             }
@@ -1202,7 +1218,7 @@ class GameDockingBridgeTest {
                 // Release first: the close below waits for the dock's own (UI-dispatched) scope.
                 edt.release()
                 model?.let { runBlocking { it.close() } }
-                container?.let { runBlocking { it.close() } }
+                closeContainer(container)
                 database.close()
                 dir.toFile().deleteRecursively()
             }
@@ -1312,7 +1328,7 @@ class GameDockingBridgeTest {
                 // Release first: the close below waits for the dock's own (UI-dispatched) scope.
                 edt.release()
                 model?.let { runBlocking { it.close() } }
-                container?.let { runBlocking { it.close() } }
+                closeContainer(container)
                 database.close()
                 dir.toFile().deleteRecursively()
             }
@@ -1385,6 +1401,21 @@ class GameDockingBridgeTest {
                 ),
             ),
         )
+    }
+
+    /**
+     * Stops the container's own scope - initialization and the settings watchers run on it, and
+     * [AppContainer.close] leaves it running - then closes the container, before the database it
+     * uses is closed.
+     */
+    private fun closeContainer(container: AppContainer?) {
+        container ?: return
+        runBlocking {
+            withContext(NonCancellable) {
+                container.externalScope.coroutineContext[Job]?.cancelAndJoin()
+                container.close()
+            }
+        }
     }
 
     private fun appContainer(db: PrefsDatabase): AppContainer {
