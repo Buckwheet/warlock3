@@ -1756,6 +1756,54 @@ class GameDockingTest {
         }
 
     /**
+     * The direct close retry must recognise the conditional write too: if it falls back to comparing
+     * `storedLayout` alone - which an if-absent write leaves null - a second close repeats the layout
+     * write the first one landed, and a repeat that failed again would take the owed spots with it.
+     */
+    @Test
+    fun aDirectCloseRetryAfterAnIfAbsentLayoutWriteDoesNotRepeatIt() =
+        runTest {
+            val state = newState()
+            val session = GameDockSession().apply { this.state = state }
+            val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
+            reconcile(state, open, register(state), session.spots)
+            session.restoreFinished.complete(Unit)
+            reconcile(state, open - "thoughts", register(state), session.spots)
+            val close = DockingPersistence.encode(state.captureLayout())
+
+            val replacingWrites = mutableListOf<String>()
+            val conditionalWrites = mutableListOf<String>()
+            val spotWrites = mutableListOf<String>()
+            val save: suspend (String) -> Boolean = {
+                replacingWrites += it
+                true
+            }
+            // The close stores its default conditionally, then its spots write fails.
+            session.flushPendingArrangement(save, { false }, {
+                conditionalWrites += it
+                true
+            })
+            assertTrue(session.hasPendingSave, "a failed spots write must leave the arrangement owed")
+            assertEquals(1, conditionalWrites.size, "the close must make exactly one conditional layout attempt")
+
+            // The next close reaches the same live layout: the write the first one landed must not be
+            // repeated, so only the spots still owed are written.
+            session.flushPendingArrangement(save, {
+                spotWrites += it
+                true
+            }, {
+                conditionalWrites += it
+                true
+            })
+
+            assertTrue(replacingWrites.isEmpty(), "an untouched tab must not replace the character's record")
+            assertEquals(listOf(close), conditionalWrites, "the retry must not write the confirmed layout again")
+            assertEquals(1, spotWrites.size, "the retry must save the spots the close dropped")
+            assertNotNull(DockSpotMemory().apply { restore(spotWrites.single()) }.peek("thoughts"))
+            assertFalse(session.hasPendingSave, "the retry must clear the spots it stored")
+        }
+
+    /**
      * A close persists the arrangement the live dock shows while the capture queued before it still
      * carries the superseded one, and the close's spots write fails. Releasing that capture must
      * retry the spots the close dropped without writing its pre-undo layout back over the one the
