@@ -1322,6 +1322,32 @@ class GameDockingTest {
         assertEquals(0, edits, "only the user's own close and open may mark a spot change")
     }
 
+    /**
+     * A user's close and reopen between passes leave the pane exactly where it was, so no pass
+     * docks it and retires its open intent the usual way. The intent must still be retired, or the
+     * game's later close and reopen spends that spot under the user's replacing write.
+     */
+    @Test
+    fun aCoalescedCloseAndReopenLeavesNoIntentForTheGamesLaterCycle() {
+        val state = newState()
+        val spots = DockSpotMemory()
+        var edits = 0
+        val intent = DockUserIntent { edits++ }
+        val base = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
+        val withPane = base + openWindows("logons" to WindowLocation.LEFT)
+        reconcile(state, withPane, register(state), spots)
+        // The user closes and reopens the pane before the next pass: it never leaves the tree.
+        intent.noteClosed("logons")
+        intent.noteOpened("logons")
+        reconcile(state, withPane, register(state), spots, intent)
+        // The game then closes it and reopens it at the spot that close remembered.
+        reconcile(state, base, register(state), spots, intent)
+        assertNotNull(spots.peek("logons"), "the game's close must record the pane's spot")
+        reconcile(state, withPane, register(state), spots, intent)
+        assertNull(spots.peek("logons"), "the game's reopen must spend the remembered spot")
+        assertEquals(0, edits, "the coalesced cycle must not leave intent for the game's reopen")
+    }
+
     /** A save that did not land hands the change back, so the close flush writes it again. */
     @Test
     fun aFailedSaveMakesTheSpotsWorthWritingAgain() {

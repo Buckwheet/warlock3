@@ -1918,12 +1918,18 @@ class GameViewModel(
         // runs, and its failure is rethrown at the end.
         val flushFailure =
             runCatching {
-                // A tab switch disposes the dock's reconcile collector, so a sidebar close can still
-                // be in the view model but not the dock tree. A mounted dock follows the list itself,
-                // and an explicit layout the user restored must not be undone by that list.
-                if (!dockSession.mounted) {
-                    dockSession.state?.let { dock ->
-                        dockSession.programmaticLayout {
+                // A sidebar close can land after the last reconcile pass, while the dock is still
+                // mounted: its tree still holds the pane, and the teardown below is about to stop
+                // the writer that would have noticed. Apply those closes before the flush captures
+                // the tree, or the close saves the pane as open and loses its spot.
+                dockSession.state?.let { dock ->
+                    dockSession.programmaticLayout {
+                        dockSession.applyPendingPaneCloses(dock)
+                        // A tab switch disposes the dock's reconcile collector, so a sidebar close
+                        // can still be in the view model but not the dock tree. A mounted dock
+                        // follows the list itself, and an explicit layout the user restored must
+                        // not be undone by that list.
+                        if (!dockSession.mounted) {
                             reconcile(
                                 dock,
                                 openGameWindows(_mainWindowUiState.value, _windowUiStates.value),

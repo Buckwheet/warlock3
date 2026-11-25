@@ -224,6 +224,9 @@ internal class DockUserIntent(
         closed.update { it + name }
     }
 
+    /** The user's closes the dock has not reconciled yet: the panes are still in its tree. */
+    fun pendingClosed(): Set<String> = closed.value
+
     /** [name]'s close has left the dock: if it recorded a spot, that spot is the user's. */
     fun consumeClosed(
         name: String,
@@ -307,6 +310,23 @@ internal class GameDockSession {
         windowId: WindowId,
     ) {
         dockableNamesOf(state, windowId).forEach { recordUserClose(state, it) }
+    }
+
+    /**
+     * Applies the user's closes the dock has not reconciled yet, taking those panes out of the tree.
+     *
+     * The mounted reconcile collector would do this on the next frame, but a close flushes the live
+     * tree first and then stops the writer: without this, the arrangement it saves still lists a
+     * pane the user closed, and the spot for it is never recorded.
+     */
+    fun applyPendingPaneCloses(state: DockState) {
+        userIntent.pendingClosed().forEach { name ->
+            val id = DockableId(name)
+            if (state.isOpen(id)) {
+                userIntent.consumeClosed(name, spots.remember(name, rememberedSpotOf(state, name)))
+                state.undock(id)
+            }
+        }
     }
 
     /** The game windows a floating window holds, so a close handler can hide them before removal. */
@@ -1283,6 +1303,10 @@ internal fun reconcile(
         // game-driven close and reopen spend one over another tab's newer spots.
         userIntent.consumeOpened(name, false)
     }
+    // Nothing left to place: an open intent still held names a pane that was already docked, so
+    // its reopen spent no spot. Retire it here too, or a later game close and reopen would spend
+    // the one that close remembers under the user's replacing write.
+    openWindows.keys.forEach { userIntent.consumeOpened(it, false) }
     closeEmptyDetachedWindows(state)
 }
 
