@@ -774,6 +774,44 @@ class GameDockingTest {
         assertTrue(state.isOpen(DockableId("thoughts")), "the docked windows come back too")
     }
 
+    // The restore's own reconcile opens a detached window the arrangement does not name without
+    // bounds, waiting for the platform to place its OS window, and the pass has to record that pane
+    // itself. The bridge runs a fallback reconcile straight after the restore; were that the only
+    // registration, the restore-time pass could open a pane nobody had exempted, so the platform's
+    // placement would look like a user edit that replaces another tab's newer arrangement.
+    @Test
+    fun aPlacementOfADetachedPaneTheRestoreOpenedIsNotAUserEdit() {
+        if (!assumeFloatingWindows()) return
+        val state = newState()
+        val windows =
+            openWindows(
+                MAIN_WINDOW_NAME to WindowLocation.CENTER,
+                "thoughts" to WindowLocation.LEFT,
+                "room" to WindowLocation.CENTER,
+                "equipment" to WindowLocation.DETACHED,
+            )
+        // A stored arrangement that does not name equipment, so the restore opens it detached.
+        val saved =
+            DockingPersistence.encode(
+                newState().also { reconcile(it, announced, register(it), DockSpotMemory()) }.captureLayout(),
+            )
+        val session = GameDockSession().apply { this.state = state }
+        // Only the restore pass runs: the later reconcile the bridge makes is left out, so this
+        // cannot pass on a registration some other pass performed.
+        session.programmaticLayout {
+            applyRestoredLayout(state, saved, windows, register(state), session.spots)
+        }
+        val detached = assertNotNull(state.layout.floatingWindows.singleOrNull())
+        assertNull(detached.bounds, "the restore must leave the platform to place the new pane")
+
+        // The platform places the OS window; nothing else ran in between.
+        state.setWindowBounds(detached.id, WindowBounds(40f, 50f, 520f, 400f))
+        assertFalse(
+            session.hasUserEditSinceBaseline(state.captureLayout()),
+            "the first placement of a pane the restore opened must not look like a user edit",
+        )
+    }
+
     // The same saved layout opened where there are no OS windows to put a detached window in: its
     // contents are grafted into the main window rather than dropped, so a character who detaches on
     // the desktop does not lose the window on their phone.

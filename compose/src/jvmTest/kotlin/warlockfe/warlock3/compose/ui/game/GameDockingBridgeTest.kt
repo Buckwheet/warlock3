@@ -962,22 +962,140 @@ class GameDockingBridgeTest {
                     "an automatic pane change must not replace the newer arrangement",
                 )
 
-                // Only the platform's first placement was automatic. A resize the user makes
-                // afterwards is an edit, and must persist even though this tab still holds the older
-                // copy the moved tab replaced: keeping the exemption on the pane id would classify
-                // the resize as automatic and let the conditional write drop it.
+                // The tab is still exactly as it restored: nothing the user did. Its close must
+                // therefore leave the moved tab's arrangement and spots in storage, rather than
+                // replaying the older copies - including the detached pane the platform has now
+                // placed - over them.
+                shown.value = null
+                waitForIdle()
+                runBlocking { withTimeout(5_000) { untouchedTab.close() } }
+                untouched = null
+
+                assertEquals(
+                    savedLayout,
+                    runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) },
+                    "the untouched tab must not put its restored arrangement back",
+                )
+                assertEquals(
+                    savedSpots,
+                    runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) },
+                    "the untouched tab must not put its older spots back",
+                )
+            } finally {
+                untouched?.let { runBlocking { it.close() } }
+                moved?.let { runBlocking { it.close() } }
+                closeContainer(container)
+                database.close()
+                dir.toFile().deleteRecursively()
+            }
+        }
+
+    /**
+     * A pane the restore opened detached has no bounds until the platform places its OS window.
+     * That placement is automatic, but a resize the user makes afterwards is an edit: the exemption
+     * must expire at the placement, or the conditional write would drop the resize in favour of the
+     * older arrangement this tab restored while another tab was saving a newer one.
+     */
+    @Test
+    fun `a resize of a detached pane after its first placement persists over another tab's save`() =
+        runComposeUiTest {
+            Dispatchers.setMain(edt)
+            val dir = Files.createTempDirectory("warlock-dock-detached-resize")
+            val database =
+                openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
+            var container: AppContainer? = null
+            var moved: GameViewModel? = null
+            var resized: GameViewModel? = null
+            try {
+                container = appContainer(database)
+                val seededLayout = seededLayoutWithLogons()
+                runBlocking { container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, seededLayout) }
+
+                // The tab under test restores first, with a window the arrangement does not name
+                // announced detached: its restore-time reconcile opens it without bounds.
+                val resizingTab =
+                    connectTab(container, windows = announcedWindows + info("equipment", WindowLocation.DETACHED))
+                val movedTab = connectTab(container)
+                resized = resizingTab
+                moved = movedTab
+                // Long enough that a capture's wait is observable, short enough to let it run.
+                resizingTab.dockSession.saveDebounce = 500.milliseconds
+                movedTab.dockSession.saveDebounce = 20.milliseconds
+                resizingTab.openWindow("thoughts")
+                resizingTab.openWindow("logons")
+                resizingTab.openWindow("equipment")
+                movedTab.openWindow("thoughts")
+                movedTab.openWindow("logons")
+
+                val shown = mutableStateOf<GameViewModel?>(resizingTab)
+                var dock: DockState? = null
+                setContent {
+                    shown.value?.let { model ->
+                        val state = rememberGameDockState(model, trailingActions = { _, _ -> }, windowContent = { })
+                        SideEffect { dock = state }
+                    }
+                }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) {
+                    resizingTab.dockSession.restoreFinished.isCompleted &&
+                        !resizingTab.dockSession.inProgrammaticLayout
+                }
+                var detached: DockWindow? = null
+                waitUntil(timeoutMillis = 5_000) {
+                    detached = dock?.layout?.floatingWindows?.singleOrNull()
+                    detached != null
+                }
+                assertNull(assertNotNull(detached).bounds)
+
+                // The other tab stores a newer arrangement while this one still holds its restore.
+                shown.value = movedTab
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) {
+                    movedTab.dockSession.restoreFinished.isCompleted &&
+                        !movedTab.dockSession.inProgrammaticLayout
+                }
+                waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
+                waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("logons")) == true }
+                runOnIdle { assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.North) }
+                waitForIdle()
+                var newerLayout: String? = null
+                waitUntil(timeoutMillis = 5_000) {
+                    newerLayout = runBlocking { savedLayout(container) }
+                    newerLayout != seededLayout && !movedTab.dockSession.hasPendingSave
+                }
+                assertNotNull(newerLayout)
+
+                // The platform places the pane the restore opened. That is not an edit, so it must
+                // leave the newer arrangement alone.
+                shown.value = resizingTab
+                waitForIdle()
+                val detachedId = assertNotNull(detached).id
+                runOnIdle {
+                    assertNotNull(resizingTab.dockSession.state)
+                        .setWindowBounds(detachedId, WindowBounds(40f, 50f, 520f, 400f))
+                }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) { resizingTab.dockSession.hasPendingSave }
+                waitUntil(timeoutMillis = 5_000) { !resizingTab.dockSession.hasPendingSave }
+                assertEquals(
+                    newerLayout,
+                    runBlocking { savedLayout(container) },
+                    "the platform's placement must not replace the newer arrangement",
+                )
+
+                // The user resizes the pane afterwards. Keeping the exemption on the pane id would
+                // classify this as automatic and let the conditional write drop it.
                 val resizedBounds = WindowBounds(80f, 90f, 640f, 480f)
                 runOnIdle {
-                    assertNotNull(untouchedTab.dockSession.state)
+                    assertNotNull(resizingTab.dockSession.state)
                         .setWindowBounds(detachedId, resizedBounds)
                 }
                 waitForIdle()
-                waitUntil(timeoutMillis = 5_000) { untouchedTab.dockSession.hasPendingSave }
-                waitUntil(timeoutMillis = 5_000) { !untouchedTab.dockSession.hasPendingSave }
-                val resizedLayout =
-                    runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) }
+                waitUntil(timeoutMillis = 5_000) { resizingTab.dockSession.hasPendingSave }
+                waitUntil(timeoutMillis = 5_000) { !resizingTab.dockSession.hasPendingSave }
+                val resizedLayout = runBlocking { savedLayout(container) }
                 assertNotNull(resizedLayout)
-                assertTrue(resizedLayout != savedLayout, "a resize after placement must persist")
+                assertTrue(resizedLayout != newerLayout, "a resize after placement must persist")
                 assertEquals(
                     resizedBounds,
                     assertNotNull(
@@ -988,21 +1106,16 @@ class GameDockingBridgeTest {
 
                 shown.value = null
                 waitForIdle()
-                runBlocking { withTimeout(5_000) { untouchedTab.close() } }
-                untouched = null
+                runBlocking { withTimeout(5_000) { resizingTab.close() } }
+                resized = null
 
                 assertEquals(
                     resizedLayout,
-                    runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) },
-                    "the untouched tab must keep the user's resize rather than its restored copy",
-                )
-                assertEquals(
-                    savedSpots,
-                    runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) },
-                    "the untouched tab must not put its older spots back",
+                    runBlocking { savedLayout(container) },
+                    "the close must keep the user's resize rather than its restored copy",
                 )
             } finally {
-                untouched?.let { runBlocking { it.close() } }
+                resized?.let { runBlocking { it.close() } }
                 moved?.let { runBlocking { it.close() } }
                 closeContainer(container)
                 database.close()
