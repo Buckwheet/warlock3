@@ -1447,6 +1447,11 @@ class GameViewModel(
      * saved state cannot disagree about whether it is open.
      */
     fun openWindow(name: String) {
+        // The dock records the spot this reopen spends as the user's own change - but only once it
+        // is showing this tab: part of the restored open list, its spot is the restore's to place.
+        if (dockSession.restoreStarted && _windowUiStates.value.none { it.name == name }) {
+            dockSession.noteUserWindowOpened(name)
+        }
         if (!placeWindowUi(name)) return
         persistWindowOpen(name)
     }
@@ -1603,6 +1608,9 @@ class GameViewModel(
         name: String,
         hide: Boolean,
     ) {
+        // The user's own close: the dock records the pane's spot as their change, so it replaces
+        // what storage holds. The game closing a window is automatic, and stays conditional.
+        if (hide) dockSession.noteUserWindowClosed(name)
         _windowUiStates.update { states -> states.filter { it.name != name } }
         if (!canSaveWindow(name)) return
         viewModelScope.launch {

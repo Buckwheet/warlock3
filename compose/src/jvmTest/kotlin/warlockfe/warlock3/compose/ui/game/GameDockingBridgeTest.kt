@@ -79,6 +79,7 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * The docking bridge runs on the dock's own scope so a tab switch must not disturb it, and neither
@@ -907,8 +908,9 @@ class GameDockingBridgeTest {
                 val movedTab = connectTab(container)
                 untouched = untouchedTab
                 moved = movedTab
-                // Long enough that a capture's wait is observable, short enough to let it run.
-                untouchedTab.dockSession.saveDebounce = 500.milliseconds
+                // Held for the whole test, so the untouched tab's automatic spot change is still
+                // pending when it closes: the close-time flush is what must decline to write it.
+                untouchedTab.dockSession.saveDebounce = 30.seconds
                 movedTab.dockSession.saveDebounce = 20.milliseconds
                 // Both tabs restore the same saved arrangement, so neither reconcile changes it: the
                 // untouched tab's only claims on the records are the copy it loaded and the detached
@@ -976,8 +978,8 @@ class GameDockingBridgeTest {
                 assertTrue(assertNotNull(savedSpots).contains("logons"), "the closed window's spot must be in the saved spots")
 
                 // The platform now places the detached pane the untouched tab opened during its
-                // restore. That bounds change alone is not an edit: were it one, the tab's
-                // debounced write would replace the arrangement the moved tab just stored.
+                // restore. That bounds change alone is not an edit: were it one, the tab's save
+                // would replace the arrangement the moved tab just stored.
                 val detachedId = assertNotNull(detached).id
                 runOnIdle {
                     assertNotNull(untouchedTab.dockSession.state)
@@ -985,12 +987,6 @@ class GameDockingBridgeTest {
                 }
                 waitForIdle()
                 waitUntil(timeoutMillis = 5_000) { untouchedTab.dockSession.hasPendingSave }
-                waitUntil(timeoutMillis = 5_000) { !untouchedTab.dockSession.hasPendingSave }
-                assertEquals(
-                    savedLayout,
-                    runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) },
-                    "placing the detached pane must not replace the newer arrangement",
-                )
 
                 // The changed tab leaves first: what it stored is the state both assertions must see.
                 shown.value = null
@@ -1000,8 +996,12 @@ class GameDockingBridgeTest {
 
                 // The tab is still exactly as it restored: nothing the user did. Its close must
                 // therefore leave the moved tab's arrangement and spots in storage, rather than
-                // replaying the older copies - including the detached pane the platform has now
-                // placed - over them.
+                // replaying the older copies - including the automatic spot change the restore and
+                // the platform's placement left pending - over them.
+                assertTrue(
+                    untouchedTab.dockSession.hasPendingSave,
+                    "the automatic spot change must still be pending when the untouched tab closes",
+                )
                 shown.value = null
                 waitForIdle()
                 runBlocking { withTimeout(5_000) { untouchedTab.close() } }
@@ -1020,6 +1020,251 @@ class GameDockingBridgeTest {
             } finally {
                 untouched?.let { runBlocking { it.close() } }
                 moved?.let { runBlocking { it.close() } }
+                closeContainer(container)
+                database.close()
+                dir.toFile().deleteRecursively()
+            }
+        }
+
+    /**
+     * A spot change the restore made stays automatic: the user's resize makes the arrangement
+     * theirs to replace, but must not promote the spot set waiting beside it over a newer record.
+     */
+    @Test
+    fun `a user resize does not promote a pending automatic spot change`() =
+        runComposeUiTest {
+            Dispatchers.setMain(edt)
+            val dir = Files.createTempDirectory("warlock-dock-spot-policy")
+            val database =
+                openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
+            var container: AppContainer? = null
+            var model: GameViewModel? = null
+            try {
+                container = appContainer(database)
+                val seededLayout = seededLayoutWithLogons()
+                val seededSpots =
+                    DockSpotMemory()
+                        .apply { remember("equipment", RememberedSpot(emptyList(), DockRegion.Center, 0.5f, detached = true)) }
+                        .encode()
+                runBlocking {
+                    container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, seededLayout)
+                    container.characterSettingsRepository.save("char-1", DOCK_SPOTS_KEY, seededSpots)
+                }
+                // The restore opens this window at the spot it remembers, spending it automatically.
+                val tab = connectTab(container, windows = announcedWindows + info("equipment", WindowLocation.DETACHED))
+                model = tab
+                // Held for the whole test, so the automatic spot change is still pending at the close.
+                tab.dockSession.saveDebounce = 30.seconds
+                tab.openWindow("thoughts")
+                tab.openWindow("logons")
+                tab.openWindow("equipment")
+
+                var dock: DockState? = null
+                setContent {
+                    val state = rememberGameDockState(tab, trailingActions = { _, _ -> }, windowContent = { })
+                    SideEffect { dock = state }
+                }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) {
+                    tab.dockSession.restoreFinished.isCompleted && !tab.dockSession.inProgrammaticLayout
+                }
+                var detached: DockWindow? = null
+                waitUntil(timeoutMillis = 5_000) {
+                    detached = dock?.layout?.floatingWindows?.singleOrNull()
+                    detached != null
+                }
+                assertNull(tab.dockSession.spots.peek("equipment"), "the restore must consume its spot")
+
+                // What another tab's save leaves in storage while this one holds its restore.
+                val newerLayout = seededLayout()
+                val newerSpots =
+                    DockSpotMemory()
+                        .apply { remember("logons", RememberedSpot(listOf("thoughts"), DockRegion.South, 0.5f)) }
+                        .encode()
+                runBlocking {
+                    container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, newerLayout)
+                    container.characterSettingsRepository.save("char-1", DOCK_SPOTS_KEY, newerSpots)
+                }
+
+                // The platform places the pane: automatic, and its spot change waits out the debounce.
+                val detachedId = assertNotNull(detached).id
+                runOnIdle {
+                    assertNotNull(tab.dockSession.state)
+                        .setWindowBounds(detachedId, WindowBounds(40f, 50f, 520f, 400f))
+                }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) { tab.dockSession.hasPendingSave }
+
+                // The user resizes it: this arrangement is theirs to replace, the pending spot is not.
+                val resized = WindowBounds(80f, 90f, 640f, 480f)
+                runOnIdle { assertNotNull(tab.dockSession.state).setWindowBounds(detachedId, resized) }
+                waitForIdle()
+                runBlocking { withTimeout(5_000) { tab.close() } }
+                model = null
+
+                assertEquals(
+                    newerSpots,
+                    runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) },
+                    "the automatic spot change must not replace the newer record",
+                )
+                val stored = assertNotNull(savedLayout(container))
+                assertTrue(stored != newerLayout, "the user's resize must persist")
+                assertEquals(
+                    resized,
+                    assertNotNull(
+                        DockingPersistence.decode(stored).windows.singleOrNull { it.id == detachedId.value },
+                        "the resized pane must be in the saved arrangement",
+                    ).bounds,
+                )
+            } finally {
+                model?.let { runBlocking { it.close() } }
+                closeContainer(container)
+                database.close()
+                dir.toFile().deleteRecursively()
+            }
+        }
+
+    /**
+     * Closing a pane from the sidebar is the user's own spot change: the set the close records must
+     * replace what storage holds rather than compare against this tab's superseded restore.
+     */
+    @Test
+    fun `closing a pane after another tab saved newer spots keeps its spot`() =
+        runComposeUiTest {
+            Dispatchers.setMain(edt)
+            val dir = Files.createTempDirectory("warlock-dock-user-spot")
+            val database =
+                openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
+            var container: AppContainer? = null
+            var model: GameViewModel? = null
+            try {
+                container = appContainer(database)
+                val seededSpots =
+                    DockSpotMemory()
+                        .apply { remember("room", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f)) }
+                        .encode()
+                runBlocking {
+                    container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, seededLayoutWithLogons())
+                    container.characterSettingsRepository.save("char-1", DOCK_SPOTS_KEY, seededSpots)
+                }
+                val tab = connectTab(container)
+                model = tab
+                tab.dockSession.saveDebounce = 30.seconds
+                tab.openWindow("thoughts")
+                tab.openWindow("logons")
+
+                var dock: DockState? = null
+                setContent {
+                    val state = rememberGameDockState(tab, trailingActions = { _, _ -> }, windowContent = { })
+                    SideEffect { dock = state }
+                }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) {
+                    tab.dockSession.restoreFinished.isCompleted && !tab.dockSession.inProgrammaticLayout
+                }
+                waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
+                // What another tab's save leaves in storage while this one holds its restore.
+                val newerSpots =
+                    DockSpotMemory()
+                        .apply { remember("room", RememberedSpot(listOf("thoughts"), DockRegion.North, 0.5f)) }
+                        .encode()
+                runBlocking { assertNotNull(container).characterSettingsRepository.save("char-1", DOCK_SPOTS_KEY, newerSpots) }
+
+                // The sidebar's close: the dock remembers the pane's spot during its reconcile.
+                runOnIdle { tab.closeWindow("thoughts") }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) { tab.dockSession.spots.peek("thoughts") != null }
+                runBlocking { withTimeout(5_000) { tab.close() } }
+                model = null
+
+                val stored =
+                    assertNotNull(runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) })
+                assertTrue(stored != newerSpots, "the user's close must replace the newer record")
+                assertTrue(stored.contains("thoughts"), "the closed pane's spot must be saved")
+            } finally {
+                model?.let { runBlocking { it.close() } }
+                closeContainer(container)
+                database.close()
+                dir.toFile().deleteRecursively()
+            }
+        }
+
+    /**
+     * The untouched tab's debounced save, not its close, must decline here: its restore spent a
+     * spot, the platform's placement captures that change, and storage holds newer records by then.
+     */
+    @Test
+    fun `an untouched tab's debounced save leaves another tab's newer records alone`() =
+        runComposeUiTest {
+            Dispatchers.setMain(edt)
+            val dir = Files.createTempDirectory("warlock-dock-debounce-conflict")
+            val database =
+                openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
+            var container: AppContainer? = null
+            var model: GameViewModel? = null
+            try {
+                container = appContainer(database)
+                val seededLayout = seededLayoutWithLogons()
+                val seededSpots =
+                    DockSpotMemory()
+                        .apply { remember("equipment", RememberedSpot(emptyList(), DockRegion.Center, 0.5f, detached = true)) }
+                        .encode()
+                runBlocking {
+                    container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, seededLayout)
+                    container.characterSettingsRepository.save("char-1", DOCK_SPOTS_KEY, seededSpots)
+                }
+                val tab = connectTab(container, windows = announcedWindows + info("equipment", WindowLocation.DETACHED))
+                model = tab
+                tab.dockSession.saveDebounce = 20.milliseconds
+                tab.openWindow("thoughts")
+                tab.openWindow("logons")
+                tab.openWindow("equipment")
+
+                var dock: DockState? = null
+                setContent {
+                    val state = rememberGameDockState(tab, trailingActions = { _, _ -> }, windowContent = { })
+                    SideEffect { dock = state }
+                }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) {
+                    tab.dockSession.restoreFinished.isCompleted && !tab.dockSession.inProgrammaticLayout
+                }
+                var detached: DockWindow? = null
+                waitUntil(timeoutMillis = 5_000) {
+                    detached = dock?.layout?.floatingWindows?.singleOrNull()
+                    detached != null
+                }
+                assertNull(tab.dockSession.spots.peek("equipment"), "the restore must consume its spot")
+
+                // What another tab's save leaves in storage before the automatic change is written.
+                val newerLayout = seededLayout()
+                val newerSpots =
+                    DockSpotMemory()
+                        .apply { remember("logons", RememberedSpot(listOf("thoughts"), DockRegion.South, 0.5f)) }
+                        .encode()
+                runBlocking {
+                    container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, newerLayout)
+                    container.characterSettingsRepository.save("char-1", DOCK_SPOTS_KEY, newerSpots)
+                }
+
+                // The platform places the pane: the layout change that captures the spent spot.
+                val detachedId = assertNotNull(detached).id
+                runOnIdle {
+                    assertNotNull(tab.dockSession.state)
+                        .setWindowBounds(detachedId, WindowBounds(40f, 50f, 520f, 400f))
+                }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) { tab.dockSession.hasPendingSave }
+                waitUntil(timeoutMillis = 5_000) { !tab.dockSession.hasPendingSave }
+
+                assertEquals(newerLayout, savedLayout(container), "the automatic change must not replace the arrangement")
+                assertEquals(
+                    newerSpots,
+                    runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) },
+                    "the automatic change must not replace the spots",
+                )
+            } finally {
+                model?.let { runBlocking { it.close() } }
                 closeContainer(container)
                 database.close()
                 dir.toFile().deleteRecursively()
