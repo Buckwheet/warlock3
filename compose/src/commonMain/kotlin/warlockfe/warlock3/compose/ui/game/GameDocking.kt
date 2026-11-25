@@ -687,11 +687,8 @@ internal class GameDockSession {
                         // A record the restore never read must be read before this write replaces it; the capture predates that merge, so
                         // encode it again. A failed read leaves both storage and the set alone.
                         val unread = !spotsRestored
-                        if (!mergeSavedSpotsBeforeFlush(loadSpots, restorePending = false)) return@collect
-                        if (unread) {
-                            spots.markDirty()
-                            spotsToSave = capturedSpots() ?: spotsToSave
-                        }
+                        if (!mergeSavedSpotsBeforeFlush(loadSpots)) return@collect
+                        spotsToSave = capturedSpotsAfterMerge(unread) ?: spotsToSave
                     }
                     if (spotsToSave != null && !storeSpots(spotsToSave, saveSpots, saveSpotsIfMatches)) {
                         return@collect
@@ -758,20 +755,13 @@ internal class GameDockSession {
     }
 
     /**
-     * Merges the spots storage holds behind this tab's pending ones, before a write encodes them, while the restore has not read that
-     * record - or never managed to, which leaves it just as unknown: only a change the user made may replace it. False when the read
-     * failed, leaving the record and the change alone.
+     * Merges the spots storage holds behind this tab's pending ones before a write encodes them, while the restore never read that
+     * record - or failed to, which leaves it just as unknown: only a change the user made may replace it. Both write policies need the
+     * read, so a conditional write never compares against an unread [storedSpots] and retires a change storage still holds. False when
+     * the read failed, leaving the record and the change alone.
      */
-    private suspend fun mergeSavedSpotsBeforeFlush(
-        loadSpots: suspend () -> String?,
-        restorePending: Boolean,
-    ): Boolean {
+    private suspend fun mergeSavedSpotsBeforeFlush(loadSpots: suspend () -> String?): Boolean {
         if (spotsRestored) return true
-        if (restorePending) {
-            if (!spots.isDirty() || storedSpots != null) return true
-            val carried = newerSpots(pendingSave?.spots, unconfirmedSpots)
-            if (!pendingUserSpotEdit && carried?.policy != WritePolicy.Replace) return true
-        }
         val saved =
             try {
                 loadSpots()
@@ -784,6 +774,12 @@ internal class GameDockSession {
         storedSpots = saved
         spotsRestored = true
         return true
+    }
+
+    /** The set to write after [mergeSavedSpotsBeforeFlush] fetched a record this tab never read, encoded again over the merged map. */
+    private fun capturedSpotsAfterMerge(unread: Boolean): PendingSpots? {
+        if (unread && spotsRestored) spots.markDirty()
+        return capturedSpots()
     }
 
     /**
@@ -808,21 +804,23 @@ internal class GameDockSession {
             // Numbered with the capture, before the read below can suspend: a capture queued while it does must outlive this flush.
             val written = observedChanges
             val spotsDue = spots.isDirty() || hasUnconfirmedSpots()
+            val unreadSpots = !spotsRestored
             // Before either path captures a spot set: a move beside a close during the pending restore must not erase spots the restore
             // has not read - nor may a save replace a record a failed restore-time read never returned. A failed read leaves both alone.
-            val spotsReadable = !spotsDue || mergeSavedSpotsBeforeFlush(loadSpots, restorePending)
+            val spotsReadable = !spotsDue || mergeSavedSpotsBeforeFlush(loadSpots)
             if (dock != null && live != null && (!restorePending || edited)) {
                 // Inside the lock, so a started write cannot land after this one; a later change waits for the debounced writer.
                 val layout = DockingPersistence.encode(live)
-                val spotsToSave = if (spotsReadable) capturedSpots() else null
+                val spotsToSave = if (spotsReadable) capturedSpotsAfterMerge(unreadSpots) else null
                 val policy = policyFor(edited)
                 // Retain the whole arrangement before writing: encoding spends the spot change, so a failed write must leave both parts
-                // pending. A newer capture recorded meanwhile keeps its place, carrying whichever spot set has the higher version.
+                // pending. A newer capture recorded meanwhile keeps its place, carrying whichever spot set has the higher version; a
+                // failed spot read keeps the set this close already owed instead of dropping it.
                 pendingSave =
                     pendingSave
                         ?.takeIf { it.change > written }
                         ?.let { it.copy(spots = newerSpots(it.spots, spotsToSave)) }
-                        ?: PendingArrangement(layout, spotsToSave, written, policy)
+                        ?: PendingArrangement(layout, spotsToSave ?: pendingSave?.spots, written, policy)
                 if (!layoutStored(layout, policy) && !storeLayout(layout, policy, saveLayout, saveLayoutIfMatches)) {
                     return
                 }
@@ -838,7 +836,7 @@ internal class GameDockSession {
             // The user's close is independent: write its spots alone, merged behind the saved record.
             if (dock != null && restorePending && !edited && spotsDue) {
                 if (!spotsReadable) return
-                val spotsToSave = capturedSpots() ?: return
+                val spotsToSave = capturedSpotsAfterMerge(unreadSpots) ?: return
                 if (!storeSpots(spotsToSave, saveSpots, saveSpotsIfMatches)) {
                     spots.markDirty()
                     return
@@ -854,11 +852,13 @@ internal class GameDockSession {
             }
             // Recorded before the spots write, so a spots failure cannot let a later undo look already stored and be skipped.
             flushedLayoutChanges = maxOf(flushedLayoutChanges, arrangement.change)
-            val spots = arrangement.spots
-            if (spots != null && !storeSpots(spots, saveSpots, saveSpotsIfMatches)) return
+            var spotsToSave = arrangement.spots
+            if (spotsToSave != null && !spotsReadable) return
+            if (spotsToSave != null && unreadSpots) spotsToSave = capturedSpotsAfterMerge(true) ?: spotsToSave
+            if (spotsToSave != null && !storeSpots(spotsToSave, saveSpots, saveSpotsIfMatches)) return
             if (pendingSave === arrangement) pendingSave = null
             // After the pending set is cleared, so confirmation only scrubs a newer capture.
-            if (spots != null) confirmSpots(spots)
+            if (spotsToSave != null) confirmSpots(spotsToSave)
         }
     }
 }
