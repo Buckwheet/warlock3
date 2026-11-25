@@ -244,9 +244,15 @@ internal class GameDockSession {
     @Volatile
     private var storedLayout: String? = null
 
-    /** Records the arrangement the restore applied as already stored; only later changes are owed. */
-    fun recordStoredLayout() {
-        storedLayout = state?.captureLayout()?.let(DockingPersistence::encode)
+    /**
+     * Records the arrangement storage returned as already stored; only later changes are owed.
+     *
+     * This is the exact value read, not the live layout re-encoded after the restore: putting areas
+     * or closed panes back changes that encoding, and a conditional write comparing it against the
+     * untouched record would conflict with its own tab rather than save the change.
+     */
+    fun recordStoredLayout(stored: String) {
+        storedLayout = stored
     }
 
     // True once the user rearranged the dock themselves; sticky, so a later reconcile cannot fold
@@ -348,15 +354,15 @@ internal class GameDockSession {
 
     /**
      * What a written layout may replace. [Replace] is the user's own move; [Conditional] writes only
-     * while storage still holds [expected] (null: no record), so an automatic change - the default
-     * dock, or a pane the game opened - cannot put this tab's copy over what another tab saved.
+     * while storage still holds the record this session last confirmed, so an automatic change - the
+     * default dock, or a pane the game opened - cannot put this tab's copy over what another tab
+     * saved. The expected value is resolved when the write runs, not when it is captured: a change
+     * queued behind another save must compare against the row that save left.
      */
     private sealed interface WritePolicy {
         data object Replace : WritePolicy
 
-        data class Conditional(
-            val expected: String?,
-        ) : WritePolicy
+        data object Conditional : WritePolicy
     }
 
     private data class PendingArrangement(
@@ -380,7 +386,7 @@ internal class GameDockSession {
     )
 
     /** The policy for a capture: a user move replaces, an automatic change stays conditional. */
-    private fun policyFor(edited: Boolean): WritePolicy = if (edited) WritePolicy.Replace else WritePolicy.Conditional(storedLayout)
+    private fun policyFor(edited: Boolean): WritePolicy = if (edited) WritePolicy.Replace else WritePolicy.Conditional
 
     /** Whether storage already took [layout] under [policy], so only the spots beside it are owed. */
     private fun layoutStored(
@@ -513,8 +519,11 @@ internal class GameDockSession {
                     if (saveLayout(layout)) ConditionalWriteResult.Applied else ConditionalWriteResult.Failed
                 }
 
-                is WritePolicy.Conditional -> {
-                    saveLayoutIfMatches(policy.expected, layout)
+                WritePolicy.Conditional -> {
+                    // Under the save lock, so a capture that waited behind an earlier save compares
+                    // against the row that save advanced to rather than conflicting with its own
+                    // tab over a value it read before the write began.
+                    saveLayoutIfMatches(storedLayout, layout)
                 }
             }
         when (outcome) {
@@ -799,7 +808,7 @@ internal fun rememberGameDockState(
                 dock.markProgrammaticLayout()
                 // Only an arrangement storage actually returned is already saved; a first session's
                 // default layout is still this session's to write on close.
-                if (restored) dock.recordStoredLayout()
+                if (restored && saved != null) dock.recordStoredLayout(saved)
                 restoreFinished.complete(Unit)
                 dock.saveArrangement(
                     viewModel::saveDockLayout,

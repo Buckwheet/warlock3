@@ -179,6 +179,14 @@ class GameDockingBridgeTest {
         return DockingPersistence.encode(state.captureLayout())
     }
 
+    /** The same, with a second pane so a tab can move one and close the other. */
+    private fun seededLayoutWithLogons(): String {
+        val state = DockState(initialLayout = gameDockLayout())
+        state.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East)
+        state.dock(DockableId("logons"), DockTarget.Root(), DockRegion.West)
+        return DockingPersistence.encode(state.captureLayout())
+    }
+
     @Test
     fun `a tab switch before the debounce keeps the moved pane and saves it`() =
         runComposeUiTest {
@@ -831,7 +839,7 @@ class GameDockingBridgeTest {
             var untouched: GameViewModel? = null
             try {
                 container = appContainer(database)
-                val seededLayout = seededLayout()
+                val seededLayout = seededLayoutWithLogons()
                 val seededSpots =
                     DockSpotMemory()
                         .apply {
@@ -852,7 +860,9 @@ class GameDockingBridgeTest {
                 // Both tabs restore the same windows, so neither reconcile changes anything: the
                 // untouched tab's only claim on the records is the copy it loaded.
                 untouchedTab.openWindow("thoughts")
+                untouchedTab.openWindow("logons")
                 movedTab.openWindow("thoughts")
+                movedTab.openWindow("logons")
 
                 // The untouched tab restores first, so the copy it holds really is the older one.
                 val shown = mutableStateOf<GameViewModel?>(untouchedTab)
@@ -876,19 +886,30 @@ class GameDockingBridgeTest {
                         !movedTab.dockSession.inProgrammaticLayout
                 }
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
+                waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("logons")) == true }
 
-                // Closing a window changes the arrangement and remembers where it was.
-                runOnIdle { movedTab.closeWindow("thoughts") }
+                // The competing write is the user's own move through the dock API, not a reconcile:
+                // send the pane the seeded arrangement put on the right into the centre band.
+                runOnIdle { assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.North) }
                 waitForIdle()
+                // Closing another window gives the tab a distinguishable spot too, so both records
+                // are something the untouched tab must leave alone.
+                runOnIdle { movedTab.closeWindow("logons") }
+                waitForIdle()
+                var savedSpots: String? = null
                 waitUntil(timeoutMillis = 5_000) {
-                    runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) } != seededSpots
+                    savedSpots = runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) }
+                    savedSpots != seededSpots && !movedTab.dockSession.hasPendingSave
                 }
                 val savedLayout = runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) }
-                val savedSpots = runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) }
                 assertNotNull(savedLayout)
-                assertNotNull(savedSpots)
                 assertTrue(savedLayout != seededLayout, "the changed tab must have stored its arrangement")
-                assertTrue(savedSpots.contains("thoughts"), "the closed window's spot must be in the saved spots")
+                assertEquals(
+                    WindowLocation.CENTER.anchor,
+                    savedAnchor(container, "thoughts"),
+                    "the saved arrangement must hold the user's move",
+                )
+                assertTrue(assertNotNull(savedSpots).contains("logons"), "the closed window's spot must be in the saved spots")
 
                 // The changed tab leaves first: what it stored is the state both assertions must see.
                 shown.value = null
