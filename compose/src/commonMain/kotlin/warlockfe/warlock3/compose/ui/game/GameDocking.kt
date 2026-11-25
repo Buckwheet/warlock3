@@ -262,7 +262,8 @@ internal class GameDockSession {
         private set
 
     // Detached windows programmatic work opened without bounds, where the platform places their OS
-    // window: a bounds-only difference there is not the user's, though a structural change is.
+    // window: the first bounds the platform gives them is not the user's, though a structural change
+    // is. The exemption is consumed at that placement, so a later move or resize is an edit.
     @Volatile
     private var autoDetachedIds: Set<String> = emptySet()
 
@@ -292,8 +293,12 @@ internal class GameDockSession {
                 // that reuses a fallback window's id stays automatic when the platform places it.
                 if (window.kind == FLOATING_WINDOW_KIND && window.bounds == null) {
                     autoDetached += window.id
+                } else {
+                    // It has bounds now, so the platform has placed it: a later change is an edit.
+                    autoDetached -= window.id
                 }
             }
+            if (after != null) autoDetached.retainAll(after.windows.map { it.id }.toSet())
             autoDetachedIds = autoDetached
             lastProgrammaticLayout = after
         } finally {
@@ -308,6 +313,7 @@ internal class GameDockSession {
 
     /** Whether [current] differs from the programmatic arrangement in a way only the user could cause. */
     internal fun hasUserEditSinceBaseline(current: PersistedApplicationLayout?): Boolean {
+        absorbPlatformPlacement(current)
         val baseline = lastProgrammaticLayout ?: return false
         if (current == null || current.version != baseline.version) return current != null
         if (current.windows.size != baseline.windows.size) return true
@@ -321,6 +327,40 @@ internal class GameDockSession {
                     window.maximizedSavedRoot != was.maximizedSavedRoot
             moved || (window.bounds != was.bounds && window.id !in autoDetachedIds)
         }
+    }
+
+    /**
+     * Consumes the exemption of detached panes the platform has now placed: folds their first bounds
+     * into the baseline and stops treating the id as automatic. Without this the exemption would
+     * last the session, so a later move or resize of a pane the dock opened without bounds would
+     * still look automatic - and a conditional write would drop the user's edit whenever another
+     * tab had saved a newer arrangement.
+     */
+    private fun absorbPlatformPlacement(current: PersistedApplicationLayout?) {
+        val placed = current ?: return
+        val baseline = lastProgrammaticLayout ?: return
+        if (autoDetachedIds.isEmpty()) return
+        val currentById = placed.windows.associateBy { it.id }
+        val baselineById = baseline.windows.associateBy { it.id }
+        val absorbed =
+            autoDetachedIds.filter { id ->
+                val now = currentById[id]
+                val was = baselineById[id]
+                now != null && now.kind == FLOATING_WINDOW_KIND && now.bounds != null && was?.bounds == null
+            }
+        if (absorbed.isEmpty()) return
+        val absorbedIds = absorbed.toSet()
+        // The baseline first, then the ids: a reader on another thread that still sees the old
+        // exemption compares equal bounds either way, and never mistakes the placement for an edit.
+        lastProgrammaticLayout =
+            baseline.copy(
+                windows =
+                    baseline.windows.map { window ->
+                        val placedBounds = currentById[window.id]?.bounds
+                        if (window.id in absorbedIds && placedBounds != null) window.copy(bounds = placedBounds) else window
+                    },
+            )
+        autoDetachedIds = autoDetachedIds - absorbedIds
     }
 
     fun release() = sessionJob.cancel()
