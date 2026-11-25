@@ -473,8 +473,7 @@ class GameDockingBridgeTest {
                 }
                 // ...then a reconcile that opens another window; it must not fold the move in.
                 gameModel.openWindow("room")
-                // Wait for that reconcile pass to finish recording its baseline, not merely to have
-                // opened the window: a close in the gap could save the move on a layout difference.
+                // Wait for that reconcile pass to finish recording its baseline, not merely to have opened the window.
                 waitFor { dock.isOpen(DockableId("room")) == true && !gameModel.dockSession.inProgrammaticLayout }
                 waitUntil(timeoutMillis = 5_000) { gameModel.dockSession.hasUserEdit }
 
@@ -656,17 +655,14 @@ class GameDockingBridgeTest {
                         }.encode()
                 seed(seededLayout, seededSpots)
 
-                // A window the seeded arrangement does not name, announced detached: the untouched
-                // tab's restore-time reconcile opens it in a window of its own, without bounds.
+                // A window the seeded arrangement does not name, announced detached: the untouched tab's restore opens it without bounds.
                 val untouchedTab =
                     connectTab(windows = announcedWindows + info("equipment", WindowLocation.DETACHED))
                 val movedTab = connectTab()
-                // Held for the whole test, so the untouched tab's automatic spot change is still
-                // pending when it closes: the close-time flush is what must decline to write it.
+                // Held for the whole test, so the untouched tab's automatic spot change is still pending when it closes.
                 untouchedTab.dockSession.saveDebounce = 30.seconds
                 movedTab.dockSession.saveDebounce = 20.milliseconds
-                // Both tabs restore the same saved arrangement, so neither reconcile changes it: the untouched tab's only claims on the
-                // records are the copy it loaded and the detached pane its game had open, which the arrangement does not name.
+                // Both tabs restore the same arrangement: the untouched tab's only claims are the copy it loaded and the detached pane.
                 untouchedTab.openWindow("thoughts")
                 untouchedTab.openWindow("logons")
                 untouchedTab.openWindow("equipment")
@@ -684,8 +680,7 @@ class GameDockingBridgeTest {
                 }
                 waitForIdle()
                 waitFor { untouchedTab.dockSession.restoreFinished.isCompleted && !untouchedTab.dockSession.inProgrammaticLayout }
-                // The restore-time reconcile opened the detached pane the arrangement does not
-                // name; it has no bounds until the platform places its OS window.
+                // The restore-time reconcile opened the detached pane; it has no bounds until the platform places it.
                 var detached: DockWindow? = null
                 waitUntil(timeoutMillis = 5_000) {
                     detached = dock?.layout?.floatingWindows?.singleOrNull()
@@ -700,12 +695,10 @@ class GameDockingBridgeTest {
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("logons")) == true }
 
-                // The competing write is the user's own move through the dock API, not a reconcile:
-                // send the pane the seeded arrangement put on the right into the centre band.
+                // The competing write is the user's own move through the dock API: send the seeded right-hand pane into the centre band.
                 runOnIdle { assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.North) }
                 waitForIdle()
-                // Closing another window gives the tab a distinguishable spot too, so both records
-                // are something the untouched tab must leave alone.
+                // Closing another window gives the tab a distinguishable spot too, so both records are something it must leave alone.
                 runOnIdle { movedTab.closeWindow("logons") }
                 waitForIdle()
                 var savedSpots: String? = null
@@ -723,8 +716,7 @@ class GameDockingBridgeTest {
                 )
                 assertTrue(assertNotNull(savedSpots).contains("logons"), "the closed window's spot must be in the saved spots")
 
-                // The platform now places the detached pane the untouched tab opened during its restore. That bounds change alone is not an
-                // edit: were it one, the tab's save would replace the arrangement the moved tab just stored.
+                // The platform now places the untouched tab's detached pane: that bounds change alone is not an edit.
                 val detachedId = assertNotNull(detached).id
                 runOnIdle {
                     assertNotNull(untouchedTab.dockSession.state)
@@ -739,9 +731,8 @@ class GameDockingBridgeTest {
                 runBlocking { withTimeout(5_000) { movedTab.close() } }
                 forget(movedTab)
 
-                // The tab is still exactly as it restored: nothing the user did. Its close must therefore leave the moved tab's arrangement
-                // and spots in storage, rather than replaying the older copies - including the automatic spot change the restore and the
-                // platform's placement left pending - over them.
+                // The tab is still exactly as it restored, so its close must leave the moved tab's arrangement and spots in storage rather
+                // than replaying the older copies or the automatic spot change the restore and placement left pending.
                 assertTrue(
                     untouchedTab.dockSession.hasPendingSave,
                     "the automatic spot change must still be pending when the untouched tab closes",
@@ -937,33 +928,48 @@ class GameDockingBridgeTest {
         }
 
     /**
-     * A close then a move before the library observes either: the close absorbs only its own removal, so the move takes the full-layout
-     * path, which must merge the spots already stored before it captures its own set.
+     * A close and a move landing before the held library observes either, in either order: a prior move must be latched as the edit the
+     * close saves, and one made after it must still read as an edit, so the full-layout path merges the stored spots behind its own set.
      */
+    private fun closeAndMoveDuringPendingRestore(
+        prefix: String,
+        closeFirst: Boolean,
+    ) = runComposeUiTest {
+        dockTest(prefix) {
+            val seeded = seededLayoutWithLogons()
+            val savedSpots =
+                DockSpotMemory().apply { remember("room", RememberedSpot(listOf("thoughts"), DockRegion.South, 0.5f)) }.encode()
+            seed(seeded, savedSpots)
+            var client: ScriptedClient? = null
+            val (tab, dock) = pendingRestoreTab { client = it }
+            edt.hold()
+            assertNotNull(client).characterId.value = "char-1"
+            val close = { runBlocking { assertNotNull(dock).close(DockableId("logons")) } }
+            val move = { assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.North) }
+            if (closeFirst) {
+                close()
+                move()
+            } else {
+                move()
+                close()
+            }
+            assertFalse(dock.isOpen(DockableId("logons")), "the header close must remove the pane")
+            closeWhileHeld(tab)
+
+            assertEquals(WindowLocation.CENTER.anchor, savedAnchor(container, "thoughts"), "the move must survive the close")
+            val spots = DockSpotMemory().apply { restore(assertNotNull(savedSpots())) }
+            assertNotNull(spots.peek("logons"), "the newly closed pane's spot must reach storage")
+            assertNotNull(spots.peek("room"), "the saved spot the restore has not read must survive")
+        }
+    }
+
     @Test
     fun `a move after a close during the pending restore keeps an unrelated saved spot`() =
-        runComposeUiTest {
-            dockTest("warlock-dock-restore-move-close") {
-                val seeded = seededLayoutWithLogons()
-                val savedSpots =
-                    DockSpotMemory().apply { remember("room", RememberedSpot(listOf("thoughts"), DockRegion.South, 0.5f)) }.encode()
-                seed(seeded, savedSpots)
-                var client: ScriptedClient? = null
-                val (tab, dock) = pendingRestoreTab { client = it }
-                edt.hold()
-                assertNotNull(client).characterId.value = "char-1"
-                // The dock header closes one pane, then the user moves the other: both land before the held dock observes anything.
-                runBlocking { assertNotNull(dock).close(DockableId("logons")) }
-                assertFalse(dock.isOpen(DockableId("logons")), "the header close must remove the pane")
-                assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.North)
-                closeWhileHeld(tab)
+        closeAndMoveDuringPendingRestore("warlock-dock-restore-close-move", closeFirst = true)
 
-                assertEquals(WindowLocation.CENTER.anchor, savedAnchor(container, "thoughts"), "the move must survive the close")
-                val spots = DockSpotMemory().apply { restore(assertNotNull(savedSpots())) }
-                assertNotNull(spots.peek("logons"), "the newly closed pane's spot must reach storage")
-                assertNotNull(spots.peek("room"), "the saved spot the restore has not read must survive")
-            }
-        }
+    @Test
+    fun `a close after a move during the pending restore keeps the moved pane and an unrelated saved spot`() =
+        closeAndMoveDuringPendingRestore("warlock-dock-restore-move-close", closeFirst = false)
 
     /** Two panes closed before the mounted collector reconciles: each spot is read while both are still in the strip. */
     @Test
@@ -1088,10 +1094,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /**
-     * A restored detached pane's first placement is automatic, but a resize afterwards is an edit: the exemption must expire there, or the
-     * conditional write drops the resize.
-     */
+    /** A restored detached pane's first placement is automatic, but a resize afterwards is an edit: the exemption must expire there. */
     @Test
     fun `a resize of a detached pane after its first placement persists over another tab's save`() =
         runComposeUiTest {
@@ -1099,8 +1102,7 @@ class GameDockingBridgeTest {
                 val seededLayout = seededLayoutWithLogons()
                 runBlocking { container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, seededLayout) }
 
-                // The tab under test restores first, with a window the arrangement does not name
-                // announced detached: its restore-time reconcile opens it without bounds.
+                // The tab under test restores first, with a window the arrangement does not name announced detached: it opens unbounded.
                 val resizingTab =
                     connectTab(windows = announcedWindows + info("equipment", WindowLocation.DETACHED))
                 val movedTab = connectTab()
@@ -1162,8 +1164,7 @@ class GameDockingBridgeTest {
                     "the platform's placement must not replace the newer arrangement",
                 )
 
-                // The user resizes the pane afterwards. Keeping the exemption on the pane id would
-                // classify this as automatic and let the conditional write drop it.
+                // The user resizes the pane afterwards; keeping the exemption would classify that as automatic and drop it.
                 val resizedBounds = WindowBounds(80f, 90f, 640f, 480f)
                 runOnIdle {
                     assertNotNull(resizingTab.dockSession.state)
@@ -1232,8 +1233,7 @@ class GameDockingBridgeTest {
                 // The user's own move, which is the first arrangement this character ever had.
                 runOnIdle { assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East) }
                 waitForIdle()
-                // Closing the other window leaves this tab a distinguishable spot as well as the
-                // arrangement, so both records are something the untouched tab must leave alone.
+                // Closing the other window gives this tab a distinguishable spot too, so both records are worth leaving alone.
                 runOnIdle { movedTab.closeWindow("logons") }
                 waitForIdle()
                 var savedSpots: String? = null
@@ -1248,8 +1248,7 @@ class GameDockingBridgeTest {
                 val saved = runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) }
                 assertNotNull(saved)
 
-                // The changed tab leaves first; the untouched one still shows the defaults and closes
-                // last, with nothing new to say about either record the move created.
+                // The changed tab leaves first; the untouched one still shows the defaults and closes last.
                 shown.value = null
                 waitForIdle()
                 runBlocking { withTimeout(5_000) { movedTab.close() } }
@@ -1314,10 +1313,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /**
-     * The dock session is the only retry owner: a failed move is not replayed once the user has undone it, and the close leaves the stored
-     * arrangement as it was.
-     */
+    /** The dock session is the only retry owner: a failed move is not replayed once the user has undone it. */
     @Test
     fun `a failed move the user undid is not replayed when the tab closes after storage recovers`() =
         runComposeUiTest {
@@ -1354,8 +1350,7 @@ class GameDockingBridgeTest {
                 val failedMove = DockingPersistence.encode(assertNotNull(dock).captureLayout())
                 assertTrue(failedMove != stored, "the failed move must be a different arrangement")
 
-                // The user undoes the move, back to exactly the stored layout: restoring the stored
-                // payload is how this fixture guarantees "exactly".
+                // The user undoes the move, back to exactly the stored layout: restoring the stored payload guarantees "exactly".
                 runOnIdle {
                     val current = assertNotNull(dock)
                     current.restoreLayout(
@@ -1363,22 +1358,18 @@ class GameDockingBridgeTest {
                         mergeFloatingWindows = !platformDockCapabilities.floatingWindows,
                     )
                     assertEquals(stored, DockingPersistence.encode(current.captureLayout()), "the undo must be the stored arrangement")
-                    // Held from here, so the undo's own debounced save cannot write it before the close: only the close's flush may reach
-                    // storage, or this test could pass on a close that skips the layout write because the debounce already replaced the
-                    // failed payload the old writer still held.
+                    // Held from here, so the undo's own debounced save cannot write it: only the close's flush may reach storage.
                     edt.hold()
                 }
                 waitForIdle()
-                // Storage recovers only once the undo can no longer write itself, so the interval
-                // between recovery and the close is the same gate the close's flush is under.
+                // Storage recovers only once the undo can no longer write itself: the same gate the close's flush is under.
                 runBlocking {
                     database.useWriterConnection { connection ->
                         connection.usePrepared("DROP TRIGGER fail_character_setting_writes") { statement -> statement.step() }
                     }
                 }
 
-                // The flush has run and cancelled the dock scope before any undo debounce could:
-                // releasing the thread now cannot let a second writer reach storage.
+                // The flush has run and cancelled the dock scope, so releasing now cannot let a second writer reach storage.
                 closeWhileHeld(gameModel)
 
                 assertEquals(
@@ -1394,10 +1385,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /**
-     * A layout whose spots write failed is in storage: when the user returns to the earlier arrangement, the close must write the undo and
-     * retry the spots.
-     */
+    /** A layout whose spots write failed is in storage: the close must write the undo and retry the spots. */
     @Test
     fun `a layout written before its failed spots is replaced by the undo the close writes`() =
         runComposeUiTest {
@@ -1419,8 +1407,7 @@ class GameDockingBridgeTest {
                         connection.usePrepared(FAIL_DOCK_SPOTS_WRITES) { statement -> statement.step() }
                     }
                 }
-                // Closing the pane changes the arrangement and remembers where it was: one capture,
-                // whose layout reaches storage and whose spots do not.
+                // Closing the pane changes the arrangement and remembers where it was: one capture whose spots fail.
                 runOnIdle { gameModel.closeWindow("thoughts") }
                 waitForIdle()
                 waitUntil(timeoutMillis = 5_000) { assertNotNull(container).settingsProblems.current.value != null }
@@ -1436,13 +1423,11 @@ class GameDockingBridgeTest {
                         mergeFloatingWindows = !platformDockCapabilities.floatingWindows,
                     )
                     assertEquals(seeded, DockingPersistence.encode(current.captureLayout()), "the undo must be the seeded arrangement")
-                    // Held from here, so the undo's debounce cannot write it: only the close's flush may, and it has to see that storage
-                    // holds the orphaned move rather than the arrangement the user returned to.
+                    // Held from here, so only the close's flush may write the undo, and it must see the orphaned move still in storage.
                     edt.hold()
                 }
                 waitForIdle()
-                // Storage recovers only once the undo can no longer write itself: the close's flush
-                // is then the first writer allowed through.
+                // Storage recovers only once the undo can no longer write itself: the close's flush is then the first writer allowed.
                 runBlocking {
                     database.useWriterConnection { connection ->
                         connection.usePrepared("DROP TRIGGER fail_dock_spots_writes") { statement -> statement.step() }
@@ -1465,10 +1450,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /**
-     * One dock test's prefs database and container, torn down with it, and the tabs it connected. [forget] a tab the test closes itself so
-     * teardown does not close it twice.
-     */
+    /** One dock test's prefs database, container and tabs, torn down with it; [forget] a tab the test closes itself. */
     private inner class DockFixture(
         val database: PrefsDatabase,
         val container: AppContainer,

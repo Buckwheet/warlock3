@@ -15,6 +15,7 @@ import com.seanproctor.docking.state.DockState
 import com.seanproctor.docking.state.DockTarget
 import com.seanproctor.docking.state.DockableSpec
 import com.seanproctor.docking.ui.platformDockCapabilities
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
@@ -26,6 +27,7 @@ import warlockfe.warlock3.core.window.WindowType
 import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
@@ -34,10 +36,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
 
-/**
- * A conditional layout write that storage always accepts, for fixtures with no competing tab. A fixture that models two tabs supplies its
- * own compare-and-set instead.
- */
+/** A conditional layout write storage always accepts, for fixtures with no competing tab; two-tab fixtures supply their own. */
 private val acceptConditional: suspend (String?, String) -> ConditionalWriteResult = { _, _ ->
     ConditionalWriteResult.Applied
 }
@@ -774,10 +773,8 @@ class GameDockingTest {
         assertTrue(state.isOpen(DockableId("thoughts")), "the docked windows come back too")
     }
 
-    // The restore's own reconcile opens a detached window the arrangement does not name without bounds, waiting for the platform to place
-    // its OS window, and the pass has to record that pane itself. The bridge runs a fallback reconcile after the restore; were that
-    // the only registration, the restore-time pass could open a pane nobody had exempted, so its placement would look like a user
-    // edit that replaces another tab's newer arrangement.
+    // The restore's own reconcile opens an unnamed detached window and must record that pane itself: with only the bridge's later
+    // fallback, its placement would look like a user edit that replaces another tab's newer arrangement.
     @Test
     fun aPlacementOfADetachedPaneTheRestoreOpenedIsNotAUserEdit() {
         if (!assumeFloatingWindows()) return
@@ -814,6 +811,24 @@ class GameDockingTest {
             session.hasUserEditSinceBaseline(state.captureLayout()),
             "the restore must have recorded the baseline the placement was measured against",
         )
+    }
+
+    /** A header close latches a move already made before it records the new baseline, so its own flush saves the move. */
+    @Test
+    fun aHeaderCloseLatchesAMoveAlreadyMade() {
+        val state = newState()
+        val session = GameDockSession().apply { this.state = state }
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.RIGHT, "logons" to WindowLocation.LEFT),
+            register(state),
+            session.spots,
+        )
+        session.markProgrammaticLayout()
+        state.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.North)
+        assertFalse(session.hasUserEdit, "the fixture must reach the close without anything else latching the move")
+        session.recordUserClose(state, "logons")
+        assertTrue(session.hasUserEdit, "the header close must latch the move already made")
     }
 
     // The same saved layout opened where there are no OS windows to put a detached window in: its
@@ -1230,10 +1245,7 @@ class GameDockingTest {
         assertNull(dockSpotsToSave(spots), "nothing moved, so there is nothing to write")
     }
 
-    /**
-     * Two tabs on one character both restore the same spots. Only the one that actually moved something may write them on close: the
-     * untouched tab's copy would be older, and would undo what the other tab saved.
-     */
+    /** Two tabs both restore the same spots: only the one that moved something may write them on close, or the older copy undoes it. */
     @Test
     fun restoredSpotsAreNotWorthASave() {
         val saved =
@@ -1266,10 +1278,7 @@ class GameDockingTest {
         assertTrue(encoded.contains("thoughts"))
     }
 
-    /**
-     * A full saved record goes behind this session's entries, not in front of them: restoring must neither evict a spot the tab just
-     * recorded nor put back one it has already spent.
-     */
+    /** A full saved record goes behind this session's entries: it must not evict a just-recorded spot nor put back one already spent. */
     @Test
     fun aRestoreKeepsLiveSpotsAheadOfTheSavedCopy() {
         val saved =
@@ -1295,10 +1304,8 @@ class GameDockingTest {
         assertNotNull(spots.peek("live"), "a full saved record must not evict a spot this session recorded")
     }
 
-    /**
-     * A user's open that lands by default spends no remembered spot; its intent must still be retired, or a later game close and reopen
-     * spends one under it and replaces another tab's newer spot set.
-     */
+    /** An open that lands by default spends no spot, but its intent must be retired: a later game close and reopen would spend one
+     * under it. */
     @Test
     fun aDefaultPlacedUserOpenLeavesNoIntentForTheGamesLaterReopen() {
         val state = newState()
@@ -1318,10 +1325,8 @@ class GameDockingTest {
         assertEquals(0, edits, "only the user's own close and open may mark a spot change")
     }
 
-    /**
-     * A user's close and reopen between passes leave the pane exactly where it was, so no pass docks it and retires its open intent the
-     * usual way. The intent must still be retired, or the game's later close and reopen spends that spot under the user's replacing write.
-     */
+    /** A close and reopen between passes leave the pane in place, so no pass docks it: the intent must still be retired, or the game's
+     * later close and reopen spends that spot under the user's replacing write. */
     @Test
     fun aCoalescedCloseAndReopenLeavesNoIntentForTheGamesLaterCycle() {
         val state = newState()
@@ -1380,8 +1385,7 @@ class GameDockingTest {
             reconcile(state, open - "thoughts", register(state), session.spots)
             Snapshot.sendApplyNotifications()
             testScheduler.advanceTimeBy(1_001)
-            // The tab records another spot while the older write is still in flight, so the capture
-            // that follows carries a newer set than the one that write is about to confirm.
+            // The tab records another spot while the older write is in flight, so this capture carries a newer set than it confirms.
             session.spots.remember("room", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f))
             state.setSplitProportion((state.layout.mainWindow.root as DockNode.Split).id, 0.4f)
             Snapshot.sendApplyNotifications()
@@ -1486,6 +1490,78 @@ class GameDockingTest {
             assertNotNull(restored.peek("room"), "the saved spot read during the flush must survive")
         }
 
+    /** A failed spot read must not replace the saved record with the tab's partial map: the read is retried and cancellation propagates. */
+    @Test
+    fun aFailedSpotReadLeavesTheSavedSpotsAndThePendingClose() =
+        runTest {
+            val state = newState()
+            val session = GameDockSession().apply { this.state = state }
+            val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
+            reconcile(state, open, register(state), session.spots)
+            session.noteUserWindowClosed("thoughts")
+            session.programmaticLayout { session.applyPendingPaneCloses(state) }
+            var saved: String? =
+                DockSpotMemory().apply { remember("room", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f)) }.encode()
+            val before = saved
+            var spotWrites = 0
+            val save: suspend (String) -> Boolean = {
+                spotWrites += 1
+                saved = it
+                true
+            }
+            session.flushPendingArrangement({ true }, save, acceptConditional, loadSpots = { throw IllegalStateException("unreachable") })
+            assertFailsWith<CancellationException> {
+                session.flushPendingArrangement({ true }, save, acceptConditional, loadSpots = { throw CancellationException("stop") })
+            }
+            assertEquals(before, saved, "a failed read must not replace the saved spots")
+            assertEquals(0, spotWrites, "a failed read must not write the partial map")
+
+            session.flushPendingArrangement({ true }, save, acceptConditional, loadSpots = { before })
+            assertEquals(1, spotWrites, "the retry must write the close")
+            val spots = DockSpotMemory().apply { restore(saved) }
+            assertNotNull(spots.peek("thoughts"), "the pending close must survive the failed read")
+            assertNotNull(spots.peek("room"), "the saved spot must survive the retry")
+        }
+
+    /** A failed spots-only write keeps its replacing policy, so the final close still replaces rather than comparing. */
+    @Test
+    fun aFailedSpotsOnlyWriteKeepsReplacingForTheFinalClose() =
+        runTest {
+            val state = newState()
+            val session = GameDockSession().apply { this.state = state }
+            val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
+            reconcile(state, open, register(state), session.spots)
+            session.noteUserWindowClosed("thoughts")
+            session.programmaticLayout { session.applyPendingPaneCloses(state) }
+            val saved =
+                DockSpotMemory().apply { remember("room", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f)) }.encode()
+            // The Disconnect's spots-only write fails after the read merged the saved record.
+            session.flushPendingArrangement({ true }, { false }, acceptConditional, loadSpots = { saved })
+            // Another tab saves its own spots before this tab's final close.
+            var stored =
+                DockSpotMemory().apply { remember("thoughts", RememberedSpot(listOf("logons"), DockRegion.East, 0.5f)) }.encode()
+            var replaces = 0
+            var conditionals = 0
+            session.flushPendingArrangement(
+                { true },
+                {
+                    stored = it
+                    replaces += 1
+                    true
+                },
+                { _, _ ->
+                    conditionals += 1
+                    ConditionalWriteResult.Conflicted
+                },
+            )
+
+            assertEquals(0, conditionals, "the retry must replace, not compare against the other tab's record")
+            assertEquals(1, replaces, "the final close must still write the close")
+            val spots = DockSpotMemory().apply { restore(stored) }
+            assertNotNull(spots.peek("thoughts"), "the user's close must reach storage")
+            assertNotNull(spots.peek("room"), "the retry must keep the spots it merged")
+        }
+
     /** A capture taken during a spots write must retire the set that write confirms, not replay it over newer spots. */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
@@ -1541,8 +1617,7 @@ class GameDockingTest {
             assertTrue(writingSpots.isCompleted, "the close must be suspended in its spots write")
             assertNotNull(confirmedSpots, "the close must be writing a recorded spot")
 
-            // A layout change lands while the spots write is in flight: this capture inherits the
-            // same pending set, and only confirmation can tell it that the set is now stored.
+            // A layout change lands while the spots write is in flight: this capture inherits the set, and only confirmation retires it.
             state.setSplitProportion((state.layout.mainWindow.root as DockNode.Split).id, 0.4f)
             Snapshot.sendApplyNotifications()
             testScheduler.runCurrent()
@@ -1550,8 +1625,7 @@ class GameDockingTest {
             releaseSpots.complete(Unit)
             testScheduler.runCurrent()
 
-            // The queued capture now runs its own debounced save. The set it still carries was
-            // stored by the write that has just finished, so it must not be written again.
+            // The queued capture runs its own save: the set it still carries was just stored, so it must not be written again.
             testScheduler.advanceTimeBy(2_000)
             testScheduler.runCurrent()
             assertTrue(layoutWrites.isNotEmpty(), "the queued capture must get its save after the write")
@@ -1564,8 +1638,7 @@ class GameDockingTest {
 
     /**
      * A close writes the arrangement it flushed but its spots fail, so the capture queued before it still carries that arrangement when its
-     * debounce expires. By then another tab may have saved a newer arrangement for the same character: the retry must write only the spots
-     * it still owes, not put the superseded layout back over the newer one.
+     * debounce expires. Another tab may have saved a newer arrangement by then: the retry writes only the spots it owes.
      */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
@@ -1645,8 +1718,8 @@ class GameDockingTest {
         }
 
     /**
-     * Two tabs can restore the same character's arrangement. Closing both must leave the layout the first one wrote: the untouched tab has
-     * nothing of its own to save, and replaying what it restored would undo the move.
+     * Two tabs restore the same arrangement. Closing both must leave the first one's: the untouched tab has nothing of its own to save,
+     * and replaying what it restored would undo the move.
      */
     @Test
     fun closingAnUntouchedTabDoesNotOverwriteTheArrangementAnotherTabSaved() =
@@ -1688,9 +1761,8 @@ class GameDockingTest {
         }
 
     /**
-     * Two tabs both start without a saved arrangement. The first tab's close stores one; the second then moves and closes before any
-     * observer has latched the edit. Its live move must replace the first tab's record rather than be dropped as an unedited if-absent
-     * default.
+     * Two tabs start without a saved arrangement. The first close stores one; the second then moves and closes before any observer
+     * latches the edit, so its live move must replace the first tab's record rather than be dropped as an if-absent default.
      */
     @Test
     fun aMoveTheObserverHasNotSeenStillReplacesAnotherTabsRecord() =
@@ -1739,8 +1811,8 @@ class GameDockingTest {
         }
 
     /**
-     * An if-absent write that storage kept because another tab has a record did not store this tab's copy. A later programmatic change must
-     * stay conditional, not replace that record.
+     * An if-absent write storage declined for another tab's record did not store this tab's copy, so a later programmatic change must
+     * stay conditional.
      */
     @Test
     fun aKeptAbsentDefaultDoesNotBecomeAReplacingWrite() =
@@ -1789,9 +1861,8 @@ class GameDockingTest {
         }
 
     /**
-     * Two tabs restore the same saved arrangement. After the first tab's user move stores a newer one, the second has no edit of its own: a
-     * pane the game opens is reconciled programmatically, so its capture differs from the copy it restored. Its debounced save and its
-     * close must both stay conditional on that copy - neither may replace what the first tab saved.
+     * Two tabs restore the same arrangement. After the first tab's move stores a newer one, the second has no edit of its own: a pane the
+     * game opens is reconciled programmatically, so its capture differs from the restored copy. Both its save and close stay conditional.
      */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
@@ -1864,9 +1935,8 @@ class GameDockingTest {
         }
 
     /**
-     * The restore can put areas back and drop panes the character has closed, so the live dock no longer encodes to the value storage
-     * returned. An automatic save must compare against that exact value rather than the re-encoded live layout, or it conflicts with its
-     * own tab and the pane the game opened is never saved.
+     * The restore can put areas back and drop panes, so the live dock no longer encodes to the value storage returned. An automatic save
+     * must compare against that exact value rather than the live layout, or it conflicts with its own tab and the pane is never saved.
      */
     @Test
     fun anAutomaticSaveMatchesTheStoredCopyWhenTheRestoreChangedTheLiveLayout() =
@@ -1930,8 +2000,8 @@ class GameDockingTest {
         }
 
     /**
-     * A second automatic change captured while the first save is suspended must compare against the row that save stored. Capturing the
-     * expected value up front made it conflict with its own tab.
+     * A second automatic change captured while the first save is suspended must compare against the row that save stored, not one
+     * captured up front.
      */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
@@ -2017,8 +2087,7 @@ class GameDockingTest {
         }
 
     /**
-     * A close that encodes the spots and then fails its layout write must keep them for the retry: encoding spends the change, so a return
-     * would otherwise drop the move the close was saving.
+     * A close that encodes the spots and then fails its layout write must keep them for the retry: encoding spends the change.
      */
     @Test
     fun aCloseRetriesTheSpotsItEncodedBeforeTheLayoutWriteFailed() =
@@ -2052,9 +2121,8 @@ class GameDockingTest {
 
     /**
      * An untouched default is written if-absent, and storage may keep another tab's record instead, so `storedLayout` cannot record that
-     * write. A spots failure after it must not make the retry - a close, or the debounced collector a capture queued behind that close -
-     * repeat the layout write: one that failed again would take the owed spots down with it. The retry recognises the payload storage
-     * already accepted and saves only the spots.
+     * write. A spots failure after it must not make the retry - a close, or the collector queued behind it - repeat the layout write: the
+     * retry recognises the payload storage already accepted and saves only the spots.
      */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
@@ -2113,16 +2181,14 @@ class GameDockingTest {
             assertTrue(writingSpots.isCompleted, "the close must be suspended in its spots write")
             assertEquals(listOf(close), conditionalWrites, "the close must store the default conditionally")
 
-            // The capture reaches the observer while the close still holds the save lock, so it is
-            // versioned above the close's cutoff and waits out its debounce behind it.
+            // The capture reaches the observer while the close holds the save lock, so it waits out its debounce behind it.
             Snapshot.sendApplyNotifications()
             testScheduler.runCurrent()
             testScheduler.advanceTimeBy(1_000)
             testScheduler.runCurrent()
             assertTrue(session.hasPendingSave, "the capture must be waiting behind the close's lock")
 
-            // The close's spots write fails, freeing the collector: it must save the spots the close
-            // dropped without attempting the layout the close already confirmed.
+            // The close's spots write fails, freeing the collector: it must save the spots without repeating the confirmed layout.
             releaseSpots.complete(Unit)
             testScheduler.runCurrent()
 
@@ -2134,9 +2200,8 @@ class GameDockingTest {
         }
 
     /**
-     * The direct close retry must recognise the conditional write too: if it falls back to comparing `storedLayout` alone - which an
-     * if-absent write leaves null - a second close repeats the layout write the first one landed, and a repeat that failed again would take
-     * the owed spots with it.
+     * The direct close retry must recognise the conditional write too: with `storedLayout` null after an if-absent write, a repeat would
+     * write the layout a second time and a failure could take the owed spots with it.
      */
     @Test
     fun aDirectCloseRetryAfterAnIfAbsentLayoutWriteDoesNotRepeatIt() =
@@ -2164,8 +2229,7 @@ class GameDockingTest {
             assertTrue(session.hasPendingSave, "a failed spots write must leave the arrangement owed")
             assertEquals(1, conditionalWrites.size, "the close must make exactly one conditional layout attempt")
 
-            // The next close reaches the same live layout: the write the first one landed must not be
-            // repeated, so only the spots still owed are written.
+            // The next close reaches the same live layout: the write the first one landed must not be repeated, so only spots are written.
             session.flushPendingArrangement(save, {
                 spotWrites += it
                 true
@@ -2182,9 +2246,8 @@ class GameDockingTest {
         }
 
     /**
-     * A close persists the arrangement the live dock shows while the capture queued before it still carries the superseded one, and the
-     * close's spots write fails. Releasing that capture must retry the spots the close dropped without writing its pre-undo layout back
-     * over the one the close stored - only the layout the close confirmed is out of date, not the spots beside it.
+     * A close persists the arrangement the live dock shows while the capture queued before it still carries the superseded one, and its
+     * spots write fails. Releasing that capture must retry the spots without writing its pre-undo layout back over the stored one.
      */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
@@ -2226,8 +2289,7 @@ class GameDockingTest {
             }
             testScheduler.runCurrent()
 
-            // A close is captured, then undone before its debounce expires: the capture queued here
-            // carries the pre-undo layout, the close below the one the live dock settled on.
+            // A close is captured, then undone before its debounce expires: this capture carries the pre-undo layout.
             reconcile(state, open - "thoughts", register(state), session.spots)
             Snapshot.sendApplyNotifications()
             testScheduler.runCurrent()
@@ -2237,8 +2299,7 @@ class GameDockingTest {
             val undo = DockingPersistence.encode(state.captureLayout())
             assertNotEquals(preUndo, undo, "the undo must differ from the capture queued before it")
 
-            // The close writes the undo before the observer sees it, and its spots write hangs: the
-            // queued capture's debounce expires while the close still holds the save lock.
+            // The close writes the undo before the observer sees it, and its spots write hangs while the capture's debounce expires.
             val writingSpots = CompletableDeferred<Unit>()
             val releaseSpots = CompletableDeferred<Unit>()
             backgroundScope.launch {
