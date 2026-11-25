@@ -94,9 +94,7 @@ class LatestValueWriterTest {
             writer.write("layout")
             // Another owner saved a newer arrangement for the same record after this write landed.
             stored += "newer"
-
             writer.flush()
-
             assertEquals(listOf("layout", "newer"), stored, "an already-written value must not be replayed")
         }
 
@@ -118,10 +116,8 @@ class LatestValueWriterTest {
                         true
                     }
                 }
-
             assertFalse(writer.write("layout"), "a write that did not land is not a success")
             assertEquals(emptyList(), stored)
-
             failing = false
             assertTrue(writer.flush(), "the retry stored the value")
             assertEquals(listOf("layout"), stored)
@@ -141,12 +137,10 @@ class LatestValueWriterTest {
                         true
                     }
                 }
-
             assertFalse(writer.write("default"))
             failing = false
             // The caller stored a current value another way: the failed default must not replace it.
             writer.forgetPending()
-
             assertTrue(writer.flush())
             assertEquals(emptyList(), stored)
         }

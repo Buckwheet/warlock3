@@ -199,7 +199,6 @@ class TabbedWindowStateTest {
             bounds.sample((second to "A") to a) // the observer would never attribute this to the second tab
             bounds.flush((second to "A") to a)
             assertEquals(a, saved["A"]) // the incoming tab cannot claim the outgoing tab's window
-
             reading.cancelAndJoin()
             assertEquals(a, bounds.restore(first, "A") { null }.bounds)
             bounds.resume(first, "A")
@@ -290,7 +289,6 @@ class TabbedWindowStateTest {
             val a = MainWindowBounds(10, 10, 900, 700)
             bounds.resume(first, "A")
             bounds.sample((first to "A") to a)
-
             // B saves A's geometry; the user switches on to C before that write finishes.
             val restoringSecond = launch(Dispatchers.Default) { bounds.restore(second, "B") { null } }
             writing.await()
@@ -321,7 +319,6 @@ class TabbedWindowStateTest {
                 val a = MainWindowBounds(10, 10, 900, 700)
                 bounds.resume(first, "A")
                 bounds.sample((first to "A") to a)
-
                 // B takes the window and writes A's geometry under A's character, held open.
                 val restoringSecond = launch(Dispatchers.Default) { bounds.restore(second, "B") { null } }
                 writing.await()
@@ -447,7 +444,6 @@ class TabbedWindowStateTest {
             second.initialBounds = WindowBounds(width = 1000)
             bounds.resume(first, "A")
             bounds.sample((first to "A") to a)
-
             // B reads its own geometry while the user switches to C; its answer arrives too late.
             val restoredSecond = CompletableDeferred<RestoredBounds>()
             val restoringSecond =
@@ -505,7 +501,6 @@ class TabbedWindowStateTest {
             // The restore token still names the first tab, so only the selection guard can refuse.
             assertNull(applied) // the pending effect did not take the window from the selected tab
             assertSame(second, active)
-
             // The same fallback still lands while its tab owns the window.
             active = first
             val restoredAgain = bounds.restore(first, null) { null }

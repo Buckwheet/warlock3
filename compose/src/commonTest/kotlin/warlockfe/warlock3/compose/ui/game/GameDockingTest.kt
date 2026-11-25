@@ -788,9 +788,7 @@ class GameDockingTest {
             )
         // A stored arrangement that does not name equipment, so the restore opens it detached.
         val saved =
-            DockingPersistence.encode(
-                newState().also { reconcile(it, announced, register(it), DockSpotMemory()) }.captureLayout(),
-            )
+            DockingPersistence.encode(newState().also { reconcile(it, announced, register(it), DockSpotMemory()) }.captureLayout())
         val session = GameDockSession().apply { this.state = state }
         // Production's restore pass, without the fallback reconcile the bridge runs after it: the
         // placement below cannot pass on a registration some later pass made.
@@ -1483,7 +1481,6 @@ class GameDockingTest {
             session.restoreFinished.complete(Unit)
             release.complete(Unit)
             testScheduler.runCurrent()
-
             assertEquals(0, layoutWrites, "the restore must keep the fallback arrangement out of storage")
             val restored = DockSpotMemory().apply { restore(savedSpots) }
             assertNotNull(restored.peek("thoughts"), "the closed pane's spot must be written")
@@ -1515,12 +1512,90 @@ class GameDockingTest {
             }
             assertEquals(before, saved, "a failed read must not replace the saved spots")
             assertEquals(0, spotWrites, "a failed read must not write the partial map")
-
             session.flushPendingArrangement({ true }, save, acceptConditional, loadSpots = { before })
             assertEquals(1, spotWrites, "the retry must write the close")
             val spots = DockSpotMemory().apply { restore(saved) }
             assertNotNull(spots.peek("thoughts"), "the pending close must survive the failed read")
             assertNotNull(spots.peek("room"), "the saved spot must survive the retry")
+        }
+
+    /** A restore whose spot read failed must not let the close replace the record it never returned: the read is retried first. */
+    @Test
+    fun aFailedRestoreTimeSpotReadIsRetriedBeforeACloseReplacesIt() =
+        runTest {
+            val state = newState()
+            val session = GameDockSession().apply { this.state = state }
+            val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
+            reconcile(state, open, register(state), session.spots)
+            // The layout restored, the spots did not: the record stays unknown while the restore completes.
+            session.restoreArrangement(state, null, open, register(state), spotsLoaded = false)
+            session.restoreFinished.complete(Unit)
+            session.noteUserWindowClosed("thoughts")
+            session.programmaticLayout { session.applyPendingPaneCloses(state) }
+            val saved = DockSpotMemory().apply { remember("room", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f)) }.encode()
+            var stored = saved
+            val save: suspend (String) -> Boolean = {
+                stored = it
+                true
+            }
+            // The close's own read fails: the record must stay untouched and the close stay pending.
+            session.flushPendingArrangement({ true }, save, acceptConditional, loadSpots = { throw IllegalStateException("unreachable") })
+            assertEquals(saved, stored, "a failed read must not replace the saved spots")
+            session.flushPendingArrangement({ true }, save, acceptConditional, loadSpots = { saved })
+            val spots = DockSpotMemory().apply { restore(stored) }
+            assertNotNull(spots.peek("room"), "the saved spot must survive the retry")
+            assertNotNull(spots.peek("thoughts"), "the user's close must reach storage")
+        }
+
+    /** A move queued while a disconnect's flush suspends in its spot read must still reach the debounced writer. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun aMoveQueuedDuringADisconnectSpotReadIsStillSaved() =
+        runTest {
+            val state = newState()
+            val session = GameDockSession().apply { this.state = state }
+            val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
+            reconcile(state, open, register(state), session.spots)
+            // The restore completes without its spot record, so the disconnect's flush must read before it writes.
+            session.restoreArrangement(state, null, open, register(state), spotsLoaded = false)
+            session.restoreFinished.complete(Unit)
+            session.spots.remember("room", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f))
+            val writes = mutableListOf<String>()
+            val layout: suspend (String) -> Boolean = {
+                writes += it
+                true
+            }
+            val conditional: suspend (String?, String) -> ConditionalWriteResult = { _, value ->
+                writes += value
+                ConditionalWriteResult.Applied
+            }
+            backgroundScope.launch { session.saveArrangement(layout, { true }, conditional) }
+            testScheduler.runCurrent()
+            val reading = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            backgroundScope.launch {
+                session.flushPendingArrangement(layout, { true }, conditional, loadSpots = {
+                    reading.complete(Unit)
+                    release.await()
+                    null
+                })
+            }
+            testScheduler.runCurrent()
+            assertTrue(reading.isCompleted, "the flush must be suspended in its spot read")
+            // A move lands while the read is in flight: its capture numbers newer than the one the flush took before the read.
+            state.setSplitProportion((state.layout.mainWindow.root as DockNode.Split).id, 0.4f)
+            Snapshot.sendApplyNotifications()
+            testScheduler.runCurrent()
+            assertTrue(session.hasPendingSave, "the move must have been captured during the read")
+            release.complete(Unit)
+            testScheduler.runCurrent()
+            testScheduler.advanceTimeBy(1_001)
+            testScheduler.runCurrent()
+            assertEquals(
+                DockingPersistence.encode(state.captureLayout()),
+                writes.lastOrNull(),
+                "the move queued during the read must be saved",
+            )
         }
 
     /** A failed spots-only write keeps its replacing policy, so the final close still replaces rather than comparing. */
@@ -1560,7 +1635,6 @@ class GameDockingTest {
                     ConditionalWriteResult.Conflicted
                 },
             )
-
             assertEquals(0, conditionals, "the retry must replace, not compare against the other tab's record")
             assertEquals(1, replaces, "the final close must still write the close")
             val spots = DockSpotMemory().apply { restore(stored) }
@@ -1585,7 +1659,6 @@ class GameDockingTest {
             reconcile(state, open, register(state), session.spots)
             session.markProgrammaticLayout()
             session.recordStoredLayout(DockingPersistence.encode(state.captureLayout()))
-
             val layoutWrites = mutableListOf<String>()
             val spotWrites = mutableListOf<String>()
             backgroundScope.launch {
@@ -1602,12 +1675,10 @@ class GameDockingTest {
                 )
             }
             testScheduler.runCurrent()
-
             // Closing a window changes the arrangement and records the spot to save.
             reconcile(state, open - "thoughts", register(state), session.spots)
             Snapshot.sendApplyNotifications()
             testScheduler.runCurrent()
-
             val writingSpots = CompletableDeferred<Unit>()
             val releaseSpots = CompletableDeferred<Unit>()
             var confirmedSpots: String? = null
@@ -1622,15 +1693,12 @@ class GameDockingTest {
             testScheduler.runCurrent()
             assertTrue(writingSpots.isCompleted, "the close must be suspended in its spots write")
             assertNotNull(confirmedSpots, "the close must be writing a recorded spot")
-
             // A layout change lands while the spots write is in flight: this capture inherits the set, and only confirmation retires it.
             state.setSplitProportion((state.layout.mainWindow.root as DockNode.Split).id, 0.4f)
             Snapshot.sendApplyNotifications()
             testScheduler.runCurrent()
-
             releaseSpots.complete(Unit)
             testScheduler.runCurrent()
-
             // The queued capture runs its own save: the set it still carries was just stored, so it must not be written again.
             testScheduler.advanceTimeBy(2_000)
             testScheduler.runCurrent()
@@ -1662,7 +1730,6 @@ class GameDockingTest {
             reconcile(state, open, register(state), session.spots)
             session.markProgrammaticLayout()
             session.recordStoredLayout(DockingPersistence.encode(state.captureLayout()))
-
             var stored: String? = DockingPersistence.encode(state.captureLayout())
             val layoutWrites = mutableListOf<String>()
             val spotWrites = mutableListOf<String>()
@@ -1681,13 +1748,11 @@ class GameDockingTest {
                 )
             }
             testScheduler.runCurrent()
-
             // The user closes a pane: one capture, queued behind its debounce.
             reconcile(state, open - "thoughts", register(state), session.spots)
             Snapshot.sendApplyNotifications()
             testScheduler.runCurrent()
             val moved = DockingPersistence.encode(state.captureLayout())
-
             // The close writes that arrangement, but the spots beside it fail.
             session.flushPendingArrangement(
                 {
@@ -1700,7 +1765,6 @@ class GameDockingTest {
             )
             assertEquals(listOf(moved), layoutWrites, "the flush must write the move")
             assertTrue(session.hasPendingSave, "the failed spots must stay pending for the retry")
-
             // Another tab saves a newer arrangement for the same character.
             val newer =
                 DockingPersistence.encode(
@@ -1712,11 +1776,9 @@ class GameDockingTest {
                 )
             assertNotEquals(moved, newer, "the newer arrangement must differ from the flushed one")
             stored = newer
-
             // The queued capture finally runs: only the spots it still owes may be written.
             testScheduler.advanceTimeBy(1_000)
             testScheduler.runCurrent()
-
             assertEquals(newer, stored, "the retry must not put the flushed layout back over the newer one")
             assertEquals(listOf(moved), layoutWrites, "the capture already flushed must not write its layout again")
             assertEquals(1, spotWrites.size, "the retry must still write the spots the flush dropped")
@@ -1749,7 +1811,6 @@ class GameDockingTest {
                 }
             // The user moves a pane in the first tab; the second has not changed anything.
             first.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East)
-
             val writes = mutableListOf<String>()
             firstSession.flushPendingArrangement({
                 writes += it
@@ -1758,7 +1819,6 @@ class GameDockingTest {
             assertEquals(1, writes.size, "the moved tab writes its arrangement")
             val moved = writes.single()
             assertNotEquals(DockingPersistence.encode(second.captureLayout()), moved)
-
             secondSession.flushPendingArrangement({
                 writes += it
                 true
@@ -1801,14 +1861,11 @@ class GameDockingTest {
                     ConditionalWriteResult.Conflicted
                 }
             }
-
             first.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East)
             firstSession.flushPendingArrangement(save, { true }, saveIfMatches)
             assertEquals(DockingPersistence.encode(first.captureLayout()), stored, "the first tab creates the record")
-
             second.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.North)
             secondSession.flushPendingArrangement(save, { true }, saveIfMatches)
-
             assertEquals(
                 DockingPersistence.encode(second.captureLayout()),
                 stored,
@@ -1851,18 +1908,14 @@ class GameDockingTest {
                     ConditionalWriteResult.Conflicted
                 }
             }
-
             first.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East)
             firstSession.flushPendingArrangement(save, { true }, saveIfMatches)
             val firstSave = assertNotNull(stored)
-
             // The second tab shows the default it restored from nothing; storage keeps the record.
             secondSession.flushPendingArrangement(save, { true }, saveIfMatches)
             assertEquals(firstSave, stored)
-
             secondSession.programmaticLayout { second.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.North) }
             secondSession.flushPendingArrangement(save, { true }, saveIfMatches)
-
             assertEquals(firstSave, stored, "a change this tab never stored must not replace another tab's record")
         }
 
@@ -1909,17 +1962,14 @@ class GameDockingTest {
                     restoreFinished.complete(Unit)
                     saveDebounce = 20.milliseconds
                 }
-
             // The first tab's user move replaces the record both tabs restored.
             first.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East)
             firstSession.flushPendingArrangement(replace, { true }, conditional)
             val moved = assertNotNull(stored)
             assertEquals(1, replaceWrites.size, "the user's move replaces the record")
             assertNotEquals(DockingPersistence.encode(second.captureLayout()), moved)
-
             backgroundScope.launch { secondSession.saveArrangement(replace, { true }, conditional) }
             testScheduler.runCurrent()
-
             // The game opens a pane in the second tab: a programmatic reconcile, not a user edit.
             val split = (second.layout.mainWindow.root as DockNode.Split).id
             secondSession.programmaticLayout { second.setSplitProportion(split, 0.4f) }
@@ -1927,14 +1977,11 @@ class GameDockingTest {
             testScheduler.runCurrent()
             testScheduler.advanceTimeBy(1_000)
             testScheduler.runCurrent()
-
             assertEquals(1, conditionalWrites.size, "the automatic change must be written conditionally")
             assertEquals(moved, stored, "the debounced write must not replace the saved arrangement")
-
             // A second automatic change on the way out exercises the close's flush too.
             secondSession.programmaticLayout { second.setSplitProportion(split, 0.3f) }
             secondSession.flushPendingArrangement(replace, { true }, conditional)
-
             assertEquals(2, conditionalWrites.size, "the close must write conditionally too")
             assertEquals(1, replaceWrites.size, "neither automatic change may replace the record")
             assertEquals(moved, stored, "the close must leave the first tab's arrangement in place")
@@ -1948,16 +1995,10 @@ class GameDockingTest {
     fun anAutomaticSaveMatchesTheStoredCopyWhenTheRestoreChangedTheLiveLayout() =
         runTest {
             val allOpen =
-                openWindows(
-                    MAIN_WINDOW_NAME to WindowLocation.CENTER,
-                    "thoughts" to WindowLocation.LEFT,
-                    "logons" to WindowLocation.LEFT,
-                )
+                openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT, "logons" to WindowLocation.LEFT)
             // Storage holds an arrangement that still names a window this character has closed.
             val saved =
-                DockingPersistence.encode(
-                    newState().also { reconcile(it, allOpen, register(it), DockSpotMemory()) }.captureLayout(),
-                )
+                DockingPersistence.encode(newState().also { reconcile(it, allOpen, register(it), DockSpotMemory()) }.captureLayout())
             val state = newState()
             val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
             assertTrue(applyRestoredLayout(state, saved, open, register(state), DockSpotMemory()))
@@ -1966,7 +2007,6 @@ class GameDockingTest {
                 DockingPersistence.encode(state.captureLayout()),
                 "the fixture must restore into a differently encoded layout",
             )
-
             val session =
                 GameDockSession().apply {
                     this.state = state
@@ -1985,18 +2025,11 @@ class GameDockingTest {
                     ConditionalWriteResult.Conflicted
                 }
             }
-
             // The game opens a pane: an automatic change, conditional on the exact stored copy.
             session.programmaticLayout {
-                reconcile(
-                    state,
-                    open + ("room" to OpenGameWindow(uiState("room", WindowLocation.CENTER))),
-                    register(state),
-                    session.spots,
-                )
+                reconcile(state, open + ("room" to OpenGameWindow(uiState("room", WindowLocation.CENTER))), register(state), session.spots)
             }
             session.flushPendingArrangement({ false }, { true }, saveIfMatches)
-
             assertEquals(1, conditionalWrites.size, "the automatic change must be written conditionally")
             assertEquals(
                 DockingPersistence.encode(state.captureLayout()),
@@ -2024,7 +2057,6 @@ class GameDockingTest {
             val initial = DockingPersistence.encode(state.captureLayout())
             session.recordStoredLayout(initial)
             session.restoreFinished.complete(Unit)
-
             var stored: String? = initial
             val writes = mutableListOf<String>()
             val firstWriteStarted = CompletableDeferred<Unit>()
@@ -2047,12 +2079,7 @@ class GameDockingTest {
 
             // The first automatic change, held open inside its write.
             session.programmaticLayout {
-                reconcile(
-                    state,
-                    open + ("room" to OpenGameWindow(uiState("room", WindowLocation.CENTER))),
-                    register(state),
-                    session.spots,
-                )
+                reconcile(state, open + ("room" to OpenGameWindow(uiState("room", WindowLocation.CENTER))), register(state), session.spots)
             }
             Snapshot.sendApplyNotifications()
             testScheduler.runCurrent()
@@ -2267,11 +2294,7 @@ class GameDockingTest {
                 }
             session.restoreFinished.complete(Unit)
             val open =
-                openWindows(
-                    MAIN_WINDOW_NAME to WindowLocation.CENTER,
-                    "thoughts" to WindowLocation.LEFT,
-                    "room" to WindowLocation.CENTER,
-                )
+                openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT, "room" to WindowLocation.CENTER)
             reconcile(state, open, register(state), session.spots)
             session.markProgrammaticLayout()
             session.recordStoredLayout(DockingPersistence.encode(state.captureLayout()))

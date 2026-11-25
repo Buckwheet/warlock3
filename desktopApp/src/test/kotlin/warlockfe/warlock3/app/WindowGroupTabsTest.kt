@@ -983,7 +983,6 @@ class WindowGroupTabsTest {
                     waitForIdle()
                     assertEquals(320.dp, assertNotNull(windows[first.viewModel]).size.width) // its floating pane drew
                     assertEquals(1, assertNotNull(host.stateFor(first.viewModel)).layout.floatingWindows.size)
-
                     runBlocking { container.gameViewModelFactory.connect(client(), "key", registry, tab) }
                     val second = assertIs<GameScreen.ConnectedGameState>(tab.screen)
                     secondModel = second.viewModel
@@ -993,12 +992,10 @@ class WindowGroupTabsTest {
                     assertNull(windows[second.viewModel])
                     assertEquals(320.dp, assertNotNull(windows[first.viewModel]).size.width) // and is still its owner's
                     assertEquals(1, assertNotNull(host.stateFor(first.viewModel)).layout.floatingWindows.size)
-
                     runOnIdle { group.reconcileDestinations(tab, first) }
                     waitForIdle()
                     assertNull(host.state) // reconciliation released the old connection's panes ...
                     assertNull(host.stateFor(second.viewModel)) // ... before the replacement published anything
-
                     runOnIdle { host.publish(second.viewModel, dockState("second", WindowBounds(60f, 70f, 480f, 360f))) }
                     waitForIdle()
                     assertEquals(480.dp, assertNotNull(windows[second.viewModel]).size.width) // its own pane renders
@@ -1055,7 +1052,6 @@ class WindowGroupTabsTest {
                     runOnIdle { group.dockHost(tab).publish(connectedModel, dockState("pane", WindowBounds(20f, 30f, 320f, 240f))) }
                     waitForIdle()
                     assertTrue(paneMounted)
-
                     val closing = CompletableDeferred<Unit>()
                     CoroutineScope(Dispatchers.Default).launch {
                         val closer = WindowGroupCloser(groups, Any(), {}, { exiting = true })
@@ -1072,7 +1068,6 @@ class WindowGroupTabsTest {
                     assertFalse(paneMounted, "the detached pane stayed mounted while the close was still running")
                     assertTrue(group in groups)
                     assertFalse(exiting)
-
                     client.release.complete(Unit)
                     waitUntil(timeoutMillis = 5_000) { closing.isCompleted }
                     assertTrue(groups.isEmpty())
@@ -1163,7 +1158,6 @@ class WindowGroupTabsTest {
                     oldModel.reconnect()
                     withTimeout(5_000) { dockStopping.await() }
                     assertNotSame(oldModel, assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel)
-
                     val closing = CompletableDeferred<Unit>()
                     val close =
                         CoroutineScope(Dispatchers.Default).launch {
@@ -1174,10 +1168,7 @@ class WindowGroupTabsTest {
                     // Prove the closer reached the retirement wait: a slow replacement close must not
                     // stand in for the block this test is about.
                     withTimeout(5_000) { replacementClosed.await() }
-                    assertNull(
-                        withTimeoutOrNull(300) { closing.await() },
-                        "the close must wait for the replaced model's retirement",
-                    )
+                    assertNull(withTimeoutOrNull(300) { closing.await() }, "the close must wait for the replaced model's retirement")
                     assertTrue(group in groups)
                     assertFalse(exiting)
 
