@@ -318,7 +318,11 @@ internal class GameDockSession {
         saved: String?,
         openWindows: Map<String, OpenGameWindow>,
         registerWindow: (String, AnchorId?) -> Unit,
+        savedSpots: String? = null,
     ): Boolean {
+        // Recorded before the restore, so an automatic write cannot replace a newer saved set.
+        spots.restore(savedSpots)
+        storedSpots = savedSpots
         var restored = false
         // As a programmatic pass, so a detached pane the reconcile opens is recorded as waiting for
         // the platform to place it: its initial bounds are not a user move.
@@ -393,7 +397,7 @@ internal class GameDockSession {
     suspend fun releaseAndJoin() = sessionJob.cancelAndJoin()
 
     // Serializes the debounced writer against the final write a close makes, so they cannot interleave.
-    private val saveMutex = Mutex()
+    internal val saveMutex = Mutex() // Internal so a regression can hold it and cancel a waiting close.
 
     // Numbers the captures the debounced writer takes: a close records the number it wrote, so an
     // older capture is not put back on top of it.
@@ -452,6 +456,10 @@ internal class GameDockSession {
         val policy: WritePolicy,
     )
 
+    // The spots record storage held at restore and after every accepted write.
+    @Volatile
+    private var storedSpots: String? = null
+
     /** The policy for a capture: a user move replaces, an automatic change stays conditional. */
     private fun policyFor(edited: Boolean): WritePolicy = if (edited) WritePolicy.Replace else WritePolicy.Conditional
 
@@ -505,6 +513,8 @@ internal class GameDockSession {
         saveLayout: suspend (String) -> Boolean,
         saveSpots: suspend (String) -> Boolean,
         saveLayoutIfMatches: suspend (String?, String) -> ConditionalWriteResult,
+        saveSpotsIfMatches: suspend (String?, String) -> ConditionalWriteResult =
+            { _, spots -> if (saveSpots(spots)) ConditionalWriteResult.Applied else ConditionalWriteResult.Failed },
     ) {
         val state = state ?: return
         snapshotFlow { state.layout }
@@ -552,7 +562,9 @@ internal class GameDockSession {
                     // would compare equal to what this session still calls stored and the close
                     // would skip writing the undo, leaving this arrangement in the database.
                     if (writeNeeded) flushedLayoutChanges = maxOf(flushedLayoutChanges, arrangement.change)
-                    if (spotsToSave != null && !saveSpots(spotsToSave.payload)) return@collect
+                    if (spotsToSave != null && !storeSpots(spotsToSave, arrangement.policy, saveSpots, saveSpotsIfMatches)) {
+                        return@collect
+                    }
                     if (pendingSave === arrangement) pendingSave = null
                     // After the pending set is cleared, so confirmation only scrubs a newer capture.
                     if (spotsToSave != null) confirmSpots(spotsToSave)
@@ -602,6 +614,25 @@ internal class GameDockSession {
         return true
     }
 
+    /** Writes a spot set under its capture's policy; false means unreachable, so the set is still owed. */
+    private suspend fun storeSpots(
+        spots: PendingSpots,
+        policy: WritePolicy,
+        saveSpots: suspend (String) -> Boolean,
+        saveSpotsIfMatches: suspend (String?, String) -> ConditionalWriteResult,
+    ): Boolean {
+        val outcome =
+            when (policy) {
+                WritePolicy.Replace -> if (saveSpots(spots.payload)) ConditionalWriteResult.Applied else ConditionalWriteResult.Failed
+
+                // Inside the save lock, so it compares against the record the previous write advanced to.
+                WritePolicy.Conditional -> saveSpotsIfMatches(storedSpots, spots.payload)
+            }
+        if (outcome == ConditionalWriteResult.Failed) return false
+        if (outcome == ConditionalWriteResult.Applied) storedSpots = spots.payload
+        return true
+    }
+
     /**
      * Writes the arrangement a close would otherwise take with it. Once the restore has finished, or
      * the live dock shows a move, that is read live: a move on the way out can still be waiting for
@@ -616,6 +647,8 @@ internal class GameDockSession {
         saveLayout: suspend (String) -> Boolean,
         saveSpots: suspend (String) -> Boolean,
         saveLayoutIfMatches: suspend (String?, String) -> ConditionalWriteResult,
+        saveSpotsIfMatches: suspend (String?, String) -> ConditionalWriteResult =
+            { _, spots -> if (saveSpots(spots)) ConditionalWriteResult.Applied else ConditionalWriteResult.Failed },
     ) {
         saveMutex.withLock {
             val dock = state
@@ -646,7 +679,7 @@ internal class GameDockSession {
                 // so their failure leaves only them pending for the retry - and so a capture queued
                 // before this close cannot write its older arrangement while that retry is owed.
                 flushedLayoutChanges = maxOf(flushedLayoutChanges, written)
-                if (spotsToSave != null && !saveSpots(spotsToSave.payload)) return
+                if (spotsToSave != null && !storeSpots(spotsToSave, policy, saveSpots, saveSpotsIfMatches)) return
                 pendingSave = pendingSave?.takeIf { it.change > written }
                 if (spotsToSave != null) confirmSpots(spotsToSave)
                 return
@@ -661,7 +694,7 @@ internal class GameDockSession {
             // already stored and be skipped by the close that follows.
             flushedLayoutChanges = maxOf(flushedLayoutChanges, arrangement.change)
             val spots = arrangement.spots
-            if (spots != null && !saveSpots(spots.payload)) return
+            if (spots != null && !storeSpots(spots, arrangement.policy, saveSpots, saveSpotsIfMatches)) return
             if (pendingSave === arrangement) pendingSave = null
             // After the pending set is cleared, so confirmation only scrubs a newer capture.
             if (spots != null) confirmSpots(spots)
@@ -867,19 +900,19 @@ internal fun rememberGameDockState(
                     Logger.w { "Window restore still running after ${dock.characterWait}; docking against it" }
                 }
                 val saved = runCatching { viewModel.loadDockLayout() }.getOrNull()
-                // Before the restore, so the reconcile inside it can already put a window the
-                // character closed in an earlier session back where they left it.
-                spots.restore(runCatching { viewModel.loadDockSpots() }.getOrNull())
+                // Spots first, so the restore can put a window closed in an earlier session back.
+                val savedSpots = runCatching { viewModel.loadDockSpots() }.getOrNull()
                 // As a programmatic pass, so a detached pane the reconcile opens is recorded as
                 // waiting for the platform to place it: its initial bounds are not a user move, and
                 // must not let this tab save its restored arrangement over a newer one. Only an
                 // arrangement storage actually returned is already saved.
-                dock.restoreArrangement(state, saved, liveOpenWindows(), ::registerWindow)
+                dock.restoreArrangement(state, saved, liveOpenWindows(), ::registerWindow, savedSpots)
                 restoreFinished.complete(Unit)
                 dock.saveArrangement(
                     viewModel::saveDockLayout,
                     viewModel::saveDockSpots,
                     viewModel::saveDockLayoutIfMatches,
+                    viewModel::saveDockSpotsIfMatches,
                 )
             }
             // Hold the first layout pass for the restore, so early windows do not flash into

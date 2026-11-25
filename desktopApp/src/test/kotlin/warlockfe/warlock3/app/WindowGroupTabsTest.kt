@@ -745,9 +745,14 @@ class WindowGroupTabsTest {
     private class QuitCancelledClient(
         delegate: WarlockClient,
     ) : WarlockClient by delegate {
+        var sawQuit = false
+
         override suspend fun connect(key: String) = Unit
 
-        override suspend fun sendCommandDirect(command: String): Unit = throw CancellationException("socket closed during the parting quit")
+        override suspend fun sendCommandDirect(command: String) {
+            sawQuit = sawQuit || command == "quit"
+            throw CancellationException("socket closed during the parting quit")
+        }
     }
 
     /** An SGE server whose login answer waits for the test, then names the game connection to open. */
@@ -1207,6 +1212,7 @@ class WindowGroupTabsTest {
                 val client =
                     QuitCancelledClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
                 var exiting = false
+                val dockStarted = CompletableDeferred<Unit>()
                 val dockStopping = CompletableDeferred<Unit>()
                 val letDockFinish = CompletableDeferred<Unit>()
                 try {
@@ -1214,6 +1220,8 @@ class WindowGroupTabsTest {
                     val model = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
                     // The dock's NonCancellable finalizer holds the close open until the test releases it.
                     model.launchInDockScope {
+                        // Before the try: a coroutine cancelled before entering it installs no finalizer.
+                        dockStarted.complete(Unit)
                         try {
                             awaitCancellation()
                         } finally {
@@ -1223,6 +1231,7 @@ class WindowGroupTabsTest {
                             }
                         }
                     }
+                    withTimeout(5_000) { dockStarted.await() }
                     val closing = CompletableDeferred<Unit>()
                     val close =
                         CoroutineScope(Dispatchers.Default).launch {
@@ -1236,6 +1245,7 @@ class WindowGroupTabsTest {
                         }
                     // Prove the interrupted close reached the dock: the tab must not leave yet.
                     withTimeout(5_000) { dockStopping.await() }
+                    assertTrue(client.sawQuit, "the close must have been interrupted by the parting quit")
                     assertFalse(
                         assertNotNull(model.viewModelScope.coroutineContext[Job]).isActive,
                         "the cancelled close must still cancel the tab's view-model scope",

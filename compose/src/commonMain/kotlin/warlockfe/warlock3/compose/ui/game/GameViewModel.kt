@@ -1735,6 +1735,15 @@ class GameViewModel(
             characterSettingsRepository.saveResult(characterId, DOCK_SPOTS_KEY, spots)
         } ?: false
 
+    /** Writes the spots only while storage still holds [expected]; a conflict writes nothing. */
+    suspend fun saveDockSpotsIfMatches(
+        expected: String?,
+        spots: String,
+    ): ConditionalWriteResult {
+        val characterId = client.characterId.value ?: return ConditionalWriteResult.Failed
+        return characterSettingsRepository.saveIfMatches(characterId, DOCK_SPOTS_KEY, expected, spots)
+    }
+
     /**
      * Writes the arrangement only while storage still holds [expected] (`null`: no record yet), so
      * an automatic change - the default dock, or a pane the game opened - cannot replace one another
@@ -1896,15 +1905,26 @@ class GameViewModel(
         // collection that would have saved it. This runs here rather than from the composition
         // because callers await close() before tearing the window down (and, on the last window,
         // before exiting the process), so the write is ordered ahead of both.
-        dockSession.flushPendingArrangement(::saveDockLayout, ::saveDockSpots, ::saveDockLayoutIfMatches)
-        phoneTabOrderWriter.flush()
+        // Best-effort, and can be cancelled while it waits for the save lock: the teardown below still
+        // runs, and its failure is rethrown at the end.
+        val flushFailure =
+            runCatching {
+                dockSession.flushPendingArrangement(
+                    ::saveDockLayout,
+                    ::saveDockSpots,
+                    ::saveDockLayoutIfMatches,
+                    ::saveDockSpotsIfMatches,
+                )
+                phoneTabOrderWriter.flush()
+            }.exceptionOrNull()
         try {
             // If a reconnect is still in flight (e.g. the user returned to the dashboard while it was
             // running), cancel it first so the in-progress attempt is unwound: cancellation runs the
             // connect use case's finally blocks, which close any half-opened client/socket so nothing leaks.
             reconnectJob?.let { job ->
                 reconnectJob = null
-                job.cancelAndJoin()
+                // Outside this close's cancellation too, so a cancelled flush leaves it unwound first.
+                withContext(NonCancellable) { job.cancelAndJoin() }
             }
             closeClient()
         } finally {
@@ -1924,6 +1944,7 @@ class GameViewModel(
                 fireRetirement()
             }
         }
+        flushFailure?.let { throw it }
     }
 
     /**

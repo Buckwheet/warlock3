@@ -30,6 +30,7 @@ import com.seanproctor.docking.ui.platformDockCapabilities
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -333,6 +334,54 @@ class GameDockingBridgeTest {
                 // Release first: every close waits for the dock's own (UI-dispatched) scope.
                 edt.release()
                 model?.let { runBlocking { it.close() } }
+                closeContainer(container)
+                database.close()
+                dir.toFile().deleteRecursively()
+            }
+        }
+
+    /** A close cancelled while its settings flush waits for the save lock must still stop the client,
+     * the view-model scope and the dock. */
+    @Test
+    fun `a close cancelled while the dock flush waits still stops the client and the dock`() =
+        runBlocking {
+            Dispatchers.setMain(edt)
+            val dir = Files.createTempDirectory("warlock-dock-close-flush")
+            val database =
+                openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
+            var container: AppContainer? = null
+            var model: GameViewModel? = null
+            try {
+                container = appContainer(database)
+                val registry = container.windowRegistryFactory.create()
+                val client = ScriptedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
+                val gameState = GameState()
+                container.gameViewModelFactory.connect(client, "key", registry, gameState)
+                val gameModel = assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel
+                model = gameModel
+                // From the EDT, so its finalizer is installed before the close can cancel it.
+                val dockStopped = CompletableDeferred<Unit>()
+                EventQueue.invokeAndWait {
+                    gameModel.launchInDockScope {
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            withContext(NonCancellable) { dockStopped.complete(Unit) }
+                        }
+                    }
+                }
+                // Holding the lock, start the close undispatched so it is suspended there when cancelled.
+                gameModel.dockSession.saveMutex.lock()
+                val close = CoroutineScope(Dispatchers.Default).launch(start = CoroutineStart.UNDISPATCHED) { gameModel.close() }
+                close.cancel()
+                gameModel.dockSession.saveMutex.unlock()
+                close.join()
+                assertTrue(dockStopped.isCompleted, "the cancelled close must still stop the tab's dock")
+                assertTrue(client.closed, "the cancelled close must still close the client")
+                assertTrue(assertNotNull(gameModel.viewModelScope.coroutineContext[Job]).isCancelled)
+                assertEquals(0, withTimeout(5_000) { gameState.awaitRetirements() })
+            } finally {
+                model?.let { runBlocking { runCatching { it.close() } } }
                 closeContainer(container)
                 database.close()
                 dir.toFile().deleteRecursively()
@@ -844,6 +893,7 @@ class GameDockingBridgeTest {
                     DockSpotMemory()
                         .apply {
                             remember("thoughts", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f))
+                            remember("equipment", RememberedSpot(emptyList(), DockRegion.Center, 0.5f, detached = true))
                         }.encode()
                 runBlocking {
                     container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, seededLayout)
@@ -891,6 +941,7 @@ class GameDockingBridgeTest {
                     detached != null
                 }
                 assertNull(assertNotNull(detached).bounds)
+                assertNull(untouchedTab.dockSession.spots.peek("equipment"), "the restore must consume its spot")
 
                 shown.value = movedTab
                 waitForIdle()
