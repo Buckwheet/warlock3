@@ -1198,12 +1198,21 @@ class WindowGroupTabsTest {
                 // Its store clear cancels the login without joining it; the factory says when it is done.
                 val login =
                     CoroutineScope(SupervisorJob() + io).launch { container.gameViewModelFactory.connect(client, "key", registry, tab) }
-                client.connecting.await()
-                login.cancel()
-                val groups = checkingGroups { assertTrue(client.closed, "the factory released the client before removal") }
-                groups += GameWindowGroup(1, tab)
-                WindowGroupCloser(groups, Any(), {}, {}).closeTab(tab) {}
-                assertTrue(groups.isEmpty())
+                try {
+                    client.connecting.await()
+                    login.cancel()
+                    val groups = checkingGroups { assertTrue(client.closed, "the factory released the client before removal") }
+                    groups += GameWindowGroup(1, tab)
+                    WindowGroupCloser(groups, Any(), {}, {}).closeTab(tab) {}
+                    assertTrue(groups.isEmpty())
+                } finally {
+                    // A test cancelled before the login starts has no coroutine `finally` to release these.
+                    withContext(NonCancellable) {
+                        login.cancelAndJoin()
+                        client.close()
+                        registry.close()
+                    }
+                }
 
                 val tracked = GameState()
                 val liveRegistry = container.windowRegistryFactory.create()
@@ -1226,8 +1235,12 @@ class WindowGroupTabsTest {
                     WindowGroupCloser(trackedGroups, Any(), {}, {}).closeTab(tracked) {}
                     assertTrue(trackedGroups.isEmpty())
                 } finally {
-                    // An early exit must not leave the login (and its socket) running.
-                    holder.viewModelScope.cancel()
+                    // A test cancelled before the login starts has no coroutine `finally` to release these.
+                    withContext(NonCancellable) {
+                        holder.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
+                        live.close()
+                        liveRegistry.close()
+                    }
                 }
             }
         }
