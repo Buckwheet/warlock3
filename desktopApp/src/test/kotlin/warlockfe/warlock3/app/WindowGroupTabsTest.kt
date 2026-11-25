@@ -45,6 +45,7 @@ import com.seanproctor.docking.model.WindowKind
 import com.seanproctor.docking.state.DockState
 import dev.nucleusframework.window.DecoratedWindowScope
 import dev.nucleusframework.window.DecoratedWindowState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -740,6 +741,15 @@ class WindowGroupTabsTest {
         }
     }
 
+    /** A connected client whose socket goes away during the parting quit, cancelling the close. */
+    private class QuitCancelledClient(
+        delegate: WarlockClient,
+    ) : WarlockClient by delegate {
+        override suspend fun connect(key: String) = Unit
+
+        override suspend fun sendCommandDirect(command: String): Unit = throw CancellationException("socket closed during the parting quit")
+    }
+
     /** An SGE server whose login answer waits for the test, then names the game connection to open. */
     private class GatedSgeClient(
         private val game: SimuGameCredentials,
@@ -1176,6 +1186,78 @@ class WindowGroupTabsTest {
                     letDockFinish.complete(Unit)
                     (tab.screen as? GameScreen.ConnectedGameState)?.viewModel?.let { runCatching { it.close() } }
                     group.clearStore(tab)
+                }
+            }
+        }
+
+    /**
+     * A socket that drops during the parting quit cancels the connection's close. The tab's scope and
+     * its dock still have to stop before the closer drops the tab, so the cleanup runs in a finally:
+     * were it skipped, the closer would remove the tab out from under work it still owns.
+     */
+    @Test
+    fun `a close interrupted by the parting quit still stops the tab's dock before removal`() =
+        runBlocking {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-tab-quit-cancelled") { container ->
+                val tab = GameState()
+                val group = GameWindowGroup(1, tab)
+                val groups = mutableListOf<GameWindowGroup>(group)
+                val registry = container.windowRegistryFactory.create()
+                val client =
+                    QuitCancelledClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
+                var exiting = false
+                val dockStopping = CompletableDeferred<Unit>()
+                val letDockFinish = CompletableDeferred<Unit>()
+                try {
+                    container.gameViewModelFactory.connect(client, "key", registry, tab)
+                    val model = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
+                    // The dock's NonCancellable finalizer holds the close open until the test releases it.
+                    model.launchInDockScope {
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            withContext(NonCancellable) {
+                                dockStopping.complete(Unit)
+                                letDockFinish.await()
+                            }
+                        }
+                    }
+                    val closing = CompletableDeferred<Unit>()
+                    val close =
+                        CoroutineScope(Dispatchers.Default).launch {
+                            val closer = WindowGroupCloser(groups, Any(), {}, { exiting = true })
+                            // Production's closeConnection: the cancelled quit is caught here, so
+                            // only the teardown inside close() can stop the tab.
+                            closer.closeTab(tab) { state ->
+                                runCatching { (state.screen as? GameScreen.ConnectedGameState)?.viewModel?.close() }
+                            }
+                            closing.complete(Unit)
+                        }
+                    // Prove the interrupted close reached the dock: the tab must not leave yet.
+                    withTimeout(5_000) { dockStopping.await() }
+                    assertFalse(
+                        assertNotNull(model.viewModelScope.coroutineContext[Job]).isActive,
+                        "the cancelled close must still cancel the tab's view-model scope",
+                    )
+                    assertNull(
+                        withTimeoutOrNull(300) { closing.await() },
+                        "the close must wait for the tab's dock to stop before removing it",
+                    )
+                    assertTrue(group in groups)
+                    assertFalse(exiting)
+
+                    letDockFinish.complete(Unit)
+                    withTimeout(5_000) { closing.await() }
+                    close.join()
+                    assertTrue(groups.isEmpty())
+                    assertTrue(exiting)
+                } finally {
+                    letDockFinish.complete(Unit)
+                    (tab.screen as? GameScreen.ConnectedGameState)?.viewModel?.let { runCatching { it.close() } }
+                    group.clearStore(tab)
+                    runCatching { client.close() }
+                    runCatching { registry.close() }
                 }
             }
         }

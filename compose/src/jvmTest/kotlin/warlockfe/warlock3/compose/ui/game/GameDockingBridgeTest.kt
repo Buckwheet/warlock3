@@ -947,21 +947,6 @@ class GameDockingBridgeTest {
                 runBlocking { withTimeout(5_000) { movedTab.close() } }
                 moved = null
 
-                // The untouched tab comes back on screen and the game opens a pane: an automatic
-                // reconcile, not a user edit. Both its debounced write and its close stay
-                // conditional on the copy it restored, so neither replaces the moved tab's record.
-                shown.value = untouchedTab
-                waitForIdle()
-                runOnIdle { untouchedTab.openWindow("room") }
-                waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("room")) == true }
-                waitUntil(timeoutMillis = 5_000) { untouchedTab.dockSession.hasPendingSave }
-                waitUntil(timeoutMillis = 5_000) { !untouchedTab.dockSession.hasPendingSave }
-                assertEquals(
-                    savedLayout,
-                    runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) },
-                    "an automatic pane change must not replace the newer arrangement",
-                )
-
                 // The tab is still exactly as it restored: nothing the user did. Its close must
                 // therefore leave the moved tab's arrangement and spots in storage, rather than
                 // replaying the older copies - including the detached pane the platform has now

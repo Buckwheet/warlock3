@@ -1898,22 +1898,31 @@ class GameViewModel(
         // before exiting the process), so the write is ordered ahead of both.
         dockSession.flushPendingArrangement(::saveDockLayout, ::saveDockSpots, ::saveDockLayoutIfMatches)
         phoneTabOrderWriter.flush()
-        // If a reconnect is still in flight (e.g. the user returned to the dashboard while it was
-        // running), cancel it first so the in-progress attempt is unwound: cancellation runs the
-        // connect use case's finally blocks, which close any half-opened client/socket so nothing leaks.
-        reconnectJob?.let { job ->
-            reconnectJob = null
-            job.cancelAndJoin()
-        }
-        closeClient()
-        // No ViewModelStore owns this view model (it lives in GameState), so nothing will clear it
-        // for us: without this, every collector it started would outlive the game.
-        viewModelScope.cancel()
-        // A Disconnect leaves the tab and its dock on screen, editable: its own scope keeps restoring
-        // and saving until the tab closes, so the close waits for it to stop before returning.
-        if (!keepDockSession) {
-            dockSession.releaseAndJoin()
-            fireRetirement()
+        try {
+            // If a reconnect is still in flight (e.g. the user returned to the dashboard while it was
+            // running), cancel it first so the in-progress attempt is unwound: cancellation runs the
+            // connect use case's finally blocks, which close any half-opened client/socket so nothing leaks.
+            reconnectJob?.let { job ->
+                reconnectJob = null
+                job.cancelAndJoin()
+            }
+            closeClient()
+        } finally {
+            // A socket that goes away during the parting quit cancels this close. The scope and the
+            // tab's dock still have to stop: its closer drops the tab as soon as close() returns, and
+            // anything left running here would outlive the tab it belongs to.
+            // No ViewModelStore owns this view model (it lives in GameState), so nothing will clear it
+            // for us: without this, every collector it started would outlive the game.
+            viewModelScope.cancel()
+            // A Disconnect leaves the tab and its dock on screen, editable: its own scope keeps restoring
+            // and saving until the tab closes, so the close waits for it to stop before returning.
+            if (!keepDockSession) {
+                // A dock finalizer may be uninterruptible; wait for it outside this close's cancellation.
+                withContext(NonCancellable) {
+                    dockSession.releaseAndJoin()
+                }
+                fireRetirement()
+            }
         }
     }
 
