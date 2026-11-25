@@ -1677,20 +1677,24 @@ class GameDockingTest {
 
     /**
      * An untouched default is written if-absent, and storage may keep another tab's record instead,
-     * so `storedLayout` cannot record that write. A spots failure after it must not make the retry
-     * repeat the layout write: one that failed again would take the owed spots down with it. The
-     * retry recognises the payload storage already accepted and saves only the spots.
+     * so `storedLayout` cannot record that write. A spots failure after it must not make the retry -
+     * a close, or the debounced collector a capture queued behind that close - repeat the layout
+     * write: one that failed again would take the owed spots down with it. The retry recognises the
+     * payload storage already accepted and saves only the spots.
      */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
     fun aSpotsRetryAfterAnIfAbsentLayoutWriteDoesNotRepeatIt() =
         runTest {
             val state = newState()
-            val session = GameDockSession().apply { this.state = state }
+            val session =
+                GameDockSession().apply {
+                    this.state = state
+                    saveDebounce = 20.milliseconds
+                }
             val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
             reconcile(state, open, register(state), session.spots)
             session.restoreFinished.complete(Unit)
-            reconcile(state, open - "thoughts", register(state), session.spots)
-            val close = DockingPersistence.encode(state.captureLayout())
 
             val replacingWrites = mutableListOf<String>()
             val conditionalWrites = mutableListOf<String>()
@@ -1699,27 +1703,56 @@ class GameDockingTest {
                 replacingWrites += it
                 true
             }
-            // The close stores its default conditionally, then its spots write fails.
-            session.flushPendingArrangement(save, { false }, {
+            // The close's conditional write lands; a repeated one from the collector must not.
+            val saveIfAbsent: suspend (String) -> Boolean = {
                 conditionalWrites += it
-                true
-            })
-            assertTrue(session.hasPendingSave, "a failed spots write must leave the arrangement owed")
-            // The next close reaches the same live layout: the layout write it already made must not
-            // be repeated, so only the spots it still owes are written.
-            session.flushPendingArrangement(save, {
-                spotWrites += it
-                true
-            }, {
-                conditionalWrites += it
-                true
-            })
+                conditionalWrites.size == 1
+            }
+            backgroundScope.launch {
+                session.saveArrangement(save, {
+                    spotWrites += it
+                    true
+                }, saveIfAbsent)
+            }
+            testScheduler.runCurrent()
+
+            // The close removes a window and encodes its default, unseen by the observer so far.
+            reconcile(state, open - "thoughts", register(state), session.spots)
+            val close = DockingPersistence.encode(state.captureLayout())
+
+            // The close stores its default conditionally, then its spots write hangs.
+            val writingSpots = CompletableDeferred<Unit>()
+            val releaseSpots = CompletableDeferred<Unit>()
+            backgroundScope.launch {
+                session.flushPendingArrangement(save, {
+                    spotWrites += it
+                    writingSpots.complete(Unit)
+                    releaseSpots.await()
+                    false
+                }, saveIfAbsent)
+            }
+            testScheduler.runCurrent()
+            assertTrue(writingSpots.isCompleted, "the close must be suspended in its spots write")
+            assertEquals(listOf(close), conditionalWrites, "the close must store the default conditionally")
+
+            // The capture reaches the observer while the close still holds the save lock, so it is
+            // versioned above the close's cutoff and waits out its debounce behind it.
+            Snapshot.sendApplyNotifications()
+            testScheduler.runCurrent()
+            testScheduler.advanceTimeBy(1_000)
+            testScheduler.runCurrent()
+            assertTrue(session.hasPendingSave, "the capture must be waiting behind the close's lock")
+
+            // The close's spots write fails, freeing the collector: it must save the spots the close
+            // dropped without attempting the layout the close already confirmed.
+            releaseSpots.complete(Unit)
+            testScheduler.runCurrent()
 
             assertTrue(replacingWrites.isEmpty(), "an untouched tab must not replace the character's record")
-            assertEquals(listOf(close), conditionalWrites, "the retry must not write the confirmed layout again")
-            assertEquals(1, spotWrites.size, "the retry must save the spots the close dropped")
-            assertNotNull(DockSpotMemory().apply { restore(spotWrites.single()) }.peek("thoughts"))
-            assertFalse(session.hasPendingSave, "the retry must clear the spots it stored")
+            assertEquals(listOf(close), conditionalWrites, "the collector must not write the confirmed layout again")
+            assertEquals(2, spotWrites.size, "the collector must save the spots the close dropped")
+            assertNotNull(DockSpotMemory().apply { restore(spotWrites.last()) }.peek("thoughts"))
+            assertFalse(session.hasPendingSave, "the collector must clear the spots it stored")
         }
 
     /**

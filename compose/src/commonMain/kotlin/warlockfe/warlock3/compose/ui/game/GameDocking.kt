@@ -434,9 +434,12 @@ internal class GameDockSession {
                 saveMutex.withLock {
                     // Only what storage still lacks. A layout a close already confirmed is skipped
                     // even for a capture queued before that close: writing it would put the
-                    // superseded arrangement back over the one the close stored.
+                    // superseded arrangement back over the one the close stored. A conditional write
+                    // leaves [storedLayout] null, so ask [layoutStored] instead - a duplicate of an
+                    // if-absent write that fails again would take the spots owed beside it down.
                     val writeNeeded =
-                        arrangement.change > flushedLayoutChanges && arrangement.layout != storedLayout
+                        arrangement.change > flushedLayoutChanges &&
+                            !layoutStored(arrangement.layout, arrangement.onlyIfAbsent)
                     // The newest set still owed, read now: a write that finished while this one waited
                     // out its debounce may already have stored the capture's own set, and a close may
                     // hold a newer one - the retry writes that, not what this capture happened to
