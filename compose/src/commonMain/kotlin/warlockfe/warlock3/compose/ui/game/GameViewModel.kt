@@ -1935,13 +1935,17 @@ class GameViewModel(
                         }
                     }
                 }
-                dockSession.flushPendingArrangement(
-                    ::saveDockLayout,
-                    ::saveDockSpots,
-                    ::saveDockLayoutIfMatches,
-                    ::saveDockSpotsIfMatches,
-                    ::loadDockSpots,
-                )
+                // One character for the whole flush: a spot read that missed the id must not be followed by a write that finds it,
+                // replacing that character's record with this tab's partial map. Without an id the change stays pending.
+                client.characterId.value?.let { character ->
+                    dockSession.flushPendingArrangement(
+                        { characterSettingsRepository.saveResult(character, DOCK_LAYOUT_KEY, it) },
+                        { characterSettingsRepository.saveResult(character, DOCK_SPOTS_KEY, it) },
+                        { expected, value -> characterSettingsRepository.saveIfMatches(character, DOCK_LAYOUT_KEY, expected, value) },
+                        { expected, value -> characterSettingsRepository.saveIfMatches(character, DOCK_SPOTS_KEY, expected, value) },
+                        { characterSettingsRepository.get(character, DOCK_SPOTS_KEY) },
+                    )
+                }
                 phoneTabOrderWriter.flush()
             }.exceptionOrNull()
         try {

@@ -1536,7 +1536,12 @@ class GameDockingTest {
             val saved =
                 DockSpotMemory().apply { remember("room", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f)) }.encode()
             // The Disconnect's spots-only write fails after the read merged the saved record.
-            session.flushPendingArrangement({ true }, { false }, acceptConditional, loadSpots = { saved })
+            var spotAttempts = 0
+            session.flushPendingArrangement({ true }, {
+                spotAttempts += 1
+                false
+            }, acceptConditional, loadSpots = { saved })
+            assertEquals(1, spotAttempts, "the first flush must attempt its failing spot write")
             // Another tab saves its own spots before this tab's final close.
             var stored =
                 DockSpotMemory().apply { remember("thoughts", RememberedSpot(listOf("logons"), DockRegion.East, 0.5f)) }.encode()
@@ -1549,6 +1554,7 @@ class GameDockingTest {
                     replaces += 1
                     true
                 },
+                acceptConditional,
                 { _, _ ->
                     conditionals += 1
                     ConditionalWriteResult.Conflicted

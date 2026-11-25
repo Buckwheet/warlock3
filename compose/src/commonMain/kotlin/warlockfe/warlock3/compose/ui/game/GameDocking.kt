@@ -204,10 +204,7 @@ data class OpenGameWindow(
                 ?: WindowLocation.CENTER
 }
 
-/**
- * The pane opens and closes the user asked for, kept until [reconcile] handles the window they name: the spot change that follows is the
- * user's, so it replaces storage rather than comparing against this tab's restore.
- */
+/** The pane opens and closes the user asked for, kept until [reconcile] handles the window: the change that follows is the user's. */
 internal class DockUserIntent(
     private val onSpotChanged: () -> Unit,
 ) {
@@ -333,10 +330,7 @@ internal class GameDockSession {
         autoDetachedIds = autoDetachedIds - (windowsBefore - state.layout.windows.mapTo(mutableSetOf()) { it.id.value })
     }
 
-    /**
-     * Applies the user's closes the dock has not reconciled yet: the mounted collector would do this next frame, but a close flushes the
-     * live tree and stops the writer first, so the saved arrangement would still list the closed pane and lose its spot.
-     */
+    /** Applies the user's closes the dock has not reconciled: a close flushes the live tree before the mounted collector can. */
     fun applyPendingPaneCloses(state: DockState) {
         val pending = userIntent.pendingClosed().filter { state.isOpen(DockableId(it)) }
         // Read every spot before any pane leaves, as reconcile does: the second of a strip otherwise loses its sibling and tab index.
@@ -365,8 +359,7 @@ internal class GameDockSession {
     // How long the restore waits for the character's saved windows. A test shortens it.
     internal var characterWait = CHARACTER_WAIT
 
-    // The dock's own lifetime, not the connection's: a Disconnect leaves this tab editable, so the
-    // restore and save collection stop only when the tab closes.
+    // The dock's own lifetime, not the connection's: a Disconnect leaves the tab editable, so its restore and save stop only on close.
     private val sessionJob = SupervisorJob()
     val scope: CoroutineScope by lazy { CoroutineScope(sessionJob + Dispatchers.Main.immediate) }
 
@@ -378,10 +371,7 @@ internal class GameDockSession {
     @Volatile
     private var storedLayout: String? = null
 
-    /**
-     * Records the arrangement storage returned as already stored, the exact value read: re-encoding the live layout after the restore can
-     * differ, and a conditional write comparing that against the untouched record would conflict with its own tab.
-     */
+    /** Records the arrangement storage returned as already stored, the exact value read: re-encoding it can differ from the record. */
     fun recordStoredLayout(stored: String) {
         storedLayout = stored
     }
@@ -391,8 +381,7 @@ internal class GameDockSession {
     var hasUserEdit: Boolean = false
         private set
 
-    // Detached windows programmatic work opened without bounds: the platform's first placement is not the user's, though a structural
-    // change is. The exemption is consumed at that placement, so a later move or resize is an edit.
+    // Detached windows programmatic work opened without bounds: their first placement is not an edit, though a structural change is.
     @Volatile
     private var autoDetachedIds: Set<String> = emptySet()
 
@@ -517,27 +506,23 @@ internal class GameDockSession {
     // Serializes the debounced writer against the final write a close makes, so they cannot interleave.
     internal val saveMutex = Mutex() // Internal so a regression can hold it and cancel a waiting close.
 
-    // Numbers the captures the debounced writer takes: a close records the number it wrote, so an
-    // older capture is not put back on top of it.
+    // Numbers the captures the debounced writer takes, so a close's number keeps an older capture from replaying over what it wrote.
     @Volatile
     private var observedChanges = 0L
 
-    // The change whose layout storage holds. A close advances it as soon as the layout lands, before
-    // the spots beside it: a spots failure leaves them owed, but must not free a capture queued
-    // before that close to write its superseded arrangement back over the one it just confirmed.
+    // The change whose layout storage holds. A spots failure leaves them owed, but must not free a capture queued before the close to
+    // write its superseded arrangement back over the one it just confirmed.
     private var flushedLayoutChanges = 0L
 
-    // Numbers the spot sets this session encodes: a capture taken during a write can tell whether its set was already stored and must be
-    // retired instead of replayed over a newer set another tab saved.
+    // Numbers the spot sets this session encodes: a capture during a write can tell whether its set was already stored.
     @Volatile
     private var spotsVersion = 0L
 
     @Volatile
     private var confirmedSpotsVersion = 0L
 
-    // The last set a capture spent the map on while storage has not acknowledged it: a failed write
-    // must keep its payload and policy, so a retry still replaces instead of conflicting over a set
-    // another tab saved in between.
+    // The last set a capture spent the map on while storage has not acknowledged it: a failed write must keep its payload and policy, so a
+    // retry still replaces instead of conflicting over a set another tab saved in between.
     @Volatile
     private var unconfirmedSpots: PendingSpots? = null
 
@@ -550,9 +535,8 @@ internal class GameDockSession {
     )
 
     /**
-     * What a written layout may replace. [Replace] is the user's move; [Conditional] writes only while storage still holds the record this
-     * session last confirmed, so the default dock or a game-opened pane cannot overwrite another tab's copy. The expected value is resolved
-     * when the write runs, so a change queued behind another save compares against the row that save left.
+     * What a written layout may replace. [Replace] is the user's move; [Conditional] only writes while storage still holds the record this
+     * session last confirmed, so a default or game-opened pane cannot overwrite another tab's copy. The expected value is resolved at write.
      */
     private sealed interface WritePolicy {
         data object Replace : WritePolicy
@@ -564,8 +548,7 @@ internal class GameDockSession {
         val layout: String,
         val spots: PendingSpots?,
         val change: Long,
-        // The policy it was captured with: a retry after a failed write must not turn an untouched
-        // default into a replacing write just because an observer has since latched an edit.
+        // The policy it was captured with: a retry must not turn an untouched default into a replacing write after an observer's edit.
         val policy: WritePolicy,
     )
 
@@ -594,14 +577,13 @@ internal class GameDockSession {
             confirmedLayout?.let { it.layout == layout && it.policy == policy } == true
 
     /**
-     * The spots a new capture carries: a dirty set is encoded at a fresh version, otherwise the unconfirmed pending set is carried forward.
-     * A confirmed one is dropped, so a capture taken during its write cannot replay it over a newer set.
+     * The spots a new capture carries: a dirty set is encoded at a fresh version, otherwise the unconfirmed set carries forward. A confirmed
+     * one is dropped, so a capture taken during its write cannot replay it over a newer set.
      */
     private fun capturedSpots(): PendingSpots? {
         val carried = newerSpots(pendingSave?.spots, unconfirmedSpots)
         dockSpotsToSave(spots)?.let {
-            // The user's own close or reopen replaces; a set still unconfirmed from one of those
-            // keeps replacing through later automatic changes, which share the cumulative map.
+            // The user's close or reopen replaces; a set unconfirmed from one keeps replacing through later automatic changes.
             val replace = pendingUserSpotEdit || carried?.policy == WritePolicy.Replace
             pendingUserSpotEdit = false
             return PendingSpots(it, ++spotsVersion, policyFor(replace)).also { unconfirmedSpots = it }
@@ -629,8 +611,7 @@ internal class GameDockSession {
         first: PendingSpots?,
         second: PendingSpots?,
     ): PendingSpots? {
-        // Only sets storage does not hold yet: a confirmed one is not worth replaying, and its
-        // policy must not leak onto a newer automatic set.
+        // Only sets storage does not hold yet: a confirmed one is not worth replaying, and its policy must not leak onto a newer set.
         val a = first?.takeIf { it.version > confirmedSpotsVersion }
         val b = second?.takeIf { it.version > confirmedSpotsVersion }
         val newer =
@@ -759,10 +740,8 @@ internal class GameDockSession {
     }
 
     /**
-     * Merges the spots storage already holds behind this tab's pending ones, before a write encodes
-     * them, while the restore has not read that record: only a change the user made may replace it.
-     * False when the read failed, so the caller must leave the saved record and the pending change
-     * alone rather than replace storage with this tab's partial map.
+     * Merges the spots storage holds behind this tab's pending ones, before a write encodes them, while the restore has not read that
+     * record: only a change the user made may replace it. False when the read failed, leaving the record and the change alone.
      */
     private suspend fun mergeSavedSpotsBeforeFlush(
         loadSpots: suspend () -> String?,
@@ -785,10 +764,8 @@ internal class GameDockSession {
     }
 
     /**
-     * Writes the arrangement a close would otherwise take with it. Once the restore has finished, or the live dock shows a move, that is
-     * read live: a move on the way out can still be waiting for snapshotFlow. With the restore pending and nothing moved, only a recorded
-     * change is written, so the default dock cannot replace the character's saved arrangement. Either way only a layout storage does not
-     * hold is written, and an automatic change is conditional: an untouched tab must not replace an arrangement another tab saved.
+     * Writes the arrangement a close would otherwise take with it: the live dock once the restore has finished or a move shows, else the
+     * recorded change, so the fallback cannot replace the saved arrangement. Only what storage lacks is written; automatic changes compare.
      */
     suspend fun flushPendingArrangement(
         saveLayout: suspend (String) -> Boolean,
@@ -805,13 +782,11 @@ internal class GameDockSession {
             val edited = hasUserEdit || hasUserEditSinceBaseline(live)
             // The phase this capture belongs to: a restore finishing during the spot read below must not promote its fallback layout.
             val restorePending = !restoreFinished.isCompleted
-            // Before either path captures a spot set: the full-layout path encodes its spots too,
-            // and a move beside a close during the pending restore must not erase saved spots the
-            // restore has not read. A failed read leaves both the record and the change alone.
+            // Before either path captures a spot set: a move beside a close during the pending restore must not erase spots the restore
+            // has not read. A failed read leaves both the record and the change alone.
             val spotsReadable = mergeSavedSpotsBeforeFlush(loadSpots, restorePending)
             if (dock != null && live != null && (!restorePending || edited)) {
-                // Inside the lock, so a started write cannot land after this one; a change recorded
-                // after the capture is left to the debounced writer.
+                // Inside the lock, so a started write cannot land after this one; a later change waits for the debounced writer.
                 val written = observedChanges
                 val layout = DockingPersistence.encode(live)
                 val spotsToSave = if (spotsReadable) capturedSpots() else null

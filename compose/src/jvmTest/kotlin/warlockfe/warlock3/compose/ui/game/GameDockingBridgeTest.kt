@@ -130,7 +130,7 @@ class GameDockingBridgeTest {
         windows: List<WindowInfo> = announcedWindows,
     ) : WarlockClient by delegate {
         override val eventFlow = MutableSharedFlow<ClientEvent>(extraBufferCapacity = 16)
-        override val characterId = MutableStateFlow<String?>(character)
+        override var characterId = MutableStateFlow<String?>(character)
         override val windowInfo = MutableStateFlow(windows)
 
         var closed = false
@@ -142,6 +142,20 @@ class GameDockingBridgeTest {
             closed = true
             delegate.close()
         }
+    }
+
+    /** A character id whose flow still emits nothing, so a restore stays pending, while reads can miss it once. */
+    private class FlakyId(
+        initial: String?,
+    ) : MutableStateFlow<String?> by MutableStateFlow<String?>(null) {
+        private val id = MutableStateFlow(initial)
+        var hideNext = false
+
+        override var value: String?
+            get() = if (hideNext.also { hideNext = false }) null else id.value
+            set(newValue) {
+                id.value = newValue
+            }
     }
 
     private fun anchorOf(
@@ -903,7 +917,7 @@ class GameDockingBridgeTest {
             }
         }
 
-    /** A close while the restore waits: save its own spot, not the fallback tree, keeping the spots already stored. */
+    /** A close while the restore waits: save its own spot, not the fallback tree, and never a record its spot read could not see. */
     @Test
     fun `a pane closed during the pending restore stores its spot without the fallback arrangement`() =
         runComposeUiTest {
@@ -912,13 +926,16 @@ class GameDockingBridgeTest {
                 val savedSpots =
                     DockSpotMemory().apply { remember("room", RememberedSpot(listOf("thoughts"), DockRegion.South, 0.5f)) }.encode()
                 seed(seeded, savedSpots)
-                var client: ScriptedClient? = null
-                val (tab, dock) = pendingRestoreTab { client = it }
+                val ids = FlakyId("char-1")
+                val (tab, dock) = pendingRestoreTab { it.characterId = ids }
                 edt.hold()
-                assertNotNull(client).characterId.value = "char-1"
                 // The dock header's close button: canClose records the spot and the baseline, then the library removes the pane.
                 runBlocking { assertNotNull(dock).close(DockableId("thoughts")) }
                 assertFalse(dock.isOpen(DockableId("thoughts")), "the header close must remove the pane")
+                // A disconnect lands before the id is readable, so its flush must leave the saved record and the change pending.
+                ids.hideNext = true
+                runBlocking { withTimeout(5_000) { tab.close(keepDockSession = true) } }
+                assertEquals(savedSpots, savedSpots(), "a flush that could not read the character must not replace its record")
                 closeWhileHeld(tab)
                 val spots = DockSpotMemory().apply { restore(assertNotNull(savedSpots())) }
                 assertNotNull(spots.peek("thoughts"), "the closed pane's spot must reach storage")
