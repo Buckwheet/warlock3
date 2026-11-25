@@ -263,6 +263,11 @@ internal class GameDockSession {
     // The restore runs once per connection, not once per composition.
     var restoreStarted = false
 
+    // True while the dock's UI is on screen, where its own reconcile collector runs; a close only
+    // has to catch up when that collector was disposed by a tab switch.
+    @Volatile
+    var mounted = false
+
     var editObserverStarted = false
 
     // The arrangement a change made, captured before its debounced save: a tab can be moved, left,
@@ -285,6 +290,36 @@ internal class GameDockSession {
     fun markUserSpotEdit() {
         pendingUserSpotEdit = true
     }
+
+    /** Records [name]'s spot and the user's close while the tree still holds it: a handler that
+     * removes the pane as it returns otherwise leaves [reconcile] no placement to remember. */
+    fun recordUserClose(
+        state: DockState,
+        name: String,
+    ) {
+        userIntent.noteClosed(name)
+        userIntent.consumeClosed(name, spots.remember(name, rememberedSpotOf(state, name)))
+    }
+
+    /** [recordUserClose] for every pane of a floating window that is about to disappear. */
+    fun recordUserCloseOfWindow(
+        state: DockState,
+        windowId: WindowId,
+    ) {
+        dockableNamesOf(state, windowId).forEach { recordUserClose(state, it) }
+    }
+
+    /** The game windows a floating window holds, so a close handler can hide them before removal. */
+    fun dockableNamesOf(
+        state: DockState,
+        windowId: WindowId,
+    ): List<String> =
+        state.layout.windows
+            .firstOrNull { it.id == windowId }
+            ?.allTrees
+            ?.flatMap { it.dockableIds() }
+            ?.map { it.value }
+            .orEmpty()
 
     // How long a change waits before its save. A test stretches it to prove which path wrote.
     internal var saveDebounce = 1.seconds
@@ -848,6 +883,11 @@ internal fun rememberGameDockState(
     dock.windowContent = windowContent
     dock.tabActions = tabActions
 
+    DisposableEffect(dock) {
+        dock.mounted = true
+        onDispose { dock.mounted = false }
+    }
+
     val state =
         remember(dock) {
             dock.state ?: DockState(
@@ -914,8 +954,10 @@ internal fun rememberGameDockState(
                 },
                 canClose = {
                     // The dock close button is the old header close button: remember the window
-                    // hidden so the game cannot reopen it unasked.
+                    // hidden so the game cannot reopen it unasked. The library removes the pane as
+                    // soon as this returns, so record its spot while the tree still holds it.
                     viewModel.closeWindow(name)
+                    dock.recordUserClose(state, name)
                     true
                 },
                 trailingActions = {
@@ -1237,6 +1279,9 @@ internal fun reconcile(
                 )
             state.dock(DockableId(name), placement.target, placement.region, placement.proportion)
         }
+        // Reconcile even when the open spends no spot: a pending intent would let a later
+        // game-driven close and reopen spend one over another tab's newer spots.
+        userIntent.consumeOpened(name, false)
     }
     closeEmptyDetachedWindows(state)
 }

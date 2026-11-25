@@ -1125,11 +1125,12 @@ class GameDockingBridgeTest {
         }
 
     /**
-     * Closing a pane from the sidebar is the user's own spot change: the set the close records must
-     * replace what storage holds rather than compare against this tab's superseded restore.
+     * A sidebar close can land just before a tab switch disposes the reconciliation collector.
+     * Closing the background tab then has only its old dock tree, so the close must reconcile the
+     * live open list itself; the spot it records is the user's, replacing the newer record.
      */
     @Test
-    fun `closing a pane after another tab saved newer spots keeps its spot`() =
+    fun `a sidebar close before the tab switch is kept by the background tab's close`() =
         runComposeUiTest {
             Dispatchers.setMain(edt)
             val dir = Files.createTempDirectory("warlock-dock-user-spot")
@@ -1153,10 +1154,13 @@ class GameDockingBridgeTest {
                 tab.openWindow("thoughts")
                 tab.openWindow("logons")
 
+                val shown = mutableStateOf<GameViewModel?>(tab)
                 var dock: DockState? = null
                 setContent {
-                    val state = rememberGameDockState(tab, trailingActions = { _, _ -> }, windowContent = { })
-                    SideEffect { dock = state }
+                    shown.value?.let { active ->
+                        val state = rememberGameDockState(active, trailingActions = { _, _ -> }, windowContent = { })
+                        SideEffect { dock = state }
+                    }
                 }
                 waitForIdle()
                 waitUntil(timeoutMillis = 5_000) {
@@ -1170,10 +1174,17 @@ class GameDockingBridgeTest {
                         .encode()
                 runBlocking { assertNotNull(container).characterSettingsRepository.save("char-1", DOCK_SPOTS_KEY, newerSpots) }
 
-                // The sidebar's close: the dock remembers the pane's spot during its reconcile.
-                runOnIdle { tab.closeWindow("thoughts") }
+                // No yield between the sidebar close and the switch, so the collector is disposed
+                // before it can reconcile the change.
+                runOnIdle {
+                    tab.closeWindow("thoughts")
+                    shown.value = null
+                }
                 waitForIdle()
-                waitUntil(timeoutMillis = 5_000) { tab.dockSession.spots.peek("thoughts") != null }
+                assertTrue(
+                    dock?.isOpen(DockableId("thoughts")) == true,
+                    "the fixture must reach the close with the collector's reconcile still undone",
+                )
                 runBlocking { withTimeout(5_000) { tab.close() } }
                 model = null
 
@@ -1181,6 +1192,72 @@ class GameDockingBridgeTest {
                     assertNotNull(runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) })
                 assertTrue(stored != newerSpots, "the user's close must replace the newer record")
                 assertTrue(stored.contains("thoughts"), "the closed pane's spot must be saved")
+            } finally {
+                model?.let { runBlocking { it.close() } }
+                closeContainer(container)
+                database.close()
+                dir.toFile().deleteRecursively()
+            }
+        }
+
+    /**
+     * Both close handlers remove their pane before reconcile can see it - the dock button's
+     * `canClose` and a floating window's own close - so each records the spot itself, as the user's
+     * replacing change, over the newer set another tab saved.
+     */
+    @Test
+    fun `both close handlers record their pane's spot over another tab's newer one`() =
+        runComposeUiTest {
+            Dispatchers.setMain(edt)
+            val dir = Files.createTempDirectory("warlock-dock-close-handlers")
+            val database =
+                openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
+            var container: AppContainer? = null
+            var model: GameViewModel? = null
+            try {
+                container = appContainer(database)
+                runBlocking {
+                    container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, seededLayoutWithLogons())
+                }
+                val tab = connectTab(container)
+                model = tab
+                tab.openWindow("thoughts")
+                tab.openWindow("logons")
+                var dock: DockState? = null
+                setContent {
+                    val state = rememberGameDockState(tab, trailingActions = { _, _ -> }, windowContent = { })
+                    SideEffect { dock = state }
+                }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) {
+                    tab.dockSession.restoreFinished.isCompleted && !tab.dockSession.inProgrammaticLayout
+                }
+                val newerSpots =
+                    DockSpotMemory().apply { remember("room", RememberedSpot(listOf("logons"), DockRegion.North, 0.5f)) }.encode()
+                runBlocking { assertNotNull(container).characterSettingsRepository.save("char-1", DOCK_SPOTS_KEY, newerSpots) }
+
+                runOnIdle {
+                    // The dock button: canClose records, then the library removes the pane.
+                    runBlocking { assertNotNull(dock).registry[DockableId("thoughts")]?.canClose?.invoke() }
+                    assertNotNull(dock).undock(DockableId("thoughts"))
+                    // A floating window's close: its panes go with the window before reconcile runs.
+                    detachWindow(assertNotNull(dock), "logons")
+                    val floating = assertNotNull(dock).layout.floatingWindows
+                    val windowId = floating.single().id
+                    tab.closeWindow("logons")
+                    tab.dockSession.recordUserCloseOfWindow(assertNotNull(dock), windowId)
+                    assertNotNull(tab.dockSession.spots.peek("logons"), "the floating pane's spot must be recorded")
+                    assertNotNull(dock).closeWindow(windowId)
+                }
+                waitForIdle()
+                runBlocking { withTimeout(5_000) { tab.close() } }
+                model = null
+
+                val stored =
+                    assertNotNull(runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) })
+                assertTrue(stored != newerSpots, "the user's closes must replace the newer record")
+                assertTrue(stored.contains("thoughts"), "the dock button's pane spot must be saved")
+                assertTrue(stored.contains("logons"), "the floating window's pane spot must be saved")
             } finally {
                 model?.let { runBlocking { it.close() } }
                 closeContainer(container)

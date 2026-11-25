@@ -178,8 +178,15 @@ fun NucleusApplicationScope.DetachedGameWindows(
                             windows.firstOrNull { it.name == name }?.requestedWindowSize(titleBarHeight)
                         }
                     remember(model.windowId, requestedSize) { model.applyRequestedSize(requestedSize) }
+                    // The OS window or our own title-bar button removes the panes before the bridge
+                    // sees the close: hide them and record their spots while the tree still holds them.
+                    val close = {
+                        viewModel.dockSession.dockableNamesOf(state, model.windowId).forEach(viewModel::closeWindow)
+                        viewModel.dockSession.recordUserCloseOfWindow(state, model.windowId)
+                        model.onCloseRequest()
+                    }
                     DecoratedWindow(
-                        onCloseRequest = model.onCloseRequest,
+                        onCloseRequest = close,
                         state = model.state,
                         title = model.title,
                         icon = model.icon,
@@ -205,6 +212,7 @@ fun NucleusApplicationScope.DetachedGameWindows(
                             DetachedWindowTitleBar(
                                 model = model,
                                 drag = rememberDetachedWindowDrag(state, model.windowId, model.title),
+                                onClose = close,
                                 onMinimize = { window.setMinimized(true) },
                                 isMaximized = maximized,
                                 onToggleMaximize = { window.setMaximized(!maximized) },
@@ -244,6 +252,7 @@ fun NucleusApplicationScope.DetachedGameWindows(
 private fun DetachedWindowTitleBar(
     model: FloatingWindowModel,
     drag: DetachedWindowDrag,
+    onClose: () -> Unit,
     onMinimize: () -> Unit,
     isMaximized: Boolean,
     onToggleMaximize: () -> Unit,
@@ -273,7 +282,7 @@ private fun DetachedWindowTitleBar(
             @Composable {
                 when (button) {
                     LinuxTitleBarButton.CLOSE -> {
-                        TitleBarButton(AllIconsKeys.Windows.Close, "Close", colors.content, model.onCloseRequest)
+                        TitleBarButton(AllIconsKeys.Windows.Close, "Close", colors.content, onClose)
                     }
 
                     LinuxTitleBarButton.MINIMIZE -> {

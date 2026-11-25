@@ -1609,8 +1609,9 @@ class GameViewModel(
         hide: Boolean,
     ) {
         // The user's own close: the dock records the pane's spot as their change, so it replaces
-        // what storage holds. The game closing a window is automatic, and stays conditional.
-        if (hide) dockSession.noteUserWindowClosed(name)
+        // what storage holds. A close for a window already gone is the bridge catching up after the
+        // handler recorded it, and must not put the intent back. The game's close stays automatic.
+        if (hide && _windowUiStates.value.any { it.name == name }) dockSession.noteUserWindowClosed(name)
         _windowUiStates.update { states -> states.filter { it.name != name } }
         if (!canSaveWindow(name)) return
         viewModelScope.launch {
@@ -1917,6 +1918,22 @@ class GameViewModel(
         // runs, and its failure is rethrown at the end.
         val flushFailure =
             runCatching {
+                // A tab switch disposes the dock's reconcile collector, so a sidebar close can still
+                // be in the view model but not the dock tree. A mounted dock follows the list itself,
+                // and an explicit layout the user restored must not be undone by that list.
+                if (!dockSession.mounted) {
+                    dockSession.state?.let { dock ->
+                        dockSession.programmaticLayout {
+                            reconcile(
+                                dock,
+                                openGameWindows(_mainWindowUiState.value, _windowUiStates.value),
+                                { _, _ -> },
+                                dockSession.spots,
+                                dockSession.userIntent,
+                            )
+                        }
+                    }
+                }
                 dockSession.flushPendingArrangement(
                     ::saveDockLayout,
                     ::saveDockSpots,

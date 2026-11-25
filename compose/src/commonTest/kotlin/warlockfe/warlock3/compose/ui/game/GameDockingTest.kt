@@ -1298,6 +1298,30 @@ class GameDockingTest {
         assertNotNull(spots.peek("live"), "a full saved record must not evict a spot this session recorded")
     }
 
+    /**
+     * A user's open that lands by default spends no remembered spot; its intent must still be
+     * retired, or a later game close and reopen spends one under it and replaces another tab's
+     * newer spot set.
+     */
+    @Test
+    fun aDefaultPlacedUserOpenLeavesNoIntentForTheGamesLaterReopen() {
+        val state = newState()
+        val spots = DockSpotMemory()
+        var edits = 0
+        val intent = DockUserIntent { edits++ }
+        val base = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
+        reconcile(state, base, register(state), spots)
+        // The user opens a pane this session has no spot for: reconcile places it by default.
+        intent.noteOpened("logons")
+        reconcile(state, base + openWindows("logons" to WindowLocation.LEFT), register(state), spots, intent)
+        // The game then closes it and reopens it at the spot that close remembered.
+        reconcile(state, base, register(state), spots, intent)
+        assertNotNull(spots.peek("logons"), "the game's close must record the pane's spot")
+        reconcile(state, base + openWindows("logons" to WindowLocation.LEFT), register(state), spots, intent)
+        assertNull(spots.peek("logons"), "the game's reopen must spend the remembered spot")
+        assertEquals(0, edits, "only the user's own close and open may mark a spot change")
+    }
+
     /** A save that did not land hands the change back, so the close flush writes it again. */
     @Test
     fun aFailedSaveMakesTheSpotsWorthWritingAgain() {
