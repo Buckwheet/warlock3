@@ -49,6 +49,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
@@ -672,9 +673,14 @@ class WindowGroupTabsTest {
     ) {
         val dir = Files.createTempDirectory(name)
         val database = openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
+        val container = appContainer(database, io)
         try {
-            block(appContainer(database, io))
+            block(container)
         } finally {
+            withContext(NonCancellable) {
+                container.externalScope.coroutineContext[Job]?.cancelAndJoin()
+                container.close()
+            }
             database.close()
             dir.toFile().deleteRecursively()
         }
@@ -1200,22 +1206,29 @@ class WindowGroupTabsTest {
                 assertTrue(groups.isEmpty())
 
                 val tracked = GameState()
+                val liveRegistry = container.windowRegistryFactory.create()
                 val live =
-                    GatedClient(container.warlockClientFactory.createClient(container.windowRegistryFactory.create(), NetworkSocket(io)))
+                    GatedClient(container.warlockClientFactory.createClient(liveRegistry, NetworkSocket(io)))
                 val holder = object : ViewModel() {}
-                tracked.trackLogin(holder.viewModelScope)
-                holder.viewModelScope.launch {
-                    try {
-                        live.connect("key")
-                    } finally {
-                        live.close()
+                try {
+                    tracked.trackLogin(holder.viewModelScope)
+                    holder.viewModelScope.launch {
+                        try {
+                            live.connect("key")
+                        } finally {
+                            live.close()
+                            liveRegistry.close()
+                        }
                     }
+                    live.connecting.await()
+                    val trackedGroups = checkingGroups { assertTrue(live.closed, "the tracked login released its client before removal") }
+                    trackedGroups += GameWindowGroup(2, tracked)
+                    WindowGroupCloser(trackedGroups, Any(), {}, {}).closeTab(tracked) {}
+                    assertTrue(trackedGroups.isEmpty())
+                } finally {
+                    // An early exit must not leave the login (and its socket) running.
+                    holder.viewModelScope.cancel()
                 }
-                live.connecting.await()
-                val trackedGroups = checkingGroups { assertTrue(live.closed, "the tracked login released its client before removal") }
-                trackedGroups += GameWindowGroup(2, tracked)
-                WindowGroupCloser(trackedGroups, Any(), {}, {}).closeTab(tracked) {}
-                assertTrue(trackedGroups.isEmpty())
             }
         }
 }
