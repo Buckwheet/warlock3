@@ -300,8 +300,8 @@ internal class GameDockSession {
         state: DockState,
         name: String,
     ) {
-        userIntent.noteClosed(name)
-        userIntent.consumeClosed(name, spots.remember(name, rememberedSpotOf(state, name)))
+        advanceBaselinePastClose(state, listOf(name))
+        recordClosed(state, name)
     }
 
     /** [recordUserClose] for every pane of a floating window that is about to disappear. */
@@ -309,7 +309,35 @@ internal class GameDockSession {
         state: DockState,
         windowId: WindowId,
     ) {
-        dockableNamesOf(state, windowId).forEach { recordUserClose(state, it) }
+        val names = dockableNamesOf(state, windowId)
+        advanceBaselinePastClose(state, names)
+        names.forEach { recordClosed(state, it) }
+    }
+
+    private fun recordClosed(
+        state: DockState,
+        name: String,
+    ) {
+        userIntent.noteClosed(name)
+        userIntent.consumeClosed(name, spots.remember(name, rememberedSpotOf(state, name)))
+    }
+
+    /** Records panes a header/floating close is removing: once they are gone, the live arrangement
+     * becomes the baseline again, keeping any move latched first as the edit the close saves. */
+    private fun advanceBaselinePastClose(
+        state: DockState,
+        names: List<String>,
+    ) {
+        if (hasUserEditSinceBaseline(state.captureLayout())) hasUserEdit = true
+        pendingClose = state to names.toSet()
+    }
+
+    /** Adopts the live arrangement once [advanceBaselinePastClose]'s panes have left the tree. */
+    private fun adoptBaselineAfterClose(current: PersistedApplicationLayout?) {
+        val (state, names) = pendingClose ?: return
+        if (current == null || names.any { state.isOpen(DockableId(it)) }) return
+        pendingClose = null
+        lastProgrammaticLayout = current
     }
 
     /**
@@ -355,6 +383,10 @@ internal class GameDockSession {
     // which a close must save even during the pending restore. Written on the dock's scope, read from the close's own thread.
     @Volatile
     private var lastProgrammaticLayout: PersistedApplicationLayout? = null
+
+    // The dock a header/floating close is removing panes from, until they have left its tree.
+    @Volatile
+    private var pendingClose: Pair<DockState, Set<String>>? = null
 
     // The arrangement storage holds: what the restore applied, then every layout this session wrote. A close writes only a difference, so a
     // tab that never changed anything cannot replay the arrangement it restored over a newer one another tab saved for the same character.
@@ -457,6 +489,7 @@ internal class GameDockSession {
 
     /** Whether [current] differs from the programmatic arrangement in a way only the user could cause. */
     internal fun hasUserEditSinceBaseline(current: PersistedApplicationLayout?): Boolean {
+        adoptBaselineAfterClose(current)
         absorbPlatformPlacement(current)
         val baseline = lastProgrammaticLayout ?: return false
         if (current == null || current.version != baseline.version) return current != null
@@ -761,6 +794,19 @@ internal class GameDockSession {
     }
 
     /**
+     * Merges the spots storage already holds behind this tab's pending ones, before a write encodes
+     * them, while the restore has not read that record: only a change the user made may replace it.
+     */
+    private suspend fun mergeSavedSpotsBeforeFlush(loadSpots: suspend () -> String?) {
+        if (restoreFinished.isCompleted || !spots.isDirty() || storedSpots != null) return
+        val carried = pendingSave?.spots?.takeIf { it.version > confirmedSpotsVersion }
+        if (!pendingUserSpotEdit && carried?.policy != WritePolicy.Replace) return
+        val saved = runCatching { loadSpots() }.getOrNull()
+        spots.restore(saved)
+        storedSpots = saved
+    }
+
+    /**
      * Writes the arrangement a close would otherwise take with it. Once the restore has finished, or the live dock shows a move, that is
      * read live: a move on the way out can still be waiting for snapshotFlow. With the restore still pending and nothing moved, only a
      * recorded change is written, so the default dock cannot replace the character's saved arrangement. Either way only a layout storage
@@ -782,6 +828,10 @@ internal class GameDockSession {
             // beat both, and the sticky latch carries an earlier one across later reconciles.
             val live = dock?.captureLayout()
             val edited = hasUserEdit || hasUserEditSinceBaseline(live)
+            // Before either path captures a spot set: the full-layout path encodes its spots too,
+            // and a move beside a close during the pending restore must not erase saved spots the
+            // restore has not read.
+            mergeSavedSpotsBeforeFlush(loadSpots)
             if (dock != null && live != null && (restoreFinished.isCompleted || edited)) {
                 // Inside the lock, so a started write cannot land after this one; a change recorded
                 // after the capture is left to the debounced writer.
@@ -812,12 +862,6 @@ internal class GameDockSession {
             // The restore has not read the saved spots, so its fallback arrangement must not be written.
             // The user's close is independent: write its spots alone, merged behind the saved record.
             if (dock != null && !restoreFinished.isCompleted && !edited && spots.isDirty()) {
-                val carried = pendingSave?.spots?.takeIf { it.version > confirmedSpotsVersion }
-                if ((pendingUserSpotEdit || carried?.policy == WritePolicy.Replace) && storedSpots == null) {
-                    val saved = runCatching { loadSpots() }.getOrNull()
-                    spots.restore(saved)
-                    storedSpots = saved
-                }
                 val spotsToSave = capturedSpots() ?: return
                 if (!storeSpots(spotsToSave, saveSpots, saveSpotsIfMatches)) {
                     spots.markDirty()

@@ -288,9 +288,7 @@ class GameDockingBridgeTest {
                 // It then waits for the UI-dispatched dock scope, so release it once the write lands.
                 client.characterId.value = "char-1"
                 val closing = closeLater(gameModel)
-                waitUntil(timeoutMillis = 5_000) {
-                    runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) } != null
-                }
+                waitFor { runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) } != null }
                 assertFalse(gameModel.dockSession.hasPendingSave)
                 edt.release()
                 runBlocking { withTimeout(5_000) { closing.await() } }
@@ -402,14 +400,7 @@ class GameDockingBridgeTest {
                 )
 
                 // Close the tab while the restore is still held; release its dispatcher once the flush has decided not to write.
-                val closing = closeLater(gameModel)
-                waitUntil(timeoutMillis = 5_000) {
-                    gameModel.dockSession.scope.coroutineContext[Job]
-                        ?.isCancelled == true
-                }
-                edt.release()
-                runBlocking { withTimeout(5_000) { closing.await() } }
-                forget(gameModel)
+                closeWhileHeld(gameModel)
 
                 assertEquals(
                     seeded,
@@ -459,14 +450,7 @@ class GameDockingBridgeTest {
                 assertEquals(seeded, runBlocking { savedLayout(container) }, "the placement must not write the fallback dock")
 
                 // Close while held: the flush decides before the close cancels and joins the dock.
-                val closing = closeLater(gameModel)
-                waitUntil(timeoutMillis = 5_000) {
-                    gameModel.dockSession.scope.coroutineContext[Job]
-                        ?.isCancelled == true
-                }
-                edt.release()
-                runBlocking { withTimeout(5_000) { closing.await() } }
-                forget(gameModel)
+                closeWhileHeld(gameModel)
                 assertEquals(seeded, runBlocking { savedLayout(container) }, "the close must leave the saved arrangement intact")
             }
         }
@@ -514,22 +498,13 @@ class GameDockingBridgeTest {
                 gameModel.openWindow("room")
                 // Wait for that reconcile pass to finish recording its baseline, not merely to have
                 // opened the window: a close in the gap could save the move on a layout difference.
-                waitUntil(timeoutMillis = 5_000) {
-                    dock.isOpen(DockableId("room")) == true && !gameModel.dockSession.inProgrammaticLayout
-                }
+                waitFor { dock.isOpen(DockableId("room")) == true && !gameModel.dockSession.inProgrammaticLayout }
                 waitUntil(timeoutMillis = 5_000) { gameModel.dockSession.hasUserEdit }
 
                 // The close is the first operation that can save the move: flush, then join the held scope.
                 edt.hold()
                 client.characterId.value = "char-1"
-                val closing = closeLater(gameModel)
-                waitUntil(timeoutMillis = 5_000) {
-                    gameModel.dockSession.scope.coroutineContext[Job]
-                        ?.isCancelled == true
-                }
-                edt.release()
-                runBlocking { withTimeout(5_000) { closing.await() } }
-                forget(gameModel)
+                closeWhileHeld(gameModel)
 
                 assertEquals(
                     WindowLocation.CENTER.anchor,
@@ -552,9 +527,7 @@ class GameDockingBridgeTest {
                 gameModel.openWindow("thoughts")
 
                 val dock = showDock(gameModel, awaitRestore = false)
-                waitUntil(timeoutMillis = 5_000) {
-                    gameModel.dockSession.restoreFinished.isCompleted && dock.isOpen(DockableId("thoughts")) == true
-                }
+                waitFor { gameModel.dockSession.restoreFinished.isCompleted && dock.isOpen(DockableId("thoughts")) == true }
                 val initial = assertNotNull(dock)
                 assertEquals(WindowLocation.LEFT.anchor, currentAnchorOf(initial.layout.mainWindow.root!!, "thoughts"))
 
@@ -716,10 +689,7 @@ class GameDockingBridgeTest {
                             remember("thoughts", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f))
                             remember("equipment", RememberedSpot(emptyList(), DockRegion.Center, 0.5f, detached = true))
                         }.encode()
-                runBlocking {
-                    container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, seededLayout)
-                    container.characterSettingsRepository.save("char-1", DOCK_SPOTS_KEY, seededSpots)
-                }
+                seed(seededLayout, seededSpots)
 
                 // A window the seeded arrangement does not name, announced detached: the untouched
                 // tab's restore-time reconcile opens it in a window of its own, without bounds.
@@ -748,10 +718,7 @@ class GameDockingBridgeTest {
                     }
                 }
                 waitForIdle()
-                waitUntil(timeoutMillis = 5_000) {
-                    untouchedTab.dockSession.restoreFinished.isCompleted &&
-                        !untouchedTab.dockSession.inProgrammaticLayout
-                }
+                waitFor { untouchedTab.dockSession.restoreFinished.isCompleted && !untouchedTab.dockSession.inProgrammaticLayout }
                 // The restore-time reconcile opened the detached pane the arrangement does not
                 // name; it has no bounds until the platform places its OS window.
                 var detached: DockWindow? = null
@@ -764,10 +731,7 @@ class GameDockingBridgeTest {
 
                 shown.value = movedTab
                 waitForIdle()
-                waitUntil(timeoutMillis = 5_000) {
-                    movedTab.dockSession.restoreFinished.isCompleted &&
-                        !movedTab.dockSession.inProgrammaticLayout
-                }
+                waitFor { movedTab.dockSession.restoreFinished.isCompleted && !movedTab.dockSession.inProgrammaticLayout }
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("logons")) == true }
 
@@ -848,10 +812,7 @@ class GameDockingBridgeTest {
                     DockSpotMemory()
                         .apply { remember("equipment", RememberedSpot(emptyList(), DockRegion.Center, 0.5f, detached = true)) }
                         .encode()
-                runBlocking {
-                    container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, seededLayout)
-                    container.characterSettingsRepository.save("char-1", DOCK_SPOTS_KEY, seededSpots)
-                }
+                seed(seededLayout, seededSpots)
                 // The restore opens this window at the spot it remembers, spending it automatically.
                 val tab = connectTab(windows = announcedWindows + info("equipment", WindowLocation.DETACHED))
                 // Held for the whole test, so the automatic spot change is still pending at the close.
@@ -874,10 +835,7 @@ class GameDockingBridgeTest {
                     DockSpotMemory()
                         .apply { remember("logons", RememberedSpot(listOf("thoughts"), DockRegion.South, 0.5f)) }
                         .encode()
-                runBlocking {
-                    container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, newerLayout)
-                    container.characterSettingsRepository.save("char-1", DOCK_SPOTS_KEY, newerSpots)
-                }
+                seed(newerLayout, newerSpots)
 
                 // The platform places the pane: automatic, and its spot change waits out the debounce.
                 val detachedId = assertNotNull(detached).id
@@ -924,10 +882,7 @@ class GameDockingBridgeTest {
                     DockSpotMemory()
                         .apply { remember("room", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f)) }
                         .encode()
-                runBlocking {
-                    container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, seededLayoutWithLogons())
-                    container.characterSettingsRepository.save("char-1", DOCK_SPOTS_KEY, seededSpots)
-                }
+                seed(seededLayoutWithLogons(), seededSpots)
                 val tab = connectTab()
                 tab.dockSession.saveDebounce = 30.seconds
                 tab.openWindow("thoughts")
@@ -942,9 +897,7 @@ class GameDockingBridgeTest {
                     }
                 }
                 waitForIdle()
-                waitUntil(timeoutMillis = 5_000) {
-                    tab.dockSession.restoreFinished.isCompleted && !tab.dockSession.inProgrammaticLayout
-                }
+                waitFor { tab.dockSession.restoreFinished.isCompleted && !tab.dockSession.inProgrammaticLayout }
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
                 // What another tab's save leaves in storage while this one holds its restore.
                 val newerSpots =
@@ -996,14 +949,7 @@ class GameDockingBridgeTest {
                     assertNotNull(tab.dockSession.state).isOpen(DockableId("thoughts")),
                     "the fixture must reach the close with the pane still docked",
                 )
-                val closing = closeLater(tab)
-                waitUntil(timeoutMillis = 5_000) {
-                    tab.dockSession.scope.coroutineContext[Job]
-                        ?.isCancelled == true
-                }
-                edt.release()
-                runBlocking { withTimeout(5_000) { closing.await() } }
-                forget(tab)
+                closeWhileHeld(tab)
 
                 val stored = assertNotNull(runBlocking { container.characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) })
                 assertTrue(stored.contains("thoughts"), "the closed pane's spot must reach storage")
@@ -1018,36 +964,48 @@ class GameDockingBridgeTest {
                 val seeded = seededLayoutWithLogons()
                 val savedSpots =
                     DockSpotMemory().apply { remember("room", RememberedSpot(listOf("thoughts"), DockRegion.South, 0.5f)) }.encode()
-                runBlocking {
-                    container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, seeded)
-                    container.characterSettingsRepository.save("char-1", DOCK_SPOTS_KEY, savedSpots)
-                }
-                // Nothing is identified yet, so the restore has read neither record.
+                seed(seeded, savedSpots)
                 var client: ScriptedClient? = null
-                val tab = connectTab(character = null) { client = it }
-                tab.dockSession.saveDebounce = 1.hours
-                tab.dockSession.characterWait = 100.milliseconds
-                tab.openWindow("thoughts")
-                tab.openWindow("logons")
-                val dock = showDock(tab, awaitRestore = false)
-                waitUntil(timeoutMillis = 5_000) { dock.isOpen(DockableId("logons")) == true }
-                waitUntil(timeoutMillis = 5_000) { !tab.dockSession.inProgrammaticLayout }
-                assertFalse(tab.dockSession.restoreFinished.isCompleted, "the restore must still be pending")
-                // Identified, but the held dispatcher keeps the restore from reading the record.
+                val (tab, dock) = pendingRestoreTab { client = it }
                 edt.hold()
                 assertNotNull(client).characterId.value = "char-1"
-                tab.closeWindow("thoughts")
-                val closing = closeLater(tab)
-                waitUntil(timeoutMillis = 5_000) {
-                    runBlocking { container.characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) } != savedSpots
-                }
-                edt.release()
-                runBlocking { withTimeout(5_000) { closing.await() } }
-                forget(tab)
+                // The dock header's close button: canClose records the spot and the baseline, then the library removes the pane.
+                runBlocking { assertNotNull(dock).close(DockableId("thoughts")) }
+                assertFalse(dock.isOpen(DockableId("thoughts")), "the header close must remove the pane")
+                closeWhileHeld(tab)
                 val stored = assertNotNull(runBlocking { container.characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) })
                 assertTrue(stored.contains("thoughts"), "the closed pane's spot must reach storage")
                 assertTrue(stored.contains("room"), "the close must keep the saved spots it has not read")
                 assertEquals(seeded, savedLayout(container), "the fallback arrangement must not replace the saved one")
+            }
+        }
+
+    /**
+     * A move beside a close during the pending restore takes the full-layout path. It must merge the spots already stored before it
+     * captures its own set, or the partial set erases the spots the restore has not read.
+     */
+    @Test
+    fun `a move beside a close during the pending restore keeps an unrelated saved spot`() =
+        runComposeUiTest {
+            dockTest("warlock-dock-restore-move-close") {
+                val seeded = seededLayoutWithLogons()
+                val savedSpots =
+                    DockSpotMemory().apply { remember("room", RememberedSpot(listOf("thoughts"), DockRegion.South, 0.5f)) }.encode()
+                seed(seeded, savedSpots)
+                var client: ScriptedClient? = null
+                val (tab, dock) = pendingRestoreTab { client = it }
+                // The user moves one pane, then closes another while the restore still holds the stored spots unread.
+                runOnIdle { dock.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.North) }
+                waitForIdle()
+                edt.hold()
+                assertNotNull(client).characterId.value = "char-1"
+                tab.closeWindow("logons")
+                closeWhileHeld(tab)
+
+                assertEquals(WindowLocation.CENTER.anchor, savedAnchor(container, "thoughts"), "the move must survive the close")
+                val stored = assertNotNull(runBlocking { container.characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) })
+                assertTrue(stored.contains("logons"), "the newly closed pane's spot must reach storage")
+                assertTrue(stored.contains("room"), "the saved spot the restore has not read must survive")
             }
         }
 
@@ -1070,14 +1028,7 @@ class GameDockingBridgeTest {
                 edt.hold()
                 tab.closeWindow("thoughts")
                 tab.closeWindow("logons")
-                val closing = closeLater(tab)
-                waitUntil(timeoutMillis = 5_000) {
-                    tab.dockSession.scope.coroutineContext[Job]
-                        ?.isCancelled == true
-                }
-                edt.release()
-                runBlocking { withTimeout(5_000) { closing.await() } }
-                forget(tab)
+                closeWhileHeld(tab)
                 val stored = assertNotNull(runBlocking { container.characterSettingsRepository.get("char-1", DOCK_SPOTS_KEY) })
                 val spots = DockSpotMemory().apply { restore(stored) }
                 // Each spot keeps the sibling and tab index it had while both panes were still in the strip.
@@ -1099,9 +1050,7 @@ class GameDockingBridgeTest {
     fun `both close handlers record their pane's spot over another tab's newer one`() =
         runComposeUiTest {
             dockTest("warlock-dock-close-handlers") {
-                runBlocking {
-                    container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, seededLayoutWithLogons())
-                }
+                seed(seededLayoutWithLogons())
                 val tab = connectTab()
                 tab.openWindow("thoughts")
                 tab.openWindow("logons")
@@ -1147,10 +1096,7 @@ class GameDockingBridgeTest {
                     DockSpotMemory()
                         .apply { remember("equipment", RememberedSpot(emptyList(), DockRegion.Center, 0.5f, detached = true)) }
                         .encode()
-                runBlocking {
-                    container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, seededLayout)
-                    container.characterSettingsRepository.save("char-1", DOCK_SPOTS_KEY, seededSpots)
-                }
+                seed(seededLayout, seededSpots)
                 val tab = connectTab(windows = announcedWindows + info("equipment", WindowLocation.DETACHED))
                 tab.dockSession.saveDebounce = 20.milliseconds
                 tab.openWindow("thoughts")
@@ -1171,10 +1117,7 @@ class GameDockingBridgeTest {
                     DockSpotMemory()
                         .apply { remember("logons", RememberedSpot(listOf("thoughts"), DockRegion.South, 0.5f)) }
                         .encode()
-                runBlocking {
-                    container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, newerLayout)
-                    container.characterSettingsRepository.save("char-1", DOCK_SPOTS_KEY, newerSpots)
-                }
+                seed(newerLayout, newerSpots)
 
                 // The platform places the pane: the layout change that captures the spent spot.
                 val detachedId = assertNotNull(detached).id
@@ -1230,10 +1173,7 @@ class GameDockingBridgeTest {
                     }
                 }
                 waitForIdle()
-                waitUntil(timeoutMillis = 5_000) {
-                    resizingTab.dockSession.restoreFinished.isCompleted &&
-                        !resizingTab.dockSession.inProgrammaticLayout
-                }
+                waitFor { resizingTab.dockSession.restoreFinished.isCompleted && !resizingTab.dockSession.inProgrammaticLayout }
                 var detached: DockWindow? = null
                 waitUntil(timeoutMillis = 5_000) {
                     detached = dock?.layout?.floatingWindows?.singleOrNull()
@@ -1244,10 +1184,7 @@ class GameDockingBridgeTest {
                 // The other tab stores a newer arrangement while this one still holds its restore.
                 shown.value = movedTab
                 waitForIdle()
-                waitUntil(timeoutMillis = 5_000) {
-                    movedTab.dockSession.restoreFinished.isCompleted &&
-                        !movedTab.dockSession.inProgrammaticLayout
-                }
+                waitFor { movedTab.dockSession.restoreFinished.isCompleted && !movedTab.dockSession.inProgrammaticLayout }
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("logons")) == true }
                 runOnIdle { assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.North) }
@@ -1334,7 +1271,7 @@ class GameDockingBridgeTest {
                     }
                 }
                 waitForIdle()
-                waitUntil(timeoutMillis = 5_000) {
+                waitFor {
                     untouchedTab.dockSession.restoreFinished.isCompleted &&
                         !untouchedTab.dockSession.inProgrammaticLayout &&
                         runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) } == null
@@ -1342,10 +1279,7 @@ class GameDockingBridgeTest {
 
                 shown.value = movedTab
                 waitForIdle()
-                waitUntil(timeoutMillis = 5_000) {
-                    movedTab.dockSession.restoreFinished.isCompleted &&
-                        !movedTab.dockSession.inProgrammaticLayout
-                }
+                waitFor { movedTab.dockSession.restoreFinished.isCompleted && !movedTab.dockSession.inProgrammaticLayout }
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("logons")) == true }
 
@@ -1418,9 +1352,7 @@ class GameDockingBridgeTest {
                 }
                 runOnIdle { assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East) }
                 waitForIdle()
-                waitUntil(timeoutMillis = 5_000) {
-                    assertNotNull(container).settingsProblems.current.value != null
-                }
+                waitFor { assertNotNull(container).settingsProblems.current.value != null }
 
                 // Storage recovers before the tab closes, so the flush can retry what was dropped.
                 runBlocking {
@@ -1461,7 +1393,7 @@ class GameDockingBridgeTest {
                 runOnIdle { assertNotNull(dock).dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.East) }
                 waitForIdle()
                 waitUntil(timeoutMillis = 5_000) { runBlocking { savedLayout(container) } != null }
-                waitUntil(timeoutMillis = 5_000) {
+                waitFor {
                     runBlocking { savedAnchor(container, "thoughts") } == WindowLocation.RIGHT.anchor &&
                         !gameModel.dockSession.hasPendingSave
                 }
@@ -1504,16 +1436,9 @@ class GameDockingBridgeTest {
                     }
                 }
 
-                val closing = closeLater(gameModel)
                 // The flush has run and cancelled the dock scope before any undo debounce could:
                 // releasing the thread now cannot let a second writer reach storage.
-                waitUntil(timeoutMillis = 5_000) {
-                    gameModel.dockSession.scope.coroutineContext[Job]
-                        ?.isCancelled == true
-                }
-                edt.release()
-                runBlocking { withTimeout(5_000) { closing.await() } }
-                forget(gameModel)
+                closeWhileHeld(gameModel)
 
                 assertEquals(
                     WindowLocation.RIGHT.anchor,
@@ -1585,14 +1510,7 @@ class GameDockingBridgeTest {
                     }
                 }
 
-                val closing = closeLater(gameModel)
-                waitUntil(timeoutMillis = 5_000) {
-                    gameModel.dockSession.scope.coroutineContext[Job]
-                        ?.isCancelled == true
-                }
-                edt.release()
-                runBlocking { withTimeout(5_000) { closing.await() } }
-                forget(gameModel)
+                closeWhileHeld(gameModel)
 
                 assertEquals(
                     seeded,
@@ -1648,6 +1566,45 @@ class GameDockingBridgeTest {
             tabs -= tab
         }
 
+        /** Stores [layout] and, when given, [spots] for the shared character. */
+        fun seed(
+            layout: String,
+            spots: String? = null,
+        ) = runBlocking {
+            container.characterSettingsRepository.save("char-1", DOCK_LAYOUT_KEY, layout)
+            spots?.let { container.characterSettingsRepository.save("char-1", DOCK_SPOTS_KEY, it) }
+        }
+
+        /** Waits for [condition] within the tests' timeout. */
+        fun ComposeUiTest.waitFor(condition: () -> Boolean) = waitUntil(timeoutMillis = 5_000) { condition() }
+
+        /**
+         * Closes [tab] while the dispatcher is held. The dock is awaited without pumping frames, so
+         * a recomposition cannot reconcile the closes the close itself is applying.
+         */
+        fun ComposeUiTest.closeWhileHeld(tab: GameViewModel) {
+            val closing = closeLater(tab)
+            val job = tab.dockSession.scope.coroutineContext[Job]
+            val deadline = System.currentTimeMillis() + 5_000
+            while (job?.isCancelled != true && System.currentTimeMillis() < deadline) Thread.sleep(5)
+            edt.release()
+            runBlocking { withTimeout(5_000) { closing.await() } }
+            forget(tab)
+        }
+
+        /** A tab whose restore is still pending, with both panes docked; the caller identifies the character. */
+        suspend fun ComposeUiTest.pendingRestoreTab(onClient: (ScriptedClient) -> Unit): Pair<GameViewModel, DockState> {
+            val tab = connectTab(character = null, captureClient = onClient)
+            tab.dockSession.saveDebounce = 1.hours
+            tab.dockSession.characterWait = 100.milliseconds
+            tab.openWindow("thoughts")
+            tab.openWindow("logons")
+            val dock = showDock(tab, awaitRestore = false)
+            waitFor { dock.isOpen(DockableId("logons")) == true && !tab.dockSession.inProgrammaticLayout }
+            assertFalse(tab.dockSession.restoreFinished.isCompleted, "the restore must still be pending")
+            return tab to dock
+        }
+
         fun closeTabs() {
             tabs.asReversed().forEach { tab ->
                 runBlocking { withTimeout(5_000) { runCatching { tab.close() } } }
@@ -1667,9 +1624,7 @@ class GameDockingBridgeTest {
         }
         waitForIdle()
         if (awaitRestore) {
-            waitUntil(timeoutMillis = 5_000) {
-                tab.dockSession.restoreFinished.isCompleted && !tab.dockSession.inProgrammaticLayout
-            }
+            waitUntil(timeoutMillis = 5_000) { tab.dockSession.restoreFinished.isCompleted && !tab.dockSession.inProgrammaticLayout }
         }
         return assertNotNull(dock)
     }
