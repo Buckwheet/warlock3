@@ -124,14 +124,19 @@ class SingleInstanceTest {
     fun `forwarded launches join an open window only when tabbed`() {
         val opened = mutableListOf<GameState>()
         val first = GameState()
+        val second = GameState()
         val open = GameWindowGroup(1, first)
+        val later = GameWindowGroup(3, second)
         val closing = GameWindowGroup(2, GameState()).also { group -> runBlocking { group.closeTabs { } } }
         assertTrue(closing.closing)
 
+        // Only non-closing windows are eligible, and the first one wins.
         val tabbed = GameState()
-        openForwardedTab(LaunchRequest(tabbed = true), tabbed, listOf(open, closing)) { opened += it }
+        openForwardedTab(LaunchRequest(tabbed = true), tabbed, listOf(closing, open, later)) { opened += it }
         assertEquals(listOf(first, tabbed), open.tabs.toList())
         assertSame(tabbed, open.activeTab)
+        assertEquals(listOf(second), later.tabs.toList())
+        assertSame(second, later.activeTab)
         assertTrue(opened.isEmpty())
 
         // Nothing left to join: a tabbed launch falls back to its own window.
