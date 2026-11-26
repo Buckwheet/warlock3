@@ -39,9 +39,7 @@ import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
 
 /** A conditional layout write storage always accepts, for fixtures with no competing tab; two-tab fixtures supply their own. */
-private val acceptConditional: suspend (String?, String) -> ConditionalWriteResult = { _, _ ->
-    ConditionalWriteResult.Applied
-}
+private val acceptConditional: suspend (String?, String) -> ConditionalWriteResult = { _, _ -> ConditionalWriteResult.Applied }
 
 /** A session over [state] with the arrangement it shows recorded as restored; without [record], storage holds nothing yet. */
 private fun restoredSession(
@@ -56,7 +54,7 @@ private fun restoredSession(
     }
 
 /** This tab's own move, which always replaces the record. */
-private fun replacing(save: (String) -> Unit): suspend (String) -> Boolean =
+private fun replacing(save: suspend (String) -> Unit): suspend (String) -> Boolean =
     { value ->
         save(value)
         true
@@ -70,12 +68,9 @@ private fun ifMatches(
 ): suspend (String?, String) -> ConditionalWriteResult =
     { expected, value ->
         attempt(value)
-        if (expected == stored()) {
-            set(value)
-            ConditionalWriteResult.Applied
-        } else {
-            ConditionalWriteResult.Conflicted
-        }
+        val matches = expected == stored()
+        if (matches) set(value)
+        if (matches) ConditionalWriteResult.Applied else ConditionalWriteResult.Conflicted
     }
 
 class GameDockingTest {
@@ -912,23 +907,34 @@ class GameDockingTest {
     fun anUndoneResizeDoesNotAuthoriseALaterAutomaticChange() =
         runTest {
             val (state, session, _) = openSession()
-            session.restoreFinished.complete(Unit)
-            val split = (state.layout.mainWindow.root as DockNode.Split).id
-            state.setSplitProportion(split, 0.4f)
             session.markProgrammaticLayout()
-            val other = savedArrangement(announced)
-            var stored: String? = other
-            session.flushPendingArrangement(replacing { stored = it }, { true }, acceptConditional)
-            state.setSplitProportion(split, 0.6f)
-            backgroundScope.launch { session.saveArrangement(replacing { stored = it }, { true }, acceptConditional) }
+            var stored: String? = null
+            var writes = 0
+            val release = CompletableDeferred<Unit>()
+            val gated =
+                replacing { value ->
+                    writes++
+                    release.await().also { stored = value }
+                }
+            backgroundScope.launch { session.saveArrangement(gated, { true }, ifMatches({ stored }, { stored = it })) }
             testScheduler.runCurrent()
-            session.noteLiveLayout(DockingPersistence.decode(other))
-            state.setSplitProportion(split, 0.4f)
-            assertTrue(session.hasUserEdit, "the undo must leave the stored capture as an unconfirmed edit")
+            state.setSplitProportion((state.layout.mainWindow.root as DockNode.Split).id, 0.4f)
             advancePastDebounce()
+            assertEquals(1, writes, "the resize must have started its replacing write")
+            // While it is suspended, resize B and undo back to A through the live dock.
+            state.setSplitProportion((state.layout.mainWindow.root as DockNode.Split).id, 0.6f)
+            Snapshot.sendApplyNotifications()
+            testScheduler.runCurrent()
+            state.setSplitProportion((state.layout.mainWindow.root as DockNode.Split).id, 0.4f)
+            Snapshot.sendApplyNotifications()
+            testScheduler.runCurrent()
+            release.complete(Unit)
+            advancePastDebounce()
+            assertEquals(1, writes, "the undo's capture must not write again")
             assertFalse(session.hasUserEdit, "the capture storage holds must retire that edit")
+            val other = savedArrangement(announced).also { stored = it }
             session.programmaticLayout { state.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.North) }
-            session.flushPendingArrangement(replacing { stored = it }, { true }, ifMatches({ stored }, { stored = it }))
+            advancePastDebounce()
             assertEquals(other, stored, "the game change must leave the other tab's arrangement in place")
         }
 

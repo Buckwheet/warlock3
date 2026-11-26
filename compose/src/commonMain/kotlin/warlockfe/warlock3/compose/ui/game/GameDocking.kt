@@ -736,9 +736,7 @@ internal class GameDockSession {
                     val retire = storedAlready && arrangement.change > flushedLayoutChanges
                     if (retire && policy == WritePolicy.Replace) confirmUserEdit(arrangement.edit)
                     // The newest set still owed, read now: a write that finished meanwhile, or a close, may hold a newer one.
-                    var spotsToSave =
-                        newerSpots(pendingSave?.spots, arrangement.spots)
-                            ?.takeIf { it.version > confirmedSpotsVersion }
+                    var spotsToSave = newerSpots(pendingSave?.spots, arrangement.spots)?.takeIf { it.version > confirmedSpotsVersion }
                     if (!writeNeeded && spotsToSave == null) return@collect
                     // A failed save keeps the change pending, so closing retries it once storage recovers.
                     if (writeNeeded &&
@@ -754,16 +752,12 @@ internal class GameDockSession {
                         if (!mergeSavedSpotsBeforeFlush(loadSpots)) return@collect
                         spotsToSave = capturedSpotsAfterMerge(unread) ?: spotsToSave
                     }
-                    if (spotsToSave != null && !storeSpots(spotsToSave, saveSpots, saveSpotsIfMatches)) {
-                        return@collect
-                    }
+                    if (spotsToSave != null && !storeSpots(spotsToSave, saveSpots, saveSpotsIfMatches)) return@collect
                     if (pendingSave === arrangement) pendingSave = null
                     // After the pending set is cleared, so confirmation only scrubs a newer capture.
                     if (spotsToSave != null) confirmSpots(spotsToSave)
                     // A closed session's capture stays pending only for the spots it still owes.
-                    if (pendingSave?.spots == null && (pendingSave?.change ?: 0L) <= flushedLayoutChanges) {
-                        pendingSave = null
-                    }
+                    if (pendingSave?.spots == null && (pendingSave?.change ?: 0L) <= flushedLayoutChanges) pendingSave = null
                 }
             }
     }
