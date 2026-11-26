@@ -321,7 +321,8 @@ internal class GameDockSession {
         names: List<String>,
     ) {
         // Latched first, so a prior move stays the edit this close saves rather than being folded in.
-        if (hasUserEditSinceBaseline(state.captureLayout())) hasUserEdit = true
+        val live = state.captureLayout()
+        if (hasUserEditSinceBaseline(live)) latchUserEdit(live)
         val windowsBefore = state.layout.windows.mapTo(mutableSetOf()) { it.id.value }
         names.forEach { state.undock(DockableId(it)) }
         closeEmptyDetachedWindows(state)
@@ -376,10 +377,29 @@ internal class GameDockSession {
         storedLayout = stored
     }
 
-    // True once the user rearranged the dock themselves; sticky, so a later reconcile cannot fold an earlier move into its baseline.
+    // The user's layout edits and the last one storage accepted. An unconfirmed edit is what makes a capture replace, so retiring the
+    // version a write stored stops this tab's later automatic changes replacing another tab's newer arrangement.
     @Volatile
-    var hasUserEdit: Boolean = false
-        private set
+    private var userEditVersion = 0L
+
+    @Volatile
+    private var confirmedUserEditVersion = 0L
+
+    internal val hasUserEdit: Boolean get() = userEditVersion > confirmedUserEditVersion
+
+    // The edit last numbered: an observer, a capture and a close seeing the same move number it once.
+    @Volatile
+    private var lastLatchedUserLayout: PersistedApplicationLayout? = null
+
+    // Programmatic passes run: a replacing write that saw none after its capture may fold that capture into the baseline.
+    @Volatile
+    private var programmaticSequence = 0L
+
+    private fun latchUserEdit(current: PersistedApplicationLayout?) {
+        if (current == null || (current == lastLatchedUserLayout && hasUserEdit)) return
+        lastLatchedUserLayout = current
+        userEditVersion++
+    }
 
     // Detached windows programmatic work opened without bounds: their first placement is not an edit, though a structural change is.
     @Volatile
@@ -400,7 +420,7 @@ internal class GameDockSession {
         inProgrammaticLayout = true
         try {
             val before = state?.captureLayout()
-            if (hasUserEditSinceBaseline(before)) hasUserEdit = true
+            if (hasUserEditSinceBaseline(before)) latchUserEdit(before)
             block()
             val after = state?.captureLayout()
             val autoDetached = autoDetachedIds.toMutableSet()
@@ -416,6 +436,7 @@ internal class GameDockSession {
             if (after != null) autoDetached.retainAll(after.windows.map { it.id }.toSet())
             autoDetachedIds = autoDetached
             lastProgrammaticLayout = after
+            programmaticSequence++
         } finally {
             inProgrammaticLayout = false
         }
@@ -488,7 +509,7 @@ internal class GameDockSession {
 
     /** Latches a user edit when the live arrangement shows one, unless a pass of ours made it. */
     fun noteLiveLayout(current: PersistedApplicationLayout?) {
-        if (!inProgrammaticLayout && hasUserEditSinceBaseline(current)) hasUserEdit = true
+        if (!inProgrammaticLayout && hasUserEditSinceBaseline(current)) latchUserEdit(current)
     }
 
     /** Whether [current] differs from the programmatic arrangement in a way only the user could cause. */
@@ -591,6 +612,14 @@ internal class GameDockSession {
         val change: Long,
         // The policy it was captured with: a retry must not turn an untouched default into a replacing write after an observer's edit.
         val policy: WritePolicy,
+        val edit: LayoutEdit,
+    )
+
+    /** The edit a capture shows: its version, the passes before it, and the capture a replacing write folds into the baseline. */
+    private data class LayoutEdit(
+        val version: Long,
+        val baselineSeq: Long,
+        val captured: PersistedApplicationLayout,
     )
 
     // The layout storage last accepted, and under which policy. [storedLayout] stays null for an if-absent write storage may have declined,
@@ -691,21 +720,24 @@ internal class GameDockSession {
             .drop(1)
             .map {
                 val captured = state.captureLayout()
+                if (hasUserEditSinceBaseline(captured)) latchUserEdit(captured)
                 PendingArrangement(
                     DockingPersistence.encode(captured),
                     capturedSpots(),
                     ++observedChanges,
                     // The edit decision now, not what an observer latched: a move replaces, an automatic change stays conditional.
-                    policyFor(hasUserEdit || hasUserEditSinceBaseline(captured)),
+                    policyFor(hasUserEdit),
+                    LayoutEdit(userEditVersion, programmaticSequence, captured),
                 ).also { pendingSave = it }
             }.debounce(saveDebounce)
             .collect { arrangement ->
                 saveMutex.withLock {
                     // Only what storage still lacks: writing an arrangement a close already confirmed would put the superseded one back.
                     // A conflict leaves [storedLayout] unchanged, so ask [layoutStored] instead of repeating a failing write.
+                    val policy = policyAtWrite(arrangement.policy, arrangement.edit)
                     val writeNeeded =
                         arrangement.change > flushedLayoutChanges &&
-                            !layoutStored(arrangement.layout, arrangement.policy)
+                            !layoutStored(arrangement.layout, policy)
                     // The newest set still owed, read now: a write that finished while this one waited may already have stored the
                     // capture's own set, and a close may hold a newer one - the retry writes that, not what this capture had.
                     var spotsToSave =
@@ -714,7 +746,7 @@ internal class GameDockSession {
                     if (!writeNeeded && spotsToSave == null) return@collect
                     // A failed save keeps the change pending, so closing retries it once storage recovers.
                     if (writeNeeded &&
-                        !storeLayout(arrangement.layout, arrangement.policy, saveLayout, saveLayoutIfMatches)
+                        !storeLayout(arrangement.layout, policy, arrangement.edit, saveLayout, saveLayoutIfMatches)
                     ) {
                         return@collect
                     }
@@ -751,6 +783,7 @@ internal class GameDockSession {
     private suspend fun storeLayout(
         layout: String,
         policy: WritePolicy,
+        edit: LayoutEdit,
         saveLayout: suspend (String) -> Boolean,
         saveLayoutIfMatches: suspend (String?, String) -> ConditionalWriteResult,
     ): Boolean {
@@ -766,12 +799,39 @@ internal class GameDockSession {
                 }
             }
         when (outcome) {
-            ConditionalWriteResult.Failed -> return false
-            ConditionalWriteResult.Applied -> storedLayout = layout
-            ConditionalWriteResult.Conflicted -> Unit
+            ConditionalWriteResult.Failed -> {
+                return false
+            }
+
+            ConditionalWriteResult.Applied -> {
+                storedLayout = layout
+                // The user's move is in storage, so it no longer authorises anything: the next automatic change compares instead.
+                if (policy == WritePolicy.Replace) confirmUserEdit(edit)
+            }
+
+            ConditionalWriteResult.Conflicted -> {
+                Unit
+            }
         }
         confirmedLayout = ConfirmedLayout(layout, policy)
         return true
+    }
+
+    /** The policy a capture writes under now: an edit storage already accepted may not replace again, only compare. */
+    private fun policyAtWrite(
+        policy: WritePolicy,
+        edit: LayoutEdit,
+    ): WritePolicy = if (policy == WritePolicy.Replace && edit.version <= confirmedUserEditVersion) WritePolicy.Conditional else policy
+
+    /**
+     * Retires the edit a replacing write stored: its version, and - while no pass ran after the capture and no newer edit is pending -
+     * the capture as the baseline, so a later game change compares against the user's move rather than replacing another tab's record.
+     */
+    private fun confirmUserEdit(edit: LayoutEdit) {
+        confirmedUserEditVersion = maxOf(confirmedUserEditVersion, edit.version)
+        if (programmaticSequence != edit.baselineSeq || hasUserEdit) return
+        lastProgrammaticLayout = edit.captured
+        lastLatchedUserLayout = null
     }
 
     /** Writes a spot set under its capture's policy; false means unreachable, so the set is still owed. */
@@ -836,7 +896,8 @@ internal class GameDockSession {
             val dock = state
             // Compare live with programmatic, not what an observer recorded: a move can beat both, and the latch carries an earlier one.
             val live = dock?.captureLayout()
-            val edited = hasUserEdit || hasUserEditSinceBaseline(live)
+            if (hasUserEditSinceBaseline(live)) latchUserEdit(live)
+            val edited = hasUserEdit
             // The phase this capture belongs to: a restore finishing during the spot read below must not promote its fallback layout.
             val restorePending = !restoreFinished.isCompleted
             // Numbered with the capture, before the read below can suspend: a capture queued while it does must outlive this flush.
@@ -851,6 +912,7 @@ internal class GameDockSession {
                 val layout = DockingPersistence.encode(live)
                 val spotsToSave = if (spotsReadable) capturedSpotsAfterMerge(unreadSpots) else null
                 val policy = policyFor(edited)
+                val edit = LayoutEdit(userEditVersion, programmaticSequence, live)
                 // Retain the whole arrangement before writing: encoding spends the spot change, so a failed write must leave both parts
                 // pending. A newer capture recorded meanwhile keeps its place, carrying whichever spot set has the higher version; a
                 // failed spot read keeps the set this close already owed instead of dropping it.
@@ -858,8 +920,8 @@ internal class GameDockSession {
                     pendingSave
                         ?.takeIf { it.change > written }
                         ?.let { it.copy(spots = newerSpots(it.spots, spotsToSave)) }
-                        ?: PendingArrangement(layout, spotsToSave ?: pendingSave?.spots, written, policy)
-                if (!layoutStored(layout, policy) && !storeLayout(layout, policy, saveLayout, saveLayoutIfMatches)) {
+                        ?: PendingArrangement(layout, spotsToSave ?: pendingSave?.spots, written, policy, edit)
+                if (!layoutStored(layout, policy) && !storeLayout(layout, policy, edit, saveLayout, saveLayoutIfMatches)) {
                     return
                 }
                 // Storage holds the layout now, whichever branch wrote it: say so before the spots, so their failure leaves only them
@@ -883,8 +945,9 @@ internal class GameDockSession {
                 return
             }
             val arrangement = pendingSave ?: return
-            if (!layoutStored(arrangement.layout, arrangement.policy) &&
-                !storeLayout(arrangement.layout, arrangement.policy, saveLayout, saveLayoutIfMatches)
+            val policy = policyAtWrite(arrangement.policy, arrangement.edit)
+            if (!layoutStored(arrangement.layout, policy) &&
+                !storeLayout(arrangement.layout, policy, arrangement.edit, saveLayout, saveLayoutIfMatches)
             ) {
                 return
             }
