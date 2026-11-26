@@ -426,12 +426,15 @@ internal class GameDockSession {
      *
      * A failed layout read costs the layout only; a failed spot read leaves the record unknown, so no save may replace it until a later
      * read succeeds. Cancellation propagates from both.
+     *
+     * [openWindows] is a lookup rather than a set: a window the view model opens while a read is suspended is open by the time the
+     * restore runs, and reading it earlier would undock the pane from the arrangement storage just put it back in.
      */
     internal suspend fun restoreFromStorage(
         state: DockState,
         loadLayout: suspend () -> String?,
         loadSpots: suspend () -> String?,
-        openWindows: Map<String, OpenGameWindow>,
+        openWindows: () -> Map<String, OpenGameWindow>,
         registerWindow: (String, AnchorId?) -> Unit,
     ): Boolean {
         val saved =
@@ -453,7 +456,7 @@ internal class GameDockSession {
                 spotsLoaded = false
                 null
             }
-        return restoreArrangement(state, saved, openWindows, registerWindow, savedSpots, spotsLoaded)
+        return restoreArrangement(state, saved, openWindows(), registerWindow, savedSpots, spotsLoaded)
     }
 
     /**
@@ -1107,7 +1110,7 @@ internal fun rememberGameDockState(
                 // As a programmatic pass, so a detached pane the reconcile opens is recorded as waiting for the platform to place it: its
                 // initial bounds are not a user move, and must not let this tab save its restored arrangement over a newer one. Only an
                 // arrangement storage actually returned is already saved.
-                dock.restoreFromStorage(state, viewModel::loadDockLayout, viewModel::loadDockSpots, liveOpenWindows(), ::registerWindow)
+                dock.restoreFromStorage(state, viewModel::loadDockLayout, viewModel::loadDockSpots, { liveOpenWindows() }, ::registerWindow)
                 restoreFinished.complete(Unit)
                 dock.saveArrangement(
                     viewModel::saveDockLayout,

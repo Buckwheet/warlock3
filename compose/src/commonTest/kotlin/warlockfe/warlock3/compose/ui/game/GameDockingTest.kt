@@ -17,6 +17,7 @@ import com.seanproctor.docking.state.DockableSpec
 import com.seanproctor.docking.ui.platformDockCapabilities
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import warlockfe.warlock3.compose.ui.window.WindowUiState
@@ -1520,18 +1521,46 @@ class GameDockingTest {
         }
 
     /** A restore whose spot read failed must not let a close replace the record it never returned: the read is retried first. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
     fun aFailedRestoreTimeSpotReadIsRetriedBeforeACloseReplacesIt() =
         runTest {
             val state = newState()
             val session = GameDockSession().apply { this.state = state }
             val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
-            reconcile(state, open, register(state), session.spots)
+            val reading = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            var live = open
             // The restore's own spot read fails: the layout still restores, the record stays unknown.
-            session.restoreFromStorage(state, { null }, { throw IllegalStateException("read failed") }, open, register(state))
+            val restored =
+                backgroundScope.async {
+                    session.restoreFromStorage(
+                        state,
+                        { savedArrangement(announced) },
+                        {
+                            reading.complete(Unit)
+                            release.await()
+                            throw IllegalStateException("read failed")
+                        },
+                        { live },
+                        register(state),
+                    )
+                }
+            testScheduler.runCurrent()
+            assertTrue(reading.isCompleted, "the restore must be suspended in its spot read")
+            // A pane the view model restores opens while the read is in flight.
+            live = open + openWindows("room" to WindowLocation.CENTER)
+            release.complete(Unit)
+            testScheduler.runCurrent()
+            assertTrue(restored.await(), "the saved layout must have restored")
+            assertEquals(
+                WindowLocation.LEFT.anchor,
+                anchorOfRoom(state),
+                "a pane that opens during the read must keep the placement storage restored",
+            )
             // A cancelled read propagates out of the restore instead of completing it.
             assertFailsWith<CancellationException> {
-                session.restoreFromStorage(state, { null }, { throw CancellationException("stop") }, open, register(state))
+                session.restoreFromStorage(state, { null }, { throw CancellationException("stop") }, { live }, register(state))
             }
             session.restoreFinished.complete(Unit)
             val saved = DockSpotMemory().apply { remember("room", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f)) }.encode()
