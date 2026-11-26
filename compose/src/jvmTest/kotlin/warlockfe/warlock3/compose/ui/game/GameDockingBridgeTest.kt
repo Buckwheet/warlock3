@@ -281,7 +281,7 @@ class GameDockingBridgeTest {
                 client.characterId.value = "char-1" // It then waits for the UI-dispatched dock scope, so release it once the write lands.
                 val closing = closeLater(gameModel)
                 waitFor { runBlocking { assertNotNull(container).characterSettingsRepository.get("char-1", DOCK_LAYOUT_KEY) } != null }
-                assertFalse(gameModel.dockSession.hasPendingSave)
+                waitFor { !gameModel.dockSession.hasPendingSave }
                 edt.release()
                 runBlocking { withTimeout(5_000) { closing.await() } }
                 forget(gameModel)

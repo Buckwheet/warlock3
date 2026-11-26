@@ -37,6 +37,7 @@ import com.seanproctor.docking.model.WindowBounds
 import com.seanproctor.docking.model.WindowId
 import com.seanproctor.docking.persistence.DockingPersistence
 import com.seanproctor.docking.persistence.PersistedApplicationLayout
+import com.seanproctor.docking.persistence.PersistedWindow
 import com.seanproctor.docking.persistence.captureLayout
 import com.seanproctor.docking.persistence.restoreLayout
 import com.seanproctor.docking.state.DockState
@@ -551,21 +552,12 @@ internal class GameDockSession {
         val absorbed =
             autoDetachedIds.filter { id ->
                 val now = currentById[id]
-                val was = baselineById[id]
-                now != null && now.kind == FLOATING_WINDOW_KIND && now.bounds != null && was?.bounds == null
+                now != null && now.kind == FLOATING_WINDOW_KIND && now.bounds != null && baselineById[id]?.bounds == null
             }
         if (absorbed.isEmpty()) return
-        val absorbedIds = absorbed.toSet()
-        // The baseline first, then the ids: a reader still seeing the old exemption compares equal bounds either way.
-        lastProgrammaticLayout =
-            baseline.copy(
-                windows =
-                    baseline.windows.map { window ->
-                        val placedBounds = currentById[window.id]?.bounds
-                        if (window.id in absorbedIds && placedBounds != null) window.copy(bounds = placedBounds) else window
-                    },
-            )
-        autoDetachedIds = autoDetachedIds - absorbedIds
+        lastLatchedUserLayout = lastLatchedUserLayout?.withPlacedBounds(absorbed.associate { it to currentById[it]?.bounds })
+        lastProgrammaticLayout = baseline.withPlacedBounds(absorbed.associate { it to currentById[it]?.bounds })
+        autoDetachedIds = autoDetachedIds - absorbed
         // A write in flight captured the layout before this placement: its confirmation must not fold that capture back over it.
         programmaticSequence++
     }
@@ -739,9 +731,10 @@ internal class GameDockSession {
                 saveMutex.withLock {
                     // Only what storage still lacks: a conflict leaves [storedLayout] unchanged, so ask [layoutStored].
                     val policy = policyAtWrite(arrangement.policy, arrangement.edit)
-                    val writeNeeded =
-                        arrangement.change > flushedLayoutChanges &&
-                            !layoutStored(arrangement.layout, policy)
+                    val storedAlready = layoutStored(arrangement.layout, policy)
+                    val writeNeeded = arrangement.change > flushedLayoutChanges && !storedAlready
+                    val retire = storedAlready && arrangement.change > flushedLayoutChanges
+                    if (retire && policy == WritePolicy.Replace) confirmUserEdit(arrangement.edit)
                     // The newest set still owed, read now: a write that finished meanwhile, or a close, may hold a newer one.
                     var spotsToSave =
                         newerSpots(pendingSave?.spots, arrangement.spots)
@@ -832,21 +825,15 @@ internal class GameDockSession {
         confirmedUserEditVersion = maxOf(confirmedUserEditVersion, edit.version)
         // A pass or close set the baseline after this capture: folding it back would undo what that set, and re-latch as an edit.
         if (hasUserEdit || edit.baselineSeq < baselineSetSequence) return
-        lastProgrammaticLayout = edit.captured.withPlacementsOf(lastProgrammaticLayout)
+        lastProgrammaticLayout = edit.captured.withPlacedBounds(lastProgrammaticLayout?.windows.orEmpty().associate { it.id to it.bounds })
         lastLatchedUserLayout = null
     }
 
-    /** [this] carrying the bounds the platform placed on panes it left unplaced, which a capture taken earlier cannot know. */
-    private fun PersistedApplicationLayout.withPlacementsOf(baseline: PersistedApplicationLayout?): PersistedApplicationLayout {
-        val placed = baseline?.windows.orEmpty().associate { it.id to it.bounds }
-        return copy(
-            windows =
-                windows.map { window ->
-                    val bounds = placed[window.id]
-                    if (window.bounds == null && window.kind == FLOATING_WINDOW_KIND) window.copy(bounds = bounds) else window
-                },
-        )
-    }
+    private fun PersistedApplicationLayout.withPlacedBounds(placedById: Map<String, WindowBounds?>) =
+        copy(windows = windows.map { it.placedAt(placedById[it.id]) })
+
+    private fun PersistedWindow.placedAt(bounds: WindowBounds?) =
+        if (this.bounds == null && kind == FLOATING_WINDOW_KIND) copy(bounds = bounds) else this
 
     /** Writes a spot set under its capture's policy; false means unreachable, so the set is still owed. */
     private suspend fun storeSpots(
@@ -936,9 +923,9 @@ internal class GameDockSession {
                         ?.takeIf { it.change > written }
                         ?.let { it.copy(spots = newerSpots(it.spots, spotsToSave)) }
                         ?: PendingArrangement(layout, spotsToSave ?: pendingSave?.spots, written, policy, edit)
-                if (!layoutStored(layout, policy) && !storeLayout(layout, policy, edit, saveLayout, saveLayoutIfMatches)) {
-                    return
-                }
+                val storedAlready = layoutStored(layout, policy)
+                if (!storedAlready && !storeLayout(layout, policy, edit, saveLayout, saveLayoutIfMatches)) return
+                if (storedAlready && policy == WritePolicy.Replace) confirmUserEdit(edit)
                 // Storage holds the layout now, whichever branch wrote it: say so before the spots, so a queued capture cannot replay.
                 flushedLayoutChanges = maxOf(flushedLayoutChanges, written)
                 if (spotsToSave != null && !storeSpots(spotsToSave, saveSpots, saveSpotsIfMatches)) return
@@ -960,11 +947,9 @@ internal class GameDockSession {
             }
             val arrangement = pendingSave ?: return
             val policy = policyAtWrite(arrangement.policy, arrangement.edit)
-            if (!layoutStored(arrangement.layout, policy) &&
-                !storeLayout(arrangement.layout, policy, arrangement.edit, saveLayout, saveLayoutIfMatches)
-            ) {
-                return
-            }
+            val storedAlready = layoutStored(arrangement.layout, policy)
+            if (!storedAlready && !storeLayout(arrangement.layout, policy, arrangement.edit, saveLayout, saveLayoutIfMatches)) return
+            if (storedAlready && policy == WritePolicy.Replace) confirmUserEdit(arrangement.edit)
             // Recorded before the spots write, so a spots failure cannot let a later undo look already stored and be skipped.
             flushedLayoutChanges = maxOf(flushedLayoutChanges, arrangement.change)
             var spotsToSave = arrangement.spots

@@ -896,7 +896,7 @@ class GameDockingTest {
             assertTrue(writing.isCompleted, "the flush must be suspended in its replacing write")
             // The platform places the pane while the write is in flight: the dock's observer absorbs those bounds into the baseline.
             state.setWindowBounds(detached.id, WindowBounds(40f, 50f, 520f, 400f))
-            session.hasUserEditSinceBaseline(state.captureLayout())
+            session.noteLiveLayout(state.captureLayout())
             release.complete(Unit)
             testScheduler.runCurrent()
             assertFalse(session.hasUserEdit, "the write must retire the move it stored")
@@ -905,6 +905,31 @@ class GameDockingTest {
                 state.setSplitProportion((state.layout.mainWindow.root as DockNode.Split).id, 0.6f)
             }
             assertFalse(session.hasUserEdit, "the placement must not become an edit the next game change replaces with")
+        }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun anUndoneResizeDoesNotAuthoriseALaterAutomaticChange() =
+        runTest {
+            val (state, session, _) = openSession()
+            session.restoreFinished.complete(Unit)
+            val split = (state.layout.mainWindow.root as DockNode.Split).id
+            state.setSplitProportion(split, 0.4f)
+            session.markProgrammaticLayout()
+            val other = savedArrangement(announced)
+            var stored: String? = other
+            session.flushPendingArrangement(replacing { stored = it }, { true }, acceptConditional)
+            state.setSplitProportion(split, 0.6f)
+            backgroundScope.launch { session.saveArrangement(replacing { stored = it }, { true }, acceptConditional) }
+            testScheduler.runCurrent()
+            session.noteLiveLayout(DockingPersistence.decode(other))
+            state.setSplitProportion(split, 0.4f)
+            assertTrue(session.hasUserEdit, "the undo must leave the stored capture as an unconfirmed edit")
+            advancePastDebounce()
+            assertFalse(session.hasUserEdit, "the capture storage holds must retire that edit")
+            session.programmaticLayout { state.dock(DockableId("thoughts"), DockTarget.Root(), DockRegion.North) }
+            session.flushPendingArrangement(replacing { stored = it }, { true }, ifMatches({ stored }, { stored = it }))
+            assertEquals(other, stored, "the game change must leave the other tab's arrangement in place")
         }
 
     /** A header close latches a move already made before it records the new baseline, so its own flush saves the move. */
