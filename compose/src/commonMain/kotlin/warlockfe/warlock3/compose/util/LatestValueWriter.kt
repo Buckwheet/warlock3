@@ -42,12 +42,4 @@ internal class LatestValueWriter<T : Any>(
             return true
         }
     }
-
-    /**
-     * Forgets the recorded value without writing it, for a caller that has just stored a current value another way: replaying a pending one
-     * would be a replacing write over that decision.
-     */
-    suspend fun forgetPending() {
-        mutex.withLock { pending = null }
-    }
 }

@@ -1520,7 +1520,6 @@ class GameDockingTest {
         }
 
     /** A restore whose spot read failed must not let a close replace the record it never returned: the read is retried first. */
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
     fun aFailedRestoreTimeSpotReadIsRetriedBeforeACloseReplacesIt() =
         runTest {
@@ -1528,8 +1527,12 @@ class GameDockingTest {
             val session = GameDockSession().apply { this.state = state }
             val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "thoughts" to WindowLocation.LEFT)
             reconcile(state, open, register(state), session.spots)
-            // The layout restored, the spots did not: the record stays unknown while the restore completes.
-            session.restoreArrangement(state, null, open, register(state), spotsLoaded = false)
+            // The restore's own spot read fails: the layout still restores, the record stays unknown.
+            session.restoreFromStorage(state, { null }, { throw IllegalStateException("read failed") }, open, register(state))
+            // A cancelled read propagates out of the restore instead of completing it.
+            assertFailsWith<CancellationException> {
+                session.restoreFromStorage(state, { null }, { throw CancellationException("stop") }, open, register(state))
+            }
             session.restoreFinished.complete(Unit)
             val saved = DockSpotMemory().apply { remember("room", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f)) }.encode()
             var stored = saved
@@ -1537,19 +1540,12 @@ class GameDockingTest {
                 stored = it
                 true
             }
-            // The observer encodes the user's close, then its read fails: the partial set stays queued with the map clean.
-            backgroundScope.launch {
-                session.saveArrangement({ true }, save, acceptConditional, loadSpots = { throw IllegalStateException("unreachable") })
-            }
-            testScheduler.runCurrent()
             session.noteUserWindowClosed("thoughts")
             session.programmaticLayout { session.applyPendingPaneCloses(state) }
-            Snapshot.sendApplyNotifications()
-            testScheduler.runCurrent()
-            testScheduler.advanceTimeBy(1_001)
-            testScheduler.runCurrent()
+            // The close's read fails too: the record it never returned must not be replaced by the partial set.
+            session.flushPendingArrangement({ true }, save, acceptConditional, loadSpots = { throw IllegalStateException("read failed") })
             assertEquals(saved, stored, "a failed read must not replace the saved spots")
-            // The tab's close retries the read and must write the queued close encoded over the merged record.
+            // The retry reads the record and writes the queued close encoded over the merged spots.
             session.flushPendingArrangement({ true }, save, acceptConditional, loadSpots = { saved })
             val spots = DockSpotMemory().apply { restore(stored) }
             assertNotNull(spots.peek("room"), "the saved spot must survive the retry")
@@ -1567,6 +1563,7 @@ class GameDockingTest {
             reconcile(state, open, register(state), session.spots)
             // The restore is still pending, its spot read failed, so the disconnect's flush must read before it writes.
             session.restoreArrangement(state, null, open, register(state), spotsLoaded = false)
+            // A spot the restore never read keeps the flush's spot read due, so the flush suspends in it.
             session.spots.remember("room", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f))
             val writes = mutableListOf<String>()
             val layout: suspend (String) -> Boolean = {
@@ -1579,6 +1576,12 @@ class GameDockingTest {
             }
             backgroundScope.launch { session.saveArrangement(layout, { true }, conditional) }
             testScheduler.runCurrent()
+            // A user move before the flush, so it takes the layout-writing branch rather than the spots-only one.
+            val split = (state.layout.mainWindow.root as DockNode.Split).id
+            state.setSplitProportion(split, 0.35f)
+            Snapshot.sendApplyNotifications()
+            testScheduler.runCurrent()
+            assertTrue(session.hasPendingSave, "the move must have been captured before the flush")
             val reading = CompletableDeferred<Unit>()
             val release = CompletableDeferred<Unit>()
             backgroundScope.launch {
@@ -1591,9 +1594,8 @@ class GameDockingTest {
             testScheduler.runCurrent()
             assertTrue(reading.isCompleted, "the flush must be suspended in its spot read")
             assertFalse(session.restoreFinished.isCompleted, "the flush must start while the restore is pending")
-            // The restore finishes and a move lands while the read is in flight: its capture numbers newer than the flush's.
-            session.restoreFinished.complete(Unit)
-            state.setSplitProportion((state.layout.mainWindow.root as DockNode.Split).id, 0.4f)
+            // A distinct move lands while the read is in flight: its capture numbers newer than the flush's.
+            state.setSplitProportion(split, 0.45f)
             Snapshot.sendApplyNotifications()
             testScheduler.runCurrent()
             assertTrue(session.hasPendingSave, "the move must have been captured during the read")

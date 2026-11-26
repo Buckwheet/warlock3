@@ -422,6 +422,41 @@ internal class GameDockSession {
     }
 
     /**
+     * Reads the character's saved arrangement and spots and applies them as this session's restore.
+     *
+     * A failed layout read costs the layout only; a failed spot read leaves the record unknown, so no save may replace it until a later
+     * read succeeds. Cancellation propagates from both.
+     */
+    internal suspend fun restoreFromStorage(
+        state: DockState,
+        loadLayout: suspend () -> String?,
+        loadSpots: suspend () -> String?,
+        openWindows: Map<String, OpenGameWindow>,
+        registerWindow: (String, AnchorId?) -> Unit,
+    ): Boolean {
+        val saved =
+            try {
+                loadLayout()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+        // Spots first, so the restore can put a window closed in an earlier session back.
+        var spotsLoaded = true
+        val savedSpots =
+            try {
+                loadSpots()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                spotsLoaded = false
+                null
+            }
+        return restoreArrangement(state, saved, openWindows, registerWindow, savedSpots, spotsLoaded)
+    }
+
+    /**
      * Applies [saved] as the session's restore pass, recording storage's copy and the detached panes it opens without bounds, whose first
      * placement is the platform's. A test calls this without the bridge's fallback reconcile, so what it asserts is this pass's own.
      */
@@ -1069,29 +1104,10 @@ internal fun rememberGameDockState(
                 }
                 // A failed read costs the layout only; a failed spot read leaves the record unknown, so no save may replace it until a
                 // later read succeeds. Cancellation propagates from both.
-                val saved =
-                    try {
-                        viewModel.loadDockLayout()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Throwable) {
-                        null
-                    }
-                // Spots first, so the restore can put a window closed in an earlier session back.
-                var spotsLoaded = true
-                val savedSpots =
-                    try {
-                        viewModel.loadDockSpots()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Throwable) {
-                        spotsLoaded = false
-                        null
-                    }
                 // As a programmatic pass, so a detached pane the reconcile opens is recorded as waiting for the platform to place it: its
                 // initial bounds are not a user move, and must not let this tab save its restored arrangement over a newer one. Only an
                 // arrangement storage actually returned is already saved.
-                dock.restoreArrangement(state, saved, liveOpenWindows(), ::registerWindow, savedSpots, spotsLoaded)
+                dock.restoreFromStorage(state, viewModel::loadDockLayout, viewModel::loadDockSpots, liveOpenWindows(), ::registerWindow)
                 restoreFinished.complete(Unit)
                 dock.saveArrangement(
                     viewModel::saveDockLayout,

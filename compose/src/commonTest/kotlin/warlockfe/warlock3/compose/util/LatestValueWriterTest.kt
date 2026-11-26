@@ -122,26 +122,4 @@ class LatestValueWriterTest {
             assertTrue(writer.flush(), "the retry stored the value")
             assertEquals(listOf("layout"), stored)
         }
-
-    @Test
-    fun aForgottenValueIsNotReplayed() =
-        runTest {
-            val stored = mutableListOf<String>()
-            var failing = true
-            val writer =
-                LatestValueWriter<String> { value ->
-                    if (failing) {
-                        false
-                    } else {
-                        stored += value
-                        true
-                    }
-                }
-            assertFalse(writer.write("default"))
-            failing = false
-            // The caller stored a current value another way: the failed default must not replace it.
-            writer.forgetPending()
-            assertTrue(writer.flush())
-            assertEquals(emptyList(), stored)
-        }
 }
