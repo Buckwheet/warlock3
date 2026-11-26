@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldState
@@ -25,17 +24,14 @@ import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertTextEquals
-import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.width
 import androidx.compose.ui.window.WindowState
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -1431,64 +1427,6 @@ class WindowGroupTabsTest {
                     group.tabs.toList().forEach { group.clearStore(it) }
                 }
             }
-        }
-
-    @Test
-    fun `title bar keeps the New tab pill inside the window buttons at the minimum width`() =
-        androidx.compose.ui.test.v2.runComposeUiTest {
-            var clicked = false
-            setContent {
-                // A 240 dp title bar, the window's minimum width, with every sibling competing.
-                Box(Modifier.size(240.dp, 40.dp)) {
-                    TitleBarContentLayout(
-                        modifier = Modifier.capToTitleBarWidth(),
-                        menus = { repeat(4) { Box(Modifier.size(60.dp).testTag("menu-$it")) } },
-                        pill = {
-                            Box(
-                                Modifier
-                                    .size(75.dp, 20.dp)
-                                    .testTag("new-tab")
-                                    .clickable { clicked = true },
-                            )
-                        },
-                        title = { Box(Modifier.size(120.dp, 20.dp).testTag("title")) },
-                        status = { Box(Modifier.size(90.dp, 20.dp).testTag("status")) },
-                    )
-                }
-            }
-            waitForIdle()
-            // The pill keeps its full width and stops at the caption buttons' edge instead of being
-            // measured against the whole bar and running underneath them.
-            assertEquals(75.dp, onNodeWithTag("new-tab").getUnclippedBoundsInRoot().width)
-            assertTrue(onNodeWithTag("new-tab").getUnclippedBoundsInRoot().right <= 102.dp)
-            // The title and status give way rather than widening the layout past the window.
-            assertEquals(0.dp, onNodeWithTag("title").getUnclippedBoundsInRoot().width)
-            assertEquals(0.dp, onNodeWithTag("status").getUnclippedBoundsInRoot().width)
-            onNodeWithTag("new-tab").performClick()
-            assertTrue(clicked)
-        }
-
-    @Test
-    fun `menus scroll once the New tab pill has its room`() =
-        androidx.compose.ui.test.v2.runComposeUiTest {
-            setContent {
-                Box(Modifier.size(600.dp, 40.dp)) {
-                    TitleBarContentLayout(
-                        modifier = Modifier.capToTitleBarWidth(),
-                        menus = { repeat(4) { Box(Modifier.size(60.dp).testTag("menu-$it")) } },
-                        pill = { Box(Modifier.size(75.dp, 20.dp).testTag("new-tab")) },
-                        title = { Box(Modifier.size(120.dp, 20.dp).testTag("title")) },
-                        status = { Box(Modifier.size(90.dp, 20.dp).testTag("status")) },
-                    )
-                }
-            }
-            waitForIdle()
-            assertEquals(75.dp, onNodeWithTag("new-tab").getUnclippedBoundsInRoot().width)
-            // The menus keep less than their full width, so a trigger beyond it scrolls into view.
-            val beforeScroll = onNodeWithTag("menu-3").getUnclippedBoundsInRoot().left
-            onNodeWithTag("menu-3").performScrollTo()
-            waitForIdle()
-            assertTrue(onNodeWithTag("menu-3").getUnclippedBoundsInRoot().left < beforeScroll)
         }
 
     @Test

@@ -4,16 +4,13 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -27,7 +24,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.nucleusframework.window.DecoratedWindowScope
@@ -42,6 +38,11 @@ import warlockfe.warlock3.compose.generated.resources.Res
 import warlockfe.warlock3.compose.generated.resources.space_dashboard
 import warlockfe.warlock3.compose.generated.resources.space_dashboard_filled
 
+/**
+ * The title bar's open-menu state, kept plain so it can be tested on the JVM the desktop tests run
+ * on: Jewel ships Java 25 bytecode, which those tests cannot load. [trigger] closes the open menu
+ * before running the item, so a menu action cannot leave its popup showing.
+ */
 internal class TitleBarMenuState {
     var openMenu by mutableStateOf<String?>(null)
 
@@ -52,34 +53,6 @@ internal class TitleBarMenuState {
     fun trigger(item: AppMenuItem) {
         openMenu = null
         item.onClick()
-    }
-}
-
-internal fun Modifier.capToTitleBarWidth(): Modifier =
-    layout { measurable, constraints ->
-        val maxWidth =
-            if (constraints.hasBoundedWidth) (constraints.maxWidth - 138.dp.roundToPx()).coerceAtLeast(0) else constraints.maxWidth
-        val placeable = measurable.measure(constraints.copy(minWidth = 0, maxWidth = maxWidth))
-        layout(placeable.width, placeable.height) { placeable.place(0, 0) }
-    }
-
-@Composable
-internal fun TitleBarContentLayout(
-    menus: @Composable () -> Unit,
-    pill: @Composable () -> Unit,
-    title: @Composable () -> Unit,
-    modifier: Modifier = Modifier,
-    status: @Composable () -> Unit,
-) {
-    Row(
-        modifier.fillMaxWidth().padding(horizontal = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Row(Modifier.weight(2f).horizontalScroll(rememberScrollState())) { menus() }
-        pill()
-        Box(Modifier.weight(2f), contentAlignment = Alignment.Center) { title() }
-        Row(Modifier.weight(3f), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End)) { status() }
     }
 }
 
@@ -98,7 +71,10 @@ internal fun DecoratedWindowScope.TitleBarView(
     menus: List<AppMenu>,
 ) {
     WarlockTitleBar {
-        val menuContent: @Composable () -> Unit = {
+        Row(
+            modifier = Modifier.align(Alignment.Start).padding(start = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             if (isConnected) {
                 val windowsShape = RoundedCornerShape(5.dp)
                 val contentColor = LocalContentColor.current
@@ -168,23 +144,35 @@ internal fun DecoratedWindowScope.TitleBarView(
                     }
                 }
             }
+            // Visible on every screen, including a single-tab one where the tab strip (and its "+")
+            // is hidden, so another character tab is always one click away.
+            Spacer(Modifier.width(6.dp))
+            TitleBarPill(text = "+ New tab", onClick = openNewTab)
         }
-        TitleBarContentLayout(
-            modifier = Modifier.align(Alignment.Start).capToTitleBarWidth(),
-            menus = menuContent,
-            pill = { TitleBarPill(text = "+ New tab", onClick = openNewTab) },
-            title = { Text(text = title, maxLines = 1) },
-            status = {
-                if (isConnected) {
-                    when {
-                        !disconnected -> TitleBarPill(text = "Connected", dotColor = ConnectedColor)
-                        canReconnect -> TitleBarPill(text = "Reconnect", onClick = reconnect)
-                        else -> TitleBarPill(text = "Disconnected", dotColor = DisconnectedColor)
-                    }
-                    if (disconnected) TitleBarPill(text = "Dashboard", onClick = goToDashboard)
-                }
-            },
+        Text(
+            modifier = Modifier.align(Alignment.CenterHorizontally),
+            text = title,
+            maxLines = 1,
         )
+        if (isConnected) {
+            Row(
+                modifier = Modifier.align(Alignment.End).padding(end = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                when {
+                    !disconnected -> TitleBarPill(text = "Connected", dotColor = ConnectedColor)
+
+                    // Disconnected: the status indicator becomes a reconnect action when possible.
+                    canReconnect -> TitleBarPill(text = "Reconnect", onClick = reconnect)
+
+                    else -> TitleBarPill(text = "Disconnected", dotColor = DisconnectedColor)
+                }
+                if (disconnected) {
+                    TitleBarPill(text = "Dashboard", onClick = goToDashboard)
+                }
+            }
+        }
     }
 }
 
