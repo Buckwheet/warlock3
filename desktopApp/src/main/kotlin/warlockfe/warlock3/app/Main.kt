@@ -487,7 +487,7 @@ private class WarlockCommand : CliktCommand() {
                             state = windowState,
                             icon = appIcon,
                             onCloseRequest = { actions.closeGroup(group) },
-                            minimumSize = DpSize(560.dp, 240.dp),
+                            minimumSize = DpSize(640.dp, 240.dp),
                             onPreviewKeyEvent = group.activeDockHost::cancelDragOnEscape,
                         ) {
                             Column(Modifier.fillMaxSize()) {

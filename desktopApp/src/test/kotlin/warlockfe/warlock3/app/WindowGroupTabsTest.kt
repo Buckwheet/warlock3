@@ -1454,8 +1454,8 @@ class WindowGroupTabsTest {
                     disconnect = {},
                 ).items.filterIsInstance<AppMenuItem>().first { it.label == "New tab" }
             setContent {
-                // The start row's share of the 560.dp minimum, after the Windows caption reserve.
-                Box(Modifier.width(560.dp - 138.dp).clipToBounds()) {
+                // The start row's share of the 640.dp minimum, after the Windows caption reserve.
+                Box(Modifier.width(640.dp - 138.dp).clipToBounds()) {
                     TitleBarPillContent(
                         text = "+ New tab",
                         contentColor = Color.White,
