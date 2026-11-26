@@ -6,6 +6,7 @@ import co.touchlab.kermit.Logger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.WindowBounds
 import warlockfe.warlock3.core.sge.SgeSettings
 import java.io.File
@@ -28,6 +29,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class SingleInstanceTest {
@@ -50,6 +52,7 @@ class SingleInstanceTest {
                 sgePort = 7910,
                 sgeSecure = false,
                 exitOnDisconnect = true,
+                tabbed = true,
             )
         assertEquals(request, LaunchRequest.fromPayload(request.toPayload()))
         assertEquals(LaunchRequest(), LaunchRequest.fromPayload(LaunchRequest().toPayload()))
@@ -94,14 +97,57 @@ class SingleInstanceTest {
     @Test
     fun `payload tolerates bad numbers`() {
         // Fields in constructor order, so a bad number decodes as absent rather than failing the launch.
-        val fields = listOf("", "wide", "720", "nope", "", "", "nope", "", "", "", "", "sometimes", "")
+        val fields = listOf("", "wide", "720", "nope", "", "", "nope", "", "", "", "", "sometimes", "", "perhaps")
         val decoded = LaunchRequest.fromPayload(fields.joinToString("|"))
         assertNull(decoded?.width)
         assertEquals(720, decoded?.height)
         assertNull(decoded?.port)
         assertNull(decoded?.sgeSecure)
         assertEquals(false, decoded?.exitOnDisconnect)
+        assertEquals(false, decoded?.tabbed)
         assertNull(LaunchRequest.fromPayload("only|two"))
+    }
+
+    @Test
+    fun `tabbed flag round-trips and an unknown token stays windowed`() {
+        val tabbed = LaunchRequest(host = "game.example.com", port = 4900, key = "KEY", tabbed = true)
+        assertEquals(tabbed, LaunchRequest.fromPayload(tabbed.toPayload()))
+        val windowed = LaunchRequest(tabbed = false)
+        assertEquals(windowed, LaunchRequest.fromPayload(windowed.toPayload()))
+        assertFalse(assertNotNull(LaunchRequest.fromPayload(windowed.toPayload())).tabbed)
+        val fields = MutableList(14) { "" }
+        fields[13] = "sometimes"
+        assertFalse(assertNotNull(LaunchRequest.fromPayload(fields.joinToString("|"))).tabbed)
+    }
+
+    @Test
+    fun `forwarded launches join an open window only when tabbed`() {
+        val opened = mutableListOf<GameState>()
+        val first = GameState()
+        val open = GameWindowGroup(1, first)
+        val closing = GameWindowGroup(2, GameState()).also { group -> runBlocking { group.closeTabs { } } }
+        assertTrue(closing.closing)
+
+        val tabbed = GameState()
+        openForwardedTab(LaunchRequest(tabbed = true), tabbed, listOf(open, closing)) { opened += it }
+        assertEquals(listOf(first, tabbed), open.tabs.toList())
+        assertSame(tabbed, open.activeTab)
+        assertTrue(opened.isEmpty())
+
+        // Nothing left to join: a tabbed launch falls back to its own window.
+        val orphan = GameState()
+        openForwardedTab(LaunchRequest(tabbed = true), orphan, listOf(closing)) { opened += it }
+        assertEquals(listOf(orphan), opened)
+
+        val lone = GameState()
+        openForwardedTab(LaunchRequest(tabbed = true), lone, emptyList()) { opened += it }
+        assertEquals(listOf(orphan, lone), opened)
+
+        // A default launch keeps its own window even when one is open.
+        val windowed = GameState()
+        openForwardedTab(LaunchRequest(), windowed, listOf(open)) { opened += it }
+        assertEquals(listOf(orphan, lone, windowed), opened)
+        assertEquals(listOf(first, tabbed), open.tabs.toList())
     }
 
     @Test

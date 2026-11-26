@@ -43,6 +43,7 @@ data class LaunchRequest(
     val sgePort: Int? = null,
     val sgeSecure: Boolean? = null,
     val exitOnDisconnect: Boolean = false,
+    val tabbed: Boolean = false,
 ) {
     val hasLoginTarget: Boolean get() = autoConnectName != null || salFile != null || (host != null && port != null && key != null)
 
@@ -51,11 +52,11 @@ data class LaunchRequest(
 
     fun toPayload(): String =
         listOf(autoConnectName, width, height, positionX, positionY, host, port, key)
-            .plus(listOf(salFile, sgeHost, sgePort, sgeSecure, exitOnDisconnect))
+            .plus(listOf(salFile, sgeHost, sgePort, sgeSecure, exitOnDisconnect, tabbed))
             .joinToString("|") { value -> value?.let { "=" + URLEncoder.encode(it.toString(), Charsets.UTF_8) } ?: "" }
 
     companion object {
-        private const val FIELD_COUNT = 13
+        private const val FIELD_COUNT = 14
 
         fun fromPayload(line: String): LaunchRequest? {
             val fields =
@@ -81,6 +82,7 @@ data class LaunchRequest(
                 sgePort = text(10)?.toIntOrNull(),
                 sgeSecure = text(11)?.toBooleanStrictOrNull(),
                 exitOnDisconnect = text(12)?.toBooleanStrictOrNull() ?: false,
+                tabbed = text(13)?.toBooleanStrictOrNull() ?: false,
             )
         }
 

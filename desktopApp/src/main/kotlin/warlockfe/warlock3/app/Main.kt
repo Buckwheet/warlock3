@@ -145,6 +145,20 @@ private val version = NucleusApp.version?.takeIf { it.isNotBlank() }
 // release behind it.
 private val isDev = version?.startsWith("0.0.0") ?: true
 
+/**
+ * Routes a forwarded launch: a `--tabbed` one joins the first window that is not closing, while a default
+ * launch (or one with no window left to join) gets a window of its own.
+ */
+internal fun openForwardedTab(
+    request: LaunchRequest,
+    tab: GameState,
+    windowGroups: List<GameWindowGroup>,
+    addGroup: (GameState) -> Unit,
+) {
+    val group = if (request.tabbed) windowGroups.firstOrNull { !it.closing } else null
+    if (group != null) group.addTab(tab, select = true) else addGroup(tab)
+}
+
 private class WarlockCommand : CliktCommand() {
     val port: Int? by option("-p", "--port", help = "Port to connect to").int()
     val host: String? by option("-H", "--host", help = "Host to connect to")
@@ -176,6 +190,7 @@ private class WarlockCommand : CliktCommand() {
         help = "Exit the client when the game connection disconnects",
     ).flag()
     val singleInstance: Boolean by option("--single-instance", help = "Run in single-instance multi-window mode").boolean().default(true)
+    val tabbed: Boolean by option("--tabbed", help = "Open the game as a tab in an existing window").flag()
 
     override fun run() {
         val cleanups = mutableListOf<() -> Unit>()
@@ -417,7 +432,7 @@ private class WarlockCommand : CliktCommand() {
                     for (pending in admission.requests) {
                         val request = pending.request
                         val state = sgeLaunchSettings.forwardedGameState(request)
-                        if (!admission.accept(pending) { addGroup(state) }) continue
+                        if (!admission.accept(pending) { openForwardedTab(request, state, windowGroups) { addGroup(it) } }) continue
                         actions.trackLogin(
                             state,
                             launch(Dispatchers.IO) {
@@ -727,6 +742,7 @@ private class WarlockCommand : CliktCommand() {
             sgePort = sgePort,
             sgeSecure = sgeSecure,
             exitOnDisconnect = exitOnDisconnect,
+            tabbed = tabbed,
         )
 
     private fun buildAppContainer(
