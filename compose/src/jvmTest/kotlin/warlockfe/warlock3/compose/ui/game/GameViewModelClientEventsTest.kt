@@ -5,9 +5,12 @@ import kotlinx.collections.immutable.persistentHashSetOf
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -192,14 +195,31 @@ class GameViewModelClientEventsTest {
         )
     }
 
+    private fun runContainerTest(block: suspend TestScope.(AppContainer) -> Unit) =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val app = appContainer(StandardTestDispatcher(testScheduler))
+            try {
+                block(app)
+            } finally {
+                // Cancel externalScope and drain both testScheduler and any in-flight Room/IO work before tearDown() deletes dir.
+                app.externalScope.cancel()
+                val job = app.externalScope.coroutineContext[Job]
+                val deadline = System.nanoTime() + 5_000_000_000L
+                while (job?.isCompleted == false && System.nanoTime() < deadline) {
+                    advanceUntilIdle()
+                    if (!job.isCompleted) Thread.sleep(5)
+                }
+                app.close()
+            }
+        }
+
     @Test
     fun anEventSentTheMomentTheClientStartsReachesTheGameScreen() =
-        runTest {
+        runContainerTest { container ->
             // A main thread and a background pool that run nothing until told to, as busy ones would:
             // anything the view model only queues there has not happened yet when the client starts
             // reading.
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-            val container = appContainer(StandardTestDispatcher(testScheduler))
             val exits = persistentHashSetOf(Direction("n"), Direction("e"), Direction("out"))
             val windowRegistry = container.windowRegistryFactory.create()
             val client = EagerClient(ClientCompassEvent(exits), windowRegistry)
@@ -222,9 +242,7 @@ class GameViewModelClientEventsTest {
 
     @Test
     fun aClientThatFailsToStartIsClosedAndNeverShown() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-            val container = appContainer(StandardTestDispatcher(testScheduler))
+        runContainerTest { container ->
             val windowRegistry = container.windowRegistryFactory.create()
             val failure = IllegalStateException("no character")
             val client = EagerClient(ClientCompassEvent(persistentHashSetOf()), windowRegistry, failure)

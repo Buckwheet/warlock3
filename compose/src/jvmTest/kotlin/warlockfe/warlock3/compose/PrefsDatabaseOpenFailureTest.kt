@@ -80,12 +80,19 @@ class PrefsDatabaseOpenFailureTest {
     fun aWritableDirectoryOpensTheRealDatabase() =
         runBlocking {
             val database = open()
-
-            database.clientSettingDao().save(ClientSettingEntity("width", "1280"))
-            assertEquals("1280", database.clientSettingDao().getByKey("width"))
-            database.close()
+            try {
+                database.clientSettingDao().save(ClientSettingEntity("width", "1280"))
+                assertEquals("1280", database.clientSettingDao().getByKey("width"))
+            } finally {
+                database.close()
+            }
 
             // A file on disk, which is the difference that matters: reopening it finds the setting.
-            assertEquals("1280", open().clientSettingDao().getByKey("width"))
+            val reopened = open()
+            try {
+                assertEquals("1280", reopened.clientSettingDao().getByKey("width"))
+            } finally {
+                reopened.close()
+            }
         }
 }

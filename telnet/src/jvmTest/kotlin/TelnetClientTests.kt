@@ -87,6 +87,7 @@ class TelnetClientTests {
     private lateinit var toClient: ByteWriteChannel
     private val events = mutableListOf<ClientEvent>()
     private val streamLines = mutableListOf<ClientTextEvent>()
+    private val fileLoggings = mutableListOf<LoggingRepository>()
 
     @BeforeTest
     fun setUp() =
@@ -126,7 +127,7 @@ class TelnetClientTests {
                     acceptScripts = acceptScripts,
                     characterRepository = CharacterRepository(configStore),
                     windowRegistry = registry,
-                    fileLogging = LoggingRepository(clientSettings, scope),
+                    fileLogging = LoggingRepository(clientSettings, scope).also { fileLoggings += it },
                     ioDispatcher = Dispatchers.IO,
                     socket = socket,
                 )
@@ -156,6 +157,7 @@ class TelnetClientTests {
         peer.close()
         server.close()
         selector.close()
+        runBlocking { fileLoggings.forEach { it.close() } }
         scope.cancel()
         java.nio.file.Path
             .of(dir.toString())

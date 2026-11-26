@@ -66,11 +66,13 @@ class LoggingRepositoryTest {
     @Test
     fun logsBeforeTheSharingCoroutineHasRun() {
         val scope = CoroutineScope(SupervisorJob() + NeverDispatched)
+        var repository: LoggingRepository? = null
         try {
-            val repository = LoggingRepository(newClientSettings(), scope)
+            repository = LoggingRepository(newClientSettings(), scope)
             runBlocking { repository.logSimple("gs4_tholan") { "You are stunned." } }
             assertLogged("gs4_tholan", "You are stunned.")
         } finally {
+            runBlocking { repository?.close() }
             scope.cancel()
         }
     }
@@ -86,12 +88,14 @@ class LoggingRepositoryTest {
         val failures = mutableListOf<Throwable>()
         val handler = CoroutineExceptionHandler { _, throwable -> failures.add(throwable) }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined + handler)
+        var repository: LoggingRepository? = null
         try {
-            val repository = LoggingRepository(newClientSettings(), scope)
+            repository = LoggingRepository(newClientSettings(), scope)
             assertTrue(failures.isEmpty(), "sharing coroutine failed: ${failures.firstOrNull()}")
             runBlocking { repository.logSimple("gs4_tholan") { "You are stunned." } }
             assertLogged("gs4_tholan", "You are stunned.")
         } finally {
+            runBlocking { repository?.close() }
             scope.cancel()
         }
     }
