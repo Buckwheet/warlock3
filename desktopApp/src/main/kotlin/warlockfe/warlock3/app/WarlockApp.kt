@@ -173,8 +173,7 @@ internal fun DecoratedWindowScope.WarlockApp(
                 }
             }
         }
-    // The title bar's menus, built here with the group-scoped actions so a mounted renderer (in
-    // tests, where Jewel's class file cannot load) clicks the very item production shows.
+    // The title bar's menus, built with the group-scoped actions so a test renderer clicks the very item production shows.
     val menus =
         listOf(
             fileMenu(

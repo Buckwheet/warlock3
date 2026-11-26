@@ -627,13 +627,7 @@ class GameDockingBridgeTest {
                 movedTab.openWindow("logons")
                 val shown = mutableStateOf<GameViewModel?>(untouchedTab)
                 var dock: DockState? = null
-                setContent {
-                    shown.value?.let { model ->
-                        val state = rememberGameDockState(model, trailingActions = { _, _ -> }, windowContent = { })
-                        SideEffect { dock = state }
-                    }
-                }
-                waitForIdle()
+                showSwitchingDock({ shown.value }) { dock = it }
                 waitFor { untouchedTab.dockSession.restoreFinished.isCompleted && !untouchedTab.dockSession.inProgrammaticLayout }
                 var detached: DockWindow? = null
                 waitUntil(timeoutMillis = 5_000) {
@@ -772,13 +766,7 @@ class GameDockingBridgeTest {
                 tab.openWindow("logons")
                 val shown = mutableStateOf<GameViewModel?>(tab)
                 var dock: DockState? = null
-                setContent {
-                    shown.value?.let { active ->
-                        val state = rememberGameDockState(active, trailingActions = { _, _ -> }, windowContent = { })
-                        SideEffect { dock = state }
-                    }
-                }
-                waitForIdle()
+                showSwitchingDock({ shown.value }) { dock = it }
                 waitFor { tab.dockSession.restoreFinished.isCompleted && !tab.dockSession.inProgrammaticLayout }
                 waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("thoughts")) == true }
                 val newerSpots = // What another tab's save leaves in storage while this one holds its restore.
@@ -1027,13 +1015,7 @@ class GameDockingBridgeTest {
                 movedTab.openWindow("logons")
                 val shown = mutableStateOf<GameViewModel?>(resizingTab)
                 var dock: DockState? = null
-                setContent {
-                    shown.value?.let { model ->
-                        val state = rememberGameDockState(model, trailingActions = { _, _ -> }, windowContent = { })
-                        SideEffect { dock = state }
-                    }
-                }
-                waitForIdle()
+                showSwitchingDock({ shown.value }) { dock = it }
                 waitFor { resizingTab.dockSession.restoreFinished.isCompleted && !resizingTab.dockSession.inProgrammaticLayout }
                 var detached: DockWindow? = null
                 waitUntil(timeoutMillis = 5_000) {
@@ -1113,13 +1095,7 @@ class GameDockingBridgeTest {
 
                 val shown = mutableStateOf<GameViewModel?>(untouchedTab)
                 var dock: DockState? = null
-                setContent {
-                    shown.value?.let { model ->
-                        val state = rememberGameDockState(model, trailingActions = { _, _ -> }, windowContent = { })
-                        SideEffect { dock = state }
-                    }
-                }
-                waitForIdle()
+                showSwitchingDock({ shown.value }) { dock = it }
                 waitFor {
                     untouchedTab.dockSession.restoreFinished.isCompleted &&
                         !untouchedTab.dockSession.inProgrammaticLayout &&
@@ -1366,6 +1342,20 @@ class GameDockingBridgeTest {
 
         /** Waits for [condition] within the tests' timeout. */
         fun ComposeUiTest.waitFor(condition: () -> Boolean) = waitUntil(timeoutMillis = 5_000) { condition() }
+
+        /** Shows the dock of the tab [shown] names and keeps [onDock] supplied with it as that tab changes. */
+        fun ComposeUiTest.showSwitchingDock(
+            shown: () -> GameViewModel?,
+            onDock: (DockState) -> Unit,
+        ) {
+            setContent {
+                shown()?.let { model ->
+                    val state = rememberGameDockState(model, trailingActions = { _, _ -> }, windowContent = { })
+                    SideEffect { onDock(state) }
+                }
+            }
+            waitForIdle()
+        }
 
         /** Closes [tab] while held, without pumping frames, so no recomposition reconciles the close itself. */
         fun ComposeUiTest.closeWhileHeld(tab: GameViewModel) {

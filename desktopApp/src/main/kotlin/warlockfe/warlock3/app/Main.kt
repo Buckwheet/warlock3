@@ -558,9 +558,7 @@ private class WarlockCommand : CliktCommand() {
                                 }
                             }
                         }
-                        // The windows torn off this window's dock, alongside it rather than inside
-                        // it, and never the panes of a connection this one replaced. A close unmounts
-                        // them at once, before its teardown can suspend.
+                        // The windows torn off this window's dock, alongside it: a close unmounts them at once, before it suspends.
                         GroupDetachedWindows(group, activeTab, connectedScreen?.viewModel) { viewModel, dockHost ->
                             DetachedGameWindows(
                                 dockHost = dockHost,
@@ -1016,8 +1014,7 @@ internal fun restoredWindowSize(
     pinned: WindowBounds? = null,
     live: WindowBounds? = null,
 ): DpSize {
-    // Per axis: launch override, then the live value of an axis already on screen, then the
-    // character's record, then what the outgoing tab left - so a returning tab keeps its size.
+    // Per axis: launch override, then a live axis already on screen, then the character's record, then the outgoing tab's.
     val width =
         launch?.width?.dp
             ?: pinned?.width?.let { live?.width?.dp ?: current.width }

@@ -65,8 +65,7 @@ internal class GameWindowGroup(
 
     fun navigationProvider(game: GameState): ViewModelStoreProvider {
         val provider = navigationStores.getOrPut(game) { ViewModelStoreProvider(viewModelStoreOwner(game)) }
-        // The whole back stack is mounted while this screen shows; a close must await every one of
-        // these stores, including a destination the screen has already left but Compose has not.
+        // The whole back stack is mounted while this screen shows: a close awaits every one, even a destination Compose has not left.
         val keys = mountedKeys.getOrPut(game) { mutableSetOf() }
         game.screen.storeKeys().forEach { keys += it }
         return provider
@@ -97,8 +96,8 @@ internal class GameWindowGroup(
         tab: GameState,
         previous: GameScreen,
     ) {
-        // Navigation 3 retires a mounted tab's left destinations as their exit transitions end; clearing one here would arm its store for a
-        // premature clear. Only an unmounted tab is reconciled, and its keys stay in the close wait set until the store actually clears.
+        // Navigation 3 retires a mounted tab's left destinations as their exits end; clearing one here would arm its store for a
+        // premature clear. Only an unmounted tab is reconciled, and its keys stay in the close wait set until it clears.
         if (tab !in mountedTabs) {
             navigationStores[tab]?.clearLeftDestinations(previous, tab.screen)
         }
@@ -230,8 +229,7 @@ internal class WindowGroupCloser(
         group: GameWindowGroup,
         closeConnection: suspend (GameState) -> Unit,
     ) {
-        // The window may leave before the observer samples its resize, and a selection change lands
-        // before the new tab's restore, so the geometry still belongs to `owner`, not activeTab.
+        // The window may leave before the observer samples its resize, and a switch lands before the new tab's restore: capture `owner`.
         group.bounds.capture(group.bounds.owner?.first ?: group.activeTab)
         group.closeTabs(closeConnection)
         finish { groups.remove(group) }

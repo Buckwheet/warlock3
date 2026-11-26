@@ -146,10 +146,7 @@ private fun ActionBox(
     action: () -> Unit,
 ) = Box(modifier.testTag(tag).clickable { action() })
 
-/**
- * Production's MainScreen with the content the tab tests observe: the dashboard's connect action and the wizard's view model. Everything
- * else is the app's own wiring, so the scenes stay real.
- */
+/** Production's MainScreen with the content the tab tests observe; everything else is the app's own wiring, so the scenes stay real. */
 @Composable
 private fun GroupMainScreen(
     container: AppContainer,
@@ -1101,10 +1098,7 @@ class WindowGroupTabsTest {
             assertFalse(mounted)
         }
 
-    /**
-     * A reconnect publishes its replacement before the old model has stopped its dock. Closing the tab - or the window - must still wait
-     * for that retirement before the last window exits.
-     */
+    /** A reconnect publishes its replacement before the old dock stops: closing the tab or window still waits for that retirement. */
     @Test
     fun `closing a tab or window after a reconnect waits for the replaced model's retirement`() =
         listOf(false, true).forEach(::assertCloseWaitsForRetirement)
@@ -1180,11 +1174,7 @@ class WindowGroupTabsTest {
             }
         }
 
-    /**
-     * A socket that drops during the parting quit cancels the connection's close. The tab's scope and its dock still have to stop before
-     * the closer drops the tab, so the cleanup runs in a finally: were it skipped, the closer would remove the tab out from under work it
-     * still owns.
-     */
+    /** A socket that drops during the parting quit must not stop the close from tearing down the tab's scope and dock first. */
     @Test
     fun `a close interrupted by the parting quit still stops the tab's dock before removal`() =
         runBlocking {

@@ -83,8 +83,7 @@ class GameState {
             }
             val previous = this@GameState.screen
             this@GameState.screen = screen
-            // A reconnect publishes its replacement before the old model stops its dock, and the
-            // factory's connect count has already dropped that model. Track it on the tab.
+            // A reconnect publishes its replacement before the old model stops its dock, past the connect count: track it on the tab.
             val oldModel = (previous as? GameScreen.ConnectedGameState)?.viewModel
             val newModel = (screen as? GameScreen.ConnectedGameState)?.viewModel
             if (oldModel != null && oldModel !== newModel && oldModel.reconnecting.value) {

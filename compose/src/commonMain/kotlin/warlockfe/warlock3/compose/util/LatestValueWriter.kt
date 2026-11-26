@@ -34,8 +34,7 @@ internal class LatestValueWriter<T : Any>(
     suspend fun flush(): Boolean {
         mutex.withLock {
             val value = pending ?: return true
-            // Keep the value a failure leaves behind: the store still holds the older version, and
-            // nothing else will correct it unless a later flush retries.
+            // Keep the value a failure leaves behind: the store holds the older version until a later flush retries.
             if (!save(value)) return false
             // Written: keep a newer value a queued write recorded meanwhile, but do not replay this one on a later flush.
             if (pending === value) pending = null

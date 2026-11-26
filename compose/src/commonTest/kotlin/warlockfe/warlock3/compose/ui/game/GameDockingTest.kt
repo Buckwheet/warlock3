@@ -834,8 +834,7 @@ class GameDockingTest {
         assertTrue(state.isOpen(DockableId("thoughts")), "the docked windows come back too")
     }
 
-    // The restore's own reconcile opens an unnamed detached window and must record that pane itself: with only the bridge's later
-    // fallback, its placement would look like a user edit that replaces another tab's newer arrangement.
+    // The restore's own reconcile opens an unnamed detached window, so its placement must not look like a user edit that replaces.
     @Test
     fun aPlacementOfADetachedPaneTheRestoreOpenedIsNotAUserEdit() {
         if (!assumeFloatingWindows()) return
@@ -851,8 +850,7 @@ class GameDockingTest {
         val saved =
             DockingPersistence.encode(newState().also { reconcile(it, announced, register(it), DockSpotMemory()) }.captureLayout())
         val session = GameDockSession().apply { this.state = state }
-        // Production's restore pass, without the fallback reconcile the bridge runs after it: the
-        // placement below cannot pass on a registration some later pass made.
+        // Production's restore pass, without the fallback reconcile: the placement cannot pass on a registration a later pass made.
         assertTrue(session.restoreArrangement(state, saved, windows, register(state)))
         val detached = assertNotNull(state.layout.floatingWindows.singleOrNull())
         assertNull(detached.bounds, "the restore must leave the platform to place the new pane")
@@ -871,6 +869,43 @@ class GameDockingTest {
             "the restore must have recorded the baseline the placement was measured against",
         )
     }
+
+    /** A platform placement made while a replacing write is suspended must stay in the baseline that write confirms. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun aPlacementDuringAReplacingWriteStaysInTheBaseline() =
+        runTest {
+            if (!assumeFloatingWindows()) return@runTest
+            val state = newState()
+            val session = GameDockSession().apply { this.state = state }
+            val windows = announced + openWindows("equipment" to WindowLocation.DETACHED)
+            // The restore opens a pane storage does not name, so the platform, not the user, places it.
+            assertTrue(session.restoreArrangement(state, savedArrangement(announced), windows, register(state)))
+            val detached = assertNotNull(state.layout.floatingWindows.singleOrNull())
+            state.dock(DockableId("room"), DockTarget.Root(), DockRegion.North)
+            session.noteLiveLayout(state.captureLayout())
+            val writing = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val replacing: suspend (String) -> Boolean = {
+                writing.complete(Unit)
+                release.await()
+                true
+            }
+            backgroundScope.launch { session.flushPendingArrangement(replacing, { true }, acceptConditional) }
+            testScheduler.runCurrent()
+            assertTrue(writing.isCompleted, "the flush must be suspended in its replacing write")
+            // The platform places the pane while the write is in flight: the dock's observer absorbs those bounds into the baseline.
+            state.setWindowBounds(detached.id, WindowBounds(40f, 50f, 520f, 400f))
+            session.hasUserEditSinceBaseline(state.captureLayout())
+            release.complete(Unit)
+            testScheduler.runCurrent()
+            assertFalse(session.hasUserEdit, "the write must retire the move it stored")
+            // The game's next pass compares against the arrangement storage now holds, placement included.
+            session.programmaticLayout {
+                state.setSplitProportion((state.layout.mainWindow.root as DockNode.Split).id, 0.6f)
+            }
+            assertFalse(session.hasUserEdit, "the placement must not become an edit the next game change replaces with")
+        }
 
     /** A header close latches a move already made before it records the new baseline, so its own flush saves the move. */
     @Test
@@ -1629,7 +1664,7 @@ class GameDockingTest {
             assertNotNull(spots.peek("thoughts"), "the queued close must reach storage with it")
         }
 
-    /** A move queued while a disconnect's flush suspends in its spot read must still reach the debounced writer. */
+    /** A move queued while a disconnect's flush suspends in its spot read must still replace another tab's newer save. */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
     fun aMoveQueuedDuringADisconnectSpotReadIsStillSaved() =
@@ -1639,14 +1674,19 @@ class GameDockingTest {
             session.restoreArrangement(state, null, open, register(state), spotsLoaded = false)
             // A spot the restore never read keeps the flush's spot read due, so the flush suspends in it.
             session.spots.remember("room", RememberedSpot(listOf("logons"), DockRegion.South, 0.5f))
-            val writes = mutableListOf<String>()
+            var stored: String? = null
             val layout: suspend (String) -> Boolean = {
-                writes += it
+                stored = it
                 true
             }
-            val conditional: suspend (String?, String) -> ConditionalWriteResult = { _, value ->
-                writes += value
-                ConditionalWriteResult.Applied
+            // A conditional write lands only while storage still holds what its writer read.
+            val conditional: suspend (String?, String) -> ConditionalWriteResult = { expected, value ->
+                if (expected == stored) {
+                    stored = value
+                    ConditionalWriteResult.Applied
+                } else {
+                    ConditionalWriteResult.Conflicted
+                }
             }
             backgroundScope.launch { session.saveArrangement(layout, { true }, conditional) }
             testScheduler.runCurrent()
@@ -1675,12 +1715,15 @@ class GameDockingTest {
             assertTrue(session.hasPendingSave, "the move must have been captured during the read")
             release.complete(Unit)
             testScheduler.runCurrent()
+            assertTrue(session.hasPendingSave, "the older layout must not confirm the move queued during the read")
+            // Another tab stores its newer arrangement before this tab's queued move is written.
+            stored = savedArrangement(announced)
             testScheduler.advanceTimeBy(1_001)
             testScheduler.runCurrent()
             assertEquals(
                 DockingPersistence.encode(state.captureLayout()),
-                writes.lastOrNull(),
-                "the move queued during the read must be saved",
+                stored,
+                "the move queued during the read must still replace another tab's save",
             )
         }
 

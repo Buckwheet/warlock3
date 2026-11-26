@@ -558,21 +558,18 @@ class GameViewModel(
 
     private var reconnectJob: Job? = null
 
-    // The tab a reconnect replaced this model on waits for its retirement: a close must not finish,
-    // and the last window must not exit, while this dock is still stopping. Cross-thread, one-shot.
+    // The tab a reconnect replaced this model on waits for its retirement: a close, and the app's exit, wait for this dock.
     private val retirementAction = MutableStateFlow<(() -> Unit)?>(null)
     private val retirementRequested = MutableStateFlow(false)
     private val retired = MutableStateFlow(false)
 
-    // Released once, whichever path gets here first. A reconnect cancelled after publishing must
-    // release the old client and registry before it signals the retirement a close waits on.
+    // Released once, whichever path gets here first: a reconnect cancelled after publishing releases the old client before retiring.
     private val clientReleased = MutableStateFlow(false)
 
     internal fun onRetired(action: () -> Unit) {
         retirementAction.value = action
         retirementRequested.value = true
-        // The teardown can already have finished - a close is the fallback that completes it - so
-        // attaching late must not leave the tab waiting forever.
+        // The teardown can already have finished - a close is its fallback - so attaching late must not wait forever.
         if (retired.value) fireRetirement()
     }
 
@@ -1447,8 +1444,7 @@ class GameViewModel(
      * saved state cannot disagree about whether it is open.
      */
     fun openWindow(name: String) {
-        // The dock records the spot this reopen spends as the user's own change - but only once it
-        // is showing this tab: part of the restored open list, its spot is the restore's to place.
+        // The dock records the spot this reopen spends as the user's change - but only once this tab shows, not for the restored list.
         if (dockSession.restoreStarted && _windowUiStates.value.none { it.name == name }) {
             dockSession.noteUserWindowOpened(name)
         }
@@ -1608,9 +1604,7 @@ class GameViewModel(
         name: String,
         hide: Boolean,
     ) {
-        // The user's own close: the dock records the pane's spot as their change, so it replaces
-        // what storage holds. A close for a window already gone is the bridge catching up after the
-        // handler recorded it, and must not put the intent back. The game's close stays automatic.
+        // The user's own close replaces what storage holds; a close for a window already gone is the bridge catching up, not intent.
         if (hide && _windowUiStates.value.any { it.name == name }) dockSession.noteUserWindowClosed(name)
         _windowUiStates.update { states -> states.filter { it.name != name } }
         if (!canSaveWindow(name)) return
@@ -1723,9 +1717,8 @@ class GameViewModel(
             characterSettingsRepository.saveResult(characterId, PHONE_TAB_ORDER_KEY, order)
         } ?: false
 
-    // The dock layout is auto-saved, and the bridge's [GameDockSession] is its retry owner: its debounced save and the flush in [close]
-    // are serialized by the session's own lock, and a failed write stays pending there. A separate writer here would replay a superseded
-    // move after the user undid it, because it would not know the session had already moved on.
+    // The dock layout is auto-saved by the bridge's [GameDockSession], the only retry owner: its own lock serializes the debounced save
+    // and the flush in [close], and a separate writer would replay a move the user undid.
     private suspend fun writeDockLayout(layout: String): Boolean =
         client.characterId.value?.let { characterId ->
             characterSettingsRepository.saveResult(characterId, DOCK_LAYOUT_KEY, layout)
@@ -1908,22 +1901,18 @@ class GameViewModel(
     fun launchInDockScope(block: suspend CoroutineScope.() -> Unit): Job = dockSession.scope.launch(block = block)
 
     suspend fun close(keepDockSession: Boolean = false) {
-        // Write any arrangement the bridge has recorded but whose debounce has not handed over yet: a tab can be moved, left, and closed
-        // inside that second, and closing is what cancels the collection that would have saved it. This runs here rather than from the
-        // composition because callers await close() before tearing the window down (and, on the last window, before exit), so
-        // the write is ordered ahead of both. Best-effort, and can be cancelled while it waits for the save lock: the teardown below still
-        // runs, and its failure is rethrown at the end.
+        // Write the arrangement the bridge has recorded but whose debounce has not handed over: closing cancels the collection that
+        // would have saved it, and callers await close() before tearing the window down (and, on the last window, before exit). Also
+        // best-effort: a cancelled wait for the save lock still runs the teardown below, whose failure is rethrown at the end.
         val flushFailure =
             runCatching {
-                // A sidebar close can land after the last reconcile pass, while the dock is still mounted: its tree still holds the pane,
-                // and the teardown below is about to stop the writer that would have noticed. Apply those closes before the flush captures
-                // the tree, or the close saves the pane as open and loses its spot.
+                // A sidebar close can land after the last reconcile pass while the dock is mounted: apply it before the flush captures the
+                // tree, or the close saves the pane as open and loses its spot.
                 dockSession.state?.let { dock ->
                     dockSession.programmaticLayout {
                         dockSession.applyPendingPaneCloses(dock)
-                        // A tab switch disposes the dock's reconcile collector, so a sidebar close can still be in the view model but not
-                        // the dock tree. A mounted dock follows the list itself, and an explicit layout must not be undone
-                        // by that list.
+                        // A tab switch disposes the dock's reconcile collector, so a close can still be in the view model but not the
+                        // dock tree: a mounted dock follows the list itself, and an explicit layout must not be undone by it.
                         if (!dockSession.mounted) {
                             reconcile(
                                 dock,
@@ -1935,8 +1924,7 @@ class GameViewModel(
                         }
                     }
                 }
-                // One character for the whole flush: a spot read that missed the id must not be followed by a write that finds it,
-                // replacing that character's record with this tab's partial map. Without an id the change stays pending.
+                // One character for the whole flush, so a read that missed the id cannot be followed by a write that finds it.
                 client.characterId.value?.let { character ->
                     dockSession.flushPendingArrangement(
                         { characterSettingsRepository.saveResult(character, DOCK_LAYOUT_KEY, it) },
@@ -1949,9 +1937,7 @@ class GameViewModel(
                 phoneTabOrderWriter.flush()
             }.exceptionOrNull()
         try {
-            // If a reconnect is still in flight (e.g. the user returned to the dashboard while it was
-            // running), cancel it first so the in-progress attempt is unwound: cancellation runs the
-            // connect use case's finally blocks, which close any half-opened client/socket so nothing leaks.
+            // A reconnect still in flight (the user went back to the dashboard) is cancelled first: its finally blocks close the socket.
             reconnectJob?.let { job ->
                 reconnectJob = null
                 // Outside this close's cancellation too, so a cancelled flush leaves it unwound first.
@@ -1959,13 +1945,11 @@ class GameViewModel(
             }
             closeClient()
         } finally {
-            // A socket that goes away during the parting quit cancels this close. The scope and the tab's dock still have to stop: its
-            // closer drops the tab as soon as close() returns, and anything left running here would outlive the tab it belongs to. No
-            // ViewModelStore owns this view model (it lives in GameState), so nothing will clear it for us: without this, every collector
-            // started would outlive the game.
+            // A socket that goes away during the parting quit cancels this close, and the tab's own scope must still stop: its closer
+            // drops the tab as soon as close() returns. No ViewModelStore owns this view model (it lives in GameState), so nothing else
+            // would clear it, and every collector started would outlive the game.
             viewModelScope.cancel()
-            // A Disconnect leaves the tab and its dock on screen, editable: its own scope keeps restoring
-            // and saving until the tab closes, so the close waits for it to stop before returning.
+            // A Disconnect leaves the tab and its dock on screen, editable: its own scope stops only when the tab closes.
             if (!keepDockSession) {
                 // A dock finalizer may be uninterruptible; wait for it outside this close's cancellation.
                 withContext(NonCancellable) {
@@ -2034,15 +2018,13 @@ class GameViewModel(
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        // The connect paths report their own failures as an error screen, so getting here means nothing replaced this one:
-                        // keep it, and its client, so the user can retry.
+                        // The connect paths report their own failures as an error screen: getting here means nothing replaced this one.
                         logger.e(e) { "Reconnect failed" }
                         return@launch
                     } finally {
                         _reconnecting.value = false
                     }
-                    // The reconnect installed a fresh game screen (or an error); release this (old) client, and stop this model's work,
-                    // since nothing shows it any more. The client's scripts go with it, which the user should hear about on the new screen.
+                    // The reconnect put its game on screen (or failed to an error): release this old client and stop this model's work.
                     val stoppedScripts =
                         scriptManager.runningScripts.value.values
                             .map { it.instance.name }
@@ -2055,7 +2037,7 @@ class GameViewModel(
                     }
                 } finally {
                     // A reconnect cancelled after publishing never reaches the block above; the tab waits for this model, so release the
-                    // old client before retiring. A failed action requested none and leaves this model for a retry.
+                    // old client before retiring. A failed action leaves this model for a retry.
                     if (retirementRequested.value) {
                         if (!released) {
                             withContext(NonCancellable) { closeClient() }

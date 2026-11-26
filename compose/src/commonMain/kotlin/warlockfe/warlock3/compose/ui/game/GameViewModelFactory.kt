@@ -56,8 +56,7 @@ class GameViewModelFactory(
         gameState: GameState,
         reconnect: (suspend () -> Unit)? = null,
     ) {
-        // Register before building the view model: a tab closing during construction must wait for
-        // this login's cleanup rather than see no login at all.
+        // Register before building the view model: a tab closing during construction must wait for this login's cleanup.
         if (!gameState.beginConnect()) {
             client.close()
             windowRegistry.close()
