@@ -146,6 +146,13 @@ private fun ActionBox(
     action: () -> Unit,
 ) = Box(modifier.testTag(tag).clickable { action() })
 
+/** Renders production's own File > New tab item as a plain clickable test surface. */
+@Composable
+private fun TestNewTabAction(menus: List<AppMenu>) {
+    val newTab = menus.flatMap { it.items }.filterIsInstance<AppMenuItem>().first { it.label == "New tab" }
+    ActionBox("new-tab", Modifier.fillMaxSize(), newTab.onClick)
+}
+
 /** Production's MainScreen with the content the tab tests observe; everything else is the app's own wiring, so the scenes stay real. */
 @Composable
 private fun GroupMainScreen(
@@ -1361,5 +1368,64 @@ class WindowGroupTabsTest {
             open.value = listOf(tabs[1])
             waitForIdle()
             onNodeWithText("×").assertDoesNotExist()
+        }
+
+    @Test
+    fun `a New tab action opens a second tab and reveals the strip`() =
+        androidx.compose.ui.test.v2.runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-titlebar-new-tab") { container ->
+                val group = GameWindowGroup(1, GameState())
+                val windowScope =
+                    object : DecoratedWindowScope {
+                        override val state = DecoratedWindowState.of()
+                    }
+                try {
+                    setContent {
+                        windowScope.WarlockApp(
+                            title = "Warlock - test",
+                            warlockVersion = "test",
+                            appContainer = container,
+                            gameState = group.activeTab,
+                            games = group.tabs,
+                            openNewWindow = {},
+                            openNewTab = { group.addTab(GameState()) },
+                            goToDashboard = {},
+                            disconnect = {},
+                            showUpdateDialog = {},
+                            sgeSettings = SgeSettings("localhost", 1, ByteArray(0), secure = false),
+                            tabStrip = {
+                                if (group.tabs.size > 1) {
+                                    GameWindowTabStrip(
+                                        tabs = group.tabs,
+                                        activeTab = group.activeTab,
+                                        onSelect = group::selectTab,
+                                        onClose = {},
+                                        onAddTab = {},
+                                        background = Color.Black,
+                                        contentColor = Color.White,
+                                        textStyle = TextStyle.Default,
+                                    )
+                                }
+                            },
+                            // Production's File menu item, whose onClick is the title bar's own New tab binding.
+                            titleBarContent = { menus, _ -> TestNewTabAction(menus) },
+                            content = {},
+                        )
+                    }
+                    waitForIdle()
+                    assertEquals(1, group.tabs.size)
+                    onNodeWithText("+", useUnmergedTree = true).assertDoesNotExist()
+                    onNodeWithText("×", useUnmergedTree = true).assertDoesNotExist()
+                    onNodeWithTag("new-tab").performClick()
+                    waitForIdle()
+                    assertEquals(2, group.tabs.size)
+                    assertSame(group.tabs[1], group.activeTab)
+                    onNodeWithText("+", useUnmergedTree = true).assertExists()
+                    assertEquals(2, onAllNodesWithText("×", useUnmergedTree = true).fetchSemanticsNodes().size)
+                } finally {
+                    group.tabs.toList().forEach { group.clearStore(it) }
+                }
+            }
         }
 }

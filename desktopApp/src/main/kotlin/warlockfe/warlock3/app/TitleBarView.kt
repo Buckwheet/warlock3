@@ -49,10 +49,14 @@ internal fun DecoratedWindowScope.TitleBarView(
     canReconnect: Boolean,
     reconnect: () -> Unit,
     goToDashboard: () -> Unit,
+    openNewTab: () -> Unit,
     menus: List<AppMenu>,
 ) {
     WarlockTitleBar {
-        Row(Modifier.align(Alignment.Start).padding(start = 8.dp)) {
+        Row(
+            modifier = Modifier.align(Alignment.Start).padding(start = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             if (isConnected) {
                 val windowsShape = RoundedCornerShape(5.dp)
                 val contentColor = LocalContentColor.current
@@ -112,7 +116,10 @@ internal fun DecoratedWindowScope.TitleBarView(
                                     selectableItem(
                                         selected = false,
                                         enabled = item.enabled,
-                                        onClick = item.onClick,
+                                        onClick = {
+                                            openMenu = null
+                                            item.onClick()
+                                        },
                                     ) {
                                         Text(item.label)
                                     }
@@ -122,6 +129,9 @@ internal fun DecoratedWindowScope.TitleBarView(
                     }
                 }
             }
+            // Visible on every screen, including a single-tab one where the tab strip (and its "+") is hidden.
+            Spacer(Modifier.width(6.dp))
+            TitleBarPill(text = "+ New tab", onClick = openNewTab)
         }
         Text(
             modifier = Modifier.align(Alignment.CenterHorizontally),

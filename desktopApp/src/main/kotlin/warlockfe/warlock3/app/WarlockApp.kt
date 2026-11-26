@@ -217,6 +217,7 @@ internal fun DecoratedWindowScope.WarlockApp(
             canReconnect = gameViewModel?.canReconnect == true,
             reconnect = { (gameState.screen as? GameScreen.ConnectedGameState)?.viewModel?.reconnect() },
             goToDashboard = goToDashboard,
+            openNewTab = openNewTab,
             menus = menus,
         )
     }
