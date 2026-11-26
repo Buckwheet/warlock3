@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.nucleusframework.window.DecoratedWindowScope
@@ -66,6 +67,28 @@ internal class TitleBarMenuState {
         item.onClick()
     }
 }
+
+/**
+ * The width Start-aligned title-bar content may take once the window chrome has its room. Nucleus
+ * measures End-aligned window controls separately, so a Start child is measured against the whole
+ * bar; reserving the widest set (Windows' three 46.dp caption buttons) lets the menu row scroll
+ * instead of running under them, keeping the New tab pill fully visible at the 240.dp minimum width.
+ */
+internal fun titleBarStartMaxWidth(barWidth: Dp): Dp = (barWidth - WindowControlsWidth).coerceAtLeast(0.dp)
+
+private val WindowControlsWidth = 138.dp
+
+internal fun Modifier.capToTitleBarWidth(): Modifier =
+    layout { measurable, constraints ->
+        val maxWidth =
+            if (constraints.hasBoundedWidth) {
+                titleBarStartMaxWidth(constraints.maxWidth.toDp()).roundToPx()
+            } else {
+                constraints.maxWidth
+            }
+        val placeable = measurable.measure(constraints.copy(minWidth = 0, maxWidth = maxWidth))
+        layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+    }
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -156,7 +179,7 @@ internal fun DecoratedWindowScope.TitleBarView(
             }
         }
         Row(
-            modifier = Modifier.align(Alignment.Start).padding(start = 8.dp),
+            modifier = Modifier.align(Alignment.Start).capToTitleBarWidth().padding(start = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(
