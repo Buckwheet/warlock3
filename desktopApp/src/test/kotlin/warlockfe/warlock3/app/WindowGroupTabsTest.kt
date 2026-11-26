@@ -107,6 +107,9 @@ import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.util.WarlockDirs
 import warlockfe.warlock3.wrayth.network.NetworkSocket
 import java.awt.EventQueue
+import java.awt.Font
+import java.awt.font.FontRenderContext
+import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -124,6 +127,13 @@ import kotlin.test.assertNotSame
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+
+/** A production source file, wherever Gradle starts the test JVM from. */
+private fun appSourceFile(name: String): File =
+    listOf(
+        File("src/main/kotlin/warlockfe/warlock3/app/$name"),
+        File("desktopApp/src/main/kotlin/warlockfe/warlock3/app/$name"),
+    ).first { it.isFile }
 
 /** Renders production's own File menu item and Dashboard action as plain clickable test surfaces. */
 @Composable
@@ -1428,6 +1438,56 @@ class WindowGroupTabsTest {
                 }
             }
         }
+
+    @Test
+    fun `title bar content fits the minimum width with an ordinary title`() {
+        val font =
+            javaClass
+                .getResourceAsStream("/fonts/inter/Inter-Regular.ttf")
+                ?.use { Font.createFont(Font.TRUETYPE_FONT, it).deriveFont(13f) }
+                ?: error("Jewel's Inter font is missing from the test classpath")
+        val renderContext = FontRenderContext(null, true, true)
+
+        fun textWidth(text: String): Float = font.getStringBounds(text, renderContext).width.toFloat()
+
+        // Mirrors TitleBarView: a 6.dp start pad, the 8.dp-padded icon-only Windows toggle, 8.dp
+        // menu/pill padding, a 4.dp gap before New tab, and the 138.dp Windows caption reserve.
+        val startConnected =
+            6f +
+                (8 + 16 + 8) +
+                (textWidth("File") + 16) +
+                (textWidth("Help") + 16) +
+                4 +
+                (textWidth("+ New tab") + 16)
+        val startDisconnected = startConnected - (8 + 16 + 8)
+        val title = textWidth("Warlock - Bob")
+        val connected = 8 + 8 + 6 + textWidth("Connected") + 8
+        val dashboard = 8 + 8 + 6 + textWidth("Dashboard") + 8
+        val widest = maxOf(startConnected, startDisconnected) + title + maxOf(connected, dashboard) + 138
+
+        assertTrue(widest <= 560f, "title bar needs ${widest}dp, over the 560dp minimum")
+        assertTrue(widest <= 640f, "title bar needs ${widest}dp, over the default 640dp width")
+    }
+
+    @Test
+    fun `the visible New tab pill stays wired to the app's openNewTab`() {
+        // TitleBarView is Jewel bytecode (Java 25), which this JDK 21 test cannot compose. The pill
+        // lives only in that composition, so its removal or a miswired callback has to be checked at
+        // the production call sites instead.
+        val titleBar = appSourceFile("TitleBarView.kt").readText()
+        assertTrue(
+            titleBar.contains("TitleBarPill(text = \"+ New tab\", onClick = openNewTab)"),
+            "TitleBarView must render the visible New tab pill with its openNewTab action",
+        )
+
+        val app = appSourceFile("WarlockApp.kt").readText()
+        val titleBarCall = Regex("""TitleBarView\(([\s\S]*?)\n\s*\)""").find(app)
+        assertNotNull(titleBarCall, "WarlockApp must call TitleBarView")
+        assertTrue(
+            titleBarCall.groupValues[1].contains("openNewTab = openNewTab,"),
+            "WarlockApp must pass its openNewTab through to TitleBarView",
+        )
+    }
 
     @Test
     fun `trigger closes the open menu before running the item`() {

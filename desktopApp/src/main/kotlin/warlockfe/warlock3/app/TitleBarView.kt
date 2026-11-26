@@ -72,7 +72,7 @@ internal fun DecoratedWindowScope.TitleBarView(
 ) {
     WarlockTitleBar {
         Row(
-            modifier = Modifier.align(Alignment.Start).padding(start = 8.dp),
+            modifier = Modifier.align(Alignment.Start).padding(start = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (isConnected) {
@@ -88,7 +88,7 @@ internal fun DecoratedWindowScope.TitleBarView(
                                 if (sideBarVisible) contentColor.copy(alpha = 0.15f) else Color.Transparent,
                             ).border(Dp.Hairline, contentColor.copy(alpha = 0.5f), windowsShape)
                             .clickable { showSideBar(!sideBarVisible) }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Image(
@@ -102,10 +102,10 @@ internal fun DecoratedWindowScope.TitleBarView(
                                 },
                             ),
                         colorFilter = ColorFilter.tint(contentColor),
-                        contentDescription = null,
+                        // Icon-only so the whole start row fits the 560.dp minimum width; the label
+                        // stays available to assistive technology.
+                        contentDescription = "Windows",
                     )
-                    Spacer(Modifier.width(6.dp))
-                    Text("Windows")
                 }
             }
             // Compose's native MenuBar is AWT, which a Tao window does not have, so every OS gets
@@ -146,7 +146,7 @@ internal fun DecoratedWindowScope.TitleBarView(
             }
             // Visible on every screen, including a single-tab one where the tab strip (and its "+")
             // is hidden, so another character tab is always one click away.
-            Spacer(Modifier.width(6.dp))
+            Spacer(Modifier.width(4.dp))
             TitleBarPill(text = "+ New tab", onClick = openNewTab)
         }
         Text(
@@ -166,10 +166,9 @@ internal fun DecoratedWindowScope.TitleBarView(
                     // Disconnected: the status indicator becomes a reconnect action when possible.
                     canReconnect -> TitleBarPill(text = "Reconnect", onClick = reconnect)
 
-                    else -> TitleBarPill(text = "Disconnected", dotColor = DisconnectedColor)
-                }
-                if (disconnected) {
-                    TitleBarPill(text = "Dashboard", onClick = goToDashboard)
+                    // One pill carries both the disconnected dot and the way out of the game screen,
+                    // so the end row still fits beside the centred title at the minimum width.
+                    else -> TitleBarPill(text = "Dashboard", dotColor = DisconnectedColor, onClick = goToDashboard)
                 }
             }
         }
@@ -199,7 +198,7 @@ private fun TitleBarPill(
                 .clip(shape)
                 .border(Dp.Hairline, contentColor.copy(alpha = 0.5f), shape)
                 .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-                .padding(horizontal = 10.dp, vertical = 6.dp),
+                .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (dotColor != null) {
@@ -221,7 +220,7 @@ private fun MenuTriggerButton(
             Modifier
                 .onHover { hovered -> if (hovered) onHover() }
                 .clickable(onClick = onClick)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .padding(horizontal = 8.dp, vertical = 6.dp),
     ) {
         Text(text)
     }
