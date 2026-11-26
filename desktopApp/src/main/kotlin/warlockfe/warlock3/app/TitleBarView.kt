@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -24,11 +25,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.nucleusframework.window.DecoratedWindowScope
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.jewel.foundation.modifier.onHover
+import org.jetbrains.jewel.foundation.theme.JewelTheme
 import org.jetbrains.jewel.foundation.theme.LocalContentColor
 import org.jetbrains.jewel.ui.component.PopupMenu
 import org.jetbrains.jewel.ui.component.Text
@@ -70,14 +73,14 @@ internal fun DecoratedWindowScope.TitleBarView(
     openNewTab: () -> Unit,
     menus: List<AppMenu>,
 ) {
+    val contentColor = LocalContentColor.current
     WarlockTitleBar {
         Row(
-            modifier = Modifier.align(Alignment.Start).padding(start = 6.dp),
+            modifier = Modifier.align(Alignment.Start).padding(start = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (isConnected) {
                 val windowsShape = RoundedCornerShape(5.dp)
-                val contentColor = LocalContentColor.current
                 Row(
                     modifier =
                         Modifier
@@ -102,10 +105,10 @@ internal fun DecoratedWindowScope.TitleBarView(
                                 },
                             ),
                         colorFilter = ColorFilter.tint(contentColor),
-                        // Icon-only so the whole start row fits the 560.dp minimum width; the label
-                        // stays available to assistive technology.
-                        contentDescription = "Windows",
+                        contentDescription = null,
                     )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Windows")
                 }
             }
             // Compose's native MenuBar is AWT, which a Tao window does not have, so every OS gets
@@ -144,9 +147,8 @@ internal fun DecoratedWindowScope.TitleBarView(
                     }
                 }
             }
-            // Visible on every screen, including a single-tab one where the tab strip (and its "+")
-            // is hidden, so another character tab is always one click away.
-            Spacer(Modifier.width(4.dp))
+            // Visible even when a single tab hides the tab strip (and its "+").
+            Spacer(Modifier.width(6.dp))
             TitleBarPill(text = "+ New tab", onClick = openNewTab)
         }
         Text(
@@ -166,9 +168,10 @@ internal fun DecoratedWindowScope.TitleBarView(
                     // Disconnected: the status indicator becomes a reconnect action when possible.
                     canReconnect -> TitleBarPill(text = "Reconnect", onClick = reconnect)
 
-                    // One pill carries both the disconnected dot and the way out of the game screen,
-                    // so the end row still fits beside the centred title at the minimum width.
-                    else -> TitleBarPill(text = "Dashboard", dotColor = DisconnectedColor, onClick = goToDashboard)
+                    else -> TitleBarPill(text = "Disconnected", dotColor = DisconnectedColor)
+                }
+                if (disconnected) {
+                    TitleBarPill(text = "Dashboard", onClick = goToDashboard)
                 }
             }
         }
@@ -178,34 +181,41 @@ internal fun DecoratedWindowScope.TitleBarView(
 private val ConnectedColor = Color(0xFF86D6A0)
 private val DisconnectedColor = Color(0xFFE5484D)
 
-/**
- * A compact title-bar pill matching the "Windows" toggle: a hairline-outlined rounded row that draws
- * within the title-bar bounds (so the bar height is unchanged). Shows an optional status [dotColor]
- * and becomes clickable when [onClick] is supplied.
- */
 @Composable
 private fun TitleBarPill(
     text: String,
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
     dotColor: Color? = null,
-) {
-    val shape = RoundedCornerShape(5.dp)
-    val contentColor = LocalContentColor.current
-    Row(
-        modifier =
-            modifier
-                .clip(shape)
-                .border(Dp.Hairline, contentColor.copy(alpha = 0.5f), shape)
-                .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
+) = TitleBarPillContent(text, LocalContentColor.current, JewelTheme.defaultTextStyle, modifier, onClick, dotColor)
+
+/** Plain Compose so the JDK 21 desktop tests can compose and measure the production pill. */
+internal object TitleBarPillContent {
+    @Composable
+    operator fun invoke(
+        text: String,
+        contentColor: Color,
+        textStyle: TextStyle,
+        modifier: Modifier = Modifier,
+        onClick: (() -> Unit)? = null,
+        dotColor: Color? = null,
     ) {
-        if (dotColor != null) {
-            Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(dotColor))
-            Spacer(Modifier.width(6.dp))
+        val shape = RoundedCornerShape(5.dp)
+        Row(
+            modifier =
+                modifier
+                    .clip(shape)
+                    .border(Dp.Hairline, contentColor.copy(alpha = 0.5f), shape)
+                    .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (dotColor != null) {
+                Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(dotColor))
+                Spacer(Modifier.width(6.dp))
+            }
+            BasicText(text, maxLines = 1, style = textStyle, color = { contentColor })
         }
-        Text(text, maxLines = 1)
     }
 }
 

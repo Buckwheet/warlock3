@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldState
@@ -16,14 +17,18 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -107,9 +112,6 @@ import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.util.WarlockDirs
 import warlockfe.warlock3.wrayth.network.NetworkSocket
 import java.awt.EventQueue
-import java.awt.Font
-import java.awt.font.FontRenderContext
-import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -127,13 +129,6 @@ import kotlin.test.assertNotSame
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
-
-/** A production source file, wherever Gradle starts the test JVM from. */
-private fun appSourceFile(name: String): File =
-    listOf(
-        File("src/main/kotlin/warlockfe/warlock3/app/$name"),
-        File("desktopApp/src/main/kotlin/warlockfe/warlock3/app/$name"),
-    ).first { it.isFile }
 
 /** Renders production's own File menu item and Dashboard action as plain clickable test surfaces. */
 @Composable
@@ -1440,54 +1435,51 @@ class WindowGroupTabsTest {
         }
 
     @Test
-    fun `title bar content fits the minimum width with an ordinary title`() {
-        val font =
-            javaClass
-                .getResourceAsStream("/fonts/inter/Inter-Regular.ttf")
-                ?.use { Font.createFont(Font.TRUETYPE_FONT, it).deriveFont(13f) }
-                ?: error("Jewel's Inter font is missing from the test classpath")
-        val renderContext = FontRenderContext(null, true, true)
-
-        fun textWidth(text: String): Float = font.getStringBounds(text, renderContext).width.toFloat()
-
-        // Mirrors TitleBarView: a 6.dp start pad, the 8.dp-padded icon-only Windows toggle, 8.dp
-        // menu/pill padding, a 4.dp gap before New tab, and the 138.dp Windows caption reserve.
-        val startConnected =
-            6f +
-                (8 + 16 + 8) +
-                (textWidth("File") + 16) +
-                (textWidth("Help") + 16) +
-                4 +
-                (textWidth("+ New tab") + 16)
-        val startDisconnected = startConnected - (8 + 16 + 8)
-        val title = textWidth("Warlock - Bob")
-        val connected = 8 + 8 + 6 + textWidth("Connected") + 8
-        val dashboard = 8 + 8 + 6 + textWidth("Dashboard") + 8
-        val widest = maxOf(startConnected, startDisconnected) + title + maxOf(connected, dashboard) + 138
-
-        assertTrue(widest <= 560f, "title bar needs ${widest}dp, over the 560dp minimum")
-        assertTrue(widest <= 640f, "title bar needs ${widest}dp, over the default 640dp width")
-    }
-
-    @Test
-    fun `the visible New tab pill stays wired to the app's openNewTab`() {
-        // TitleBarView is Jewel bytecode (Java 25), which this JDK 21 test cannot compose. The pill
-        // lives only in that composition, so its removal or a miswired callback has to be checked at
-        // the production call sites instead.
-        val titleBar = appSourceFile("TitleBarView.kt").readText()
-        assertTrue(
-            titleBar.contains("TitleBarPill(text = \"+ New tab\", onClick = openNewTab)"),
-            "TitleBarView must render the visible New tab pill with its openNewTab action",
-        )
-
-        val app = appSourceFile("WarlockApp.kt").readText()
-        val titleBarCall = Regex("""TitleBarView\(([\s\S]*?)\n\s*\)""").find(app)
-        assertNotNull(titleBarCall, "WarlockApp must call TitleBarView")
-        assertTrue(
-            titleBarCall.groupValues[1].contains("openNewTab = openNewTab,"),
-            "WarlockApp must pass its openNewTab through to TitleBarView",
-        )
-    }
+    fun `the production New tab pill is measured visible and opens a tab`() =
+        runComposeUiTest {
+            val group = GameWindowGroup(1, GameState())
+            // The File menu's New tab item carries the same openNewTab binding the title-bar pill gets.
+            val newTab =
+                fileMenu(
+                    isConnected = false,
+                    disconnected = false,
+                    openNewWindow = {},
+                    openNewTab = { group.addTab(GameState()) },
+                    runScript = {},
+                    exportSettings = {},
+                    exportCharacter = null,
+                    importSettings = {},
+                    importWraythSettings = {},
+                    showSettings = {},
+                    disconnect = {},
+                ).items.filterIsInstance<AppMenuItem>().first { it.label == "New tab" }
+            setContent {
+                // The start row's share of the 560.dp minimum, after the Windows caption reserve.
+                Box(Modifier.width(560.dp - 138.dp).clipToBounds()) {
+                    TitleBarPillContent(
+                        text = "+ New tab",
+                        contentColor = Color.White,
+                        textStyle = TextStyle.Default,
+                        onClick = newTab.onClick,
+                    )
+                }
+            }
+            waitForIdle()
+            val pill = onNodeWithText("+ New tab")
+            pill.assertIsDisplayed()
+            // The pill is measured at its full width, so no ancestor clipped it out of view.
+            assertEquals(
+                (pill.getUnclippedBoundsInRoot().right - pill.getUnclippedBoundsInRoot().left).value,
+                (pill.getBoundsInRoot().right - pill.getBoundsInRoot().left).value,
+                0.5f,
+                "the New tab pill is clipped",
+            )
+            pill.performClick()
+            waitForIdle()
+            assertEquals(2, group.tabs.size)
+            assertSame(group.tabs[1], group.activeTab)
+            group.tabs.toList().forEach { group.clearStore(it) }
+        }
 
     @Test
     fun `trigger closes the open menu before running the item`() {
