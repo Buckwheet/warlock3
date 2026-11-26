@@ -1,16 +1,11 @@
 package warlockfe.warlock3.app
 
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldState
@@ -40,6 +35,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.width
 import androidx.compose.ui.window.WindowState
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -1438,40 +1434,57 @@ class WindowGroupTabsTest {
         }
 
     @Test
-    fun `title bar start content leaves room for the window buttons`() {
-        // Nucleus measures the End-aligned window controls separately, so at the 240 dp minimum
-        // window width the start content must fit in the 102 dp left of Windows' three 46 dp
-        // caption buttons: the menu row then scrolls instead of running under them.
-        assertEquals(102.dp, titleBarStartMaxWidth(240.dp))
-        // Never negative when the window is narrower than its own chrome.
-        assertEquals(0.dp, titleBarStartMaxWidth(100.dp))
-    }
-
-    @Test
-    fun `start content is capped before the buttons and scrolls its menus`() =
+    fun `title bar keeps the New tab pill inside the window buttons at the minimum width`() =
         androidx.compose.ui.test.v2.runComposeUiTest {
+            var clicked = false
             setContent {
-                // A 240 dp title bar, the window's minimum width.
+                // A 240 dp title bar, the window's minimum width, with every sibling competing.
                 Box(Modifier.size(240.dp, 40.dp)) {
-                    Row(Modifier.capToTitleBarWidth()) {
-                        Row(
-                            modifier =
+                    TitleBarContentLayout(
+                        modifier = Modifier.capToTitleBarWidth(),
+                        menus = { repeat(4) { Box(Modifier.size(60.dp).testTag("menu-$it")) } },
+                        pill = {
+                            Box(
                                 Modifier
-                                    .weight(1f, fill = false)
-                                    .horizontalScroll(rememberScrollState()),
-                        ) {
-                            repeat(4) { Box(Modifier.size(60.dp).testTag("menu-$it")) }
-                        }
-                        Spacer(Modifier.width(6.dp))
-                        Box(Modifier.size(75.dp, 20.dp).testTag("new-tab"))
-                    }
+                                    .size(75.dp, 20.dp)
+                                    .testTag("new-tab")
+                                    .clickable { clicked = true },
+                            )
+                        },
+                        title = { Box(Modifier.size(120.dp, 20.dp).testTag("title")) },
+                        status = { Box(Modifier.size(90.dp, 20.dp).testTag("status")) },
+                    )
                 }
             }
             waitForIdle()
-            // 240 dp minus Windows' three 46 dp caption buttons: the pill stops at their edge instead
-            // of being measured against the whole bar and running underneath them.
+            // The pill keeps its full width and stops at the caption buttons' edge instead of being
+            // measured against the whole bar and running underneath them.
+            assertEquals(75.dp, onNodeWithTag("new-tab").getUnclippedBoundsInRoot().width)
             assertTrue(onNodeWithTag("new-tab").getUnclippedBoundsInRoot().right <= 102.dp)
-            // The capped viewport is narrower than the menus, so a trigger beyond it scrolls into view.
+            // The title and status give way rather than widening the layout past the window.
+            assertEquals(0.dp, onNodeWithTag("title").getUnclippedBoundsInRoot().width)
+            assertEquals(0.dp, onNodeWithTag("status").getUnclippedBoundsInRoot().width)
+            onNodeWithTag("new-tab").performClick()
+            assertTrue(clicked)
+        }
+
+    @Test
+    fun `menus scroll once the New tab pill has its room`() =
+        androidx.compose.ui.test.v2.runComposeUiTest {
+            setContent {
+                Box(Modifier.size(600.dp, 40.dp)) {
+                    TitleBarContentLayout(
+                        modifier = Modifier.capToTitleBarWidth(),
+                        menus = { repeat(4) { Box(Modifier.size(60.dp).testTag("menu-$it")) } },
+                        pill = { Box(Modifier.size(75.dp, 20.dp).testTag("new-tab")) },
+                        title = { Box(Modifier.size(120.dp, 20.dp).testTag("title")) },
+                        status = { Box(Modifier.size(90.dp, 20.dp).testTag("status")) },
+                    )
+                }
+            }
+            waitForIdle()
+            assertEquals(75.dp, onNodeWithTag("new-tab").getUnclippedBoundsInRoot().width)
+            // The menus keep less than their full width, so a trigger beyond it scrolls into view.
             val beforeScroll = onNodeWithTag("menu-3").getUnclippedBoundsInRoot().left
             onNodeWithTag("menu-3").performScrollTo()
             waitForIdle()
