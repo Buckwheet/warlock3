@@ -5,25 +5,32 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowState
 import androidx.lifecycle.ViewModel
@@ -391,8 +398,7 @@ class WindowGroupTabsTest {
                     assertFalse(wizardClient.closed, "the reopened wizard's client closed")
                     assertEquals(1, clients.size)
                     assertEquals(1, wizards.size) // the reopened wizard reused its own view model
-                    // Another tab is selected while the exit transition runs: composition gates the clear.
-                    group.selectTab(other)
+                    group.selectTab(other) // Another tab is selected while the exit transition runs: composition gates the clear.
                     mainClock.advanceTimeBy(2_000) // the tab leaves composition
                     waitForIdle()
                     assertSame(GameScreen.NewGameState, leftScreens.single())
@@ -545,8 +551,7 @@ class WindowGroupTabsTest {
             bounds.bind { shown }
             bounds.resume(second, "A")
             bounds.sample((second to "A") to MainWindowBounds(10, 10, 900, 700)) // the observer's last sample
-            // Resized and closed before the observer's debounced sample of the resize lands.
-            shown = MainWindowBounds(10, 10, 1100, 800)
+            shown = MainWindowBounds(10, 10, 1100, 800) // Resized and closed before the observer's debounced sample of the resize lands.
             val groups = mutableListOf(group)
             WindowGroupCloser(groups, Any(), {}, {}).closeTab(second) {}
             assertEquals(MainWindowBounds(10, 10, 1100, 800), saved["A"]) // the resize, not the stale sample
@@ -565,7 +570,6 @@ class WindowGroupTabsTest {
             bounds.bind { shown }
             bounds.resume(first, "A")
             bounds.sample((first to "A") to MainWindowBounds(10, 10, 900, 700)) // the observer's last sample
-            // Resized, then the second tab selected before its restore can take the shared window.
             shown = MainWindowBounds(10, 10, 1100, 800)
             group.selectTab(second)
             val groups = mutableListOf(group)
@@ -836,8 +840,7 @@ class WindowGroupTabsTest {
         override fun close() {
             runCatching { server.close() }
             // Join the accept thread before draining: a socket it has accepted but not yet recorded
-            // would otherwise escape the close. Its readers exit once their sockets close below.
-            runCatching { acceptThread.join(5_000) }
+            runCatching { acceptThread.join(5_000) } // would otherwise escape the close. Its readers exit once their sockets close below.
             synchronized(accepted) { accepted.forEach { runCatching { it.close() } } }
             synchronized(readers) { readers.forEach { runCatching { it.join(5_000) } } }
         }
@@ -1136,8 +1139,7 @@ class WindowGroupTabsTest {
                 val replacementClosed = CompletableDeferred<Unit>()
                 val closeConnection: suspend (GameState) -> Unit = { state ->
                     (state.screen as? GameScreen.ConnectedGameState)?.viewModel?.close()
-                    // The closer has finished with the replacement; only the retirement is left.
-                    replacementClosed.complete(Unit)
+                    replacementClosed.complete(Unit) // The closer has finished with the replacement; only the retirement is left.
                 }
                 // The old dock's NonCancellable finalizer holds the join open; retirement and the close wait.
                 val dockStopping = CompletableDeferred<Unit>()
@@ -1166,12 +1168,10 @@ class WindowGroupTabsTest {
                             closing.complete(Unit)
                         }
                     // Prove the closer reached the retirement wait: a slow replacement close must not
-                    // stand in for the block this test is about.
-                    withTimeout(5_000) { replacementClosed.await() }
+                    withTimeout(5_000) { replacementClosed.await() } // stand in for the block this test is about.
                     assertNull(withTimeoutOrNull(300) { closing.await() }, "the close must wait for the replaced model's retirement")
                     assertTrue(group in groups)
                     assertFalse(exiting)
-
                     letDockFinish.complete(Unit)
                     withTimeout(5_000) { closing.await() }
                     close.join()
@@ -1210,8 +1210,7 @@ class WindowGroupTabsTest {
                     val model = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
                     // The dock's NonCancellable finalizer holds the close open until the test releases it.
                     model.launchInDockScope {
-                        // Before the try: a coroutine cancelled before entering it installs no finalizer.
-                        dockStarted.complete(Unit)
+                        dockStarted.complete(Unit) // Before the try: a coroutine cancelled before entering it installs no finalizer.
                         try {
                             awaitCancellation()
                         } finally {
@@ -1227,14 +1226,13 @@ class WindowGroupTabsTest {
                         CoroutineScope(Dispatchers.Default).launch {
                             val closer = WindowGroupCloser(groups, Any(), {}, { exiting = true })
                             // Production's closeConnection: the cancelled quit is caught here, so
-                            // only the teardown inside close() can stop the tab.
                             closer.closeTab(tab) { state ->
+                                // only the teardown inside close() can stop the tab.
                                 runCatching { (state.screen as? GameScreen.ConnectedGameState)?.viewModel?.close() }
                             }
                             closing.complete(Unit)
                         }
-                    // Prove the interrupted close reached the dock: the tab must not leave yet.
-                    withTimeout(5_000) { dockStopping.await() }
+                    withTimeout(5_000) { dockStopping.await() } // Prove the interrupted close reached the dock: the tab must not leave yet.
                     assertTrue(client.sawQuit, "the close must have been interrupted by the parting quit")
                     assertFalse(
                         assertNotNull(model.viewModelScope.coroutineContext[Job]).isActive,
@@ -1246,7 +1244,6 @@ class WindowGroupTabsTest {
                     )
                     assertTrue(group in groups)
                     assertFalse(exiting)
-
                     letDockFinish.complete(Unit)
                     withTimeout(5_000) { closing.await() }
                     close.join()
@@ -1286,8 +1283,7 @@ class WindowGroupTabsTest {
                 val registry = container.windowRegistryFactory.create()
                 val client = GatedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(io)))
                 val tab = GameState()
-                // Its store clear cancels the login without joining it; the factory says when it is done.
-                val login =
+                val login = // Its store clear cancels the login without joining it; the factory says when it is done.
                     CoroutineScope(SupervisorJob() + io).launch { container.gameViewModelFactory.connect(client, "key", registry, tab) }
                 try {
                     client.connecting.await()
@@ -1326,7 +1322,6 @@ class WindowGroupTabsTest {
                     WindowGroupCloser(trackedGroups, Any(), {}, {}).closeTab(tracked) {}
                     assertTrue(trackedGroups.isEmpty())
                 } finally {
-                    // A test cancelled before the login starts has no coroutine `finally` to release these.
                     withContext(NonCancellable) {
                         holder.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
                         live.close()
@@ -1334,5 +1329,43 @@ class WindowGroupTabsTest {
                     }
                 }
             }
+        }
+
+    @Test
+    fun `removing an earlier tab never shows its stale title or close button`() =
+        runComposeUiTest {
+            val (first, second) = List(2) { GameState() }
+            val titles = mutableMapOf(first to MutableSharedFlow<String>(replay = 1), second to MutableSharedFlow<String>())
+            val tabs = mutableStateOf(listOf(first, second))
+            val active = mutableStateOf(first)
+            val closed = mutableListOf<GameState>()
+            setContent {
+                Column {
+                    val subtitle by rememberTabSubtitle(active.value) { titles.getValue(it) }
+                    BasicText(subtitle, Modifier.testTag("window-title"))
+                    GameWindowTabStrip(
+                        tabs.value,
+                        active.value,
+                        { active.value = it },
+                        { closed += it },
+                        {},
+                        Color.Black,
+                        Color.Black,
+                        TextStyle.Default,
+                        { titles.getValue(it) },
+                    )
+                }
+            }
+            titles.getValue(first).tryEmit("Alpha")
+            waitForIdle()
+            assertEquals(2, onAllNodesWithText("Alpha").fetchSemanticsNodes().size) // the window title and the row
+            // The next tab's title is still gated: neither its row nor the window title may show the removed tab's title.
+            tabs.value = listOf(second)
+            active.value = second
+            waitForIdle()
+            onNodeWithText("Alpha").assertDoesNotExist()
+            onNodeWithTag("window-title").assertTextEquals("loading")
+            onAllNodesWithText("×", useUnmergedTree = true)[0].performClick()
+            assertEquals(listOf(second), closed)
         }
 }

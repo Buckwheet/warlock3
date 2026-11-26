@@ -14,10 +14,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -30,7 +32,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorProducer
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowPosition
@@ -444,7 +449,7 @@ private class WarlockCommand : CliktCommand() {
                                 )
                             }
                         remember(windowState) { bounds.bind { windowState.currentBounds() } }
-                        val subtitle by activeTab.getTitle().collectAsState("loading")
+                        val subtitle by rememberTabSubtitle(activeTab)
                         val title = "Warlock - $subtitle"
                         val connectedScreen = activeTab.screen as? GameScreen.ConnectedGameState
                         val characterId = rememberCharacterId(activeTab, connectedScreen?.viewModel?.character ?: flowOf(null))
@@ -503,33 +508,16 @@ private class WarlockCommand : CliktCommand() {
                                             disconnect = { actions.disconnect(tab) },
                                             tabStrip = {
                                                 if (group.tabs.size > 1) {
-                                                    Row(
-                                                        Modifier
-                                                            .fillMaxWidth()
-                                                            .background(JewelTheme.globalColors.panelBackground)
-                                                            .horizontalScroll(rememberScrollState())
-                                                            .padding(4.dp),
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                    ) {
-                                                        group.tabs.forEach { tab ->
-                                                            val tabTitle by tab.getTitle().collectAsState("loading")
-                                                            val alpha = if (tab === activeTab) 0.12f else 0f
-                                                            Row(
-                                                                Modifier
-                                                                    .background(LocalContentColor.current.copy(alpha = alpha))
-                                                                    .clickable { group.selectTab(tab) }
-                                                                    .padding(horizontal = 6.dp, vertical = 4.dp),
-                                                                verticalAlignment = Alignment.CenterVertically,
-                                                            ) {
-                                                                Text(tabTitle, maxLines = 1)
-                                                                Text(
-                                                                    "×",
-                                                                    Modifier.padding(start = 6.dp).clickable { actions.closeTab(tab) },
-                                                                )
-                                                            }
-                                                        }
-                                                        Text("+", Modifier.padding(4.dp).clickable { group.addTab(newTabGameState()) })
-                                                    }
+                                                    GameWindowTabStrip(
+                                                        group.tabs,
+                                                        tab,
+                                                        group::selectTab,
+                                                        actions::closeTab,
+                                                        { group.addTab(newTabGameState()) },
+                                                        JewelTheme.globalColors.panelBackground,
+                                                        LocalContentColor.current,
+                                                        JewelTheme.defaultTextStyle,
+                                                    )
                                                 }
                                             },
                                             showUpdateDialog = { showUpdateDialog = true },
@@ -1309,6 +1297,54 @@ private fun UpdateDialog(
                 )
             }
         }
+    }
+}
+
+/** The tab's title, reset to "loading" whenever composition moves to a different tab. */
+@Composable
+internal fun rememberTabSubtitle(
+    tab: GameState,
+    titles: (GameState) -> Flow<String> = { it.getTitle() },
+): State<String> = key(tab) { titles(tab).collectAsState("loading") }
+
+/** Rows are keyed by tab so removing one cannot shift another's state or close button; styling is passed in so a test can render it. */
+@Composable
+internal fun GameWindowTabStrip(
+    tabs: List<GameState>,
+    activeTab: GameState,
+    onSelect: (GameState) -> Unit,
+    onClose: (GameState) -> Unit,
+    onAddTab: () -> Unit,
+    background: Color,
+    contentColor: Color,
+    textStyle: TextStyle,
+    titles: (GameState) -> Flow<String> = { it.getTitle() },
+) {
+    val textColor = ColorProducer { contentColor }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(background)
+            .horizontalScroll(rememberScrollState())
+            .padding(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        tabs.forEach { tab ->
+            key(tab) {
+                val title by rememberTabSubtitle(tab, titles)
+                Row(
+                    Modifier
+                        .background(contentColor.copy(alpha = if (tab === activeTab) 0.12f else 0f))
+                        .clickable { onSelect(tab) }
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    BasicText(title, Modifier, style = textStyle, color = textColor, maxLines = 1)
+                    BasicText("×", Modifier.padding(start = 6.dp).clickable { onClose(tab) }, style = textStyle, color = textColor)
+                }
+            }
+        }
+        BasicText("+", Modifier.padding(4.dp).clickable(onClick = onAddTab), style = textStyle, color = textColor)
     }
 }
 
