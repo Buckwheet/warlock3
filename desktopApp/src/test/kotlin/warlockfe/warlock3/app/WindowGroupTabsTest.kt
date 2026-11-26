@@ -1010,11 +1010,7 @@ class WindowGroupTabsTest {
             }
         }
 
-    /**
-     * A close can suspend in its teardown; the panes its tab tore off must leave the moment it starts, or they stay interactive after the
-     * close has flushed the layout they belong to. The quit itself is what is held, so the pane must go before the connection's close
-     * returns.
-     */
+    /** A close can suspend in its teardown, so the panes its tab tore off must leave as soon as it starts, before it flushes their layout. */
     @Test
     fun `a close unmounts its tab's detached panes before the teardown finishes`() =
         listOf(false, true).forEach(::assertDetachedPanesUnmountOnClose)
@@ -1039,8 +1035,7 @@ class WindowGroupTabsTest {
                             val state = dockHost.stateFor(connected)
                             if (state != null) {
                                 FloatingDockWindows(state) { pane ->
-                                    // Inside the pane itself: a wrapper effect would pass even if the
-                                    // renderer emitted no floating window at all.
+                                    // Inside the pane itself, so no wrapper effect could pass without the renderer emitting a window.
                                     DisposableEffect(pane) {
                                         paneMounted = true
                                         onDispose { paneMounted = false }
@@ -1167,8 +1162,8 @@ class WindowGroupTabsTest {
                             if (closeWindow) closer.closeGroup(group, closeConnection) else closer.closeTab(tab, closeConnection)
                             closing.complete(Unit)
                         }
-                    // Prove the closer reached the retirement wait: a slow replacement close must not
-                    withTimeout(5_000) { replacementClosed.await() } // stand in for the block this test is about.
+                    // Prove the closer reached the retirement wait; the replacement close stands in for the block this test is about.
+                    withTimeout(5_000) { replacementClosed.await() }
                     assertNull(withTimeoutOrNull(300) { closing.await() }, "the close must wait for the replaced model's retirement")
                     assertTrue(group in groups)
                     assertFalse(exiting)
@@ -1225,9 +1220,8 @@ class WindowGroupTabsTest {
                     val close =
                         CoroutineScope(Dispatchers.Default).launch {
                             val closer = WindowGroupCloser(groups, Any(), {}, { exiting = true })
-                            // Production's closeConnection: the cancelled quit is caught here, so
+                            // Production's closeConnection: the cancelled quit is caught here, so only close()'s teardown stops the tab.
                             closer.closeTab(tab) { state ->
-                                // only the teardown inside close() can stop the tab.
                                 runCatching { (state.screen as? GameScreen.ConnectedGameState)?.viewModel?.close() }
                             }
                             closing.complete(Unit)
@@ -1332,40 +1326,50 @@ class WindowGroupTabsTest {
         }
 
     @Test
-    fun `removing an earlier tab never shows its stale title or close button`() =
+    fun `removing a background tab never shows its stale title or close button`() =
         runComposeUiTest {
-            val (first, second) = List(2) { GameState() }
-            val titles = mutableMapOf(first to MutableSharedFlow<String>(replay = 1), second to MutableSharedFlow<String>())
-            val tabs = mutableStateOf(listOf(first, second))
-            val active = mutableStateOf(first)
+            val tabs = List(3) { GameState() }
+            val titles = tabs.associateWith { MutableSharedFlow<String>(replay = 1) }
+            val open = mutableStateOf(tabs)
+            val active = mutableStateOf(tabs[2])
             val closed = mutableListOf<GameState>()
             setContent {
                 Column {
                     val subtitle by rememberTabSubtitle(active.value) { titles.getValue(it) }
                     BasicText(subtitle, Modifier.testTag("window-title"))
-                    GameWindowTabStrip(
-                        tabs.value,
-                        active.value,
-                        { active.value = it },
-                        { closed += it },
-                        {},
-                        Color.Black,
-                        Color.Black,
-                        TextStyle.Default,
-                        { titles.getValue(it) },
-                    )
+                    if (open.value.size > 1) {
+                        GameWindowTabStrip(
+                            open.value,
+                            active.value,
+                            { active.value = it },
+                            { closed += it },
+                            {},
+                            Color.Black,
+                            Color.Black,
+                            TextStyle.Default,
+                            { titles.getValue(it) },
+                        )
+                    }
                 }
             }
-            titles.getValue(first).tryEmit("Alpha")
+            titles.getValue(tabs[0]).tryEmit("Alpha")
+            titles.getValue(tabs[2]).tryEmit("Gamma")
             waitForIdle()
-            assertEquals(2, onAllNodesWithText("Alpha").fetchSemanticsNodes().size) // the window title and the row
-            // The next tab's title is still gated: neither its row nor the window title may show the removed tab's title.
-            tabs.value = listOf(second)
-            active.value = second
+            assertEquals(2, onAllNodesWithText("Gamma").fetchSemanticsNodes().size) // the window title and its row
+            // The next row's title stays gated, so it must not inherit the removed background tab's title.
+            open.value = listOf(tabs[1], tabs[2])
             waitForIdle()
             onNodeWithText("Alpha").assertDoesNotExist()
-            onNodeWithTag("window-title").assertTextEquals("loading")
+            assertEquals(1, onAllNodesWithText("loading").fetchSemanticsNodes().size)
             onAllNodesWithText("×", useUnmergedTree = true)[0].performClick()
-            assertEquals(listOf(second), closed)
+            assertEquals(listOf(tabs[1]), closed)
+            // Selecting the gated tab resets the subtitle instead of keeping the previous tab's title.
+            onNodeWithText("loading").performClick()
+            waitForIdle()
+            onNodeWithTag("window-title").assertTextEquals("loading")
+            // One tab left: production hides the strip, so this fixture must too.
+            open.value = listOf(tabs[1])
+            waitForIdle()
+            onNodeWithText("×").assertDoesNotExist()
         }
 }
