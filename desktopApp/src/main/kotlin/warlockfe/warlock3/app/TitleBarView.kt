@@ -4,6 +4,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -38,6 +40,33 @@ import warlockfe.warlock3.compose.generated.resources.Res
 import warlockfe.warlock3.compose.generated.resources.space_dashboard
 import warlockfe.warlock3.compose.generated.resources.space_dashboard_filled
 
+/**
+ * The title bar's open-menu state, kept plain so it can be tested on the JVM the desktop tests run
+ * on: Jewel ships Java 25 bytecode, which those tests cannot load. [trigger] closes the open menu
+ * before running the item so a menu action cannot leave its popup showing.
+ */
+internal class TitleBarMenuState {
+    var openMenu by mutableStateOf<String?>(null)
+        private set
+
+    fun toggle(title: String) {
+        openMenu = if (openMenu == title) null else title
+    }
+
+    fun switchOnHover(title: String) {
+        if (openMenu != null) openMenu = title
+    }
+
+    fun dismiss() {
+        openMenu = null
+    }
+
+    fun trigger(item: AppMenuItem) {
+        openMenu = null
+        item.onClick()
+    }
+}
+
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun DecoratedWindowScope.TitleBarView(
@@ -53,10 +82,9 @@ internal fun DecoratedWindowScope.TitleBarView(
     menus: List<AppMenu>,
 ) {
     WarlockTitleBar {
-        Row(
-            modifier = Modifier.align(Alignment.Start).padding(start = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        // The Windows toggle and menu triggers scroll when the window is too narrow, so the New tab
+        // pill keeps its full label and click target at the 240.dp minimum.
+        val menuContent: @Composable () -> Unit = {
             if (isConnected) {
                 val windowsShape = RoundedCornerShape(5.dp)
                 val contentColor = LocalContentColor.current
@@ -92,19 +120,19 @@ internal fun DecoratedWindowScope.TitleBarView(
             }
             // Compose's native MenuBar is AWT, which a Tao window does not have, so every OS gets
             // the menus as popups in the title bar.
-            var openMenu by remember { mutableStateOf<String?>(null) }
+            val menuState = remember { TitleBarMenuState() }
             menus.forEach { menu ->
                 Box {
                     MenuTriggerButton(
                         text = menu.title,
                         // Hover switches menus only while one is already open (matching a menu bar).
-                        onHover = { if (openMenu != null) openMenu = menu.title },
-                        onClick = { openMenu = if (openMenu == menu.title) null else menu.title },
+                        onHover = { menuState.switchOnHover(menu.title) },
+                        onClick = { menuState.toggle(menu.title) },
                     )
-                    if (openMenu == menu.title) {
+                    if (menuState.openMenu == menu.title) {
                         PopupMenu(
                             onDismissRequest = {
-                                openMenu = null
+                                menuState.dismiss()
                                 true
                             },
                             horizontalAlignment = Alignment.Start,
@@ -116,10 +144,7 @@ internal fun DecoratedWindowScope.TitleBarView(
                                     selectableItem(
                                         selected = false,
                                         enabled = item.enabled,
-                                        onClick = {
-                                            openMenu = null
-                                            item.onClick()
-                                        },
+                                        onClick = { menuState.trigger(item) },
                                     ) {
                                         Text(item.label)
                                     }
@@ -128,6 +153,20 @@ internal fun DecoratedWindowScope.TitleBarView(
                         }
                     }
                 }
+            }
+        }
+        Row(
+            modifier = Modifier.align(Alignment.Start).padding(start = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                modifier =
+                    Modifier
+                        .weight(1f, fill = false)
+                        .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                menuContent()
             }
             // Visible on every screen, including a single-tab one where the tab strip (and its "+") is hidden.
             Spacer(Modifier.width(6.dp))

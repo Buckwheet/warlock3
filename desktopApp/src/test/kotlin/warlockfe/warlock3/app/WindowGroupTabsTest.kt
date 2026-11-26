@@ -1428,4 +1428,17 @@ class WindowGroupTabsTest {
                 }
             }
         }
+
+    @Test
+    fun `trigger closes the open menu before running the item`() {
+        val menu = TitleBarMenuState()
+        menu.toggle("File")
+        assertEquals("File", menu.openMenu)
+
+        var clicked = false
+        menu.trigger(AppMenuItem("New tab", onClick = { clicked = true }))
+
+        assertNull(menu.openMenu)
+        assertTrue(clicked)
+    }
 }
