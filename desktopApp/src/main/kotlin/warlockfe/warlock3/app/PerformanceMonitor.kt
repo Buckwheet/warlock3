@@ -79,7 +79,12 @@ internal class PerformanceMonitor(
     private val sampleHistory = ArrayDeque<PerformanceSample>()
     private val _state = MutableStateFlow(PerformanceUiState(enabled = initialEnabled))
     val state: StateFlow<PerformanceUiState> = _state.asStateFlow()
-    private var gcBaseline = GcTotals(0, 0)
+
+    // Two independent intervals: the periodic CSV sampler owns gcBaseline, while each manual sample
+    // measures from (and advances) manualGcBaseline, so clicking Sample now repeatedly neither
+    // re-reports the same GC work nor consumes the CSV row's interval.
+    private var gcBaseline: GcTotals? = null
+    private var manualGcBaseline: GcTotals? = null
 
     init {
         StreamProfiling.enabled = initialEnabled
@@ -89,7 +94,12 @@ internal class PerformanceMonitor(
     fun setEnabled(enabled: Boolean) {
         synchronized(lock) {
             StreamProfiling.enabled = enabled
-            if (enabled) gcBaseline = readGcTotals() // baseline now, not the process's whole GC history
+            if (enabled) {
+                // Baseline now, not the process's whole GC history.
+                val totals = readGcTotals()
+                gcBaseline = totals
+                manualGcBaseline = totals
+            }
             _state.value = _state.value.copy(enabled = enabled)
         }
     }
@@ -125,9 +135,9 @@ internal class PerformanceMonitor(
     }
 
     /**
-     * Takes one measurement. [advanceGcBaseline] is true only for the periodic CSV sampler: a manual
-     * sample must not consume the interval, or the next CSV row would undercount the GC work since
-     * the previous row.
+     * Takes one measurement. [advanceGcBaseline] is true only for the periodic CSV sampler, which
+     * owns the CSV interval; a manual sample measures and advances its own interval, so it neither
+     * re-reports work nor consumes the interval the next CSV row is measured against.
      */
     fun sample(
         windowCount: Int,
@@ -141,8 +151,9 @@ internal class PerformanceMonitor(
         val threads = ManagementFactory.getThreadMXBean().threadCount
         synchronized(lock) {
             val totals = readGcTotals()
-            val delta = gcDelta(gcBaseline, totals)
-            if (advanceGcBaseline) gcBaseline = totals
+            // An unset baseline means the interval starts here: no work has accrued yet.
+            val delta = gcDelta((if (advanceGcBaseline) gcBaseline else manualGcBaseline) ?: totals, totals)
+            if (advanceGcBaseline) gcBaseline = totals else manualGcBaseline = totals
             val sample =
                 PerformanceSample(
                     timestamp = Instant.now().toString(),
@@ -173,7 +184,9 @@ internal class PerformanceMonitor(
             reports.clear()
             stallEvents.clear()
             sampleHistory.clear()
-            gcBaseline = readGcTotals()
+            val totals = readGcTotals()
+            gcBaseline = totals
+            manualGcBaseline = totals
             _state.value = PerformanceUiState(enabled = _state.value.enabled)
         }
     }
@@ -206,6 +219,11 @@ internal class PerformanceMonitor(
             formatDecimal(sample.frameMaxMs),
         ).joinToString(",")
 
+    // Serializes header creation and row appends. Cancelling the periodic sampler cannot cancel a
+    // blocking append already in progress, so a restarted sampler must wait for it rather than race
+    // it and potentially truncate the file with a second header write.
+    private val csvLock = Any()
+
     /** Appends [sample] to [file], writing the header first when the file is new. */
     fun appendCsv(
         file: File,
@@ -214,8 +232,10 @@ internal class PerformanceMonitor(
         runCatching {
             // A fresh install can have no user-data directory at all yet.
             file.parentFile?.mkdirs()
-            if (!file.exists()) file.writeText("$csvHeader\n")
-            file.appendText("${toCsvRow(sample)}\n")
+            synchronized(csvLock) {
+                if (!file.exists()) file.writeText("$csvHeader\n")
+                file.appendText("${toCsvRow(sample)}\n")
+            }
         }.isSuccess
 
     fun formatReport(): String {

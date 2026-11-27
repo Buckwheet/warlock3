@@ -144,7 +144,9 @@ class StreamWorkQueue(
         channel.send {
             val depth = pending.decrementAndFetch()
             val waited = submittedAt.elapsedNow()
-            if (waited >= StreamProfiling.stallThreshold) {
+            // Re-check the switch: this op was admitted while profiling was on, but Stop may have
+            // happened while it waited, and its consumer must not publish a stall after that.
+            if (waited >= StreamProfiling.stallThreshold && StreamProfiling.enabled) {
                 // The stall happened in roughly [now - waited, now]; match that window against a
                 // GC/safepoint pause in the JVM log.
                 val endedAt = Clock.System.now()
@@ -206,7 +208,7 @@ private class ProfileStats {
     ) {
         val elapsed = windowStart.elapsedNow()
         if (elapsed < StreamProfiling.reportInterval) return
-        if (count > 0) {
+        if (count > 0 && StreamProfiling.enabled) {
             val breakdown =
                 execByLabel.entries
                     .sortedByDescending { it.value }

@@ -10,6 +10,10 @@ import warlockfe.warlock3.compose.ui.window.StreamProfileSnapshot
 import warlockfe.warlock3.compose.ui.window.StreamProfiling
 import warlockfe.warlock3.compose.ui.window.StreamStallEvent
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -149,10 +153,9 @@ class PerformanceMonitorTest {
         assertTrue(sample.threads > 0)
         assertTrue(sample.heapCommittedMb > 0)
         assertTrue(sample.gcCount >= 0)
-        assertTrue(sample.gcDeltaCount >= 0)
-        assertTrue(sample.gcDeltaTimeMs >= 0)
-        // The monitor started with a zero baseline, so the first sample's delta is the whole history.
-        assertEquals(sample.gcCount, sample.gcDeltaCount)
+        // The first manual sample opens its own interval, so no work has accrued in it yet.
+        assertEquals(0, sample.gcDeltaCount)
+        assertEquals(0, sample.gcDeltaTimeMs)
         assertEquals(listOf(sample), monitor.state.value.samples)
 
         repeat(70) { monitor.sample(0, 0, 0) }
@@ -246,6 +249,42 @@ class PerformanceMonitorTest {
     }
 
     @Test
+    fun `concurrent CSV writers create one header and keep every row`() {
+        val monitor = PerformanceMonitor()
+        val dir = Files.createTempDirectory("perf-csv-writers")
+        val file = dir.resolve("perf.csv").toFile()
+        val writers = 4
+        val rowsPerWriter = 25
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(writers)
+        val failures = AtomicInteger()
+        try {
+            // A cancelled sampler can leave a blocking append running while a restart begins, so two
+            // writers may race on a file neither has created yet. Every row must survive.
+            repeat(writers) { writer ->
+                thread {
+                    start.await()
+                    repeat(rowsPerWriter) {
+                        if (!monitor.appendCsv(file, sampleWith(frameMaxMs = writer.toDouble()))) {
+                            failures.incrementAndGet()
+                        }
+                    }
+                    done.countDown()
+                }
+            }
+            start.countDown()
+            assertTrue(done.await(10, TimeUnit.SECONDS), "CSV writers did not finish")
+            assertEquals(0, failures.get())
+
+            val lines = file.readLines()
+            assertEquals(writers * rowsPerWriter + 1, lines.size)
+            assertEquals(1, lines.count { it == monitor.csvHeader })
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun `manual samples leave the CSV GC interval untouched`() {
         var totals = GcTotals(1, 10)
         val monitor = PerformanceMonitor(gcReader = { totals })
@@ -264,6 +303,25 @@ class PerformanceMonitorTest {
         totals = GcTotals(7, 80)
         val next = monitor.sample(0, 0, 0, advanceGcBaseline = true)
         assertEquals(GcTotals(1, 10), GcTotals(next.gcDeltaCount, next.gcDeltaTimeMs))
+    }
+
+    @Test
+    fun `repeated manual samples only report work since the previous manual sample`() {
+        var totals = GcTotals(10, 100)
+        val monitor = PerformanceMonitor(gcReader = { totals })
+
+        // Profiling was never started, so Sample now must not report the process's whole history.
+        val first = monitor.sample(0, 0, 0)
+        assertEquals(GcTotals(0, 0), GcTotals(first.gcDeltaCount, first.gcDeltaTimeMs))
+
+        // With the counters unchanged, the next click reports no new GC work rather than the same
+        // interval a second time.
+        val second = monitor.sample(0, 0, 0)
+        assertEquals(GcTotals(0, 0), GcTotals(second.gcDeltaCount, second.gcDeltaTimeMs))
+
+        totals = GcTotals(12, 130)
+        val third = monitor.sample(0, 0, 0)
+        assertEquals(GcTotals(2, 30), GcTotals(third.gcDeltaCount, third.gcDeltaTimeMs))
     }
 
     @OptIn(ExperimentalTestApi::class)

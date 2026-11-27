@@ -116,4 +116,36 @@ class StreamProfilingTest {
                 scope.cancel()
             }
         }
+
+    @Test
+    fun `disabling while ops are queued suppresses their later stalls and reports`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val queue = StreamWorkQueue(scope)
+            val stallCalls = AtomicInteger()
+            val reportCalls = AtomicInteger()
+            StreamProfiling.onStall = { stallCalls.incrementAndGet() }
+            StreamProfiling.onReport = { reportCalls.incrementAndGet() }
+            val started = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            try {
+                queue.submit("blocker") {
+                    started.complete(Unit)
+                    gate.await()
+                }
+                started.await()
+                // Admitted while profiling is on, so it is wrapped; it runs only after Stop.
+                queue.submit("queued") {}
+                // Past both the stall threshold and the report window before profiling is stopped.
+                delay(StreamProfiling.reportInterval.inWholeMilliseconds + 100)
+                StreamProfiling.enabled = false
+                gate.complete(Unit)
+                queue.awaitFlushed()
+
+                assertEquals(0, stallCalls.get(), "a stall was published after Stop profiling")
+                assertEquals(0, reportCalls.get(), "a report was published after Stop profiling")
+            } finally {
+                scope.cancel()
+            }
+        }
 }
