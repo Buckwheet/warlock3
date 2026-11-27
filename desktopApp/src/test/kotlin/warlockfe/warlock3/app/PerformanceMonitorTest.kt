@@ -1,5 +1,11 @@
 package warlockfe.warlock3.app
 
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.runComposeUiTest
 import warlockfe.warlock3.compose.ui.window.StreamProfileSnapshot
 import warlockfe.warlock3.compose.ui.window.StreamProfiling
 import warlockfe.warlock3.compose.ui.window.StreamStallEvent
@@ -220,11 +226,11 @@ class PerformanceMonitorTest {
     }
 
     @Test
-    fun `appendCsv writes the header once then appends rows`() {
+    fun `appendCsv creates a missing data directory`() {
         val monitor = PerformanceMonitor()
-        // A fresh path (not an already-created file) so the first append writes the header.
+        // A fresh install can reach the sampler before its user-data directory exists.
         val dir = Files.createTempDirectory("perf-monitor-test")
-        val file = dir.resolve("perf.csv").toFile()
+        val file = dir.resolve("missing/nested/perf.csv").toFile()
         try {
             assertTrue(monitor.appendCsv(file, sampleWith()))
             assertTrue(monitor.appendCsv(file, sampleWith(fps = 30.0)))
@@ -238,4 +244,70 @@ class PerformanceMonitorTest {
             dir.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun `manual samples leave the CSV GC interval untouched`() {
+        var totals = GcTotals(1, 10)
+        val monitor = PerformanceMonitor(gcReader = { totals })
+        monitor.setEnabled(true)
+        totals = GcTotals(4, 40)
+
+        val manual = monitor.sample(0, 0, 0)
+        assertEquals(GcTotals(3, 30), GcTotals(manual.gcDeltaCount, manual.gcDeltaTimeMs))
+
+        // The CSV row still reports everything since the previous row, not just what the manual sample left.
+        totals = GcTotals(6, 70)
+        val csv = monitor.sample(0, 0, 0, advanceGcBaseline = true)
+        assertEquals(GcTotals(5, 60), GcTotals(csv.gcDeltaCount, csv.gcDeltaTimeMs))
+
+        // Only a row that advanced the baseline shortens the next interval.
+        totals = GcTotals(7, 80)
+        val next = monitor.sample(0, 0, 0, advanceGcBaseline = true)
+        assertEquals(GcTotals(1, 10), GcTotals(next.gcDeltaCount, next.gcDeltaTimeMs))
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `frame samples continue after the window switches tabs`() =
+        runComposeUiTest {
+            // The collector awaits every frame by design; let the test drive them explicitly.
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            val active = mutableIntStateOf(0)
+            val profiling = mutableStateOf(true)
+            setContent {
+                // The window owns frame timing; only the selected tab is composed, as TabbedContent does.
+                FrameTimingEffect(monitor, enabled = profiling.value)
+                key(active.value) { BasicText("tab ${active.value}") }
+            }
+            repeat(3) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            assertTrue(monitor.state.value.fps > 0)
+
+            active.value = 1
+            mainClock.advanceTimeByFrame() // apply the tab switch: the old tab's composition is gone
+            waitForIdle()
+            monitor.reset()
+            assertEquals(0.0, monitor.state.value.fps)
+
+            repeat(3) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            assertTrue(monitor.state.value.fps > 0, "frame timing stopped when the tab changed")
+
+            // Leave no collector running: the test's coroutine scope must still drain.
+            profiling.value = false
+            mainClock.advanceTimeByFrame()
+            waitForIdle()
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `frame timing installs no callback while profiling is off`() =
+        runComposeUiTest {
+            val monitor = PerformanceMonitor()
+            setContent { FrameTimingEffect(monitor, enabled = false) }
+            repeat(3) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            assertEquals(0.0, monitor.state.value.fps)
+        }
 }

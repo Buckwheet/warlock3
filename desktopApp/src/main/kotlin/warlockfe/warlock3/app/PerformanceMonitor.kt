@@ -69,6 +69,8 @@ internal fun formatDecimal(value: Double): String = ((value * 10).roundToLong() 
  */
 internal class PerformanceMonitor(
     initialEnabled: Boolean = false,
+    // Injectable so tests can drive the interval arithmetic without waiting on a real collector.
+    private val gcReader: () -> GcTotals = ::readManagementGcTotals,
 ) {
     private val lock = Any()
     private val frames = ArrayDeque<Long>()
@@ -122,10 +124,16 @@ internal class PerformanceMonitor(
         }
     }
 
+    /**
+     * Takes one measurement. [advanceGcBaseline] is true only for the periodic CSV sampler: a manual
+     * sample must not consume the interval, or the next CSV row would undercount the GC work since
+     * the previous row.
+     */
     fun sample(
         windowCount: Int,
         tabCount: Int,
         connectedTabCount: Int,
+        advanceGcBaseline: Boolean = false,
     ): PerformanceSample {
         val memory = ManagementFactory.getMemoryMXBean()
         val heap = memory.heapMemoryUsage
@@ -134,7 +142,7 @@ internal class PerformanceMonitor(
         synchronized(lock) {
             val totals = readGcTotals()
             val delta = gcDelta(gcBaseline, totals)
-            gcBaseline = totals
+            if (advanceGcBaseline) gcBaseline = totals
             val sample =
                 PerformanceSample(
                     timestamp = Instant.now().toString(),
@@ -204,6 +212,8 @@ internal class PerformanceMonitor(
         sample: PerformanceSample,
     ): Boolean =
         runCatching {
+            // A fresh install can have no user-data directory at all yet.
+            file.parentFile?.mkdirs()
             if (!file.exists()) file.writeText("$csvHeader\n")
             file.appendText("${toCsvRow(sample)}\n")
         }.isSuccess
@@ -236,9 +246,11 @@ internal class PerformanceMonitor(
         }
     }
 
-    private fun readGcTotals(): GcTotals =
-        GcTotals(
-            ManagementFactory.getGarbageCollectorMXBeans().sumOf { it.collectionCount.coerceAtLeast(0) },
-            ManagementFactory.getGarbageCollectorMXBeans().sumOf { it.collectionTime.coerceAtLeast(0) },
-        )
+    private fun readGcTotals(): GcTotals = gcReader()
 }
+
+private fun readManagementGcTotals(): GcTotals =
+    GcTotals(
+        ManagementFactory.getGarbageCollectorMXBeans().sumOf { it.collectionCount.coerceAtLeast(0) },
+        ManagementFactory.getGarbageCollectorMXBeans().sumOf { it.collectionTime.coerceAtLeast(0) },
+    )

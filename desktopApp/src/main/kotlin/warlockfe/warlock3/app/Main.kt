@@ -326,6 +326,8 @@ private class WarlockCommand : CliktCommand() {
                                 windowGroups.size,
                                 allGames.size,
                                 allGames.count { it.screen is GameScreen.ConnectedGameState },
+                                // This sampler is the CSV series, so it owns the GC interval baseline.
+                                advanceGcBaseline = true,
                             )
                         perfLogger.i { performanceMonitor.formatSummary(sample) }
                         withContext(Dispatchers.IO) {
@@ -529,6 +531,13 @@ private class WarlockCommand : CliktCommand() {
                             onPreviewKeyEvent = group.activeDockHost::cancelDragOnEscape,
                         ) {
                             Column(Modifier.fillMaxSize()) {
+                                // Frame timing belongs to the window, not a tab: the composition
+                                // below mounts only the selected tab, so a collector there would
+                                // stop sampling whenever the user switches tabs.
+                                FrameTimingEffect(
+                                    performanceMonitor,
+                                    perfState.enabled && windowGroups.firstOrNull { !it.closing } === group,
+                                )
                                 CompositionLocalProvider(
                                     LocalSkin provides skin,
                                     // A copy that cannot open the system clipboard must not crash us.

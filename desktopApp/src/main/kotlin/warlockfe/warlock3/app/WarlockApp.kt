@@ -34,6 +34,25 @@ import warlockfe.warlock3.core.prefs.export.WarlockExportFile
 import warlockfe.warlock3.core.sge.SgeSettings
 
 @Composable
+internal fun FrameTimingEffect(
+    monitor: PerformanceMonitor,
+    enabled: Boolean,
+) {
+    // Composed by the window, never by a tab: only the selected tab is mounted, so a collector that
+    // lived with the tab would stop sampling the moment the user switches tabs. With profiling off
+    // nothing is composed, so no frame callback runs at all.
+    if (!enabled) return
+    LaunchedEffect(monitor) {
+        var last = withFrameNanos { it }
+        while (true) {
+            val now = withFrameNanos { it }
+            monitor.recordFrameNanos(now - last)
+            last = now
+        }
+    }
+}
+
+@Composable
 internal fun DecoratedWindowScope.WarlockApp(
     title: String,
     warlockVersion: String,
@@ -95,21 +114,6 @@ internal fun DecoratedWindowScope.WarlockApp(
 
     var showAboutDialog by remember { mutableStateOf(false) }
     var showPerformanceDialog by remember { mutableStateOf(false) }
-    val perfState by remember(performanceMonitor) {
-        performanceMonitor?.state ?: MutableStateFlow(PerformanceUiState())
-    }.collectAsState()
-    // Only the first window drives frame timing, so N tabs do not each sample the same frames.
-    // With profiling off the effect is never composed, so no frame callback runs at all.
-    if (performanceMonitor != null && perfState.enabled && gameState === games.firstOrNull()) {
-        LaunchedEffect(performanceMonitor) {
-            var last = withFrameNanos { it }
-            while (true) {
-                val now = withFrameNanos { it }
-                performanceMonitor.recordFrameNanos(now - last)
-                last = now
-            }
-        }
-    }
     var sideBarVisible by remember { mutableStateOf(false) }
     val wraythFileLauncher =
         rememberFilePickerLauncher(
