@@ -1,5 +1,6 @@
 package warlockfe.warlock3.compose.ui.window
 
+import kotlin.concurrent.Volatile
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -15,11 +16,17 @@ import kotlin.time.Duration.Companion.seconds
  * log tag.
  */
 object StreamProfiling {
+    // Written from the desktop UI thread (Help -> Performance) and read from every connection's
+    // consumer coroutine on Dispatchers.Default; @Volatile publishes the switch and callbacks.
+    @Volatile
     var enabled: Boolean = false
 
     // Optional consumers of the summaries and stalls the queue already produces, so the desktop
     // performance monitor can surface them without the queue knowing about the UI.
+    @Volatile
     var onReport: ((StreamProfileSnapshot) -> Unit)? = null
+
+    @Volatile
     var onStall: ((StreamStallEvent) -> Unit)? = null
 
     val reportInterval = 5.seconds
