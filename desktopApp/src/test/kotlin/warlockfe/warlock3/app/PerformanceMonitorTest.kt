@@ -21,11 +21,14 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class PerformanceMonitorTest {
@@ -300,37 +303,148 @@ class PerformanceMonitorTest {
         val file = dir.resolve("perf.csv").toFile()
         val firstHeld = CountDownLatch(1)
         val releaseFirst = CountDownLatch(1)
-        val isFirstWriter = AtomicBoolean(true)
+        val secondSampled = CountDownLatch(1)
+        val firstSample = AtomicBoolean(true)
+        val inHook = AtomicBoolean(true)
         var totals = 0L
-        // A cancelled sampler can resume after the sampler that replaced it and still be ahead in
-        // line for the lock; holding its pre-lock point makes that reorder visible.
         val monitor =
             PerformanceMonitor(
-                gcReader = { GcTotals(++totals, 0) },
-                beforeCsvLock = {
-                    if (isFirstWriter.compareAndSet(true, false)) {
+                gcReader = {
+                    val value = ++totals
+                    // Only the second sample can observe this: the first writer is parked between
+                    // its sample and its append while the second writer is started.
+                    if (!firstSample.compareAndSet(true, false)) secondSampled.countDown()
+                    GcTotals(value, 0)
+                },
+                // The boundary that matters is after sampling: a writer waiting at the lock or
+                // sampling outside it would reorder rows against the append.
+                afterCsvSample = {
+                    if (inHook.compareAndSet(true, false)) {
                         firstHeld.countDown()
                         releaseFirst.await()
                     }
                 },
             )
-        val first = thread { monitor.sampleAndAppend(file, 1, 1, 0) }
+        monitor.setEnabled(true)
+        firstSample.set(true) // ignore setEnabled's baseline read
+        val runId = monitor.state.value.runId
+        val first = thread { monitor.sampleAndAppend(file, 1, 1, 0, runId) }
         try {
-            assertTrue(firstHeld.await(5, TimeUnit.SECONDS), "first writer never reached the lock")
-            // The restarted sampler runs to completion while the first one is held.
-            monitor.sampleAndAppend(file, 2, 2, 0)
+            assertTrue(firstHeld.await(5, TimeUnit.SECONDS), "first writer never reached the append boundary")
+            val second = thread { monitor.sampleAndAppend(file, 2, 2, 0, runId) }
+            try {
+                // Sampling under the lock is what keeps rows ordered: while the first writer is
+                // between its sample and append, the second cannot take a sample of its own.
+                assertFalse(
+                    secondSampled.await(250, TimeUnit.MILLISECONDS),
+                    "the second writer sampled outside the CSV lock",
+                )
+            } finally {
+                releaseFirst.countDown()
+                second.join(5_000)
+            }
         } finally {
             releaseFirst.countDown()
             first.join(5_000)
         }
         try {
-            // Sampling under the lock means the sample written second has the higher GC counter.
             val lines = file.readLines()
             val gcColumn = lines.first().split(",").indexOf("gcCount")
             val counts = lines.drop(1).map { it.split(",")[gcColumn].toLong() }
             assertEquals(2, counts.size)
             assertEquals(counts.sorted(), counts)
         } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a sampler stopped while waiting for the CSV lock takes no sample`() {
+        val dir = Files.createTempDirectory("perf-csv-stopped")
+        val file = dir.resolve("perf.csv").toFile()
+        val held = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        val result = AtomicReference<Pair<PerformanceSample, Boolean>?>()
+        var totals = 0L
+        val monitor =
+            PerformanceMonitor(
+                gcReader = { GcTotals(++totals, 0) },
+                beforeCsvLock = {
+                    held.countDown()
+                    release.await()
+                },
+            )
+        monitor.setEnabled(true)
+        val writer =
+            thread {
+                result.set(monitor.sampleAndAppend(file, 1, 1, 0, monitor.state.value.runId))
+                done.countDown()
+            }
+        try {
+            assertTrue(held.await(5, TimeUnit.SECONDS), "the sampler never reached the lock")
+            monitor.setEnabled(false)
+            release.countDown()
+            assertTrue(done.await(5, TimeUnit.SECONDS), "the sampler did not finish")
+            assertNull(result.get(), "a sampler from the stopped run published a sample")
+            assertTrue(
+                monitor.state.value.samples
+                    .isEmpty(),
+            )
+            assertFalse(file.exists(), "a sampler from the stopped run appended a row")
+        } finally {
+            release.countDown()
+            writer.join(5_000)
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a sampler from a stopped run cannot publish after a restart`() {
+        val dir = Files.createTempDirectory("perf-csv-restart")
+        val file = dir.resolve("perf.csv").toFile()
+        val held = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        val result = AtomicReference<Pair<PerformanceSample, Boolean>?>()
+        var totals = 0L
+        val monitor =
+            PerformanceMonitor(
+                gcReader = { GcTotals(++totals, 0) },
+                beforeCsvLock = {
+                    held.countDown()
+                    release.await()
+                },
+            )
+        monitor.setEnabled(true)
+        val staleRun = monitor.state.value.runId
+        val writer =
+            thread {
+                result.set(monitor.sampleAndAppend(file, 1, 1, 0, staleRun))
+                done.countDown()
+            }
+        try {
+            assertTrue(held.await(5, TimeUnit.SECONDS), "the sampler never reached the lock")
+            monitor.setEnabled(false)
+            monitor.setEnabled(true)
+            val freshRun = monitor.state.value.runId
+            assertTrue(freshRun != staleRun, "the restart reused the stopped run's identity")
+            release.countDown()
+            assertTrue(done.await(5, TimeUnit.SECONDS), "the sampler did not finish")
+            assertNull(result.get(), "a sampler from the stopped run published after the restart")
+            assertTrue(
+                monitor.state.value.samples
+                    .isEmpty(),
+            )
+            assertFalse(file.exists(), "a sampler from the stopped run appended after the restart")
+
+            // The restarted run can still take and append its own sample.
+            val fresh = monitor.sampleAndAppend(file, 1, 1, 0, freshRun)
+            assertNotNull(fresh)
+            assertEquals(listOf(monitor.csvHeader, monitor.toCsvRow(fresh.first)), file.readLines())
+        } finally {
+            release.countDown()
+            writer.join(5_000)
             dir.toFile().deleteRecursively()
         }
     }

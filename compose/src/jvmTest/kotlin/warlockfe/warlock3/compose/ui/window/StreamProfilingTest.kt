@@ -1,5 +1,8 @@
 package warlockfe.warlock3.compose.ui.window
 
+import co.touchlab.kermit.LogWriter
+import co.touchlab.kermit.Logger
+import co.touchlab.kermit.Severity
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -9,6 +12,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -145,6 +150,80 @@ class StreamProfilingTest {
                 assertEquals(0, stallCalls.get(), "a stall was published after Stop profiling")
                 assertEquals(0, reportCalls.get(), "a report was published after Stop profiling")
             } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `Stop while a summary or stall is being logged suppresses its callback`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val queue = StreamWorkQueue(scope)
+            val stallCalls = AtomicInteger()
+            val reportCalls = AtomicInteger()
+            StreamProfiling.onStall = { stallCalls.incrementAndGet() }
+            StreamProfiling.onReport = { reportCalls.incrementAndGet() }
+            val stallLogging = CountDownLatch(1)
+            val releaseStall = CountDownLatch(1)
+            val reportLogging = CountDownLatch(1)
+            val releaseReport = CountDownLatch(1)
+            val savedWriters = Logger.config.logWriterList
+            Logger.setLogWriters(
+                object : LogWriter() {
+                    override fun log(
+                        severity: Severity,
+                        message: String,
+                        tag: String,
+                        throwable: Throwable?,
+                    ) {
+                        if (tag != "StreamWorkQueue") return
+                        when {
+                            message.contains("STALL") -> {
+                                stallLogging.countDown()
+                                releaseStall.await()
+                            }
+
+                            " ops in " in message -> {
+                                reportLogging.countDown()
+                                releaseReport.await()
+                            }
+                        }
+                    }
+                },
+            )
+            val started = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            try {
+                queue.submit("blocker") {
+                    started.complete(Unit)
+                    gate.await()
+                }
+                started.await()
+                queue.submit("queued") {}
+                delay(60)
+                gate.complete(Unit)
+                assertTrue(stallLogging.await(5, TimeUnit.SECONDS), "the stall never reached the log writer")
+                // Stop and immediately restart while the line is being written. The op belongs to
+                // the old run, so neither its stall nor its window may reach the callbacks.
+                StreamProfiling.enabled = false
+                StreamProfiling.enabled = true
+                releaseStall.countDown()
+                queue.awaitFlushed()
+                assertEquals(0, stallCalls.get(), "a stall from the stopped run was published")
+
+                // Give the new run a window of its own, then stop while its report line is written.
+                queue.submit("warmup") {}
+                delay(StreamProfiling.reportInterval.inWholeMilliseconds + 100)
+                queue.submit("report") {}
+                assertTrue(reportLogging.await(5, TimeUnit.SECONDS), "the report never reached the log writer")
+                StreamProfiling.enabled = false
+                releaseReport.countDown()
+                queue.awaitFlushed()
+                assertEquals(0, reportCalls.get(), "a report from the stopped run was published")
+            } finally {
+                releaseStall.countDown()
+                releaseReport.countDown()
+                Logger.setLogWriters(savedWriters)
                 scope.cancel()
             }
         }

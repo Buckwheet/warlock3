@@ -16,10 +16,25 @@ import kotlin.time.Duration.Companion.seconds
  * log tag.
  */
 object StreamProfiling {
+    @Volatile
+    private var enabledValue: Boolean = false
+
+    // Identifies the current run. Work admitted under one run revalidates this after any delay (a
+    // logging call, a wait for a lock) before publishing, so a Stop -- or a Stop and restart -- cannot
+    // leak its events into the run that replaced it.
+    @Volatile
+    internal var activation: Long = 0
+        private set
+
     // Written from the desktop UI thread (Help -> Performance) and read from every connection's
     // consumer coroutine on Dispatchers.Default; @Volatile publishes the switch and callbacks.
-    @Volatile
-    var enabled: Boolean = false
+    var enabled: Boolean
+        get() = enabledValue
+        set(value) {
+            if (value == enabledValue) return
+            activation++
+            enabledValue = value
+        }
 
     // Optional consumers of the summaries and stalls the queue already produces, so the desktop
     // performance monitor can surface them without the queue knowing about the UI.

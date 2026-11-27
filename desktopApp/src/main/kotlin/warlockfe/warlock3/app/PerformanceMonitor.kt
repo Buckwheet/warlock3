@@ -38,6 +38,8 @@ internal data class PerformanceSample(
 /** What [PerformanceMonitor] publishes; every list is bounded in the monitor. */
 internal data class PerformanceUiState(
     val enabled: Boolean = false,
+    // Incremented on every enable/disable transition; a sampler revalidates it before taking a sample.
+    val runId: Long = 0L,
     val fps: Double = 0.0,
     val frameMaxMs: Double = 0.0,
     val streamReports: List<StreamProfileSnapshot> = emptyList(),
@@ -67,15 +69,17 @@ internal class PerformanceMonitor(
     initialEnabled: Boolean = false,
     // Injectable so tests can drive the interval arithmetic without waiting on a real collector.
     private val gcReader: () -> GcTotals = ::readManagementGcTotals,
-    // Runs before the CSV lock is taken, so a test can hold one writer at the ordering boundary.
+    // Runs before the CSV lock is taken, so a test can hold one writer at the entry to the lock.
     private val beforeCsvLock: () -> Unit = {},
+    // Runs after the sample is taken and before its row is appended, both inside the CSV lock.
+    private val afterCsvSample: () -> Unit = {},
 ) {
     private val lock = Any()
     private val frames = ArrayDeque<Long>()
     private val reports = ArrayDeque<StreamProfileSnapshot>()
     private val stallEvents = ArrayDeque<StreamStallEvent>()
     private val sampleHistory = ArrayDeque<PerformanceSample>()
-    private val _state = MutableStateFlow(PerformanceUiState(enabled = initialEnabled))
+    private val _state = MutableStateFlow(PerformanceUiState(enabled = initialEnabled, runId = if (initialEnabled) 1 else 0))
     val state: StateFlow<PerformanceUiState> = _state.asStateFlow()
 
     // The CSV sampler owns gcBaseline; manual samples advance their own interval.
@@ -89,14 +93,18 @@ internal class PerformanceMonitor(
 
     fun setEnabled(enabled: Boolean) {
         synchronized(lock) {
+            val current = _state.value
             StreamProfiling.enabled = enabled
+            // Every transition starts a new run, so a sampler (or a writer it left waiting for the
+            // CSV lock) that belongs to the old one can no longer publish into it.
+            if (current.enabled == enabled) return
             if (enabled) {
                 // Baseline now, not the process's whole GC history.
                 val totals = readGcTotals()
                 gcBaseline = totals
                 manualGcBaseline = totals
             }
-            _state.value = _state.value.copy(enabled = enabled)
+            _state.value = current.copy(enabled = enabled, runId = current.runId + 1)
         }
     }
 
@@ -183,7 +191,9 @@ internal class PerformanceMonitor(
             val totals = readGcTotals()
             gcBaseline = totals
             manualGcBaseline = totals
-            _state.value = PerformanceUiState(enabled = _state.value.enabled)
+            val current = _state.value
+            // Keep the run identity: resetting buffers must not admit a stale sampler.
+            _state.value = PerformanceUiState(enabled = current.enabled, runId = current.runId)
         }
     }
 
@@ -225,10 +235,16 @@ internal class PerformanceMonitor(
         windowCount: Int,
         tabCount: Int,
         connectedTabCount: Int,
-    ): Pair<PerformanceSample, Boolean> {
+        runId: Long,
+    ): Pair<PerformanceSample, Boolean>? {
         beforeCsvLock()
         return synchronized(csvLock) {
+            // Stop (or a restart) can land while this writer waited for the lock; it must not
+            // publish a sample into the run that replaced it or advance the new run's GC baseline.
+            val current = _state.value
+            if (!current.enabled || runId != current.runId) return@synchronized null
             val sample = sample(windowCount, tabCount, connectedTabCount, advanceGcBaseline = true)
+            afterCsvSample()
             sample to runCatching { writeCsv(file, sample) }.isSuccess
         }
     }

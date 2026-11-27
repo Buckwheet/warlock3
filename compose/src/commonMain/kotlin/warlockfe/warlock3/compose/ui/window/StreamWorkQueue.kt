@@ -139,6 +139,7 @@ class StreamWorkQueue(
             return
         }
         // Profiling enabled: wrap the op so the consumer records its queue-wait, exec time, and depth.
+        val activation = StreamProfiling.activation
         val submittedAt = TimeSource.Monotonic.markNow()
         pending.incrementAndFetch()
         channel.send {
@@ -153,13 +154,17 @@ class StreamWorkQueue(
                 logger.w {
                     "[$tag] STALL: '$label' waited $waited (queueDepth=$depth) ending $endedAt"
                 }
-                StreamProfiling.onStall?.invoke(
-                    StreamStallEvent(tag, label, waited.toMillisDouble(), depth, endedAt.toString()),
-                )
+                // Stop may complete while that line is written; only the run that admitted this op
+                // may publish it. Revalidating the activation also catches a Stop and restart.
+                if (StreamProfiling.activation == activation) {
+                    StreamProfiling.onStall?.invoke(
+                        StreamStallEvent(tag, label, waited.toMillisDouble(), depth, endedAt.toString()),
+                    )
+                }
             }
             val execMark = TimeSource.Monotonic.markNow()
             op()
-            stats.record(label = label, waited = waited, exec = execMark.elapsedNow(), depth = depth)
+            stats.record(label = label, waited = waited, exec = execMark.elapsedNow(), depth = depth, activation = activation)
             stats.maybeReport(logger, tag)
         }
     }
@@ -177,6 +182,7 @@ class StreamWorkQueue(
 // Accumulates work-queue timings and periodically logs a summary. Single-consumer-thread only.
 private class ProfileStats {
     private var windowStart = TimeSource.Monotonic.markNow()
+    private var windowActivation = -1L
     private var count = 0
     private var sumWait = Duration.ZERO
     private var maxWait = Duration.ZERO
@@ -191,7 +197,10 @@ private class ProfileStats {
         waited: Duration,
         exec: Duration,
         depth: Int,
+        activation: Long,
     ) {
+        // Never mix ops from different profiling runs in one window.
+        if (activation != windowActivation) reset(activation)
         count++
         sumWait += waited
         if (waited > maxWait) maxWait = waited
@@ -208,7 +217,8 @@ private class ProfileStats {
     ) {
         val elapsed = windowStart.elapsedNow()
         if (elapsed < StreamProfiling.reportInterval) return
-        if (count > 0 && StreamProfiling.enabled) {
+        val activation = windowActivation
+        if (count > 0 && StreamProfiling.enabled && StreamProfiling.activation == activation) {
             val breakdown =
                 execByLabel.entries
                     .sortedByDescending { it.value }
@@ -217,24 +227,29 @@ private class ProfileStats {
                 "[$tag] $count ops in $elapsed | queue-wait avg=${sumWait / count} max=$maxWait" +
                     " | exec avg=${sumExec / count} max=$maxExec | peakDepth=$maxDepth | $breakdown"
             }
-            StreamProfiling.onReport?.invoke(
-                StreamProfileSnapshot(
-                    tag = tag,
-                    ops = count,
-                    windowMs = elapsed.inWholeMilliseconds,
-                    avgWaitMs = (sumWait / count).toMillisDouble(),
-                    maxWaitMs = maxWait.toMillisDouble(),
-                    avgExecMs = (sumExec / count).toMillisDouble(),
-                    maxExecMs = maxExec.toMillisDouble(),
-                    peakDepth = maxDepth,
-                    topOps = breakdown,
-                ),
-            )
+            // Stop may complete while that line is written; only the run that took these samples
+            // may publish them. Revalidating the activation also catches a Stop and restart.
+            if (StreamProfiling.activation == activation) {
+                StreamProfiling.onReport?.invoke(
+                    StreamProfileSnapshot(
+                        tag = tag,
+                        ops = count,
+                        windowMs = elapsed.inWholeMilliseconds,
+                        avgWaitMs = (sumWait / count).toMillisDouble(),
+                        maxWaitMs = maxWait.toMillisDouble(),
+                        avgExecMs = (sumExec / count).toMillisDouble(),
+                        maxExecMs = maxExec.toMillisDouble(),
+                        peakDepth = maxDepth,
+                        topOps = breakdown,
+                    ),
+                )
+            }
         }
-        reset()
+        reset(StreamProfiling.activation)
     }
 
-    private fun reset() {
+    private fun reset(activation: Long) {
+        windowActivation = activation
         windowStart = TimeSource.Monotonic.markNow()
         count = 0
         sumWait = Duration.ZERO

@@ -316,19 +316,25 @@ private class WarlockCommand : CliktCommand() {
             // One sampler for the whole app, alive only while profiling is on: collecting the state
             // out here means switching profiling off cancels the loop, leaving no sampler running.
             val perfState by performanceMonitor.state.collectAsState()
+            val perfRun = perfState.runId
             if (perfState.enabled) {
-                LaunchedEffect(Unit) {
+                // Keyed on the run, so Stop cancels this sampler and a restart starts a fresh one.
+                LaunchedEffect(perfRun) {
                     while (true) {
-                        // Sample under the CSV lock so rows stay in sampling order.
-                        val (sample, written) =
+                        // Sample and append under the CSV lock so rows stay in sampling order.
+                        val result =
                             withContext(Dispatchers.IO) {
                                 performanceMonitor.sampleAndAppend(
                                     perfLogFile,
                                     windowGroups.size,
                                     allGames.size,
                                     allGames.count { it.screen is GameScreen.ConnectedGameState },
+                                    perfRun,
                                 )
                             }
+                        // A cancelled sampler that was waiting for the lock must not publish here.
+                        if (result == null) return@LaunchedEffect
+                        val (sample, written) = result
                         perfLogger.i { performanceMonitor.formatSummary(sample) }
                         if (!written) perfLogger.e { "Could not write $perfLogFile" }
                         delay(5.seconds)
