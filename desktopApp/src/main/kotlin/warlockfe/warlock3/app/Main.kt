@@ -160,6 +160,24 @@ internal fun openForwardedTab(
     if (group != null) group.addTab(tab, select = true) else addGroup(tab)
 }
 
+/**
+ * Wires the queue's profiling callbacks to [monitor] and registers their teardown, so the production
+ * cleanup can be exercised from tests: disable the monitor first (invalidating its run under the
+ * monitor lock) and only then disconnect the callbacks.
+ */
+internal fun registerPerformanceMonitor(
+    monitor: PerformanceMonitor,
+    cleanups: MutableList<() -> Unit>,
+) {
+    StreamProfiling.onReport = monitor::recordStreamReport
+    StreamProfiling.onStall = monitor::recordStall
+    cleanups += {
+        monitor.setEnabled(false)
+        StreamProfiling.onReport = null
+        StreamProfiling.onStall = null
+    }
+}
+
 private class WarlockCommand : CliktCommand() {
     val port: Int? by option("-p", "--port", help = "Port to connect to").int()
     val host: String? by option("-H", "--host", help = "Host to connect to")
@@ -222,14 +240,7 @@ private class WarlockCommand : CliktCommand() {
 
         // Live telemetry: `--profile` starts it, Help -> Performance toggles it, cleanups stops it.
         val performanceMonitor = PerformanceMonitor(initialEnabled = profile)
-        StreamProfiling.onReport = performanceMonitor::recordStreamReport
-        StreamProfiling.onStall = performanceMonitor::recordStall
-        cleanups += {
-            // Invalidate the run under the monitor lock before disconnecting the callbacks.
-            performanceMonitor.setEnabled(false)
-            StreamProfiling.onReport = null
-            StreamProfiling.onStall = null
-        }
+        registerPerformanceMonitor(performanceMonitor, cleanups)
         val perfLogFile = File(appDirs.getUserDataDir(), "perf-${ProcessHandle.current().pid()}.csv")
         val perfLogger = Logger.withTag("Perf")
 
@@ -321,16 +332,16 @@ private class WarlockCommand : CliktCommand() {
                 // Keyed on the run, so Stop cancels this sampler and a restart starts a fresh one.
                 LaunchedEffect(perfRun) {
                     while (true) {
+                        // Snapshot the live Compose state here: reading it from the IO thread can race
+                        // a tab change and see a rebuilt list or mismatched counts.
+                        val windows = windowGroups.size
+                        val tabsSnapshot = allGames.toList()
+                        val tabs = tabsSnapshot.size
+                        val connected = tabsSnapshot.count { it.screen is GameScreen.ConnectedGameState }
                         // Sample and append under the CSV lock so rows stay in sampling order.
                         val result =
                             withContext(Dispatchers.IO) {
-                                performanceMonitor.sampleAndAppend(
-                                    perfLogFile,
-                                    windowGroups.size,
-                                    allGames.size,
-                                    allGames.count { it.screen is GameScreen.ConnectedGameState },
-                                    perfRun,
-                                )
+                                performanceMonitor.sampleAndAppend(perfLogFile, windows, tabs, connected, perfRun)
                             }
                         // A cancelled sampler that was waiting for the lock must not publish here.
                         if (result == null) return@LaunchedEffect

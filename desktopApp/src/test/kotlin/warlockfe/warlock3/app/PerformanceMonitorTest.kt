@@ -637,17 +637,23 @@ class PerformanceMonitorTest {
         val monitor = PerformanceMonitor()
         monitor.setEnabled(true)
         val runId = monitor.state.value.runId
+        val cleanups = mutableListOf<() -> Unit>()
+        // Register through production's own wiring, so removing its teardown fails this test.
+        registerPerformanceMonitor(monitor, cleanups)
+        val installedStall = StreamProfiling.onStall!!
+        val installedReport = StreamProfiling.onReport!!
         val entered = CountDownLatch(2)
         val release = CountDownLatch(1)
+        // Hold each registered callback at its entry until the cleanup has run.
         StreamProfiling.onStall = {
             entered.countDown()
             release.await()
-            monitor.recordStall(it)
+            installedStall(it)
         }
         StreamProfiling.onReport = {
             entered.countDown()
             release.await()
-            monitor.recordStreamReport(it)
+            installedReport(it)
         }
         val emitters =
             listOf(
@@ -656,11 +662,9 @@ class PerformanceMonitorTest {
             )
         try {
             assertTrue(entered.await(5, TimeUnit.SECONDS), "emissions did not reach their callbacks")
-            // Production teardown order: disable the monitor (which invalidates the run under its
-            // own lock) before the callbacks are disconnected.
-            monitor.setEnabled(false)
-            StreamProfiling.onReport = null
-            StreamProfiling.onStall = null
+            // Production teardown: disable the monitor (which invalidates the run under its own lock)
+            // before the callbacks are disconnected, then let the in-flight emissions through.
+            cleanups.forEach { it() }
             release.countDown()
             emitters.forEach { it.join(5_000) }
             assertTrue(
@@ -673,6 +677,8 @@ class PerformanceMonitorTest {
                     .isEmpty(),
                 "an in-flight report committed after shutdown",
             )
+            assertNull(StreamProfiling.onStall, "production cleanup left the stall callback connected")
+            assertNull(StreamProfiling.onReport, "production cleanup left the report callback connected")
         } finally {
             release.countDown()
             emitters.forEach { it.join(5_000) }
@@ -827,5 +833,13 @@ class PerformanceMonitorTest {
             mainClock.advanceTimeBy(2)
             waitForIdle()
             assertEquals(0.0, monitor.state.value.fps, "a frame from the old run was credited to the new one")
+
+            // ...but the restarted collector must still record. The restarted effect's first fresh
+            // frame is its baseline, so advance two of them and assert the observed interval lands.
+            mainClock.advanceTimeBy(16)
+            mainClock.advanceTimeBy(16)
+            waitForIdle()
+            assertTrue(monitor.state.value.fps > 0.0, "frame collection did not resume after the restart")
+            assertEquals(16.0, monitor.state.value.frameMaxMs, 0.01)
         }
 }
