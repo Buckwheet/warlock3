@@ -17,6 +17,11 @@ import kotlin.time.Duration.Companion.seconds
 object StreamProfiling {
     var enabled: Boolean = false
 
+    // Optional consumers of the summaries and stalls the queue already produces, so the desktop
+    // performance monitor can surface them without the queue knowing about the UI.
+    var onReport: ((StreamProfileSnapshot) -> Unit)? = null
+    var onStall: ((StreamStallEvent) -> Unit)? = null
+
     val reportInterval = 5.seconds
 
     // An op whose queue-wait exceeds this is logged immediately with a wall-clock timestamp, so the
@@ -24,3 +29,25 @@ object StreamProfiling {
     // frame, well above normal sub-millisecond waits.
     val stallThreshold = 15.milliseconds
 }
+
+/** One summarized [StreamProfiling.reportInterval] window from a [StreamWorkQueue], in milliseconds. */
+data class StreamProfileSnapshot(
+    val tag: String,
+    val ops: Int,
+    val windowMs: Long,
+    val avgWaitMs: Double,
+    val maxWaitMs: Double,
+    val avgExecMs: Double,
+    val maxExecMs: Double,
+    val peakDepth: Int,
+    val topOps: String,
+)
+
+/** An op that sat in its queue longer than [StreamProfiling.stallThreshold] before running. */
+data class StreamStallEvent(
+    val tag: String,
+    val label: String,
+    val waitedMs: Double,
+    val queueDepth: Int,
+    val timestamp: String,
+)

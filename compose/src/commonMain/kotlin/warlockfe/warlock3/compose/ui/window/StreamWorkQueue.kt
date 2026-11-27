@@ -23,6 +23,8 @@ import kotlin.time.TimeSource
 // is well under one frame, while still collapsing a deep burst's hundreds of publishes into a few.
 private const val MAX_OPS_BETWEEN_FLUSHES = 256
 
+private fun Duration.toMillisDouble(): Double = inWholeMicroseconds / 1000.0
+
 @OptIn(ExperimentalAtomicApi::class, ExperimentalTime::class)
 class StreamWorkQueue(
     scope: CoroutineScope,
@@ -145,9 +147,13 @@ class StreamWorkQueue(
             if (waited >= StreamProfiling.stallThreshold) {
                 // The stall happened in roughly [now - waited, now]; match that window against a
                 // GC/safepoint pause in the JVM log.
+                val endedAt = Clock.System.now()
                 logger.w {
-                    "[$tag] STALL: '$label' waited $waited (queueDepth=$depth) ending ${Clock.System.now()}"
+                    "[$tag] STALL: '$label' waited $waited (queueDepth=$depth) ending $endedAt"
                 }
+                StreamProfiling.onStall?.invoke(
+                    StreamStallEvent(tag, label, waited.toMillisDouble(), depth, endedAt.toString()),
+                )
             }
             val execMark = TimeSource.Monotonic.markNow()
             op()
@@ -209,6 +215,19 @@ private class ProfileStats {
                 "[$tag] $count ops in $elapsed | queue-wait avg=${sumWait / count} max=$maxWait" +
                     " | exec avg=${sumExec / count} max=$maxExec | peakDepth=$maxDepth | $breakdown"
             }
+            StreamProfiling.onReport?.invoke(
+                StreamProfileSnapshot(
+                    tag = tag,
+                    ops = count,
+                    windowMs = elapsed.inWholeMilliseconds,
+                    avgWaitMs = (sumWait / count).toMillisDouble(),
+                    maxWaitMs = maxWait.toMillisDouble(),
+                    avgExecMs = (sumExec / count).toMillisDouble(),
+                    maxExecMs = maxExec.toMillisDouble(),
+                    peakDepth = maxDepth,
+                    topOps = breakdown,
+                ),
+            )
         }
         reset()
     }

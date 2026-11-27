@@ -112,6 +112,7 @@ import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.WindowBounds
 import warlockfe.warlock3.compose.observeSkin
 import warlockfe.warlock3.compose.openPrefsDatabase
+import warlockfe.warlock3.compose.ui.window.StreamProfiling
 import warlockfe.warlock3.compose.util.LocalSkin
 import warlockfe.warlock3.compose.util.SentryCrashReporter
 import warlockfe.warlock3.compose.util.configureWarlockImageLoader
@@ -191,6 +192,7 @@ private class WarlockCommand : CliktCommand() {
     ).flag()
     val singleInstance: Boolean by option("--single-instance", help = "Run in single-instance multi-window mode").boolean().default(true)
     val tabbed: Boolean by option("--tabbed", help = "Open the game as a tab in an existing window").flag()
+    val profile: Boolean by option("--profile", help = "Enable live performance and stream-queue profiling").flag()
 
     override fun run() {
         val cleanups = mutableListOf<() -> Unit>()
@@ -217,6 +219,20 @@ private class WarlockCommand : CliktCommand() {
         val crashReporting = startCrashReporting()
 
         FileKit.init("warlock")
+
+        // Live telemetry: the monitor owns the profiler switch, and the queue callbacks feed it from
+        // each connection's consumer. `--profile` turns both on from launch; Help -> Performance can
+        // do it later. cleanups turns it back off if the app exits without the monitor.
+        val performanceMonitor = PerformanceMonitor(initialEnabled = profile)
+        StreamProfiling.onReport = performanceMonitor::recordStreamReport
+        StreamProfiling.onStall = performanceMonitor::recordStall
+        cleanups += {
+            StreamProfiling.enabled = false
+            StreamProfiling.onReport = null
+            StreamProfiling.onStall = null
+        }
+        val perfLogFile = File(appDirs.getUserDataDir(), "perf-${ProcessHandle.current().pid()}.csv")
+        val perfLogger = Logger.withTag("Perf")
 
         val ownsEndpoint = singleInstance && !stdin && inputFiles.isEmpty()
         val portFile = File(appDirs.getUserConfigDir(), "single_instance.port")
@@ -299,6 +315,28 @@ private class WarlockCommand : CliktCommand() {
 
         // Tao windows: the native event loop owns the main thread and there is no AWT in the process.
         nucleusApplication(enableSingleInstance = false, exitProcessOnExit = false) {
+            // One sampler for the whole app, alive only while profiling is on: collecting the state
+            // out here means switching profiling off cancels the loop, leaving no sampler running.
+            val perfState by performanceMonitor.state.collectAsState()
+            if (perfState.enabled) {
+                LaunchedEffect(Unit) {
+                    while (true) {
+                        val sample =
+                            performanceMonitor.sample(
+                                windowGroups.size,
+                                allGames.size,
+                                allGames.count { it.screen is GameScreen.ConnectedGameState },
+                            )
+                        perfLogger.i { performanceMonitor.formatSummary(sample) }
+                        withContext(Dispatchers.IO) {
+                            if (!performanceMonitor.appendCsv(perfLogFile, sample)) {
+                                perfLogger.e { "Could not write $perfLogFile" }
+                            }
+                        }
+                        delay(5.seconds)
+                    }
+                }
+            }
             val themeSetting by appContainer.clientSettings.observeTheme().collectAsState(ThemeSetting.AUTO)
             val darkMode =
                 when (themeSetting) {
@@ -538,6 +576,9 @@ private class WarlockCommand : CliktCommand() {
                                             showUpdateDialog = { showUpdateDialog = true },
                                             sgeSettings = tab.sgeSettings ?: standardSgeDefaults,
                                             viewModelStoreProvider = group.navigationProvider(tab),
+                                            performanceMonitor = performanceMonitor,
+                                            performanceLogPath = perfLogFile.absolutePath,
+                                            windowCount = windowGroups.size,
                                         )
                                     }
                                 }

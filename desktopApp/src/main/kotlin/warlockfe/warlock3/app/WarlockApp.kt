@@ -9,6 +9,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.lifecycle.viewmodel.ViewModelStoreProvider
 import dev.nucleusframework.window.DecoratedWindowScope
 import io.github.vinceglb.filekit.PlatformFile
@@ -48,6 +49,10 @@ internal fun DecoratedWindowScope.WarlockApp(
     disconnect: () -> Unit,
     showUpdateDialog: () -> Unit,
     sgeSettings: SgeSettings,
+    // Live performance telemetry; null hides Help -> Performance. Defaults keep existing callers unchanged.
+    performanceMonitor: PerformanceMonitor? = null,
+    performanceLogPath: String? = null,
+    windowCount: Int = 1,
     tabStrip: @Composable () -> Unit = {},
     // The tab's navigation stores; they outlive this UI leaving composition for another tab.
     viewModelStoreProvider: ViewModelStoreProvider? = null,
@@ -89,6 +94,22 @@ internal fun DecoratedWindowScope.WarlockApp(
     }
 
     var showAboutDialog by remember { mutableStateOf(false) }
+    var showPerformanceDialog by remember { mutableStateOf(false) }
+    val perfState by remember(performanceMonitor) {
+        performanceMonitor?.state ?: MutableStateFlow(PerformanceUiState())
+    }.collectAsState()
+    // Only the first window drives frame timing, so N tabs do not each sample the same frames.
+    // With profiling off the effect is never composed, so no frame callback runs at all.
+    if (performanceMonitor != null && perfState.enabled && gameState === games.firstOrNull()) {
+        LaunchedEffect(performanceMonitor) {
+            var last = withFrameNanos { it }
+            while (true) {
+                val now = withFrameNanos { it }
+                performanceMonitor.recordFrameNanos(now - last)
+                last = now
+            }
+        }
+    }
     var sideBarVisible by remember { mutableStateOf(false) }
     val wraythFileLauncher =
         rememberFilePickerLauncher(
@@ -199,9 +220,12 @@ internal fun DecoratedWindowScope.WarlockApp(
             AppMenu(
                 title = "Help",
                 items =
-                    listOf(
+                    listOfNotNull(
                         AppMenuItem("Updates", onClick = showUpdateDialog),
                         AppMenuItem("About", onClick = { showAboutDialog = !showAboutDialog }),
+                        performanceMonitor?.let {
+                            AppMenuItem("Performance...", onClick = { showPerformanceDialog = true })
+                        },
                     ),
             ),
         )
@@ -288,6 +312,16 @@ internal fun DecoratedWindowScope.WarlockApp(
     }
     if (showAboutDialog) {
         AboutDialog(warlockVersion) { showAboutDialog = false }
+    }
+    if (showPerformanceDialog && performanceMonitor != null) {
+        PerformanceDialog(
+            monitor = performanceMonitor,
+            windowCount = windowCount,
+            tabCount = games.size,
+            connectedTabCount = games.count { it.screen is GameScreen.ConnectedGameState },
+            logPath = performanceLogPath,
+            onCloseRequest = { showPerformanceDialog = false },
+        )
     }
     if (reconnecting) {
         DesktopReconnectingDialog(onGoToDashboard = goToDashboard)

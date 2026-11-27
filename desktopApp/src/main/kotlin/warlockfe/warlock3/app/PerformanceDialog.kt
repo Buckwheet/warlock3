@@ -1,0 +1,76 @@
+package warlockfe.warlock3.app
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import org.jetbrains.jewel.ui.component.Text
+import warlockfe.warlock3.compose.desktop.shim.WarlockButton
+import warlockfe.warlock3.compose.desktop.shim.WarlockDialog
+import warlockfe.warlock3.compose.util.clipEntryOf
+import kotlin.time.Duration.Companion.seconds
+
+@Suppress("ktlint:compose:modifier-missing-check")
+@Composable
+internal fun PerformanceDialog(
+    monitor: PerformanceMonitor,
+    windowCount: Int,
+    tabCount: Int,
+    connectedTabCount: Int,
+    logPath: String?,
+    onCloseRequest: () -> Unit,
+) {
+    val state = monitor.state.collectAsState().value
+    val clip = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    // Samples while open, so the numbers stay live; nothing runs once the dialog is closed.
+    LaunchedEffect(Unit) {
+        while (true) {
+            monitor.sample(windowCount, tabCount, connectedTabCount)
+            delay(2.seconds)
+        }
+    }
+    val sample = state.samples.lastOrNull()
+    WarlockDialog("Performance", onCloseRequest, 560.dp, 460.dp) {
+        Column(Modifier.fillMaxSize(), Arrangement.spacedBy(8.dp)) {
+            Text("Profiling: ${if (state.enabled) "enabled" else "disabled"}")
+            if (sample != null) {
+                Text("Heap: ${sample.heapUsedMb} / ${sample.heapCommittedMb} / ${sample.heapMaxMb} MB")
+                Text("Non-Heap: ${sample.nonHeapUsedMb} MB")
+                Text("GC: ${sample.gcCount} total, +${sample.gcDeltaCount} in ${sample.gcDeltaTimeMs} ms")
+                Text("Threads: ${sample.threads}")
+                Text("Windows: $windowCount  Tabs: $tabCount  Connected: $connectedTabCount")
+                Text("Frame rate: ${formatDecimal(sample.fps)} fps, max ${formatDecimal(sample.frameMaxMs)} ms")
+            }
+            if (state.enabled && logPath != null) Text("CSV: $logPath")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                WarlockButton({ monitor.setEnabled(!state.enabled) }, if (state.enabled) "Stop profiling" else "Start profiling")
+                WarlockButton({ monitor.sample(windowCount, tabCount, connectedTabCount) }, "Sample now")
+                WarlockButton({ monitor.reset() }, "Reset")
+                WarlockButton(
+                    { clipEntryOf(monitor.formatReport())?.let { entry -> scope.launch { clip.setClipEntry(entry) } } },
+                    "Copy report",
+                )
+            }
+            // The readable report carries the recent stream reports and stalls, so one scrollable
+            // text keeps everything visible without a second formatting path.
+            Text(monitor.formatReport(), Modifier.weight(1f).verticalScroll(rememberScrollState()))
+            Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp, Alignment.End)) {
+                WarlockButton(onCloseRequest, "Close")
+            }
+        }
+    }
+}
