@@ -220,9 +220,7 @@ private class WarlockCommand : CliktCommand() {
 
         FileKit.init("warlock")
 
-        // Live telemetry: the monitor owns the profiler switch, and the queue callbacks feed it from
-        // each connection's consumer. `--profile` turns both on from launch; Help -> Performance can
-        // do it later. cleanups turns it back off if the app exits without the monitor.
+        // Live telemetry: `--profile` starts it, Help -> Performance toggles it, cleanups stops it.
         val performanceMonitor = PerformanceMonitor(initialEnabled = profile)
         StreamProfiling.onReport = performanceMonitor::recordStreamReport
         StreamProfiling.onStall = performanceMonitor::recordStall
@@ -321,20 +319,18 @@ private class WarlockCommand : CliktCommand() {
             if (perfState.enabled) {
                 LaunchedEffect(Unit) {
                     while (true) {
-                        val sample =
-                            performanceMonitor.sample(
-                                windowGroups.size,
-                                allGames.size,
-                                allGames.count { it.screen is GameScreen.ConnectedGameState },
-                                // This sampler is the CSV series, so it owns the GC interval baseline.
-                                advanceGcBaseline = true,
-                            )
-                        perfLogger.i { performanceMonitor.formatSummary(sample) }
-                        withContext(Dispatchers.IO) {
-                            if (!performanceMonitor.appendCsv(perfLogFile, sample)) {
-                                perfLogger.e { "Could not write $perfLogFile" }
+                        // Sample under the CSV lock so rows stay in sampling order.
+                        val (sample, written) =
+                            withContext(Dispatchers.IO) {
+                                performanceMonitor.sampleAndAppend(
+                                    perfLogFile,
+                                    windowGroups.size,
+                                    allGames.size,
+                                    allGames.count { it.screen is GameScreen.ConnectedGameState },
+                                )
                             }
-                        }
+                        perfLogger.i { performanceMonitor.formatSummary(sample) }
+                        if (!written) perfLogger.e { "Could not write $perfLogFile" }
                         delay(5.seconds)
                     }
                 }
@@ -531,13 +527,6 @@ private class WarlockCommand : CliktCommand() {
                             onPreviewKeyEvent = group.activeDockHost::cancelDragOnEscape,
                         ) {
                             Column(Modifier.fillMaxSize()) {
-                                // Frame timing belongs to the window, not a tab: the composition
-                                // below mounts only the selected tab, so a collector there would
-                                // stop sampling whenever the user switches tabs.
-                                FrameTimingEffect(
-                                    performanceMonitor,
-                                    perfState.enabled && windowGroups.firstOrNull { !it.closing } === group,
-                                )
                                 CompositionLocalProvider(
                                     LocalSkin provides skin,
                                     // A copy that cannot open the system clipboard must not crash us.
@@ -549,6 +538,8 @@ private class WarlockCommand : CliktCommand() {
                                         group::dockHost,
                                         group::tabMount,
                                         group::tabUnmount,
+                                        performanceMonitor,
+                                        perfState.enabled && windowGroups.firstOrNull { !it.closing } === group,
                                     ) { tab ->
                                         if (crashReportingConsent == null && !crashNoticeClosed &&
                                             tab === allGames.firstOrNull()

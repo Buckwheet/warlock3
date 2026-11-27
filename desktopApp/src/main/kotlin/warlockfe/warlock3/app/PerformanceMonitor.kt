@@ -62,15 +62,13 @@ internal fun gcDelta(
 
 internal fun formatDecimal(value: Double): String = ((value * 10).roundToLong() / 10.0).toString()
 
-/**
- * Live session telemetry for `--profile` and Help -> Performance. Frames arrive on the UI thread and
- * stream reports on each connection's consumer coroutine, so every mutation takes [lock]; every
- * buffer is bounded, so days of running cost no more memory than the first minute.
- */
+/** Live session telemetry for `--profile` and Help -> Performance; every mutation takes [lock] and every buffer is bounded. */
 internal class PerformanceMonitor(
     initialEnabled: Boolean = false,
     // Injectable so tests can drive the interval arithmetic without waiting on a real collector.
     private val gcReader: () -> GcTotals = ::readManagementGcTotals,
+    // Runs before the CSV lock is taken, so a test can hold one writer at the ordering boundary.
+    private val beforeCsvLock: () -> Unit = {},
 ) {
     private val lock = Any()
     private val frames = ArrayDeque<Long>()
@@ -80,9 +78,7 @@ internal class PerformanceMonitor(
     private val _state = MutableStateFlow(PerformanceUiState(enabled = initialEnabled))
     val state: StateFlow<PerformanceUiState> = _state.asStateFlow()
 
-    // Two independent intervals: the periodic CSV sampler owns gcBaseline, while each manual sample
-    // measures from (and advances) manualGcBaseline, so clicking Sample now repeatedly neither
-    // re-reports the same GC work nor consumes the CSV row's interval.
+    // The CSV sampler owns gcBaseline; manual samples advance their own interval.
     private var gcBaseline: GcTotals? = null
     private var manualGcBaseline: GcTotals? = null
 
@@ -120,6 +116,8 @@ internal class PerformanceMonitor(
 
     fun recordStreamReport(snapshot: StreamProfileSnapshot) {
         synchronized(lock) {
+            // Stop can land after the queue's enabled check; acceptance shares setEnabled's lock.
+            if (!_state.value.enabled) return
             reports.addLast(snapshot)
             while (reports.size > MAX_STREAM_REPORTS) reports.removeFirst()
             _state.value = _state.value.copy(streamReports = reports.toList())
@@ -128,17 +126,15 @@ internal class PerformanceMonitor(
 
     fun recordStall(event: StreamStallEvent) {
         synchronized(lock) {
+            if (!_state.value.enabled) return
             stallEvents.addLast(event)
             while (stallEvents.size > MAX_STALLS) stallEvents.removeFirst()
             _state.value = _state.value.copy(stalls = stallEvents.toList())
         }
     }
 
-    /**
-     * Takes one measurement. [advanceGcBaseline] is true only for the periodic CSV sampler, which
-     * owns the CSV interval; a manual sample measures and advances its own interval, so it neither
-     * re-reports work nor consumes the interval the next CSV row is measured against.
-     */
+    // Only the CSV sampler advances [gcBaseline]; a manual sample advances its own interval, so it
+    // neither re-reports work nor consumes the next row's interval.
     fun sample(
         windowCount: Int,
         tabCount: Int,
@@ -219,24 +215,39 @@ internal class PerformanceMonitor(
             formatDecimal(sample.frameMaxMs),
         ).joinToString(",")
 
-    // Serializes header creation and row appends. Cancelling the periodic sampler cannot cancel a
-    // blocking append already in progress, so a restarted sampler must wait for it rather than race
-    // it and potentially truncate the file with a second header write.
+    // Serializes header creation and row appends; a blocking append cannot be cancelled.
     private val csvLock = Any()
+
+    // Samples and appends under [csvLock], so rows stay in the order their samples were taken even
+    // when a cancelled sampler resumes after its replacement.
+    fun sampleAndAppend(
+        file: File,
+        windowCount: Int,
+        tabCount: Int,
+        connectedTabCount: Int,
+    ): Pair<PerformanceSample, Boolean> {
+        beforeCsvLock()
+        return synchronized(csvLock) {
+            val sample = sample(windowCount, tabCount, connectedTabCount, advanceGcBaseline = true)
+            sample to runCatching { writeCsv(file, sample) }.isSuccess
+        }
+    }
 
     /** Appends [sample] to [file], writing the header first when the file is new. */
     fun appendCsv(
         file: File,
         sample: PerformanceSample,
-    ): Boolean =
-        runCatching {
-            // A fresh install can have no user-data directory at all yet.
-            file.parentFile?.mkdirs()
-            synchronized(csvLock) {
-                if (!file.exists()) file.writeText("$csvHeader\n")
-                file.appendText("${toCsvRow(sample)}\n")
-            }
-        }.isSuccess
+    ): Boolean = runCatching { synchronized(csvLock) { writeCsv(file, sample) } }.isSuccess
+
+    private fun writeCsv(
+        file: File,
+        sample: PerformanceSample,
+    ) {
+        // A fresh install can have no user-data directory at all yet.
+        file.parentFile?.mkdirs()
+        if (!file.exists()) file.writeText("$csvHeader\n")
+        file.appendText("${toCsvRow(sample)}\n")
+    }
 
     fun formatReport(): String {
         val state = _state.value

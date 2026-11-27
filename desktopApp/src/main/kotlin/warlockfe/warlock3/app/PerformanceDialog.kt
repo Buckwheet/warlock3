@@ -33,8 +33,7 @@ internal fun PerformanceDialog(
     val state = monitor.state.collectAsState().value
     val clip = LocalClipboard.current
     val scope = rememberCoroutineScope()
-    // No sampler of its own: the app's periodic sampler drives refreshes while profiling is on, so a
-    // manual sample here cannot consume the interval the CSV rows are measured against.
+    // No sampler of its own: the app's sampler drives refreshes, so Sample now cannot consume a CSV interval.
     val sample = state.samples.lastOrNull()
     WarlockDialog("Performance", onCloseRequest, 560.dp, 460.dp) {
         Column(Modifier.fillMaxSize(), Arrangement.spacedBy(8.dp)) {
@@ -57,8 +56,7 @@ internal fun PerformanceDialog(
                     "Copy report",
                 )
             }
-            // The readable report carries the recent stream reports and stalls, so one scrollable
-            // text keeps everything visible without a second formatting path.
+            // The readable report also carries the recent stream reports and stalls.
             Text(monitor.formatReport(), Modifier.weight(1f).verticalScroll(rememberScrollState()))
             Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp, Alignment.End)) {
                 WarlockButton(onCloseRequest, "Close")

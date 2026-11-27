@@ -38,9 +38,7 @@ internal fun FrameTimingEffect(
     monitor: PerformanceMonitor,
     enabled: Boolean,
 ) {
-    // Composed by the window, never by a tab: only the selected tab is mounted, so a collector that
-    // lived with the tab would stop sampling the moment the user switches tabs. With profiling off
-    // nothing is composed, so no frame callback runs at all.
+    // Window-owned, never per-tab: switching tabs must not interrupt it; profiling off runs nothing.
     if (!enabled) return
     LaunchedEffect(monitor) {
         var last = withFrameNanos { it }

@@ -1,17 +1,25 @@
 package warlockfe.warlock3.app
 
 import androidx.compose.foundation.text.BasicText
-import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.runComposeUiTest
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.window.StreamProfileSnapshot
 import warlockfe.warlock3.compose.ui.window.StreamProfiling
 import warlockfe.warlock3.compose.ui.window.StreamStallEvent
+import warlockfe.warlock3.compose.ui.window.StreamWorkQueue
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlin.test.AfterTest
@@ -125,6 +133,7 @@ class PerformanceMonitorTest {
     @Test
     fun `stream reports keep only the newest 20`() {
         val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
         repeat(25) { monitor.recordStreamReport(snapshot(tag = "conn$it", ops = it)) }
         val reports = monitor.state.value.streamReports
         assertEquals(20, reports.size)
@@ -135,6 +144,7 @@ class PerformanceMonitorTest {
     @Test
     fun `stalls keep only the newest 20`() {
         val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
         repeat(25) { monitor.recordStall(stall(label = "op$it")) }
         val stalls = monitor.state.value.stalls
         assertEquals(20, stalls.size)
@@ -285,6 +295,47 @@ class PerformanceMonitorTest {
     }
 
     @Test
+    fun `CSV rows keep the order their samples were taken`() {
+        val dir = Files.createTempDirectory("perf-csv-order")
+        val file = dir.resolve("perf.csv").toFile()
+        val firstHeld = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val isFirstWriter = AtomicBoolean(true)
+        var totals = 0L
+        // A cancelled sampler can resume after the sampler that replaced it and still be ahead in
+        // line for the lock; holding its pre-lock point makes that reorder visible.
+        val monitor =
+            PerformanceMonitor(
+                gcReader = { GcTotals(++totals, 0) },
+                beforeCsvLock = {
+                    if (isFirstWriter.compareAndSet(true, false)) {
+                        firstHeld.countDown()
+                        releaseFirst.await()
+                    }
+                },
+            )
+        val first = thread { monitor.sampleAndAppend(file, 1, 1, 0) }
+        try {
+            assertTrue(firstHeld.await(5, TimeUnit.SECONDS), "first writer never reached the lock")
+            // The restarted sampler runs to completion while the first one is held.
+            monitor.sampleAndAppend(file, 2, 2, 0)
+        } finally {
+            releaseFirst.countDown()
+            first.join(5_000)
+        }
+        try {
+            // Sampling under the lock means the sample written second has the higher GC counter.
+            val lines = file.readLines()
+            val gcColumn = lines.first().split(",").indexOf("gcCount")
+            val counts = lines.drop(1).map { it.split(",")[gcColumn].toLong() }
+            assertEquals(2, counts.size)
+            assertEquals(counts.sorted(), counts)
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun `manual samples leave the CSV GC interval untouched`() {
         var totals = GcTotals(1, 10)
         val monitor = PerformanceMonitor(gcReader = { totals })
@@ -324,33 +375,125 @@ class PerformanceMonitorTest {
         assertEquals(GcTotals(2, 30), GcTotals(third.gcDeltaCount, third.gcDeltaTimeMs))
     }
 
+    @Test
+    fun `events emitted while stopping are dropped`() {
+        val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
+        val entered = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        // Both callbacks stand in for the queue: its enabled check has already passed, and an
+        // emission is paused inside the callback when Stop begins.
+        StreamProfiling.onStall = {
+            entered.countDown()
+            release.await()
+            monitor.recordStall(it)
+        }
+        StreamProfiling.onReport = {
+            entered.countDown()
+            release.await()
+            monitor.recordStreamReport(it)
+        }
+        val emitters =
+            listOf(
+                thread { StreamProfiling.onStall?.invoke(stall()) },
+                thread { StreamProfiling.onReport?.invoke(snapshot()) },
+            )
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS), "emissions did not reach their callbacks")
+            monitor.setEnabled(false)
+        } finally {
+            release.countDown()
+            emitters.forEach { it.join(5_000) }
+        }
+        assertTrue(
+            monitor.state.value.stalls
+                .isEmpty(),
+            "a stall was recorded after Stop",
+        )
+        assertTrue(
+            monitor.state.value.streamReports
+                .isEmpty(),
+            "a report was recorded after Stop",
+        )
+    }
+
+    @Test
+    fun `a stall the queue already checked is dropped once Stop lands`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val queue = StreamWorkQueue(scope)
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            // The queue has passed its own enabled check when it calls this; the emission is held
+            // there until Stop has completed.
+            StreamProfiling.onStall = { event ->
+                entered.countDown()
+                release.await()
+                monitor.recordStall(event)
+            }
+            val started = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            try {
+                queue.submit("blocker") {
+                    started.complete(Unit)
+                    gate.await()
+                }
+                started.await()
+                queue.submit("queued") {}
+                // Sits behind the blocker for longer than stallThreshold.
+                delay(60)
+                gate.complete(Unit)
+                assertTrue(entered.await(5, TimeUnit.SECONDS), "the queued op never reported its stall")
+                monitor.setEnabled(false)
+                release.countDown()
+                queue.awaitFlushed()
+            } finally {
+                release.countDown()
+                scope.cancel()
+            }
+            assertTrue(
+                monitor.state.value.stalls
+                    .isEmpty(),
+                "a stall was recorded after Stop",
+            )
+        }
+
     @OptIn(ExperimentalTestApi::class)
     @Test
-    fun `frame samples continue after the window switches tabs`() =
+    fun `window content keeps frame timing running across a tab switch`() =
         runComposeUiTest {
             // The collector awaits every frame by design; let the test drive them explicitly.
             mainClock.autoAdvance = false
             val monitor = PerformanceMonitor()
-            val active = mutableIntStateOf(0)
+            val first = GameState()
+            val second = GameState()
+            val group = GameWindowGroup(1L, first).apply { addTab(second, select = false) }
             val profiling = mutableStateOf(true)
             setContent {
-                // The window owns frame timing; only the selected tab is composed, as TabbedContent does.
-                FrameTimingEffect(monitor, enabled = profiling.value)
-                key(active.value) { BasicText("tab ${active.value}") }
+                // Production's own window content: frame timing beside the keyed tab host.
+                TabbedContent(
+                    group.activeTab,
+                    group::viewModelStoreOwner,
+                    group::dockHost,
+                    group::tabMount,
+                    group::tabUnmount,
+                    performanceMonitor = monitor,
+                    frameTimingEnabled = profiling.value,
+                ) { tab -> BasicText("tab ${tab === first}") }
             }
             repeat(3) { mainClock.advanceTimeByFrame() }
             waitForIdle()
             assertTrue(monitor.state.value.fps > 0)
 
-            active.value = 1
-            mainClock.advanceTimeByFrame() // apply the tab switch: the old tab's composition is gone
-            waitForIdle()
+            // Reset, switch, and advance exactly the switch frame. A collector that lived inside the
+            // selected tab restarts with it and records nothing until the next frame.
             monitor.reset()
-            assertEquals(0.0, monitor.state.value.fps)
-
-            repeat(3) { mainClock.advanceTimeByFrame() }
+            group.selectTab(second)
+            mainClock.advanceTimeByFrame()
             waitForIdle()
-            assertTrue(monitor.state.value.fps > 0, "frame timing stopped when the tab changed")
+            assertTrue(monitor.state.value.fps > 0, "frame timing restarted with the selected tab")
 
             // Leave no collector running: the test's coroutine scope must still drain.
             profiling.value = false
@@ -363,7 +506,15 @@ class PerformanceMonitorTest {
     fun `frame timing installs no callback while profiling is off`() =
         runComposeUiTest {
             val monitor = PerformanceMonitor()
-            setContent { FrameTimingEffect(monitor, enabled = false) }
+            val group = GameWindowGroup(2L, GameState())
+            setContent {
+                TabbedContent(
+                    group.activeTab,
+                    group::viewModelStoreOwner,
+                    performanceMonitor = monitor,
+                    frameTimingEnabled = false,
+                ) { BasicText("tab") }
+            }
             repeat(3) { mainClock.advanceTimeByFrame() }
             waitForIdle()
             assertEquals(0.0, monitor.state.value.fps)
