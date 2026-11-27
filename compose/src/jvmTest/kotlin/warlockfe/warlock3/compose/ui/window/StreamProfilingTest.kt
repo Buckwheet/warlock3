@@ -70,12 +70,14 @@ class StreamProfilingTest {
                 )
                 assertTrue(stall.queueDepth >= 0)
                 assertTrue(stall.timestamp.isNotBlank())
+                assertEquals(StreamProfiling.currentSession().runId, stall.runId)
 
                 // Cross one report window; the next op emits the window the queue accumulated.
                 delay(StreamProfiling.reportInterval.inWholeMilliseconds + 100)
                 queue.submit("after-window") {}
                 val snapshot = withTimeout(5_000) { firstReport.await() }
                 assertEquals(queue.tag, snapshot.tag)
+                assertEquals(StreamProfiling.currentSession().runId, snapshot.runId)
                 assertTrue(snapshot.ops >= 4, "expected the whole window, saw ${snapshot.ops} ops")
                 assertTrue(
                     snapshot.windowMs >= StreamProfiling.reportInterval.inWholeMilliseconds,

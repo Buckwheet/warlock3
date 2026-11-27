@@ -313,8 +313,7 @@ private class WarlockCommand : CliktCommand() {
 
         // Tao windows: the native event loop owns the main thread and there is no AWT in the process.
         nucleusApplication(enableSingleInstance = false, exitProcessOnExit = false) {
-            // One sampler for the whole app, alive only while profiling is on: collecting the state
-            // out here means switching profiling off cancels the loop, leaving no sampler running.
+            // One sampler for the app, alive only while profiling is on: switching it off cancels the loop.
             val perfState by performanceMonitor.state.collectAsState()
             val perfRun = perfState.runId
             if (perfState.enabled) {

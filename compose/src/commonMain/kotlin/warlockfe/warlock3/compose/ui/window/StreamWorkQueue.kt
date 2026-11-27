@@ -132,14 +132,15 @@ class StreamWorkQueue(
         label: String = "?",
         op: suspend () -> Unit,
     ) {
+        // The switch and this op's run are read together, so it cannot publish into a later run.
+        val session = StreamProfiling.currentSession()
         // Default path (profiling disabled): enqueue the op directly. No clock read, no atomic, and no
         // wrapper allocation, so the work queue adds nothing measurable to the per-op hot path.
-        if (!StreamProfiling.enabled) {
+        if (!session.enabled) {
             channel.send(op)
             return
         }
         // Profiling enabled: wrap the op so the consumer records its queue-wait, exec time, and depth.
-        val activation = StreamProfiling.activation
         val submittedAt = TimeSource.Monotonic.markNow()
         pending.incrementAndFetch()
         channel.send {
@@ -147,24 +148,23 @@ class StreamWorkQueue(
             val waited = submittedAt.elapsedNow()
             // Re-check the switch: this op was admitted while profiling was on, but Stop may have
             // happened while it waited, and its consumer must not publish a stall after that.
-            if (waited >= StreamProfiling.stallThreshold && StreamProfiling.enabled) {
+            if (waited >= StreamProfiling.stallThreshold && StreamProfiling.currentSession().enabled) {
                 // The stall happened in roughly [now - waited, now]; match that window against a
                 // GC/safepoint pause in the JVM log.
                 val endedAt = Clock.System.now()
                 logger.w {
                     "[$tag] STALL: '$label' waited $waited (queueDepth=$depth) ending $endedAt"
                 }
-                // Stop may complete while that line is written; only the run that admitted this op
-                // may publish it. Revalidating the activation also catches a Stop and restart.
-                if (StreamProfiling.activation == activation) {
+                // Stop (or a restart) may land while logging; only the admitting run may publish.
+                if (StreamProfiling.currentSession() == session) {
                     StreamProfiling.onStall?.invoke(
-                        StreamStallEvent(tag, label, waited.toMillisDouble(), depth, endedAt.toString()),
+                        StreamStallEvent(tag, label, waited.toMillisDouble(), depth, endedAt.toString(), session.runId),
                     )
                 }
             }
             val execMark = TimeSource.Monotonic.markNow()
             op()
-            stats.record(label = label, waited = waited, exec = execMark.elapsedNow(), depth = depth, activation = activation)
+            stats.record(label = label, waited = waited, exec = execMark.elapsedNow(), depth = depth, runId = session.runId)
             stats.maybeReport(logger, tag)
         }
     }
@@ -182,7 +182,7 @@ class StreamWorkQueue(
 // Accumulates work-queue timings and periodically logs a summary. Single-consumer-thread only.
 private class ProfileStats {
     private var windowStart = TimeSource.Monotonic.markNow()
-    private var windowActivation = -1L
+    private var windowRunId = -1L
     private var count = 0
     private var sumWait = Duration.ZERO
     private var maxWait = Duration.ZERO
@@ -197,10 +197,10 @@ private class ProfileStats {
         waited: Duration,
         exec: Duration,
         depth: Int,
-        activation: Long,
+        runId: Long,
     ) {
         // Never mix ops from different profiling runs in one window.
-        if (activation != windowActivation) reset(activation)
+        if (runId != windowRunId) reset(runId)
         count++
         sumWait += waited
         if (waited > maxWait) maxWait = waited
@@ -217,8 +217,9 @@ private class ProfileStats {
     ) {
         val elapsed = windowStart.elapsedNow()
         if (elapsed < StreamProfiling.reportInterval) return
-        val activation = windowActivation
-        if (count > 0 && StreamProfiling.enabled && StreamProfiling.activation == activation) {
+        val runId = windowRunId
+        val current = StreamProfiling.currentSession()
+        if (count > 0 && current.enabled && current.runId == runId) {
             val breakdown =
                 execByLabel.entries
                     .sortedByDescending { it.value }
@@ -227,9 +228,8 @@ private class ProfileStats {
                 "[$tag] $count ops in $elapsed | queue-wait avg=${sumWait / count} max=$maxWait" +
                     " | exec avg=${sumExec / count} max=$maxExec | peakDepth=$maxDepth | $breakdown"
             }
-            // Stop may complete while that line is written; only the run that took these samples
-            // may publish them. Revalidating the activation also catches a Stop and restart.
-            if (StreamProfiling.activation == activation) {
+            // Stop (or a restart) may land while logging; only the run that took these samples publishes.
+            if (StreamProfiling.currentSession().runId == runId) {
                 StreamProfiling.onReport?.invoke(
                     StreamProfileSnapshot(
                         tag = tag,
@@ -241,15 +241,16 @@ private class ProfileStats {
                         maxExecMs = maxExec.toMillisDouble(),
                         peakDepth = maxDepth,
                         topOps = breakdown,
+                        runId = runId,
                     ),
                 )
             }
         }
-        reset(StreamProfiling.activation)
+        reset(StreamProfiling.currentSession().runId)
     }
 
-    private fun reset(activation: Long) {
-        windowActivation = activation
+    private fun reset(runId: Long) {
+        windowRunId = runId
         windowStart = TimeSource.Monotonic.markNow()
         count = 0
         sumWait = Duration.ZERO

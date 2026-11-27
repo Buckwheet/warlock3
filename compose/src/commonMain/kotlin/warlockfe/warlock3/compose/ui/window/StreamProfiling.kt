@@ -1,5 +1,7 @@
 package warlockfe.warlock3.compose.ui.window
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlin.concurrent.Volatile
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -16,24 +18,17 @@ import kotlin.time.Duration.Companion.seconds
  * log tag.
  */
 object StreamProfiling {
-    @Volatile
-    private var enabledValue: Boolean = false
+    // The switch and the identity of the current run travel as one immutable value, so a consumer
+    // that captured its run can revalidate it after any delay (logging, a lock wait) before publishing.
+    private val session = MutableStateFlow(ProfilingSession())
 
-    // Identifies the current run. Work admitted under one run revalidates this after any delay (a
-    // logging call, a wait for a lock) before publishing, so a Stop -- or a Stop and restart -- cannot
-    // leak its events into the run that replaced it.
-    @Volatile
-    internal var activation: Long = 0
-        private set
+    fun currentSession(): ProfilingSession = session.value
 
-    // Written from the desktop UI thread (Help -> Performance) and read from every connection's
-    // consumer coroutine on Dispatchers.Default; @Volatile publishes the switch and callbacks.
+    // Written from the desktop UI thread and read from every connection's consumer coroutine.
     var enabled: Boolean
-        get() = enabledValue
+        get() = session.value.enabled
         set(value) {
-            if (value == enabledValue) return
-            activation++
-            enabledValue = value
+            session.update { if (it.enabled == value) it else ProfilingSession(value, it.runId + 1) }
         }
 
     // Optional consumers of the summaries and stalls the queue already produces, so the desktop
@@ -52,6 +47,12 @@ object StreamProfiling {
     val stallThreshold = 15.milliseconds
 }
 
+/** The profiler switch together with the identity of the run it currently belongs to. */
+data class ProfilingSession(
+    val enabled: Boolean = false,
+    val runId: Long = 0L,
+)
+
 /** One summarized [StreamProfiling.reportInterval] window from a [StreamWorkQueue], in milliseconds. */
 data class StreamProfileSnapshot(
     val tag: String,
@@ -63,6 +64,7 @@ data class StreamProfileSnapshot(
     val maxExecMs: Double,
     val peakDepth: Int,
     val topOps: String,
+    val runId: Long = 0L,
 )
 
 /** An op that sat in its queue longer than [StreamProfiling.stallThreshold] before running. */
@@ -72,4 +74,5 @@ data class StreamStallEvent(
     val waitedMs: Double,
     val queueDepth: Int,
     val timestamp: String,
+    val runId: Long = 0L,
 )

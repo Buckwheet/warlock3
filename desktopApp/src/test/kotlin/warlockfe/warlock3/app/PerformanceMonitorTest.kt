@@ -42,6 +42,7 @@ class PerformanceMonitorTest {
     private fun snapshot(
         tag: String = "main",
         ops: Int = 10,
+        runId: Long,
     ) = StreamProfileSnapshot(
         tag = tag,
         ops = ops,
@@ -52,16 +53,20 @@ class PerformanceMonitorTest {
         maxExecMs = 1.0,
         peakDepth = 3,
         topOps = "say x$ops",
+        runId = runId,
     )
 
-    private fun stall(label: String = "say") =
-        StreamStallEvent(
-            tag = "main",
-            label = label,
-            waitedMs = 22.5,
-            queueDepth = 4,
-            timestamp = "2026-11-26T00:00:01Z",
-        )
+    private fun stall(
+        label: String = "say",
+        runId: Long,
+    ) = StreamStallEvent(
+        tag = "main",
+        label = label,
+        waitedMs = 22.5,
+        queueDepth = 4,
+        timestamp = "2026-11-26T00:00:01Z",
+        runId = runId,
+    )
 
     private fun sampleWith(
         fps: Double = 59.94,
@@ -137,7 +142,8 @@ class PerformanceMonitorTest {
     fun `stream reports keep only the newest 20`() {
         val monitor = PerformanceMonitor()
         monitor.setEnabled(true)
-        repeat(25) { monitor.recordStreamReport(snapshot(tag = "conn$it", ops = it)) }
+        val runId = monitor.state.value.runId
+        repeat(25) { monitor.recordStreamReport(snapshot(tag = "conn$it", ops = it, runId = runId)) }
         val reports = monitor.state.value.streamReports
         assertEquals(20, reports.size)
         assertEquals("conn5", reports.first().tag)
@@ -148,7 +154,8 @@ class PerformanceMonitorTest {
     fun `stalls keep only the newest 20`() {
         val monitor = PerformanceMonitor()
         monitor.setEnabled(true)
-        repeat(25) { monitor.recordStall(stall(label = "op$it")) }
+        val runId = monitor.state.value.runId
+        repeat(25) { monitor.recordStall(stall(label = "op$it", runId = runId)) }
         val stalls = monitor.state.value.stalls
         assertEquals(20, stalls.size)
         assertEquals("op5", stalls.first().label)
@@ -211,8 +218,9 @@ class PerformanceMonitorTest {
         val monitor = PerformanceMonitor()
         monitor.setEnabled(true)
         monitor.sample(1, 2, 1)
-        monitor.recordStreamReport(snapshot(tag = "main", ops = 12))
-        monitor.recordStall(stall())
+        val runId = monitor.state.value.runId
+        monitor.recordStreamReport(snapshot(tag = "main", ops = 12, runId = runId))
+        monitor.recordStall(stall(runId = runId))
         val report = monitor.formatReport()
         assertTrue(report.contains("Profiling: enabled"))
         assertTrue(report.contains("Latest: heap="))
@@ -226,8 +234,9 @@ class PerformanceMonitorTest {
         val monitor = PerformanceMonitor()
         monitor.setEnabled(true)
         monitor.recordFrameNanos(16_000_000)
-        monitor.recordStreamReport(snapshot())
-        monitor.recordStall(stall())
+        val runId = monitor.state.value.runId
+        monitor.recordStreamReport(snapshot(runId = runId))
+        monitor.recordStall(stall(runId = runId))
         monitor.sample(1, 1, 1)
 
         monitor.reset()
@@ -242,20 +251,25 @@ class PerformanceMonitorTest {
     }
 
     @Test
-    fun `appendCsv creates a missing data directory`() {
+    fun `sampleAndAppend creates a missing data directory`() {
         val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
         // A fresh install can reach the sampler before its user-data directory exists.
         val dir = Files.createTempDirectory("perf-monitor-test")
         val file = dir.resolve("missing/nested/perf.csv").toFile()
         try {
-            assertTrue(monitor.appendCsv(file, sampleWith()))
-            assertTrue(monitor.appendCsv(file, sampleWith(fps = 30.0)))
+            val runId = monitor.state.value.runId
+            assertNotNull(monitor.sampleAndAppend(file, 1, 2, 0, runId))
+            assertNotNull(monitor.sampleAndAppend(file, 1, 2, 0, runId))
 
             val lines = file.readLines()
             assertEquals(3, lines.size)
             assertEquals(monitor.csvHeader, lines[0])
-            assertEquals(monitor.toCsvRow(sampleWith()), lines[1])
-            assertTrue(lines[2].endsWith(",30.0,21.3"))
+            val columns = monitor.csvHeader.split(",").size
+            lines.drop(1).forEach { row ->
+                assertEquals(columns, row.split(",").size, row)
+                assertEquals(listOf("1", "2", "0"), row.split(",").subList(1, 4))
+            }
         } finally {
             dir.toFile().deleteRecursively()
         }
@@ -264,6 +278,8 @@ class PerformanceMonitorTest {
     @Test
     fun `concurrent CSV writers create one header and keep every row`() {
         val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
+        val runId = monitor.state.value.runId
         val dir = Files.createTempDirectory("perf-csv-writers")
         val file = dir.resolve("perf.csv").toFile()
         val writers = 4
@@ -278,7 +294,7 @@ class PerformanceMonitorTest {
                 thread {
                     start.await()
                     repeat(rowsPerWriter) {
-                        if (!monitor.appendCsv(file, sampleWith(frameMaxMs = writer.toDouble()))) {
+                        if (monitor.sampleAndAppend(file, writer, 1, 0, runId)?.second != true) {
                             failures.incrementAndGet()
                         }
                     }
@@ -450,6 +466,60 @@ class PerformanceMonitorTest {
     }
 
     @Test
+    fun `a sampler parked after its CSV check cannot publish into a restarted run`() {
+        val dir = Files.createTempDirectory("perf-csv-late-restart")
+        val file = dir.resolve("perf.csv").toFile()
+        val held = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        val result = AtomicReference<Pair<PerformanceSample, Boolean>?>()
+        var totals = GcTotals(10, 0)
+        val monitor =
+            PerformanceMonitor(
+                gcReader = { totals },
+                // Parking here is the gap the run check must close: the writer holds the CSV lock
+                // and has passed its own checks, but has not yet committed under the monitor lock.
+                beforeSample = {
+                    held.countDown()
+                    release.await()
+                },
+            )
+        monitor.setEnabled(true)
+        val staleRun = monitor.state.value.runId
+        val writer =
+            thread {
+                result.set(monitor.sampleAndAppend(file, 1, 1, 0, staleRun))
+                done.countDown()
+            }
+        try {
+            assertTrue(held.await(5, TimeUnit.SECONDS), "the sampler never reached the sample boundary")
+            monitor.setEnabled(false)
+            monitor.setEnabled(true)
+            val freshRun = monitor.state.value.runId
+            assertTrue(freshRun != staleRun, "the restart reused the stopped run's identity")
+            totals = GcTotals(13, 0)
+            release.countDown()
+            assertTrue(done.await(5, TimeUnit.SECONDS), "the sampler did not finish")
+            assertNull(result.get(), "a sampler from the stopped run published after the restart")
+            assertTrue(
+                monitor.state.value.samples
+                    .isEmpty(),
+                "a sampler from the stopped run was recorded",
+            )
+            assertFalse(file.exists(), "a sampler from the stopped run appended after the restart")
+
+            // The restarted run's baseline still predates the stale sampler, so its interval includes it.
+            val fresh = monitor.sampleAndAppend(file, 1, 1, 0, freshRun)
+            assertNotNull(fresh)
+            assertEquals(GcTotals(3, 0), GcTotals(fresh.first.gcDeltaCount, fresh.first.gcDeltaTimeMs))
+        } finally {
+            release.countDown()
+            writer.join(5_000)
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun `manual samples leave the CSV GC interval untouched`() {
         var totals = GcTotals(1, 10)
         val monitor = PerformanceMonitor(gcReader = { totals })
@@ -493,6 +563,7 @@ class PerformanceMonitorTest {
     fun `events emitted while stopping are dropped`() {
         val monitor = PerformanceMonitor()
         monitor.setEnabled(true)
+        val runId = monitor.state.value.runId
         val entered = CountDownLatch(2)
         val release = CountDownLatch(1)
         // Both callbacks stand in for the queue: its enabled check has already passed, and an
@@ -509,8 +580,8 @@ class PerformanceMonitorTest {
         }
         val emitters =
             listOf(
-                thread { StreamProfiling.onStall?.invoke(stall()) },
-                thread { StreamProfiling.onReport?.invoke(snapshot()) },
+                thread { StreamProfiling.onStall?.invoke(stall(runId = runId)) },
+                thread { StreamProfiling.onReport?.invoke(snapshot(runId = runId)) },
             )
         try {
             assertTrue(entered.await(5, TimeUnit.SECONDS), "emissions did not reach their callbacks")
@@ -532,7 +603,7 @@ class PerformanceMonitorTest {
     }
 
     @Test
-    fun `a stall the queue already checked is dropped once Stop lands`() =
+    fun `a stall the queue already checked is dropped once profiling restarts`() =
         runBlocking {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val queue = StreamWorkQueue(scope)
@@ -560,18 +631,26 @@ class PerformanceMonitorTest {
                 delay(60)
                 gate.complete(Unit)
                 assertTrue(entered.await(5, TimeUnit.SECONDS), "the queued op never reported its stall")
+                // Stop and restart before the emission is released: the event names the stopped run,
+                // so the run that replaced it must drop it.
                 monitor.setEnabled(false)
+                monitor.setEnabled(true)
+                val freshRun = monitor.state.value.runId
                 release.countDown()
                 queue.awaitFlushed()
+                assertTrue(
+                    monitor.state.value.stalls
+                        .isEmpty(),
+                    "a stall from the stopped run was recorded after the restart",
+                )
+
+                // The restarted run still accepts events of its own.
+                StreamProfiling.onStall?.invoke(stall(runId = freshRun))
+                assertEquals(1, monitor.state.value.stalls.size)
             } finally {
                 release.countDown()
                 scope.cancel()
             }
-            assertTrue(
-                monitor.state.value.stalls
-                    .isEmpty(),
-                "a stall was recorded after Stop",
-            )
         }
 
     @OptIn(ExperimentalTestApi::class)

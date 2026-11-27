@@ -38,7 +38,7 @@ internal data class PerformanceSample(
 /** What [PerformanceMonitor] publishes; every list is bounded in the monitor. */
 internal data class PerformanceUiState(
     val enabled: Boolean = false,
-    // Incremented on every enable/disable transition; a sampler revalidates it before taking a sample.
+    // The profiler's run identity (see ProfilingSession); events naming any other run are dropped.
     val runId: Long = 0L,
     val fps: Double = 0.0,
     val frameMaxMs: Double = 0.0,
@@ -71,6 +71,8 @@ internal class PerformanceMonitor(
     private val gcReader: () -> GcTotals = ::readManagementGcTotals,
     // Runs before the CSV lock is taken, so a test can hold one writer at the entry to the lock.
     private val beforeCsvLock: () -> Unit = {},
+    // Runs inside the CSV lock, before the run is revalidated, so a test can park a writer there.
+    private val beforeSample: () -> Unit = {},
     // Runs after the sample is taken and before its row is appended, both inside the CSV lock.
     private val afterCsvSample: () -> Unit = {},
 ) {
@@ -79,7 +81,7 @@ internal class PerformanceMonitor(
     private val reports = ArrayDeque<StreamProfileSnapshot>()
     private val stallEvents = ArrayDeque<StreamStallEvent>()
     private val sampleHistory = ArrayDeque<PerformanceSample>()
-    private val _state = MutableStateFlow(PerformanceUiState(enabled = initialEnabled, runId = if (initialEnabled) 1 else 0))
+    private val _state = MutableStateFlow(PerformanceUiState(enabled = initialEnabled))
     val state: StateFlow<PerformanceUiState> = _state.asStateFlow()
 
     // The CSV sampler owns gcBaseline; manual samples advance their own interval.
@@ -88,23 +90,30 @@ internal class PerformanceMonitor(
 
     init {
         StreamProfiling.enabled = initialEnabled
+        // Share the profiler's activation identity, so a stream event can name the run that made it.
+        _state.value = _state.value.copy(runId = StreamProfiling.currentSession().runId)
         if (initialEnabled) gcBaseline = readGcTotals()
     }
 
     fun setEnabled(enabled: Boolean) {
         synchronized(lock) {
-            val current = _state.value
             StreamProfiling.enabled = enabled
-            // Every transition starts a new run, so a sampler (or a writer it left waiting for the
-            // CSV lock) that belongs to the old one can no longer publish into it.
-            if (current.enabled == enabled) return
-            if (enabled) {
-                // Baseline now, not the process's whole GC history.
-                val totals = readGcTotals()
-                gcBaseline = totals
-                manualGcBaseline = totals
+            // Take the run from the profiler itself; every transition starts a new one, so a sampler
+            // or writer left behind by the old run can no longer publish into it.
+            val runId = StreamProfiling.currentSession().runId
+            val current = _state.value
+            if (current.enabled != enabled) {
+                if (enabled) {
+                    // Baseline now, not the process's whole GC history.
+                    val totals = readGcTotals()
+                    gcBaseline = totals
+                    manualGcBaseline = totals
+                }
+                _state.value = current.copy(enabled = enabled, runId = runId)
+            } else if (current.runId != runId) {
+                // The profiler was advanced elsewhere (e.g. shutdown); keep the identity in step.
+                _state.value = current.copy(runId = runId)
             }
-            _state.value = current.copy(enabled = enabled, runId = current.runId + 1)
         }
     }
 
@@ -114,30 +123,29 @@ internal class PerformanceMonitor(
             frames.addLast(deltaNanos)
             while (frames.size > MAX_FRAMES) frames.removeFirst()
             val average = frames.sum() / frames.size
-            _state.value =
-                _state.value.copy(
-                    fps = if (average > 0) 1_000_000_000.0 / average else 0.0,
-                    frameMaxMs = (frames.maxOrNull() ?: 0L) / 1_000_000.0,
-                )
+            val maxMs = (frames.maxOrNull() ?: 0L) / 1_000_000.0
+            _state.value = _state.value.copy(fps = if (average > 0) 1_000_000_000.0 / average else 0.0, frameMaxMs = maxMs)
         }
     }
 
     fun recordStreamReport(snapshot: StreamProfileSnapshot) {
         synchronized(lock) {
-            // Stop can land after the queue's enabled check; acceptance shares setEnabled's lock.
-            if (!_state.value.enabled) return
+            // Only the run that emitted this report may add it; a restart replaces the identity.
+            val state = _state.value
+            if (!state.enabled || snapshot.runId != state.runId) return
             reports.addLast(snapshot)
             while (reports.size > MAX_STREAM_REPORTS) reports.removeFirst()
-            _state.value = _state.value.copy(streamReports = reports.toList())
+            _state.value = state.copy(streamReports = reports.toList())
         }
     }
 
     fun recordStall(event: StreamStallEvent) {
         synchronized(lock) {
-            if (!_state.value.enabled) return
+            val state = _state.value
+            if (!state.enabled || event.runId != state.runId) return
             stallEvents.addLast(event)
             while (stallEvents.size > MAX_STALLS) stallEvents.removeFirst()
-            _state.value = _state.value.copy(stalls = stallEvents.toList())
+            _state.value = state.copy(stalls = stallEvents.toList())
         }
     }
 
@@ -148,12 +156,24 @@ internal class PerformanceMonitor(
         tabCount: Int,
         connectedTabCount: Int,
         advanceGcBaseline: Boolean = false,
-    ): PerformanceSample {
+    ): PerformanceSample = sampleLocked(windowCount, tabCount, connectedTabCount, advanceGcBaseline, requiredRunId = null)!!
+
+    // Revalidates [requiredRunId] under the lock that commits the sample, closing the gap after the
+    // caller's own check (a Stop or restart that lands while it waits for this lock).
+    private fun sampleLocked(
+        windowCount: Int,
+        tabCount: Int,
+        connectedTabCount: Int,
+        advanceGcBaseline: Boolean,
+        requiredRunId: Long?,
+    ): PerformanceSample? {
         val memory = ManagementFactory.getMemoryMXBean()
         val heap = memory.heapMemoryUsage
         val nonHeap = memory.nonHeapMemoryUsage
         val threads = ManagementFactory.getThreadMXBean().threadCount
         synchronized(lock) {
+            val current = _state.value
+            if (requiredRunId != null && (!current.enabled || requiredRunId != current.runId)) return null
             val totals = readGcTotals()
             // An unset baseline means the interval starts here: no work has accrued yet.
             val delta = gcDelta((if (advanceGcBaseline) gcBaseline else manualGcBaseline) ?: totals, totals)
@@ -172,12 +192,12 @@ internal class PerformanceMonitor(
                     gcCount = totals.count,
                     gcDeltaCount = delta.count,
                     gcDeltaTimeMs = delta.timeMs,
-                    fps = _state.value.fps,
-                    frameMaxMs = _state.value.frameMaxMs,
+                    fps = current.fps,
+                    frameMaxMs = current.frameMaxMs,
                 )
             sampleHistory.addLast(sample)
             while (sampleHistory.size > MAX_SAMPLES) sampleHistory.removeFirst()
-            _state.value = _state.value.copy(samples = sampleHistory.toList())
+            _state.value = current.copy(samples = sampleHistory.toList())
             return sample
         }
     }
@@ -239,21 +259,15 @@ internal class PerformanceMonitor(
     ): Pair<PerformanceSample, Boolean>? {
         beforeCsvLock()
         return synchronized(csvLock) {
-            // Stop (or a restart) can land while this writer waited for the lock; it must not
-            // publish a sample into the run that replaced it or advance the new run's GC baseline.
-            val current = _state.value
-            if (!current.enabled || runId != current.runId) return@synchronized null
-            val sample = sample(windowCount, tabCount, connectedTabCount, advanceGcBaseline = true)
+            beforeSample()
+            // The sample revalidates [runId] under the monitor lock that commits it.
+            val sample =
+                sampleLocked(windowCount, tabCount, connectedTabCount, advanceGcBaseline = true, requiredRunId = runId)
+                    ?: return@synchronized null
             afterCsvSample()
             sample to runCatching { writeCsv(file, sample) }.isSuccess
         }
     }
-
-    /** Appends [sample] to [file], writing the header first when the file is new. */
-    fun appendCsv(
-        file: File,
-        sample: PerformanceSample,
-    ): Boolean = runCatching { synchronized(csvLock) { writeCsv(file, sample) } }.isSuccess
 
     private fun writeCsv(
         file: File,
@@ -296,8 +310,7 @@ internal class PerformanceMonitor(
     private fun readGcTotals(): GcTotals = gcReader()
 }
 
-private fun readManagementGcTotals(): GcTotals =
-    GcTotals(
-        ManagementFactory.getGarbageCollectorMXBeans().sumOf { it.collectionCount.coerceAtLeast(0) },
-        ManagementFactory.getGarbageCollectorMXBeans().sumOf { it.collectionTime.coerceAtLeast(0) },
-    )
+private fun readManagementGcTotals(): GcTotals {
+    val beans = ManagementFactory.getGarbageCollectorMXBeans()
+    return GcTotals(beans.sumOf { it.collectionCount.coerceAtLeast(0) }, beans.sumOf { it.collectionTime.coerceAtLeast(0) })
+}
