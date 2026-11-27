@@ -160,9 +160,12 @@ class StreamWorkQueue(
                 }
                 // Stop (or a restart) may land while logging; only the admitting run may publish.
                 if (StreamProfiling.currentSession() == session) {
-                    StreamProfiling.onStall?.invoke(
-                        StreamStallEvent(tag, label, waited.toMillisDouble(), depth, endedAt.toString(), session.runId),
-                    )
+                    // Telemetry is optional: a throwing callback must never drop the queued op.
+                    runCatching {
+                        StreamProfiling.onStall?.invoke(
+                            StreamStallEvent(tag, label, waited.toMillisDouble(), depth, endedAt.toString(), session.runId),
+                        )
+                    }
                 }
             }
             val execMark = TimeSource.Monotonic.markNow()
@@ -235,20 +238,23 @@ private class ProfileStats {
             }
             // Stop (or a restart) may land while logging; only the run that took these samples publishes.
             if (StreamProfiling.currentSession().runId == runId) {
-                StreamProfiling.onReport?.invoke(
-                    StreamProfileSnapshot(
-                        tag = tag,
-                        ops = count,
-                        windowMs = elapsed.inWholeMilliseconds,
-                        avgWaitMs = (sumWait / count).toMillisDouble(),
-                        maxWaitMs = maxWait.toMillisDouble(),
-                        avgExecMs = (sumExec / count).toMillisDouble(),
-                        maxExecMs = maxExec.toMillisDouble(),
-                        peakDepth = maxDepth,
-                        topOps = breakdown,
-                        runId = runId,
-                    ),
-                )
+                // Telemetry is optional: a throwing callback must not abort the op that emitted it.
+                runCatching {
+                    StreamProfiling.onReport?.invoke(
+                        StreamProfileSnapshot(
+                            tag = tag,
+                            ops = count,
+                            windowMs = elapsed.inWholeMilliseconds,
+                            avgWaitMs = (sumWait / count).toMillisDouble(),
+                            maxWaitMs = maxWait.toMillisDouble(),
+                            avgExecMs = (sumExec / count).toMillisDouble(),
+                            maxExecMs = maxExec.toMillisDouble(),
+                            peakDepth = maxDepth,
+                            topOps = breakdown,
+                            runId = runId,
+                        ),
+                    )
+                }
             }
         }
         reset(StreamProfiling.currentSession().runId)

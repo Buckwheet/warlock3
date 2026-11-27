@@ -41,8 +41,15 @@ internal fun FrameTimingEffect(
 ) {
     // Window-owned, never per-tab: switching tabs must not interrupt it; profiling off runs nothing.
     if (!enabled) return
+    // enabled and the run identity travel as one snapshot: a Stop can reach the monitor a frame before
+    // the parent passes down its new flag, and an effect restarted on that stopped run must not collect.
+    val profile by
+        remember(monitor) {
+            monitor.state.map { it.enabled to it.runId }
+        }.collectAsState(monitor.state.value.let { it.enabled to it.runId })
+    if (!profile.first) return
     // Restart with the run: a frame that straddles a Stop/Start must not be credited to either run.
-    val runId = remember { monitor.state.map { it.runId } }.collectAsState(monitor.state.value.runId).value
+    val runId = profile.second
     LaunchedEffect(monitor, runId) {
         var last = withFrameNanos { it }
         while (true) {

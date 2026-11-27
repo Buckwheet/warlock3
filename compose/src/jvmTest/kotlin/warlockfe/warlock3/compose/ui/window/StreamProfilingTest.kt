@@ -312,4 +312,32 @@ class StreamProfilingTest {
                 scope.cancel()
             }
         }
+
+    @Test
+    fun `a throwing stall callback does not drop the stalled op`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val queue = StreamWorkQueue(scope)
+            val started = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            val ran = CompletableDeferred<Unit>()
+            // Telemetry must never interrupt the work it observes.
+            StreamProfiling.onStall = { error("telemetry callback failed") }
+            try {
+                queue.submit("blocker") {
+                    started.complete(Unit)
+                    gate.await()
+                }
+                started.await()
+                // Sits behind the blocker past the stall threshold, so its callback is invoked.
+                queue.submit("queued") { ran.complete(Unit) }
+                delay(60)
+                gate.complete(Unit)
+                queue.awaitFlushed()
+
+                withTimeout(5_000) { ran.await() }
+            } finally {
+                scope.cancel()
+            }
+        }
 }

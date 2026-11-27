@@ -137,6 +137,7 @@ class PerformanceMonitorTest {
     @Test
     fun `recordFrameNanos derives fps and max frame from the window`() {
         val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
         repeat(10) { monitor.recordFrameNanos(16_666_667) }
         assertEquals(60.0, monitor.state.value.fps, 0.1)
         assertEquals(16.666667, monitor.state.value.frameMaxMs, 0.01)
@@ -145,6 +146,7 @@ class PerformanceMonitorTest {
     @Test
     fun `frame window drops samples older than the cap`() {
         val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
         // One-second hitch, then exactly MAX_FRAMES normal frames, which must evict it.
         monitor.recordFrameNanos(1_000_000_000)
         assertEquals(1000.0, monitor.state.value.frameMaxMs, 0.01)
@@ -743,6 +745,7 @@ class PerformanceMonitorTest {
             // The collector awaits every frame by design; let the test drive them explicitly.
             mainClock.autoAdvance = false
             val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
             val first = GameState()
             val second = GameState()
             val group = GameWindowGroup(1L, first).apply { addTab(second, select = false) }
@@ -841,5 +844,27 @@ class PerformanceMonitorTest {
             waitForIdle()
             assertTrue(monitor.state.value.fps > 0.0, "frame collection did not resume after the restart")
             assertEquals(16.0, monitor.state.value.frameMaxMs, 0.01)
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `stopping profiling suppresses frames while the parent still reports enabled`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            setContent { FrameTimingEffect(monitor, true) }
+            repeat(3) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            assertTrue(monitor.state.value.fps > 0)
+
+            // Stop reaches the monitor before the parent recomposes, so its flag still says enabled.
+            monitor.setEnabled(false)
+            monitor.reset()
+            mainClock.advanceTimeBy(16)
+            mainClock.advanceTimeBy(16)
+            waitForIdle()
+            assertEquals(0.0, monitor.state.value.fps, "a frame was collected after Stop")
+            assertEquals(0.0, monitor.state.value.frameMaxMs, 0.0)
         }
 }

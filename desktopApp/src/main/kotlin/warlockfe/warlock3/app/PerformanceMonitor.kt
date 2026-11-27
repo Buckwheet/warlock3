@@ -113,8 +113,10 @@ internal class PerformanceMonitor(
     ) {
         if (deltaNanos <= 0) return
         synchronized(lock) {
-            // A frame awaiting when profiling restarted belongs to neither run.
-            if (runId != _state.value.runId) return
+            val state = _state.value
+            // A frame awaiting when profiling stopped or restarted belongs to neither run; check the
+            // switch under this lock too, so a caller still holding its previous flag cannot collect.
+            if (!state.enabled || runId != state.runId) return
             frames.addLast(deltaNanos)
             while (frames.size > MAX_FRAMES) frames.removeFirst()
             val average = frames.sum() / frames.size
