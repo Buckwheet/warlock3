@@ -225,7 +225,8 @@ private class WarlockCommand : CliktCommand() {
         StreamProfiling.onReport = performanceMonitor::recordStreamReport
         StreamProfiling.onStall = performanceMonitor::recordStall
         cleanups += {
-            StreamProfiling.enabled = false
+            // Invalidate the run under the monitor lock before disconnecting the callbacks.
+            performanceMonitor.setEnabled(false)
             StreamProfiling.onReport = null
             StreamProfiling.onStall = null
         }

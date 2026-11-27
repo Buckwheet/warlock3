@@ -85,7 +85,7 @@ internal class PerformanceMonitor(
     init {
         StreamProfiling.enabled = initialEnabled
         _state.value = _state.value.copy(runId = StreamProfiling.currentSession().runId)
-        if (initialEnabled) gcBaseline = readGcTotals()
+        if (initialEnabled) manualGcBaseline = readGcTotals().also { gcBaseline = it }
     }
 
     fun setEnabled(enabled: Boolean) {

@@ -111,6 +111,21 @@ class PerformanceMonitorTest {
     }
 
     @Test
+    fun `initialEnabled baselines both GC intervals at construction`() {
+        var totals = GcTotals(5, 50)
+        val monitor = PerformanceMonitor(initialEnabled = true, gcReader = { totals })
+        // The CLI path (`--profile`) must count collections since activation, like a dialog Start does.
+        totals = GcTotals(8, 80)
+
+        val manual = monitor.sample(0, 0, 0)
+        assertEquals(GcTotals(3, 30), GcTotals(manual.gcDeltaCount, manual.gcDeltaTimeMs))
+
+        // The CSV baseline was initialized from the same reading, not left to start at the next row.
+        val csv = monitor.sample(0, 0, 0, advanceGcBaseline = true)
+        assertEquals(GcTotals(3, 30), GcTotals(csv.gcDeltaCount, csv.gcDeltaTimeMs))
+    }
+
+    @Test
     fun `recordFrameNanos ignores non-positive deltas`() {
         val monitor = PerformanceMonitor()
         monitor.recordFrameNanos(0)
@@ -565,11 +580,65 @@ class PerformanceMonitorTest {
     fun `events emitted while stopping are dropped`() {
         val monitor = PerformanceMonitor()
         monitor.setEnabled(true)
-        val runId = monitor.state.value.runId
+        val stoppedRun = monitor.state.value.runId
         val entered = CountDownLatch(2)
         val release = CountDownLatch(1)
         // Both callbacks stand in for the queue: its enabled check has already passed, and an
-        // emission is paused inside the callback when Stop begins.
+        // emission is paused inside the callback when Stop and Start begin.
+        StreamProfiling.onStall = {
+            entered.countDown()
+            release.await()
+            monitor.recordStall(it)
+        }
+        StreamProfiling.onReport = {
+            entered.countDown()
+            release.await()
+            monitor.recordStreamReport(it)
+        }
+        val emitters =
+            listOf(
+                thread { StreamProfiling.onStall?.invoke(stall(runId = stoppedRun)) },
+                thread { StreamProfiling.onReport?.invoke(snapshot(runId = stoppedRun)) },
+            )
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS), "emissions did not reach their callbacks")
+            // Restart before releasing both paused events: they name the stopped run, so neither may
+            // reach the run that replaced it (removing either run check lets one through).
+            monitor.setEnabled(false)
+            monitor.setEnabled(true)
+            val freshRun = monitor.state.value.runId
+            assertTrue(freshRun != stoppedRun, "the restart reused the stopped run's identity")
+            release.countDown()
+            emitters.forEach { it.join(5_000) }
+            assertTrue(
+                monitor.state.value.stalls
+                    .isEmpty(),
+                "a stall from the stopped run was recorded after the restart",
+            )
+            assertTrue(
+                monitor.state.value.streamReports
+                    .isEmpty(),
+                "a report from the stopped run was recorded after the restart",
+            )
+
+            // The restarted run still accepts events of its own.
+            StreamProfiling.onStall?.invoke(stall(runId = freshRun))
+            StreamProfiling.onReport?.invoke(snapshot(runId = freshRun))
+            assertEquals(1, monitor.state.value.stalls.size)
+            assertEquals(1, monitor.state.value.streamReports.size)
+        } finally {
+            release.countDown()
+            emitters.forEach { it.join(5_000) }
+        }
+    }
+
+    @Test
+    fun `shutdown disables the monitor before disconnecting its callbacks`() {
+        val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
+        val runId = monitor.state.value.runId
+        val entered = CountDownLatch(2)
+        val release = CountDownLatch(1)
         StreamProfiling.onStall = {
             entered.countDown()
             release.await()
@@ -587,21 +656,27 @@ class PerformanceMonitorTest {
             )
         try {
             assertTrue(entered.await(5, TimeUnit.SECONDS), "emissions did not reach their callbacks")
+            // Production teardown order: disable the monitor (which invalidates the run under its
+            // own lock) before the callbacks are disconnected.
             monitor.setEnabled(false)
+            StreamProfiling.onReport = null
+            StreamProfiling.onStall = null
+            release.countDown()
+            emitters.forEach { it.join(5_000) }
+            assertTrue(
+                monitor.state.value.stalls
+                    .isEmpty(),
+                "an in-flight stall committed after shutdown",
+            )
+            assertTrue(
+                monitor.state.value.streamReports
+                    .isEmpty(),
+                "an in-flight report committed after shutdown",
+            )
         } finally {
             release.countDown()
             emitters.forEach { it.join(5_000) }
         }
-        assertTrue(
-            monitor.state.value.stalls
-                .isEmpty(),
-            "a stall was recorded after Stop",
-        )
-        assertTrue(
-            monitor.state.value.streamReports
-                .isEmpty(),
-            "a report was recorded after Stop",
-        )
     }
 
     @Test
