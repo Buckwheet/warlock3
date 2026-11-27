@@ -477,8 +477,10 @@ class PerformanceMonitorTest {
         val monitor =
             PerformanceMonitor(
                 gcReader = { totals },
-                // Parking here is the gap the run check must close: the writer holds the CSV lock
-                // and has passed its own checks, but has not yet committed under the monitor lock.
+                // Parking here is the gap the run check must close: the writer has passed the CSV-side
+                // run guard and holds the CSV lock, but has not yet committed under the monitor lock.
+                // A guard only on the CSV side lets it through, so this test fails without the
+                // revalidation inside sampleLocked.
                 beforeSample = {
                     held.countDown()
                     release.await()
@@ -711,5 +713,44 @@ class PerformanceMonitorTest {
             repeat(3) { mainClock.advanceTimeByFrame() }
             waitForIdle()
             assertEquals(0.0, monitor.state.value.fps)
+        }
+
+    @Test
+    fun `a pending frame from a stopped run is not recorded`() {
+        val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
+        val stoppedRun = monitor.state.value.runId
+        monitor.recordFrameNanos(16_666_667, stoppedRun)
+        monitor.setEnabled(false)
+        monitor.setEnabled(true)
+
+        // The frame that was awaiting when profiling restarted carries the stopped run's identity.
+        monitor.recordFrameNanos(1_000_000_000, stoppedRun)
+        assertEquals(16.666667, monitor.state.value.frameMaxMs, 0.01)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `a frame that straddles a Stop and Start is credited to neither run`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            setContent { FrameTimingEffect(monitor, true) }
+            repeat(3) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            assertTrue(monitor.state.value.fps > 0)
+
+            // Quick Stop/Start between frames: recomposition only ever sees enabled, but the run changed.
+            monitor.reset()
+            monitor.setEnabled(false)
+            monitor.setEnabled(true)
+            // The restarted effect's first frame only establishes its baseline; the frame awaiting in
+            // the old run must not be recorded into the new one. Advance in two steps so the frame
+            // after the boundary is not also due within the same advance.
+            mainClock.advanceTimeBy(15)
+            mainClock.advanceTimeBy(2)
+            waitForIdle()
+            assertEquals(0.0, monitor.state.value.fps, "a frame from the old run was credited to the new one")
         }
 }

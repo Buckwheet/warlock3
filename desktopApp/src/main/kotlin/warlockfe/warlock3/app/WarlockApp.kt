@@ -18,6 +18,7 @@ import io.github.vinceglb.filekit.dialogs.compose.rememberFilePickerLauncher
 import io.github.vinceglb.filekit.dialogs.compose.rememberFileSaverLauncher
 import io.github.vinceglb.filekit.utils.toKotlinxIoPath
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import warlockfe.warlock3.compose.AppContainer
 import warlockfe.warlock3.compose.desktop.shim.WarlockAlertDialog
@@ -40,11 +41,13 @@ internal fun FrameTimingEffect(
 ) {
     // Window-owned, never per-tab: switching tabs must not interrupt it; profiling off runs nothing.
     if (!enabled) return
-    LaunchedEffect(monitor) {
+    // Restart with the run: a frame that straddles a Stop/Start must not be credited to either run.
+    val runId = remember { monitor.state.map { it.runId } }.collectAsState(monitor.state.value.runId).value
+    LaunchedEffect(monitor, runId) {
         var last = withFrameNanos { it }
         while (true) {
             val now = withFrameNanos { it }
-            monitor.recordFrameNanos(now - last)
+            monitor.recordFrameNanos(now - last, runId)
             last = now
         }
     }

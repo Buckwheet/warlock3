@@ -14,7 +14,9 @@ import kotlinx.coroutines.withTimeout
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -152,6 +154,87 @@ class StreamProfilingTest {
                 assertEquals(0, stallCalls.get(), "a stall was published after Stop profiling")
                 assertEquals(0, reportCalls.get(), "a report was published after Stop profiling")
             } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `an op admitted before a restart neither logs a stall nor resets the fresh window`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val pauseNext = AtomicBoolean(false)
+            val held = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val queue =
+                StreamWorkQueue(
+                    scope,
+                    beforeSend = {
+                        if (pauseNext.compareAndSet(true, false)) {
+                            held.countDown()
+                            release.await()
+                        }
+                    },
+                )
+            val staleStalls = AtomicInteger()
+            val reports = Collections.synchronizedList(mutableListOf<StreamProfileSnapshot>())
+            StreamProfiling.onStall = { if (it.label == "stale-op") staleStalls.incrementAndGet() }
+            StreamProfiling.onReport = { reports += it }
+            val stallLogs = Collections.synchronizedList(mutableListOf<String>())
+            val savedWriters = Logger.config.logWriterList
+            Logger.setLogWriters(
+                object : LogWriter() {
+                    override fun log(
+                        severity: Severity,
+                        message: String,
+                        tag: String,
+                        throwable: Throwable?,
+                    ) {
+                        if (tag == "StreamWorkQueue" && message.contains("STALL")) stallLogs += message
+                    }
+                },
+            )
+            val runs = AtomicInteger()
+            val started = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            try {
+                queue.submit("blocker") {
+                    started.complete(Unit)
+                    gate.await()
+                }
+                started.await()
+                // The stale producer captures the current run, then is held before it can enqueue.
+                pauseNext.set(true)
+                val stale = thread { runBlocking { queue.submit("stale-op") { runs.incrementAndGet() } } }
+                assertTrue(held.await(5, TimeUnit.SECONDS), "the stale producer never reached its hold")
+
+                // Restart while the stale producer is held: its op now belongs to a stopped run.
+                StreamProfiling.enabled = false
+                StreamProfiling.enabled = true
+                queue.submit("fresh-op") { runs.incrementAndGet() }
+                gate.complete(Unit)
+                // Let the restarted run open its window, then wait past the report interval.
+                queue.awaitFlushed()
+                delay(StreamProfiling.reportInterval.inWholeMilliseconds + 100)
+
+                // The stale op reaches the consumer only after the fresh window has been open a while.
+                release.countDown()
+                stale.join(5_000)
+                queue.submit("after-window") {}
+                queue.awaitFlushed()
+
+                assertEquals(2, runs.get(), "the stale op must still run")
+                assertEquals(0, staleStalls.get(), "a stall from the stopped run was published")
+                assertTrue(stallLogs.none { it.contains("stale-op") }, "a stale op logged a STALL: $stallLogs")
+                // Only the run that admitted the op may feed the stats; otherwise the stale op would
+                // have reset the fresh window above and suppressed this report.
+                val snapshot = reports.firstOrNull { it.topOps.contains("after-window") }
+                assertNotNull(snapshot, "the restarted run never reported its window: $reports")
+                assertTrue(!snapshot.topOps.contains("stale-op"), "a stale op fed the fresh window: ${snapshot.topOps}")
+                assertTrue(!snapshot.topOps.contains("blocker"), "a stopped run's op fed the fresh window")
+            } finally {
+                release.countDown()
+                gate.complete(Unit)
+                Logger.setLogWriters(savedWriters)
                 scope.cancel()
             }
         }

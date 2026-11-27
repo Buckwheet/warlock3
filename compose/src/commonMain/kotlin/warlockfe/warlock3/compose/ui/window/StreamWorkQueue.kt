@@ -29,6 +29,8 @@ private fun Duration.toMillisDouble(): Double = inWholeMicroseconds / 1000.0
 class StreamWorkQueue(
     scope: CoroutineScope,
     capacity: Int = 1000,
+    // Test seam: holds a producer between capturing its run and enqueueing the op.
+    private val beforeSend: (() -> Unit)? = null,
 ) {
     private val logger = Logger.withTag("StreamWorkQueue")
 
@@ -143,12 +145,13 @@ class StreamWorkQueue(
         // Profiling enabled: wrap the op so the consumer records its queue-wait, exec time, and depth.
         val submittedAt = TimeSource.Monotonic.markNow()
         pending.incrementAndFetch()
+        beforeSend?.invoke()
         channel.send {
             val depth = pending.decrementAndFetch()
             val waited = submittedAt.elapsedNow()
-            // Re-check the switch: this op was admitted while profiling was on, but Stop may have
-            // happened while it waited, and its consumer must not publish a stall after that.
-            if (waited >= StreamProfiling.stallThreshold && StreamProfiling.currentSession().enabled) {
+            // A Stop or restart may land while this op waits; only the run that admitted it may
+            // log or publish a stall after that.
+            if (waited >= StreamProfiling.stallThreshold && StreamProfiling.currentSession() == session) {
                 // The stall happened in roughly [now - waited, now]; match that window against a
                 // GC/safepoint pause in the JVM log.
                 val endedAt = Clock.System.now()
@@ -164,6 +167,8 @@ class StreamWorkQueue(
             }
             val execMark = TimeSource.Monotonic.markNow()
             op()
+            // The op always runs, but a run that was replaced must not reset a newer run's window.
+            if (StreamProfiling.currentSession() != session) return@send
             stats.record(label = label, waited = waited, exec = execMark.elapsedNow(), depth = depth, runId = session.runId)
             stats.maybeReport(logger, tag)
         }

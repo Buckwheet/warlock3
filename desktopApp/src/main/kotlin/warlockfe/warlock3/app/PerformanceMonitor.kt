@@ -38,7 +38,6 @@ internal data class PerformanceSample(
 /** What [PerformanceMonitor] publishes; every list is bounded in the monitor. */
 internal data class PerformanceUiState(
     val enabled: Boolean = false,
-    // The profiler's run identity (see ProfilingSession); events naming any other run are dropped.
     val runId: Long = 0L,
     val fps: Double = 0.0,
     val frameMaxMs: Double = 0.0,
@@ -56,11 +55,7 @@ internal data class GcTotals(
 internal fun gcDelta(
     previous: GcTotals,
     current: GcTotals,
-): GcTotals =
-    GcTotals(
-        (current.count - previous.count).coerceAtLeast(0),
-        (current.timeMs - previous.timeMs).coerceAtLeast(0),
-    )
+): GcTotals = GcTotals((current.count - previous.count).coerceAtLeast(0), (current.timeMs - previous.timeMs).coerceAtLeast(0))
 
 internal fun formatDecimal(value: Double): String = ((value * 10).roundToLong() / 10.0).toString()
 
@@ -73,7 +68,6 @@ internal class PerformanceMonitor(
     private val beforeCsvLock: () -> Unit = {},
     // Runs inside the CSV lock, before the run is revalidated, so a test can park a writer there.
     private val beforeSample: () -> Unit = {},
-    // Runs after the sample is taken and before its row is appended, both inside the CSV lock.
     private val afterCsvSample: () -> Unit = {},
 ) {
     private val lock = Any()
@@ -84,13 +78,12 @@ internal class PerformanceMonitor(
     private val _state = MutableStateFlow(PerformanceUiState(enabled = initialEnabled))
     val state: StateFlow<PerformanceUiState> = _state.asStateFlow()
 
-    // The CSV sampler owns gcBaseline; manual samples advance their own interval.
+    // The CSV sampler owns gcBaseline; manual samples use their own interval.
     private var gcBaseline: GcTotals? = null
     private var manualGcBaseline: GcTotals? = null
 
     init {
         StreamProfiling.enabled = initialEnabled
-        // Share the profiler's activation identity, so a stream event can name the run that made it.
         _state.value = _state.value.copy(runId = StreamProfiling.currentSession().runId)
         if (initialEnabled) gcBaseline = readGcTotals()
     }
@@ -105,21 +98,23 @@ internal class PerformanceMonitor(
             if (current.enabled != enabled) {
                 if (enabled) {
                     // Baseline now, not the process's whole GC history.
-                    val totals = readGcTotals()
-                    gcBaseline = totals
-                    manualGcBaseline = totals
+                    manualGcBaseline = readGcTotals().also { gcBaseline = it }
                 }
                 _state.value = current.copy(enabled = enabled, runId = runId)
             } else if (current.runId != runId) {
-                // The profiler was advanced elsewhere (e.g. shutdown); keep the identity in step.
                 _state.value = current.copy(runId = runId)
             }
         }
     }
 
-    fun recordFrameNanos(deltaNanos: Long) {
+    fun recordFrameNanos(
+        deltaNanos: Long,
+        runId: Long = _state.value.runId,
+    ) {
         if (deltaNanos <= 0) return
         synchronized(lock) {
+            // A frame awaiting when profiling restarted belongs to neither run.
+            if (runId != _state.value.runId) return
             frames.addLast(deltaNanos)
             while (frames.size > MAX_FRAMES) frames.removeFirst()
             val average = frames.sum() / frames.size
@@ -156,7 +151,7 @@ internal class PerformanceMonitor(
         tabCount: Int,
         connectedTabCount: Int,
         advanceGcBaseline: Boolean = false,
-    ): PerformanceSample = sampleLocked(windowCount, tabCount, connectedTabCount, advanceGcBaseline, requiredRunId = null)!!
+    ) = sampleLocked(windowCount, tabCount, connectedTabCount, advanceGcBaseline, requiredRunId = null)!!
 
     // Revalidates [requiredRunId] under the lock that commits the sample, closing the gap after the
     // caller's own check (a Stop or restart that lands while it waits for this lock).
@@ -208,10 +203,8 @@ internal class PerformanceMonitor(
             reports.clear()
             stallEvents.clear()
             sampleHistory.clear()
-            val totals = readGcTotals()
-            gcBaseline = totals
-            manualGcBaseline = totals
             val current = _state.value
+            manualGcBaseline = readGcTotals().also { gcBaseline = it }
             // Keep the run identity: resetting buffers must not admit a stale sampler.
             _state.value = PerformanceUiState(enabled = current.enabled, runId = current.runId)
         }
@@ -259,6 +252,8 @@ internal class PerformanceMonitor(
     ): Pair<PerformanceSample, Boolean>? {
         beforeCsvLock()
         return synchronized(csvLock) {
+            // A run stopped or restarted while this writer waited must not publish into its replacement.
+            if (!_state.value.enabled || _state.value.runId != runId) return@synchronized null
             beforeSample()
             // The sample revalidates [runId] under the monitor lock that commits it.
             val sample =
