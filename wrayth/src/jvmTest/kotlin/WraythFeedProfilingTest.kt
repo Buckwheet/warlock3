@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -39,6 +40,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
 // The parse/dispatch telemetry WraythClient emits for the game feed while profiling is on.
 class WraythFeedProfilingTest {
@@ -231,14 +233,23 @@ class WraythFeedProfilingTest {
             FeedProfiling.onReport = { reports.incrementAndGet() }
             FeedProfiling.onStall = { stalls.incrementAndGet() }
 
-            runClient(listOf("<mode id=\"GAME\"/>", "a goblin arrives"))
+            val (client, close) = startClient(ScriptedSocket(listOf("<mode id=\"GAME\"/>", "a goblin arrives")))
+            try {
+                client.connect("key")
+                withTimeout(10.seconds) { client.disconnected.first { it } }
 
-            assertEquals(0, reports.get(), "a disabled feed reported")
-            assertEquals(0, stalls.get(), "a disabled feed reported a stall")
+                assertEquals(0, reports.get(), "a disabled feed reported")
+                assertEquals(0, stalls.get(), "a disabled feed reported a stall")
+                // Not even a timer may be scheduled while the profiler is off.
+                assertEquals(0, client.feedTimerScheduleCount, "a disabled feed armed a timer")
+                assertFalse(client.hasPendingFeedTimer, "a disabled feed left a timer pending")
+            } finally {
+                close()
+            }
         }
 
     @Test
-    fun anIdleConnectionPublishesItsCompletedWindow() =
+    fun anIdleConnectionPublishesItsWindowAtTheDeadline() =
         runBlocking {
             val reports = Collections.synchronizedList(mutableListOf<FeedProfileSnapshot>())
             val reported = CountDownLatch(1)
@@ -249,16 +260,101 @@ class WraythFeedProfilingTest {
                 reports += it
                 reported.countDown()
             }
-            val socket = IdleSocket(listOf("<mode id=\"GAME\"/>", "a goblin arrives"))
+            val socket = IdleSocket()
             val (client, close) = startClient(socket)
             try {
+                val connectedAt = TimeSource.Monotonic.markNow()
                 client.connect("key")
+                // Land the first line mid-interval, so the producer is deliberately out of phase with
+                // the connection start. A timer started on connect would tick at the wrong time for
+                // this window; the window must publish at its own deadline.
+                delay(FeedProfiling.reportInterval / 2)
+                socket.send("<mode id=\"GAME\"/>")
+                socket.send("a goblin arrives")
                 // The read loop is blocked on an open socket with nothing more to read.
                 assertTrue(reported.await(10, TimeUnit.SECONDS), "the idle connection never published its window")
+                assertTrue(
+                    connectedAt.elapsedNow() < FeedProfiling.reportInterval * 1.7,
+                    "the report waited for a later tick instead of the window's own deadline",
+                )
                 assertFalse(socket.isClosed, "the report only arrived because the connection closed")
                 assertEquals(2, reports.sumOf { it.lines }, "the completed window was not published")
             } finally {
                 close()
+            }
+        }
+
+    @Test
+    fun aSlowReportSinkDoesNotStallTheFeed() =
+        runBlocking {
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            FeedProfiling.enabled = true
+            // Long enough that the first lines are measured within their window, not published inline.
+            FeedProfiling.reportInterval = 200.milliseconds
+            FeedProfiling.onReport = {
+                entered.countDown()
+                release.await()
+            }
+            val socket = IdleSocket()
+            val registry = RecordingWindowRegistry()
+            val (client, close) = startClient(socket, registry)
+            try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                socket.send("first line")
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "the report sink was never called")
+                // With the sink parked mid-report, the feed must still parse and dispatch the next line.
+                socket.send("second line")
+                withTimeout(5.seconds) {
+                    while (registry.lines("main").none { "second line" in it }) delay(10.milliseconds)
+                }
+                // The line arrived while the sink was still parked, not after it returned.
+                assertEquals(1L, release.count, "the sink was released before the next line arrived")
+            } finally {
+                release.countDown()
+                close()
+            }
+        }
+
+    @Test
+    fun stoppingProfilingOrDisconnectingRetiresTheIdleTimer() =
+        runBlocking {
+            FeedProfiling.enabled = true
+            // Long enough that only an explicit cancellation can retire the timer.
+            FeedProfiling.reportInterval = 30.seconds
+            FeedProfiling.onReport = { }
+            FeedProfiling.onStall = { }
+
+            // Stop: retiring the run must also retire the timer it armed.
+            val stoppedSocket = IdleSocket()
+            val (stopped, closeStopped) = startClient(stoppedSocket)
+            try {
+                stopped.connect("key")
+                stoppedSocket.send("<mode id=\"GAME\"/>")
+                withTimeout(5.seconds) { while (stopped.feedTimerScheduleCount == 0) delay(10.milliseconds) }
+                assertTrue(stopped.hasPendingFeedTimer, "the idle window never armed its timer")
+                FeedProfiling.enabled = false
+                withTimeout(5.seconds) { while (stopped.hasPendingFeedTimer) delay(10.milliseconds) }
+                assertFalse(stopped.hasPendingFeedTimer, "Stop left the feed timer armed")
+            } finally {
+                closeStopped()
+            }
+
+            // Disconnect: ending the connection must retire its timer too.
+            FeedProfiling.enabled = true
+            val disconnectedSocket = IdleSocket()
+            val (disconnected, closeDisconnected) = startClient(disconnectedSocket)
+            try {
+                disconnected.connect("key")
+                disconnectedSocket.send("<mode id=\"GAME\"/>")
+                withTimeout(5.seconds) { while (disconnected.feedTimerScheduleCount == 0) delay(10.milliseconds) }
+                assertTrue(disconnected.hasPendingFeedTimer, "the idle window never armed its timer")
+                disconnected.disconnect()
+                withTimeout(5.seconds) { while (disconnected.hasPendingFeedTimer) delay(10.milliseconds) }
+                assertFalse(disconnected.hasPendingFeedTimer, "disconnect left the feed timer armed")
+            } finally {
+                closeDisconnected()
             }
         }
 
@@ -332,14 +428,12 @@ private class BlockingWindowRegistry(
         }
 }
 
-/** Serves [lines] and then holds the connection open, so the read loop waits with nothing to read. */
-private class IdleSocket(
-    lines: List<String>,
-) : WarlockSocket {
+/** Holds the connection open with nothing to read until a test [send]s a line. */
+private class IdleSocket : WarlockSocket {
     private val incoming = Channel<String>(Channel.UNLIMITED)
 
-    init {
-        lines.forEach { incoming.trySend(it) }
+    fun send(line: String) {
+        incoming.trySend(line)
     }
 
     override var isClosed: Boolean = false
@@ -360,5 +454,7 @@ private class IdleSocket(
 
     override fun close() {
         isClosed = true
+        // Unblock a read loop waiting for the next line, as a real closed socket would.
+        incoming.close()
     }
 }

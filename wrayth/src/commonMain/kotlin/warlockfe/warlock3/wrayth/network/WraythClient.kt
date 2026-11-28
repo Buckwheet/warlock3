@@ -10,11 +10,11 @@ import kotlinx.collections.immutable.toPersistentHashSet
 import kotlinx.collections.immutable.toPersistentList
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.consumeEach
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,6 +31,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.IOException
 import warlockfe.warlock3.core.client.ClientCloseWindowEvent
 import warlockfe.warlock3.core.client.ClientCompassEvent
@@ -135,9 +136,11 @@ import warlockfe.warlock3.wrayth.util.WraythCmd
 import warlockfe.warlock3.wrayth.util.WraythStreamWindow
 import warlockfe.warlock3.wrayth.util.applyObjectives
 import warlockfe.warlock3.wrayth.util.resolve
+import kotlin.concurrent.Volatile
 import kotlin.math.max
 import kotlin.time.Clock
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlin.time.TimeSource
@@ -160,6 +163,18 @@ class WraythClient(
     private val logger = Logger.withTag("WraythClient")
 
     private val feedLogger = Logger.withTag("WraythFeed")
+
+    // The idle-window timer, armed only while an enabled run has samples. It lives in [scope] so the
+    // read loop's own completion must cancel it explicitly; a disabled feed never arms one.
+    @Volatile
+    private var feedFlushJob: Job? = null
+
+    // How many idle timers have been armed; a test hook proving a disabled feed starts none.
+    @Volatile
+    internal var feedTimerScheduleCount: Int = 0
+
+    internal val hasPendingFeedTimer: Boolean
+        get() = feedFlushJob?.isActive == true
 
     private val newLinePattern = Regex("\r?\n")
 
@@ -349,76 +364,103 @@ class WraythClient(
                 applyStyling = false,
             ),
         ).forEach { addWindow(it) }
-        scope.launch {
-            socket.write(key + "\n")
-            logger.d { "Sent key" }
-            socket.write("/FE:WRAYTH /VERSION:1.0.1.28 /P:SAGA /XML\n")
-            logger.d { "Sent FE info" }
+        val protocolHandler = WraythProtocolHandler()
 
-            val protocolHandler = WraythProtocolHandler()
+        class FeedStats {
+            var runId = -1L
+            var window = TimeSource.Monotonic.markNow()
+            var lines = 0
+            var chars = 0L
+            var events = 0
+            var parseSum = Duration.ZERO
+            var parseMax = Duration.ZERO
+            var dispatchSum = Duration.ZERO
+            var dispatchMax = Duration.ZERO
+        }
 
-            class FeedStats {
-                var runId = -1L
-                var window = TimeSource.Monotonic.markNow()
-                var lines = 0
-                var chars = 0L
-                var events = 0
-                var parseSum = Duration.ZERO
-                var parseMax = Duration.ZERO
-                var dispatchSum = Duration.ZERO
-                var dispatchMax = Duration.ZERO
-            }
-            val feedLock = Mutex()
-            var feed = FeedStats()
-            var session = FeedProfiling.currentSession()
-            val feedStall: (String, Duration, Int, Int) -> Unit = stall@{ stage, time, chars, events ->
-                if (time < FeedProfiling.stallThreshold || FeedProfiling.currentSession() != session) return@stall
-                // Never label a stage with the login key: it is a credential.
-                val tag = characterId.value ?: characterName.value ?: "unidentified"
-                val endedAt = Clock.System.now()
-                val detail = "chars=$chars events=$events"
-                feedLogger.w { "[$tag] STALL $stage $time ($detail) ending $endedAt" }
-                // Stop or a restart may land while logging; only the run that emitted this may publish.
-                if (FeedProfiling.currentSession() != session) return@stall
-                val event = FeedStallEvent(tag, stage, time.toMillisDouble(), detail, endedAt.toString(), session.second)
-                runCatching { FeedProfiling.onStall?.invoke(event) }
-            }
+        // A completed window's immutable payload, handed to a publisher that runs off the read loop.
+        class FeedReport(
+            val session: Pair<Boolean, Long>,
+            val snapshot: FeedProfileSnapshot,
+            val logMessage: String,
+        )
 
-            fun feedReport() {
-                val runId = FeedProfiling.currentRunId()
+        val feedLock = Mutex()
+        var feed = FeedStats()
+        var session = FeedProfiling.currentSession()
+        val feedStall: (String, Duration, Int, Int) -> Unit = stall@{ stage, time, chars, events ->
+            if (time < FeedProfiling.stallThreshold || FeedProfiling.currentSession() != session) return@stall
+            // Never label a stage with the login key: it is a credential.
+            val tag = characterId.value ?: characterName.value ?: "unidentified"
+            val endedAt = Clock.System.now()
+            val detail = "chars=$chars events=$events"
+            feedLogger.w { "[$tag] STALL $stage $time ($detail) ending $endedAt" }
+            // Stop or a restart may land while logging; only the run that emitted this may publish.
+            if (FeedProfiling.currentSession() != session) return@stall
+            val event = FeedStallEvent(tag, stage, time.toMillisDouble(), detail, endedAt.toString(), session.second)
+            runCatching { FeedProfiling.onStall?.invoke(event) }
+        }
+
+        // Takes a completed window under [feedLock] and resets the accumulator, so the caller can
+        // log and report the immutable payload after releasing the lock.
+        suspend fun takeFeedReport(): FeedReport? =
+            feedLock.withLock {
+                val current = FeedProfiling.currentSession()
                 val elapsed = feed.window.elapsedNow()
-                if (feed.lines == 0 || elapsed < FeedProfiling.reportInterval || feed.runId != runId) return
+                if (!current.first || feed.lines == 0 || elapsed < FeedProfiling.reportInterval || feed.runId != current.second) {
+                    return@withLock null
+                }
                 val tag = characterId.value ?: characterName.value ?: "unidentified"
-                feedLogger.i {
-                    "[$tag] ${feed.lines} lines/${feed.chars} chars/${feed.events} events in $elapsed" +
-                        " | parse avg=${feed.parseSum / feed.lines} max=${feed.parseMax}" +
-                        " | dispatch avg=${feed.dispatchSum / feed.lines} max=${feed.dispatchMax}"
-                }
-                if (FeedProfiling.currentRunId() != runId) return
-                val snapshot =
-                    FeedProfileSnapshot(
-                        tag,
-                        feed.lines,
-                        feed.chars,
-                        feed.events,
-                        elapsed.inWholeMilliseconds,
-                        feed.parseSum.inWholeMicroseconds.toDouble() / feed.lines,
-                        feed.parseMax.toMillisDouble(),
-                        feed.dispatchSum.inWholeMicroseconds.toDouble() / feed.lines,
-                        feed.dispatchMax.toMillisDouble(),
-                        runId,
+                val payload =
+                    FeedReport(
+                        current,
+                        FeedProfileSnapshot(
+                            tag,
+                            feed.lines,
+                            feed.chars,
+                            feed.events,
+                            elapsed.inWholeMilliseconds,
+                            feed.parseSum.inWholeMicroseconds.toDouble() / feed.lines,
+                            feed.parseMax.toMillisDouble(),
+                            feed.dispatchSum.inWholeMicroseconds.toDouble() / feed.lines,
+                            feed.dispatchMax.toMillisDouble(),
+                            current.second,
+                        ),
+                        "[$tag] ${feed.lines} lines/${feed.chars} chars/${feed.events} events in $elapsed" +
+                            " | parse avg=${feed.parseSum / feed.lines} max=${feed.parseMax}" +
+                            " | dispatch avg=${feed.dispatchSum / feed.lines} max=${feed.dispatchMax}",
                     )
-                runCatching { FeedProfiling.onReport?.invoke(snapshot) }
-                feed = FeedStats().also { it.runId = runId }
+                feed = FeedStats()
+                payload
             }
-            val feedReporter =
-                launch {
-                    while (true) {
-                        delay(FeedProfiling.reportInterval.takeIf { it > Duration.ZERO } ?: 1.seconds)
-                        feedLock.withLock { feedReport() }
-                    }
-                }
 
+        // The accumulator belongs to the read loop; logging and the callback run here, so a slow
+        // sink never holds [feedLock] or delays parsing the next line.
+        fun publishFeedReport(payload: FeedReport) {
+            feedLogger.i { payload.logMessage }
+            // Stop or a restart may land while logging; only the run that emitted this may publish.
+            if (FeedProfiling.currentSession() != payload.session) return
+            runCatching { FeedProfiling.onReport?.invoke(payload.snapshot) }
+        }
+
+        // A single-shot timer for a window's own deadline, armed only when a run has samples and
+        // cancelled when the session changes, so an idle connection (or a disabled profiler) never
+        // wakes on a schedule of its own.
+        fun armFeedTimer(
+            remaining: Duration,
+            armed: Pair<Boolean, Long>,
+        ) {
+            feedTimerScheduleCount++
+            feedFlushJob =
+                scope.launch {
+                    val changed = withTimeoutOrNull(remaining) { FeedProfiling.sessionFlow.first { it != armed } }
+                    if (changed != null) return@launch
+                    takeFeedReport()?.let { publishFeedReport(it) }
+                }
+        }
+
+        // The read loop, separate so the feed profile's timer can be retired in one place.
+        suspend fun feedLoop() {
             while (!socket.isClosed) {
                 try {
                     if (parseText) {
@@ -453,8 +495,15 @@ class WraythClient(
                         events.forEach { handleEvent(it) }
                         val dispatchDuration = dispatchMark?.elapsedNow() ?: Duration.ZERO
                         if (session.first && FeedProfiling.currentSession() == session) {
+                            var reportNow = false
+                            var remaining = Duration.ZERO
                             feedLock.withLock {
-                                if (feed.runId != session.second) feed = FeedStats().also { it.runId = session.second }
+                                // A run's first measured line opens its window before parse, so the
+                                // report deadline starts with the work it measures, not the connection.
+                                if (feed.runId != session.second || feed.lines == 0) {
+                                    feed.runId = session.second
+                                    feed.window = parseMark!!
+                                }
                                 feed.lines++
                                 feed.chars += line.length
                                 feed.events += events.size
@@ -462,8 +511,21 @@ class WraythClient(
                                 if (parseDuration > feed.parseMax) feed.parseMax = parseDuration
                                 feed.dispatchSum += dispatchDuration
                                 if (dispatchDuration > feed.dispatchMax) feed.dispatchMax = dispatchDuration
-                                feedStall("dispatch", dispatchDuration, line.length, events.size)
-                                feedReport()
+                                val elapsed = feed.window.elapsedNow()
+                                reportNow = elapsed >= FeedProfiling.reportInterval
+                                if (!reportNow) {
+                                    remaining = (FeedProfiling.reportInterval - elapsed).coerceAtLeast(1.milliseconds)
+                                }
+                            }
+                            // Outside the lock: a slow stall sink must not hold up the next line.
+                            feedStall("dispatch", dispatchDuration, line.length, events.size)
+                            if (reportNow) {
+                                // The deadline already passed, so publish this window now rather than
+                                // letting a pending timer fire a second interval from now.
+                                feedFlushJob?.cancel()
+                                takeFeedReport()?.let { publishFeedReport(it) }
+                            } else if (feedFlushJob?.isActive != true) {
+                                armFeedTimer(remaining, session)
                             }
                         }
                     } else {
@@ -500,7 +562,19 @@ class WraythClient(
                     break
                 }
             }
-            feedReporter.cancel()
+        }
+
+        scope.launch {
+            socket.write(key + "\n")
+            logger.d { "Sent key" }
+            socket.write("/FE:WRAYTH /VERSION:1.0.1.28 /P:SAGA /XML\n")
+            logger.d { "Sent FE info" }
+            try {
+                feedLoop()
+            } finally {
+                // Stopping or losing the connection retires any timer armed for this read loop.
+                feedFlushJob?.cancel()
+            }
         }
     }
 

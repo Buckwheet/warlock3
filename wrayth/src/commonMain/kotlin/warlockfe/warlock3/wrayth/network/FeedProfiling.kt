@@ -1,5 +1,9 @@
 package warlockfe.warlock3.wrayth.network
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlin.concurrent.Volatile
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -7,17 +11,20 @@ import kotlin.time.Duration.Companion.seconds
 
 object FeedProfiling {
     // The switch and its run travel as one value, so a read loop can tell the run it captured from its successor.
-    @Volatile
-    private var session = false to 0L
+    // As a StateFlow, a pending reporter can also wait for the session to change (Stop or a restart) and
+    // retire itself without polling a clock.
+    private val sessionFlowState = MutableStateFlow(false to 0L)
 
-    fun currentSession(): Pair<Boolean, Long> = session
+    internal val sessionFlow: StateFlow<Pair<Boolean, Long>> = sessionFlowState.asStateFlow()
 
-    fun currentRunId(): Long = session.second
+    fun currentSession(): Pair<Boolean, Long> = sessionFlowState.value
+
+    fun currentRunId(): Long = sessionFlowState.value.second
 
     var enabled: Boolean
-        get() = session.first
+        get() = sessionFlowState.value.first
         set(value) {
-            session = if (session.first == value) session else value to session.second + 1
+            sessionFlowState.update { if (it.first == value) it else value to it.second + 1 }
         }
 
     @Volatile var reportInterval: Duration = 5.seconds
