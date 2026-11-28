@@ -541,6 +541,29 @@ class WraythFeedProfilingTest {
         }
 
     @Test
+    fun disconnectIsPublishedAfterTheCloseAttempt() =
+        runBlocking {
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket)
+            var publishedAtClose: Boolean? = null
+            // The read loop can close the socket again on its way out; only the first close matters.
+            val firstClose = AtomicBoolean(false)
+            socket.onClose = { if (firstClose.compareAndSet(false, true)) publishedAtClose = client.disconnected.value }
+            try {
+                client.connect("key")
+                client.disconnect()
+                // Observers tear down on `disconnected`; the next step of teardown must find the
+                // socket already released, and nothing may see the flag before close is attempted.
+                assertEquals(false, publishedAtClose, "disconnected was published before the socket close attempt")
+                withTimeout(10.seconds) { client.disconnected.first { it } }
+                assertTrue(socket.isClosed, "the socket was never closed")
+            } finally {
+                socket.onClose = null
+                close()
+            }
+        }
+
+    @Test
     fun disconnectDuringTimerInstallLeavesNoTimer() =
         runBlocking {
             val reports = AtomicInteger()
@@ -585,13 +608,11 @@ class WraythFeedProfilingTest {
             val calls = AtomicInteger()
             val logged = AtomicInteger()
             val secondQueued = CountDownLatch(1)
-            val thirdReported = CountDownLatch(1)
+            val handled = CountDownLatch(2)
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
             val published = Collections.synchronizedList(mutableListOf<FeedProfileSnapshot>())
             val secondLine = "a second line"
-            val thirdLine = "a third line"
-            var freshRun = 0L
             FeedProfiling.enabled = true
             // A zero window puts both lines' reports in flight before the sink returns.
             FeedProfiling.reportInterval = Duration.ZERO
@@ -602,8 +623,6 @@ class WraythFeedProfilingTest {
                     entered.countDown()
                     release.await()
                 }
-                // FIFO: the fresh run's report can only arrive after the stale payload was handled.
-                if (freshRun != 0L && snapshot.runId == freshRun) thirdReported.countDown()
             }
             FeedProfiling.onStall = {
                 // The overdue path queues the line's report before it publishes its dispatch stall.
@@ -624,6 +643,7 @@ class WraythFeedProfilingTest {
             )
             val socket = IdleSocket()
             val (client, close) = startClient(socket)
+            client.afterFeedReportHandled = { handled.countDown() }
             try {
                 client.connect("key")
                 socket.send("<mode id=\"GAME\"/>")
@@ -633,15 +653,14 @@ class WraythFeedProfilingTest {
                 // Stop while the second payload waits behind the parked first.
                 FeedProfiling.enabled = false
                 release.countDown()
-                // A fresh run's report proves the publisher drained past the stale payload.
-                FeedProfiling.enabled = true
-                freshRun = FeedProfiling.currentRunId()
-                socket.send(thirdLine)
-                assertTrue(thirdReported.await(10, TimeUnit.SECONDS), "the publisher never drained after Stop")
-                assertEquals(2, calls.get(), "a report queued before Stop reached the sink")
+                // Profiling stays off until the publisher has handled both payloads: a guard that
+                // only drops stale reports after a restart cannot satisfy this drain signal.
+                assertTrue(handled.await(10, TimeUnit.SECONDS), "the publisher never drained past the stale payload")
+                assertEquals(1, calls.get(), "a report queued before Stop reached the sink")
                 assertFalse(published.any { it.chars == secondLine.length.toLong() }, "a report queued before Stop was published")
-                assertEquals(2, logged.get(), "a report queued before Stop was logged after it")
+                assertEquals(1, logged.get(), "a report queued before Stop was logged after it")
             } finally {
+                client.afterFeedReportHandled = null
                 release.countDown()
                 Logger.setLogWriters(savedWriters)
                 close()
@@ -766,6 +785,9 @@ private class IdleSocket : WarlockSocket {
     override var isClosed: Boolean = false
         private set
 
+    /** Runs at the top of [close], so a test can observe state before the transport is released. */
+    var onClose: (() -> Unit)? = null
+
     override suspend fun connect(
         host: String,
         port: Int,
@@ -780,6 +802,7 @@ private class IdleSocket : WarlockSocket {
     override suspend fun write(text: String) = Unit
 
     override fun close() {
+        onClose?.invoke()
         isClosed = true
         // Unblock a read loop waiting for the next line, as a real closed socket would.
         incoming.close()

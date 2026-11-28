@@ -179,6 +179,9 @@ class WraythClient(
 
     @Volatile internal var beforeFeedTimerWait: (suspend () -> Unit)? = null
 
+    // Test hook: signalled after the publisher has handled a queued report, published or dropped.
+    @Volatile internal var afterFeedReportHandled: (() -> Unit)? = null
+
     private val feedTimer: Pair<Any, Job>? get() = feedTimerState.value.second
 
     internal val hasPendingFeedTimer: Boolean get() = feedTimer?.second?.isActive == true
@@ -454,7 +457,13 @@ class WraythClient(
                     )
                 feed = FeedStats()
                 if (feedReports.trySend(payload).isSuccess && feedPublisher?.isActive != true) {
-                    feedPublisher = scope.launch { for (p in feedReports) publishFeedReport(p) }
+                    feedPublisher =
+                        scope.launch {
+                            for (p in feedReports) {
+                                publishFeedReport(p)
+                                afterFeedReportHandled?.invoke()
+                            }
+                        }
                 }
                 payload
             }
@@ -527,7 +536,7 @@ class WraythClient(
                         val dispatchMark = if (session.first) TimeSource.Monotonic.markNow() else null
                         events.forEach { handleEvent(it) }
                         val dispatchDuration = dispatchMark?.elapsedNow() ?: Duration.ZERO
-                        if (session.first && !_disconnected.value && FeedProfiling.currentSession() == session) {
+                        if (session.first && !feedTimerState.value.first && FeedProfiling.currentSession() == session) {
                             var reportKey: Pair<Long, FeedStats>? = null
                             var arm: Pair<Long, FeedStats>? = null
                             feedLock.withLock {
@@ -1339,14 +1348,16 @@ class WraythClient(
     }
 
     private fun doDisconnect() {
-        // Retire the feed timer as soon as disconnect starts: the read loop may still be held in dispatch.
-        _disconnected.value = true
+        // Retire the feed timer as soon as disconnect starts: the read loop may still be held in
+        // dispatch, and a retired timer already blocks new samples and idle timers.
         retireFeedTimer()
         try {
             socket.close()
         } catch (_: IOException) {
             // Ignore exception
         }
+        // Publish only after the close attempt, so observers tearing down do not race the transport.
+        _disconnected.value = true
     }
 
     private suspend fun rawPrint(text: String) {
