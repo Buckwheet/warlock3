@@ -370,6 +370,8 @@ class StreamProfilingTest {
             try {
                 // Build a full window for the first run and stop inside its summary line.
                 queue.submit("warmup") {}
+                // Drain before timing the interval so the window's clock really starts at the warmup.
+                queue.awaitFlushed()
                 delay(StreamProfiling.reportInterval.inWholeMilliseconds + 100)
                 queue.submit("report") {}
                 assertTrue(reportLogging.await(5, TimeUnit.SECONDS), "the report never reached the log writer")
@@ -377,8 +379,14 @@ class StreamProfilingTest {
                 // Stop and restart while the old report is still logging. Its final reset must keep the
                 // old run's id, or it would open the new run's window before the new run does any work.
                 StreamProfiling.enabled = false
+                // Queue an unprofiled marker behind the blocked report op while profiling is off:
+                // awaiting it proves the old report has finished and performed its reset before the
+                // idle gap starts, so a slow writer cannot shrink that gap below the report interval.
+                val reportFinished = CompletableDeferred<Unit>()
+                queue.submit("report-finished") { reportFinished.complete(Unit) }
                 StreamProfiling.enabled = true
                 releaseReport.countDown()
+                withTimeout(5_000) { reportFinished.await() }
 
                 // Leave the restarted run idle for longer than a whole report interval.
                 delay(StreamProfiling.reportInterval.inWholeMilliseconds + 100)
