@@ -710,6 +710,86 @@ class StreamProfilingTest {
                 scope.cancel()
             }
         }
+
+    @Test
+    fun `parked sinks in other queues do not occupy the consumer pool`() =
+        runBlocking {
+            // One publisher per queue; parking one on every worker the consumer pool has leaves no
+            // worker for any stream to drain on. Two queues reproduce it on a two-worker JVM.
+            val workers = Runtime.getRuntime().availableProcessors().coerceIn(2, 32)
+            val parked = CountDownLatch(workers)
+            val release = CountDownLatch(1)
+            StreamProfiling.onStall = {
+                parked.countDown()
+                release.await()
+            }
+            val scopes = (1..workers).map { CoroutineScope(SupervisorJob() + Dispatchers.Default) }
+            val queues = scopes.map { StreamWorkQueue(it) }
+            try {
+                // Each queue's slow flush stalls, parking its publisher in the shared sink.
+                for (queue in queues) {
+                    queue.submit("slow-flush") { queue.scheduleFlush { Thread.sleep(30) } }
+                }
+                assertTrue(parked.await(20, TimeUnit.SECONDS), "not every queue parked its sink")
+                // Every worker is in a sink: a consumer must still drain and publish this op.
+                queues.first().submit("after-park") {}
+                withTimeout(10_000) { queues.first().awaitFlushed() }
+            } finally {
+                release.countDown()
+                scopes.forEach { it.cancel() }
+            }
+        }
+
+    @Test
+    fun `a stall burst cannot evict the summary that closed its window`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val queue = StreamWorkQueue(scope)
+            val parked = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val summary = CompletableDeferred<StreamProfileSnapshot>()
+            val parkedOnce = AtomicBoolean(false)
+            StreamProfiling.onStall = {
+                if (parkedOnce.compareAndSet(false, true)) {
+                    parked.complete(Unit)
+                    runBlocking { release.await() }
+                }
+            }
+            StreamProfiling.onReport = { summary.complete(it) }
+            val windowStarted = CompletableDeferred<Unit>()
+            try {
+                // A slow first flush stalls, parking the publisher on that first stall.
+                queue.submit("first") {
+                    queue.scheduleFlush { Thread.sleep(60) }
+                    windowStarted.complete(Unit)
+                }
+                withTimeout(5_000) { parked.await() }
+                windowStarted.await()
+
+                // Close the window while the handoff cannot drain: its summary is queued behind
+                // the parked sink, with its counters already reset.
+                delay(StreamProfiling.reportInterval + 100.milliseconds)
+                queue.submit("closes-window") {}
+                withTimeout(5_000) { queue.awaitFlushed() }
+
+                // A barrier after each op keeps the flushes from coalescing, so each iteration is
+                // its own stall: more than the handoff's stall capacity, all behind the summary.
+                repeat(8) { index ->
+                    queue.submit("storm-$index") { queue.scheduleFlush { Thread.sleep(20) } }
+                    withTimeout(5_000) { queue.awaitFlushed() }
+                }
+
+                release.complete(Unit)
+
+                // The summary that closed the window must survive the stall burst after it.
+                val closesWindow = withTimeout(5_000) { summary.await() }
+                assertEquals(2, closesWindow.ops, "the surviving summary did not describe its window: ${closesWindow.topOps}")
+                assertEquals(1, closesWindow.flushCount, "the surviving summary lost its window's flush")
+            } finally {
+                release.complete(Unit)
+                scope.cancel()
+            }
+        }
 }
 
 /**

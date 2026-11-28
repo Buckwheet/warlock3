@@ -5,6 +5,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
@@ -76,15 +77,23 @@ class StreamWorkQueue(
     // Completed telemetry is published off the consumer: a blocked writer or sink cannot stall it.
     private fun enqueueTelemetry(item: StreamTelemetry) {
         val channel =
-            telemetryChannel ?: Channel<StreamTelemetry>(8, BufferOverflow.DROP_OLDEST).also {
+            telemetryChannel ?: Channel<StreamTelemetry>(8).also {
                 telemetryChannel = it
                 if (scope.isActive) telemetryPublisher = publishTelemetry(it) else it.close()
             }
-        channel.trySend(item)
+        // Manual drop-oldest: a full handoff drops a stall, but a summary makes room by evicting one
+        // item, so a stall burst can never lose the window whose counters the consumer just reset.
+        if (channel.trySend(item).isFailure) {
+            if (item.report == null) return
+            channel.tryReceive()
+            channel.trySend(item)
+        }
     }
 
+    // Runs on a blocking-aware dispatcher, tied to the queue's scope: a parked sink must not hold a
+    // worker the stream consumers need, or a few stuck sinks would stop every queue from draining.
     private fun publishTelemetry(channel: Channel<StreamTelemetry>) =
-        scope.launch(Dispatchers.Default) {
+        scope.launch(Dispatchers.IO) {
             for (item in channel) {
                 if (!isActive) break
                 // Recheck before the write, then again before the sink: a Stop or restart between them must suppress the callback the first check allowed.

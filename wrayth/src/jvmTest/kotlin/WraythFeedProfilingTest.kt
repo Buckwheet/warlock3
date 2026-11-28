@@ -1257,6 +1257,46 @@ class WraythFeedProfilingTest {
         }
 
     @Test
+    fun disconnectFinishesAnIdleReportPublisherBeforeTheReadLoopExits() =
+        runBlocking {
+            val handled = CountDownLatch(1)
+            val finished = CountDownLatch(1)
+            val dispatchEntered = CountDownLatch(1)
+            val releaseDispatch = CountDownLatch(1)
+            val blockedLine = "a goblin blocks the dispatch"
+            FeedProfiling.enabled = true
+            // Each line reports, so a publisher starts; its sink returns, leaving it parked idle.
+            FeedProfiling.reportInterval = Duration.ZERO
+            FeedProfiling.onReport = {}
+            val socket = IdleSocket()
+            val (client, close) =
+                startClient(socket, BlockingWindowRegistry(blockedLine, dispatchEntered, releaseDispatch))
+            client.afterFeedReportHandled = { handled.countDown() }
+            client.afterFeedPublisherFinished = { finished.countDown() }
+            try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                assertTrue(handled.await(10, TimeUnit.SECONDS), "the report publisher never handled a report")
+                // Its report channel is empty now; the read loop is the only remaining owner that
+                // could close it, so hold the loop in dispatch and leave disconnect() to retire it.
+                socket.send(blockedLine)
+                assertTrue(dispatchEntered.await(10, TimeUnit.SECONDS), "the read loop never reached dispatch")
+
+                client.disconnect()
+                // The read loop still cannot exit or close the handoff itself: only disconnect's own
+                // retirement can end an otherwise idle publisher, and it must do so before returning
+                // the connection to the caller.
+                assertTrue(finished.await(10, TimeUnit.SECONDS), "disconnect() left an idle report publisher running")
+                assertTrue(FeedProfiling.enabled, "the test only proves the client's own retirement when profiling stays on")
+            } finally {
+                client.afterFeedReportHandled = null
+                client.afterFeedPublisherFinished = null
+                releaseDispatch.countDown()
+                close()
+            }
+        }
+
+    @Test
     fun aPendingSampleDoesNotCommitAfterRetirement() =
         runBlocking {
             val reports = AtomicInteger()
