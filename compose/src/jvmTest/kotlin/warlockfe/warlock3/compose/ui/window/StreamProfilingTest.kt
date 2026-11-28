@@ -23,6 +23,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
 
 class StreamProfilingTest {
     @BeforeTest
@@ -86,6 +87,33 @@ class StreamProfilingTest {
                     "window was only ${snapshot.windowMs}ms",
                 )
                 assertTrue(snapshot.topOps.contains("after-window"))
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `a first op that outlasts the report interval reports when it completes`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val queue = StreamWorkQueue(scope)
+            val ops = AtomicInteger()
+            val firstReport = CompletableDeferred<StreamProfileSnapshot>()
+            StreamProfiling.onReport = { firstReport.complete(it) }
+            try {
+                // Nothing else is ever submitted: the window must open before this op, not after it.
+                queue.submit("slow-first") {
+                    ops.incrementAndGet()
+                    delay(StreamProfiling.reportInterval + 100.milliseconds)
+                }
+                val snapshot = withTimeout(10_000) { firstReport.await() }
+                assertEquals(1, ops.get(), "a second op ran before the first report")
+                assertEquals(1, snapshot.ops)
+                assertTrue(snapshot.topOps.contains("slow-first"), "unexpected breakdown: ${snapshot.topOps}")
+                assertTrue(
+                    snapshot.windowMs >= StreamProfiling.reportInterval.inWholeMilliseconds,
+                    "the window only covered ${snapshot.windowMs}ms",
+                )
             } finally {
                 scope.cancel()
             }

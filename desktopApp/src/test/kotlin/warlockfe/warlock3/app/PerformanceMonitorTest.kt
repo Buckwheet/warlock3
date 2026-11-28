@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.runComposeUiTest
+import co.touchlab.kermit.Logger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -17,8 +18,10 @@ import warlockfe.warlock3.compose.ui.window.StreamProfileSnapshot
 import warlockfe.warlock3.compose.ui.window.StreamProfiling
 import warlockfe.warlock3.compose.ui.window.StreamStallEvent
 import warlockfe.warlock3.compose.ui.window.StreamWorkQueue
+import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -934,4 +937,54 @@ class PerformanceMonitorTest {
             waitForIdle()
             assertEquals(settledRequests, frameRequests.get(), "the stopped effect kept requesting frames")
         }
+
+    @Test
+    fun `a profiled launch stays local instead of deferring to the running instance`() {
+        val dir = Files.createTempDirectory("warlock-profiled-launch").toFile()
+        val logger = Logger.withTag("PerformanceMonitorTest")
+        try {
+            val portFile = File(dir, "single_instance.port")
+            val received = LinkedBlockingQueue<LaunchRequest>()
+            val primary =
+                assertNotNull(
+                    SingleInstanceHelper.acquireOrDelegate(portFile, logger, LaunchRequest()) { request, _, _ ->
+                        received.offer(request)
+                        true
+                    },
+                )
+            try {
+                // A forwarded launch carries no --profile, so a profiled launch must never be forwarded.
+                val endpoint =
+                    SingleInstanceLaunch.acquireOrDelegate(
+                        portFile = portFile,
+                        logger = logger,
+                        request = LaunchRequest(autoConnectName = "Profiled"),
+                        onBeginShutdown = {},
+                        onQuery = { null },
+                        onRefused = {},
+                        onLaunchReceived = { _, _, _ -> true },
+                        profile = true,
+                    )
+                assertNull(endpoint, "a profiled launch acquired the running instance's endpoint")
+                assertNull(
+                    received.poll(300, TimeUnit.MILLISECONDS),
+                    "the running instance received a forwarded profiled launch",
+                )
+
+                // The primary was live the whole time: an ordinary launch still reaches it.
+                assertTrue(
+                    SingleInstanceHelper.tryDelegateToExisting(
+                        portFile,
+                        LaunchRequest(autoConnectName = "Plain"),
+                        logger,
+                    ),
+                )
+                assertEquals("Plain", received.poll(5, TimeUnit.SECONDS)?.autoConnectName)
+            } finally {
+                primary.close()
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

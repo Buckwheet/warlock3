@@ -168,6 +168,8 @@ class StreamWorkQueue(
                     }
                 }
             }
+            // Start the window before the op, so a first op longer than the interval still reports.
+            if (StreamProfiling.currentSession() == session) stats.startRunIfNeeded(session.runId)
             val execMark = TimeSource.Monotonic.markNow()
             op()
             // The op always runs, but a run that was replaced must not reset a newer run's window.
@@ -199,6 +201,8 @@ private class ProfileStats {
     private var maxDepth = 0
     private val countByLabel = HashMap<String, Int>()
     private val execByLabel = HashMap<String, Duration>()
+
+    fun startRunIfNeeded(runId: Long) = if (runId != windowRunId) reset(runId) else Unit
 
     fun record(
         label: String,

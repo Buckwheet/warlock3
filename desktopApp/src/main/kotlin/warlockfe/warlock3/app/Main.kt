@@ -162,6 +162,31 @@ internal fun openForwardedTab(
     if (group != null) group.addTab(tab, select = true) else addGroup(tab)
 }
 
+/** A profiled launch must stay local: a forwarded LaunchRequest carries no --profile. */
+internal object SingleInstanceLaunch {
+    fun acquireOrDelegate(
+        portFile: File,
+        logger: Logger,
+        request: LaunchRequest,
+        onBeginShutdown: () -> Unit,
+        onQuery: (String) -> Boolean?,
+        onRefused: () -> Unit,
+        onLaunchReceived: (LaunchRequest, Long, String?) -> Boolean,
+        profile: Boolean,
+    ): SingleInstanceListener? {
+        if (profile) return null
+        return SingleInstanceHelper.acquireOrDelegate(
+            portFile = portFile,
+            logger = logger,
+            request = request,
+            onBeginShutdown = onBeginShutdown,
+            onQuery = onQuery,
+            onRefused = onRefused,
+            onLaunchReceived = onLaunchReceived,
+        )
+    }
+}
+
 /**
  * Wires the queue's profiling callbacks to [monitor] and registers their teardown, so the production
  * cleanup can be exercised from tests: disable the monitor first (invalidating its run under the
@@ -257,7 +282,7 @@ private class WarlockCommand : CliktCommand() {
                 null
             } else {
                 runCatching {
-                    SingleInstanceHelper
+                    SingleInstanceLaunch
                         .acquireOrDelegate(
                             portFile = portFile,
                             logger = logger,
@@ -266,7 +291,8 @@ private class WarlockCommand : CliktCommand() {
                             onQuery = admission::statusOf,
                             onRefused = { refused = true },
                             onLaunchReceived = admission::admit,
-                        ).also { delegated = it == null && !refused }
+                            profile = profile,
+                        ).also { delegated = it == null && !refused && !profile }
                 }.onFailure { logger.e(it) { "Could not start the single-instance listener" } }.getOrNull()
             }
         if (delegated) {
