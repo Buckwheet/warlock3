@@ -564,13 +564,24 @@ class StreamProfilingTest {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val queue = StreamWorkQueue(scope)
             val reports = Collections.synchronizedList(mutableListOf<StreamProfileSnapshot>())
-            val stalls = Collections.synchronizedList(mutableListOf<StreamStallEvent>())
             val flushWindow = CompletableDeferred<StreamProfileSnapshot>()
+            // The publisher drains reports before flush stalls, so awaiting the window alone does not
+            // mean both flushes have been delivered. Await each flush payload on its own instead.
+            val firstFlushStall = CompletableDeferred<StreamStallEvent>()
+            val secondFlushStall = CompletableDeferred<StreamStallEvent>()
+            val flushStallCount = AtomicInteger()
             StreamProfiling.onReport = {
                 reports += it
                 if (it.flushCount == 2) flushWindow.complete(it)
             }
-            StreamProfiling.onStall = { stalls += it }
+            StreamProfiling.onStall = {
+                if (it.label == "flushAll") {
+                    when (flushStallCount.getAndIncrement()) {
+                        0 -> firstFlushStall.complete(it)
+                        1 -> secondFlushStall.complete(it)
+                    }
+                }
+            }
             val windowMs = StreamProfiling.reportInterval.inWholeMilliseconds + 100
             val firstOpMs = 10L
             val firstFlushMs = 40L
@@ -591,10 +602,13 @@ class StreamProfilingTest {
                 }
                 // The flush that follows the op must close the window the op opened, instead of the
                 // op reporting alone and stranding its flush.
-                val window = withTimeout(4 * windowMs) { flushWindow.await() }
+                val (window, flushStalls) =
+                    withTimeout(4 * windowMs) {
+                        val window = flushWindow.await()
+                        window to listOf(firstFlushStall.await(), secondFlushStall.await())
+                    }
 
-                val flushStalls = stalls.filter { it.label == "flushAll" }
-                assertEquals(2, flushStalls.size, "both flushes must stall: $stalls")
+                assertEquals(listOf("flushAll", "flushAll"), flushStalls.map { it.label })
                 assertTrue(flushStalls.all { it.waitedMs >= StreamProfiling.stallThreshold.inWholeMilliseconds })
                 assertTrue(flushStalls.any { it.waitedMs >= firstFlushMs * 0.8 }, "the first flush was not timed")
                 assertTrue(
