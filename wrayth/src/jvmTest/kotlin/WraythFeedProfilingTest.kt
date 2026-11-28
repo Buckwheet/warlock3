@@ -1090,6 +1090,33 @@ class WraythFeedProfilingTest {
             }
         }
 
+    @Test
+    fun aLongerReportIntervalExtendsAnIdleWindow() =
+        runBlocking {
+            val reported = CompletableDeferred<FeedProfileSnapshot>()
+            FeedProfiling.enabled = true
+            FeedProfiling.reportInterval = 200.milliseconds
+            FeedProfiling.onReport = { reported.complete(it) }
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket)
+            try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                // The window is armed for its original 200ms deadline before the interval grows.
+                withTimeout(5.seconds) { while (client.feedTimerScheduleCount == 0) delay(10.milliseconds) }
+                FeedProfiling.reportInterval = 700.milliseconds
+                // No further input: the armed timer itself must wait out the extended deadline.
+                val snapshot = withTimeout(10.seconds) { reported.await() }
+                assertTrue(
+                    snapshot.windowMs >= 700,
+                    "the report published before the extended deadline: ${snapshot.windowMs}ms",
+                )
+                assertFalse(socket.isClosed, "the report only arrived because the connection closed")
+            } finally {
+                close()
+            }
+        }
+
     private suspend fun runClient(
         lines: List<String>,
         registry: WindowRegistry = RecordingWindowRegistry(),

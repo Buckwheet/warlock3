@@ -130,7 +130,8 @@ class StreamWorkQueue(
         stats.recordFlush(flushDuration)
         if (flushDuration >= StreamProfiling.stallThreshold) {
             val endedAt = Clock.System.now()
-            logger.w { "[$tag] STALL: flushAll $flushDuration for $flushed streams ending $endedAt" }
+            // A throwing log writer must not terminate the consumer before its barriers complete.
+            runCatching { logger.w { "[$tag] STALL: flushAll $flushDuration for $flushed streams ending $endedAt" } }
             val event = StreamStallEvent(tag, "flushAll", flushDuration.toMillisDouble(), flushed, endedAt.toString(), session.runId)
             runCatching { StreamProfiling.onStall?.takeIf { StreamProfiling.currentSession() == session }?.invoke(event) }
         }
@@ -258,10 +259,13 @@ private class ProfileStats {
                 execByLabel.entries
                     .sortedByDescending { it.value }
                     .joinToString(", ") { (label, total) -> "$label x${countByLabel[label]}=$total" }
-            logger.i {
-                "[$tag] $count ops in $elapsed | queue-wait avg=${sumWait / count.coerceAtLeast(1)} max=$maxWait" +
-                    " | exec avg=${sumExec / count.coerceAtLeast(1)} max=$maxExec | peakDepth=$maxDepth" +
-                    " | flush $flushCount avg=${sumFlush / flushCount.coerceAtLeast(1)} max=$maxFlush | $breakdown"
+            // A throwing log writer must not terminate the consumer before its barriers complete.
+            runCatching {
+                logger.i {
+                    "[$tag] $count ops in $elapsed | queue-wait avg=${sumWait / count.coerceAtLeast(1)} max=$maxWait" +
+                        " | exec avg=${sumExec / count.coerceAtLeast(1)} max=$maxExec | peakDepth=$maxDepth" +
+                        " | flush $flushCount avg=${sumFlush / flushCount.coerceAtLeast(1)} max=$maxFlush | $breakdown"
+                }
             }
             // Stop (or a restart) may land while logging; only the run that took these samples publishes.
             if (StreamProfiling.currentSession().runId == runId) {

@@ -500,20 +500,25 @@ class WraythClient(
         fun armFeedTimer(
             key: Pair<Long, FeedStats>,
             windowStart: TimeMark,
-            interval: Duration,
         ) {
             val job =
                 scope.launch(start = CoroutineStart.LAZY) {
                     beforeFeedTimerWait?.invoke()
-                    // The deadline is the window's, not the moment the timer got scheduled.
-                    val remaining = interval - windowStart.elapsedNow()
-                    val changed =
+                    while (true) {
+                        val current = FeedProfiling.currentSession()
+                        if (!current.first || current.second != key.first || feedTimerState.value.first) return@launch
+                        // Read the live interval: a longer one moves this window's deadline, so wait for
+                        // it rather than exiting at the captured deadline and stranding the report.
+                        val remaining = FeedProfiling.reportInterval - windowStart.elapsedNow()
                         if (remaining > Duration.ZERO) {
-                            withTimeoutOrNull(remaining) { FeedProfiling.sessionFlow.first { it.second != key.first } }
-                        } else {
-                            FeedProfiling.currentSession().takeIf { !it.first || it.second != key.first }
+                            val changed = withTimeoutOrNull(remaining) { FeedProfiling.sessionFlow.first { it.second != key.first } }
+                            if (changed != null) return@launch
+                            continue
                         }
-                    if (changed == null) takeFeedReport(key)
+                        if (takeFeedReport(key) != null) return@launch
+                        // The interval may have been extended while the report was taken; re-arm if so.
+                        if (FeedProfiling.reportInterval - windowStart.elapsedNow() <= Duration.ZERO) return@launch
+                    }
                 }
             beforeFeedTimerInstall?.invoke()
             // Registration and retirement race on the same value: a retired client installs nothing.
@@ -603,7 +608,7 @@ class WraythClient(
                             arm?.let { key ->
                                 val installed = feedTimerState.value.second
                                 if (installed == null || installed.first != key || !installed.second.isActive) {
-                                    armFeedTimer(key, key.second.window, FeedProfiling.reportInterval)
+                                    armFeedTimer(key, key.second.window)
                                 }
                             }
                             // An overdue window is taken by the read loop, so its timer must not publish it twice.

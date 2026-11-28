@@ -558,4 +558,58 @@ class StreamProfilingTest {
                 scope.cancel()
             }
         }
+
+    @Test
+    fun `a throwing log writer does not stop the queue`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val queue = StreamWorkQueue(scope)
+            val flushStalls = AtomicInteger()
+            val summaries = AtomicInteger()
+            val savedWriters = Logger.config.logWriterList
+            Logger.setLogWriters(
+                object : LogWriter() {
+                    override fun log(
+                        severity: Severity,
+                        message: String,
+                        tag: String,
+                        throwable: Throwable?,
+                    ) {
+                        if (tag != "StreamWorkQueue") return
+                        when {
+                            message.contains("STALL: flushAll") -> {
+                                flushStalls.incrementAndGet()
+                                error("log writer failed")
+                            }
+
+                            " ops in " in message -> {
+                                summaries.incrementAndGet()
+                                error("log writer failed")
+                            }
+                        }
+                    }
+                },
+            )
+            val ran = AtomicInteger()
+            try {
+                // The op runs at once, so only the flush is slow enough to stall and log.
+                queue.submit("flush") {
+                    ran.incrementAndGet()
+                    queue.scheduleFlush { Thread.sleep(60) }
+                }
+                withTimeout(5_000) { queue.awaitFlushed() }
+
+                // Cross a window, then let a quick op close and report it. That line throws too.
+                delay(StreamProfiling.reportInterval.inWholeMilliseconds + 100)
+                queue.submit("after-window") { ran.incrementAndGet() }
+                withTimeout(5_000) { queue.awaitFlushed() }
+
+                assertTrue(flushStalls.get() >= 1, "the flush stall line was never written")
+                assertTrue(summaries.get() >= 1, "the summary line was never written")
+                assertEquals(2, ran.get(), "the queue stopped running ops after a throwing log writer")
+            } finally {
+                Logger.setLogWriters(savedWriters)
+                scope.cancel()
+            }
+        }
 }
