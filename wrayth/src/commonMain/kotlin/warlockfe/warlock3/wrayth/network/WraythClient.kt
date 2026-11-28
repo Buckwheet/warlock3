@@ -164,17 +164,16 @@ class WraythClient(
 
     private val feedLogger = Logger.withTag("WraythFeed")
 
-    // The idle-window timer, armed only while an enabled run has samples. It lives in [scope] so the
-    // read loop's own completion must cancel it explicitly; a disabled feed never arms one.
+    // The idle-window timer and the (run, window) it serves, armed only while an enabled run has samples.
     @Volatile
-    private var feedFlushJob: Job? = null
+    private var feedTimer: Pair<Any, Job>? = null
 
     // How many idle timers have been armed; a test hook proving a disabled feed starts none.
     @Volatile
     internal var feedTimerScheduleCount: Int = 0
 
     internal val hasPendingFeedTimer: Boolean
-        get() = feedFlushJob?.isActive == true
+        get() = feedTimer?.second?.isActive == true
 
     private val newLinePattern = Regex("\r?\n")
 
@@ -380,7 +379,6 @@ class WraythClient(
 
         // A completed window's immutable payload, handed to a publisher that runs off the read loop.
         class FeedReport(
-            val session: Pair<Boolean, Long>,
             val snapshot: FeedProfileSnapshot,
             val logMessage: String,
         )
@@ -401,19 +399,19 @@ class WraythClient(
             runCatching { FeedProfiling.onStall?.invoke(event) }
         }
 
-        // Takes a completed window under [feedLock] and resets the accumulator, so the caller can
-        // log and report the immutable payload after releasing the lock.
-        suspend fun takeFeedReport(): FeedReport? =
+        // Takes a completed window under [feedLock]; [key] pins the (run, window) a timer was armed for.
+        suspend fun takeFeedReport(key: Pair<Long, FeedStats>? = null): FeedReport? =
             feedLock.withLock {
                 val current = FeedProfiling.currentSession()
                 val elapsed = feed.window.elapsedNow()
-                if (!current.first || feed.lines == 0 || elapsed < FeedProfiling.reportInterval || feed.runId != current.second) {
+                if (!current.first || feed.lines == 0 || elapsed < FeedProfiling.reportInterval || feed.runId != current.second ||
+                    (key != null && (key.first != feed.runId || key.second !== feed))
+                ) {
                     return@withLock null
                 }
                 val tag = characterId.value ?: characterName.value ?: "unidentified"
                 val payload =
                     FeedReport(
-                        current,
                         FeedProfileSnapshot(
                             tag,
                             feed.lines,
@@ -426,40 +424,38 @@ class WraythClient(
                             feed.dispatchMax.toMillisDouble(),
                             current.second,
                         ),
-                        "[$tag] ${feed.lines} lines/${feed.chars} chars/${feed.events} events in $elapsed" +
-                            " | parse avg=${feed.parseSum / feed.lines} max=${feed.parseMax}" +
-                            " | dispatch avg=${feed.dispatchSum / feed.lines} max=${feed.dispatchMax}",
+                        "[$tag] ${feed.lines} lines/${feed.chars} chars/${feed.events} events in $elapsed | parse avg=${feed.parseSum / feed.lines} max=${feed.parseMax} | dispatch avg=${feed.dispatchSum / feed.lines} max=${feed.dispatchMax}",
                     )
                 feed = FeedStats()
                 payload
             }
 
-        // The accumulator belongs to the read loop; logging and the callback run here, so a slow
-        // sink never holds [feedLock] or delays parsing the next line.
+        // Logging and the callback run here, off the lock, so a slow sink never delays the read loop.
         fun publishFeedReport(payload: FeedReport) {
             feedLogger.i { payload.logMessage }
             // Stop or a restart may land while logging; only the run that emitted this may publish.
-            if (FeedProfiling.currentSession() != payload.session) return
+            val current = FeedProfiling.currentSession()
+            if (!current.first || current.second != payload.snapshot.runId) return
             runCatching { FeedProfiling.onReport?.invoke(payload.snapshot) }
         }
 
-        // A single-shot timer for a window's own deadline, armed only when a run has samples and
-        // cancelled when the session changes, so an idle connection (or a disabled profiler) never
-        // wakes on a schedule of its own.
+        val feedReports = Channel<FeedReport>(Channel.UNLIMITED)
+        val feedPublisher = scope.launch { for (payload in feedReports) publishFeedReport(payload) }
+
+        // A single-shot timer for one window's own deadline, bound to the (run, window) that armed it.
         fun armFeedTimer(
+            key: Pair<Long, FeedStats>,
             remaining: Duration,
-            armed: Pair<Boolean, Long>,
         ) {
+            if (_disconnected.value) return
             feedTimerScheduleCount++
-            feedFlushJob =
+            feedTimer = key to
                 scope.launch {
-                    val changed = withTimeoutOrNull(remaining) { FeedProfiling.sessionFlow.first { it != armed } }
-                    if (changed != null) return@launch
-                    takeFeedReport()?.let { publishFeedReport(it) }
+                    val changed = withTimeoutOrNull(remaining) { FeedProfiling.sessionFlow.first { it.second != key.first } }
+                    if (changed == null) takeFeedReport(key)?.let { feedReports.trySend(it) }
                 }
         }
 
-        // The read loop, separate so the feed profile's timer can be retired in one place.
         suspend fun feedLoop() {
             while (!socket.isClosed) {
                 try {
@@ -478,11 +474,7 @@ class WraythClient(
                             line = rest?.let { pendingText + it }
                             pendingText = ""
                         }
-                        if (line == null) {
-                            // Connection closed by server
-                            disconnected()
-                            break
-                        }
+                        if (line == null) break
                         logComplete { line }
                         debug(line)
                         session = FeedProfiling.currentSession()
@@ -494,12 +486,11 @@ class WraythClient(
                         val dispatchMark = if (session.first) TimeSource.Monotonic.markNow() else null
                         events.forEach { handleEvent(it) }
                         val dispatchDuration = dispatchMark?.elapsedNow() ?: Duration.ZERO
-                        if (session.first && FeedProfiling.currentSession() == session) {
-                            var reportNow = false
-                            var remaining = Duration.ZERO
+                        if (session.first && !_disconnected.value && FeedProfiling.currentSession() == session) {
+                            var reportKey: Pair<Long, FeedStats>? = null
+                            var arm: Pair<Pair<Long, FeedStats>, Duration>? = null
                             feedLock.withLock {
-                                // A run's first measured line opens its window before parse, so the
-                                // report deadline starts with the work it measures, not the connection.
+                                // A run's first line opens its window before parse, so the deadline starts with that work.
                                 if (feed.runId != session.second || feed.lines == 0) {
                                     feed.runId = session.second
                                     feed.window = parseMark!!
@@ -511,21 +502,16 @@ class WraythClient(
                                 if (parseDuration > feed.parseMax) feed.parseMax = parseDuration
                                 feed.dispatchSum += dispatchDuration
                                 if (dispatchDuration > feed.dispatchMax) feed.dispatchMax = dispatchDuration
-                                val elapsed = feed.window.elapsedNow()
-                                reportNow = elapsed >= FeedProfiling.reportInterval
-                                if (!reportNow) {
-                                    remaining = (FeedProfiling.reportInterval - elapsed).coerceAtLeast(1.milliseconds)
-                                }
+                                val key = feed.runId to feed
+                                val remaining = FeedProfiling.reportInterval - feed.window.elapsedNow()
+                                if (remaining <= Duration.ZERO) reportKey = key else arm = key to remaining.coerceAtLeast(1.milliseconds)
                             }
                             // Outside the lock: a slow stall sink must not hold up the next line.
                             feedStall("dispatch", dispatchDuration, line.length, events.size)
-                            if (reportNow) {
-                                // The deadline already passed, so publish this window now rather than
-                                // letting a pending timer fire a second interval from now.
-                                feedFlushJob?.cancel()
-                                takeFeedReport()?.let { publishFeedReport(it) }
-                            } else if (feedFlushJob?.isActive != true) {
-                                armFeedTimer(remaining, session)
+                            reportKey?.let { key -> takeFeedReport(key)?.let { feedReports.trySend(it) } }
+                            arm?.let { (key, remaining) ->
+                                val armed = feedTimer
+                                if (armed?.first != key || armed.second.isActive != true) armFeedTimer(key, remaining)
                             }
                         }
                     } else {
@@ -538,11 +524,7 @@ class WraythClient(
                             } else {
                                 socket.readAvailable()
                             }
-                        if (text == null) {
-                            // Connection closed by server
-                            disconnected()
-                            break
-                        }
+                        if (text == null) break
                         // check for <mode> tag
                         val modeStart = text.indexOf("<mode")
                         if (modeStart >= 0) {
@@ -558,7 +540,6 @@ class WraythClient(
                     }
                 } catch (e: IOException) {
                     logger.d(e) { "IO exception: " + e.message }
-                    disconnected()
                     break
                 }
             }
@@ -573,8 +554,12 @@ class WraythClient(
                 feedLoop()
             } finally {
                 // Stopping or losing the connection retires any timer armed for this read loop.
-                feedFlushJob?.cancel()
+                feedTimer?.second?.cancel()
+                feedReports.close()
             }
+            // Measured windows publish before the closure is announced, never after it.
+            feedPublisher.join()
+            disconnected()
         }
     }
 
@@ -1303,12 +1288,14 @@ class WraythClient(
     }
 
     private fun doDisconnect() {
+        // Retire the feed timer as soon as disconnect starts: the read loop may still be held in dispatch.
+        _disconnected.value = true
+        feedTimer?.second?.cancel()
         try {
             socket.close()
         } catch (_: IOException) {
             // Ignore exception
         }
-        _disconnected.value = true
     }
 
     private suspend fun rawPrint(text: String) {

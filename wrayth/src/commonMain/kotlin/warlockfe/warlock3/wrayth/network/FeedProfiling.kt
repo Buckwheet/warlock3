@@ -10,11 +10,9 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 object FeedProfiling {
-    // The switch and its run travel as one value, so a read loop can tell the run it captured from its successor.
-    // As a StateFlow, a pending reporter can also wait for the session to change (Stop or a restart) and
-    // retire itself without polling a clock.
+    // The switch and its run travel as one value; as a StateFlow, a pending reporter can wait for the
+    // session to change (Stop or a restart) instead of polling a clock.
     private val sessionFlowState = MutableStateFlow(false to 0L)
-
     internal val sessionFlow: StateFlow<Pair<Boolean, Long>> = sessionFlowState.asStateFlow()
 
     fun currentSession(): Pair<Boolean, Long> = sessionFlowState.value

@@ -183,6 +183,7 @@ class WraythFeedProfilingTest {
             FeedProfiling.onReport = { reports += it }
             val logging = CountDownLatch(1)
             val release = CountDownLatch(1)
+            val freshReported = CountDownLatch(1)
             val savedWriters = Logger.config.logWriterList
             Logger.setLogWriters(
                 object : LogWriter() {
@@ -199,25 +200,31 @@ class WraythFeedProfilingTest {
                     }
                 },
             )
-            val run =
-                thread {
-                    runBlocking { runClient(listOf("<mode id=\"GAME\"/>", "a goblin arrives")) }
-                }
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket)
             try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
                 assertTrue(logging.await(10, TimeUnit.SECONDS), "the report never reached the log writer")
                 // Stop and restart while the old run's payload is waiting to publish.
                 FeedProfiling.enabled = false
                 FeedProfiling.enabled = true
                 val freshRunId = FeedProfiling.currentRunId()
+                FeedProfiling.onReport = {
+                    reports += it
+                    if (it.runId == freshRunId) freshReported.countDown()
+                }
+                // Only now does the next line arrive, so it is measured under the fresh run.
+                socket.send("a goblin arrives")
                 release.countDown()
-                run.join(10_000)
 
+                assertTrue(freshReported.await(10, TimeUnit.SECONDS), "the fresh run never reported")
                 assertFalse(reports.any { it.runId == oldRunId }, "the replaced run's report was published: $reports")
                 assertTrue(reports.any { it.runId == freshRunId }, "the fresh run never reported: $reports")
             } finally {
                 release.countDown()
                 Logger.setLogWriters(savedWriters)
-                run.join(5_000)
+                close()
             }
         }
 
@@ -289,12 +296,19 @@ class WraythFeedProfilingTest {
         runBlocking {
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
+            val nextWindow = CountDownLatch(1)
+            val calls = AtomicInteger()
             FeedProfiling.enabled = true
             // Long enough that the first lines are measured within their window, not published inline.
             FeedProfiling.reportInterval = 200.milliseconds
             FeedProfiling.onReport = {
-                entered.countDown()
-                release.await()
+                // Park only the first report, so a later window can report once this one returns.
+                if (calls.incrementAndGet() == 1) {
+                    entered.countDown()
+                    release.await()
+                } else {
+                    nextWindow.countDown()
+                }
             }
             val socket = IdleSocket()
             val registry = RecordingWindowRegistry()
@@ -310,6 +324,41 @@ class WraythFeedProfilingTest {
                     while (registry.lines("main").none { "second line" in it }) delay(10.milliseconds)
                 }
                 // The line arrived while the sink was still parked, not after it returned.
+                assertEquals(1L, release.count, "the sink was released before the next line arrived")
+                release.countDown()
+                // That line opened a window of its own. It must report at its own deadline with no
+                // further line to nudge it, even though the previous callback was still running.
+                assertTrue(nextWindow.await(10, TimeUnit.SECONDS), "the next window never reported")
+            } finally {
+                release.countDown()
+                close()
+            }
+        }
+
+    @Test
+    fun anOverdueReportDoesNotStallTheFeed() =
+        runBlocking {
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            FeedProfiling.enabled = true
+            // A zero window puts every line past its deadline, so publication happens on the line.
+            FeedProfiling.reportInterval = Duration.ZERO
+            FeedProfiling.onReport = {
+                entered.countDown()
+                release.await()
+            }
+            val socket = IdleSocket()
+            val registry = RecordingWindowRegistry()
+            val (client, close) = startClient(socket, registry)
+            try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "the overdue report sink was never called")
+                // The parked callback belongs to the previous line; the read loop already moved on.
+                socket.send("second line")
+                withTimeout(5.seconds) {
+                    while (registry.lines("main").none { "second line" in it }) delay(10.milliseconds)
+                }
                 assertEquals(1L, release.count, "the sink was released before the next line arrived")
             } finally {
                 release.countDown()
@@ -355,6 +404,42 @@ class WraythFeedProfilingTest {
                 assertFalse(disconnected.hasPendingFeedTimer, "disconnect left the feed timer armed")
             } finally {
                 closeDisconnected()
+            }
+        }
+
+    @Test
+    fun disconnectRetiresTheTimerWhileDispatchIsHeld() =
+        runBlocking {
+            val blockedLine = "a goblin held in dispatch"
+            FeedProfiling.enabled = true
+            // Long enough that only an explicit cancellation can retire the timer.
+            FeedProfiling.reportInterval = 30.seconds
+            FeedProfiling.onReport = { }
+            FeedProfiling.onStall = { }
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket, BlockingWindowRegistry(blockedLine, entered, release))
+            try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                withTimeout(5.seconds) { while (client.feedTimerScheduleCount == 0) delay(10.milliseconds) }
+                assertTrue(client.hasPendingFeedTimer, "the idle window never armed its timer")
+                socket.send(blockedLine)
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "the line never reached dispatch")
+
+                val scheduled = client.feedTimerScheduleCount
+                client.disconnect()
+                // Disconnect must retire the timer now, without waiting for the held read loop to unwind.
+                assertFalse(client.hasPendingFeedTimer, "disconnect left the timer armed while dispatch was held")
+                release.countDown()
+                withTimeout(5.seconds) { while (!client.disconnected.value) delay(10.milliseconds) }
+                delay(100.milliseconds)
+                assertEquals(scheduled, client.feedTimerScheduleCount, "a timer was armed after disconnect")
+                assertFalse(client.hasPendingFeedTimer, "a timer stayed armed after disconnect")
+            } finally {
+                release.countDown()
+                close()
             }
         }
 
