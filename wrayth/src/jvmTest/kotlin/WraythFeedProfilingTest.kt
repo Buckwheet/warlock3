@@ -375,6 +375,74 @@ class WraythFeedProfilingTest {
         }
 
     @Test
+    fun aParkedStallSinkDoesNotHoldTheConnectionOpen() =
+        runBlocking {
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            FeedProfiling.enabled = true
+            // Every stage is a stall, so the parse stall starts the publisher before dispatch arrives.
+            FeedProfiling.stallThreshold = Duration.ZERO
+            FeedProfiling.onStall = {
+                // Park the dispatch sink only; the parse stall returns immediately.
+                if (it.stage == "dispatch") {
+                    entered.countDown()
+                    release.await()
+                }
+            }
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket)
+            try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "the stall sink was never called")
+                // Peer EOF while the sink is parked: teardown must not wait for the callback.
+                socket.endInput()
+                withTimeout(5.seconds) { client.disconnected.first { it } }
+                assertTrue(socket.isClosed, "the parked stall sink held the socket open")
+                assertTrue(client.disconnected.value, "a parked stall sink left the close unpublished")
+                assertEquals(1L, release.count, "the socket closed only after the stall sink returned")
+            } finally {
+                release.countDown()
+                close()
+            }
+        }
+
+    @Test
+    fun closeDoesNotPublishBeforeTheTransportCloseReturns() =
+        runBlocking {
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket)
+            val closing = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            var publishedAtClose: Boolean? = null
+            socket.onClose = { publishedAtClose = client.disconnected.value }
+            // Hold the transport close open like a busy transport, after it reports itself closed.
+            socket.closeGate = {
+                closing.countDown()
+                release.await()
+            }
+            var closingThread: Thread? = null
+            try {
+                client.connect("key")
+                closingThread = thread { client.close() }
+                assertTrue(closing.await(10, TimeUnit.SECONDS), "close() never reached the transport")
+                withTimeout(5.seconds) { while (!socket.isClosed) delay(10.milliseconds) }
+                assertEquals(false, publishedAtClose, "disconnected was published before the socket close attempt")
+                assertFalse(client.disconnected.value, "close() published disconnected before the transport close returned")
+                release.countDown()
+                closingThread.join(10_000)
+                assertTrue(client.disconnected.value, "the close owner never published completion")
+            } finally {
+                release.countDown()
+                client.afterDisconnectAttempt = null
+                socket.closeGate = null
+                socket.onClose = null
+                closingThread?.join(5_000)
+                close()
+            }
+        }
+
+    @Test
     fun disabledFeedEmitsNothing() =
         runBlocking {
             val reports = AtomicInteger()
@@ -653,6 +721,7 @@ class WraythFeedProfilingTest {
             val logged = AtomicInteger()
             val stalls = AtomicInteger()
             val loopExited = CountDownLatch(1)
+            val drained = CountDownLatch(1)
             FeedProfiling.enabled = true
             FeedProfiling.reportInterval = 30.seconds
             FeedProfiling.stallThreshold = Duration.ZERO
@@ -679,14 +748,17 @@ class WraythFeedProfilingTest {
             val (started, close) = startClient(socket)
             client = started
             client.afterDisconnectAttempt = { loopExited.countDown() }
+            client.afterFeedStallPublisherFinished = { drained.countDown() }
             try {
                 client.connect("key")
                 socket.send("<mode id=\"GAME\"/>")
                 assertTrue(loopExited.await(10, TimeUnit.SECONDS), "the read loop never finished its disconnect path")
+                assertTrue(drained.await(10, TimeUnit.SECONDS), "the stall publisher never drained after disconnect")
                 assertEquals(1, logged.get(), "the stall was never logged")
                 assertEquals(0, stalls.get(), "a stall retired during logging was published")
             } finally {
                 client.afterDisconnectAttempt = null
+                client.afterFeedStallPublisherFinished = null
                 Logger.setLogWriters(savedWriters)
                 close()
             }
@@ -1163,12 +1235,19 @@ class WraythFeedProfilingTest {
         afterDisconnect: suspend () -> Unit = {},
     ) {
         val (client, close) = startClient(ScriptedSocket(lines), registry)
+        val stallsDrained = CountDownLatch(1)
+        client.afterFeedStallPublisherFinished = { stallsDrained.countDown() }
         try {
             client.connect("key")
             withTimeout(10.seconds) { client.disconnected.first { it } }
             // Publishing runs off the read loop; the caller can wait for it before this scope closes.
             afterDisconnect()
+            // EOF leaves queued stalls to drain; wait for them before close() retires the publisher.
+            if (client.feedStallPublisherStarted) {
+                assertTrue(stallsDrained.await(10, TimeUnit.SECONDS), "the stall publisher never drained")
+            }
         } finally {
+            client.afterFeedStallPublisherFinished = null
             close()
         }
     }

@@ -195,6 +195,11 @@ class WraythClient(
 
     @Volatile internal var afterFeedPublisherFinished: (() -> Unit)? = null
 
+    // Proves a stall publisher started, and when it drained the stall handoff.
+    @Volatile internal var feedStallPublisherStarted: Boolean = false
+
+    @Volatile internal var afterFeedStallPublisherFinished: (() -> Unit)? = null
+
     @Volatile internal var afterDisconnectAttempt: (() -> Unit)? = null
 
     private val feedTimer: Pair<Any, Job>? get() = feedTimerState.value.second
@@ -341,6 +346,9 @@ class WraythClient(
     override val disconnected = _disconnected.asStateFlow()
     private val closeClaimed = MutableStateFlow(false)
 
+    // Set by our own teardown, never by a peer EOF: already-queued stalls still drain on EOF.
+    @Volatile private var locallyClosed: Boolean = false
+
     private var delta: Duration = 0.seconds
 
     override fun getCurrentTime() = Clock.System.now() + delta
@@ -414,26 +422,49 @@ class WraythClient(
             val logMessage: String,
         )
 
+        class FeedStall(
+            val event: FeedStallEvent,
+            val logMessage: String,
+            val runId: Long,
+        )
+
         val feedLock = Mutex()
         var feed = FeedStats()
         var session = FeedProfiling.currentSession()
+        // Bounded: a parked sink must never accumulate windows or block the read loop; oldest drops.
+        val feedReports = Channel<FeedReport>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val feedStalls = Channel<FeedStall>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        // Started by the first accepted payload, so a run that never reports starts no coroutine at all.
+        var feedPublisher: Job? = null
+        var feedStallPublisher: Job? = null
         val feedStall: (String, Duration, Int, Int, Instant) -> Unit = stall@{ stage, time, chars, events, endedAt ->
             if (time < FeedProfiling.stallThreshold || feedTimerState.value.first || FeedProfiling.currentSession() != session) return@stall
             // Never label a stage with the login key: it is a credential.
             val tag = characterId.value ?: characterName.value ?: "unidentified"
             val detail = "chars=$chars events=$events"
-            // A throwing log writer must never fail the read loop and strand the socket open.
-            runCatching { feedLogger.w { "[$tag] STALL $stage $time ($detail) ending $endedAt" } }
-            // Retirement or a restart may land while logging; only the live run that emitted this may publish.
-            if (feedTimerState.value.first || FeedProfiling.currentSession() != session) return@stall
             val event = FeedStallEvent(tag, stage, time.toMillisDouble(), detail, endedAt.toString(), session.second)
-            runCatching { FeedProfiling.onStall?.invoke(event) }
+            val item = FeedStall(event, "[$tag] STALL $stage $time ($detail) ending $endedAt", session.second)
+            // A dedicated bounded handoff: a parked stall sink must never delay the read loop's EOF.
+            if (feedStalls.trySend(item).isSuccess && feedStallPublisher?.isActive != true) {
+                feedStallPublisher =
+                    scope.launch {
+                        coroutineContext.job.invokeOnCompletion { afterFeedStallPublisherFinished?.invoke() }
+                        feedPublisherStarted = true
+                        feedStallPublisherStarted = true
+                        for (queued in feedStalls) {
+                            // Our own close stops buffered telemetry; a peer EOF lets it drain.
+                            if (!isActive || locallyClosed) break
+                            val before = FeedProfiling.currentSession()
+                            if (!before.first || before.second != queued.runId) continue
+                            runCatching { feedLogger.w { queued.logMessage } }
+                            if (!isActive || locallyClosed) break
+                            val after = FeedProfiling.currentSession()
+                            if (!after.first || after.second != queued.runId) continue
+                            runCatching { FeedProfiling.onStall?.invoke(queued.event) }
+                        }
+                    }
+            }
         }
-
-        // Bounded: a parked sink must never accumulate windows or block the read loop; oldest drops.
-        val feedReports = Channel<FeedReport>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-        // Started by the first accepted payload, so a run that never reports starts no coroutine at all.
-        var feedPublisher: Job? = null
 
         // Logging and the callback run here, off the lock, so a slow sink never delays the read loop.
         fun publishFeedReport(
@@ -661,6 +692,7 @@ class WraythClient(
                 // Stopping or losing the connection retires any timer armed for this read loop.
                 retireFeedTimer()
                 feedReports.close()
+                feedStalls.close()
             }
             // Teardown never waits on the publisher: a parked report sink must not hold a socket open.
             disconnected()
@@ -1376,6 +1408,7 @@ class WraythClient(
     }
 
     override fun disconnect() {
+        locallyClosed = true
         if (claimDisconnect()) closeTransport()
         scope.launch {
             getMainStream().appendLine(StyledString("Closed connection to server."))
@@ -1540,7 +1573,8 @@ class WraythClient(
     override fun close() {
         // Retire feed admission before cancelling: a read loop parked in its commit gate is not
         // cancellable there and could otherwise commit a sample and publish a stall after close.
-        retireFeedTimer()
+        locallyClosed = true
+        val claimed = claimDisconnect()
         scope.cancel()
         // Off [scope], which was just cancelled: the logger is retired even after the session ends.
         CoroutineScope(ioDispatcher).launch {
@@ -1551,12 +1585,10 @@ class WraythClient(
                 logName = null
             }
         }
-        if (!socket.isClosed) {
-            socket.close()
-        }
+        // Only the close claim's owner releases the transport and publishes its completion.
+        if (claimed) closeTransport()
         proxy?.close()
         proxy = null
-        _disconnected.value = true
     }
 
     private suspend fun logComplete(message: () -> String) = logBuffered { name -> fileLogging.logComplete(name, message) }
