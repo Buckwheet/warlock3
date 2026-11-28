@@ -50,6 +50,7 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
+import kotlin.time.TestTimeSource
 import kotlin.time.TimeSource
 
 // The parse/dispatch telemetry WraythClient emits for the game feed while profiling is on.
@@ -108,15 +109,22 @@ class WraythFeedProfilingTest {
             FeedProfiling.onStall = { stalls += it }
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
+            val timeSource = TestTimeSource()
             val socket = IdleSocket()
-            val (client, close) = startClient(socket, BlockingWindowRegistry(blockedLine, entered, release))
+            val (client, close) =
+                startClient(
+                    socket,
+                    BlockingWindowRegistry(blockedLine, entered, release),
+                    feedTimeSource = timeSource,
+                )
             try {
                 client.connect("key")
                 socket.send("<mode id=\"GAME\"/>")
                 socket.send(blockedLine)
                 assertTrue(entered.await(10, TimeUnit.SECONDS), "the blocked line never reached dispatch")
-                // Hold dispatch, not parse, for a known span.
-                delay(heldMs.milliseconds)
+                // Advance the clock the production loop reads while dispatch is gated, so the held
+                // span is exact regardless of scheduler pauses. Parse has already been measured.
+                timeSource += heldMs.milliseconds
                 release.countDown()
                 val report =
                     withTimeout(10.seconds) {
@@ -151,25 +159,17 @@ class WraythFeedProfilingTest {
                         }
                         found
                     }
-                // The held line was in dispatch, not parse: a dispatch that reported the parse mark
-                // would fail both the stall and the report assertions below.
-                assertTrue(
-                    dispatchStall.durationMs >= heldMs * 0.8,
-                    "dispatch stall was ${dispatchStall.durationMs}ms, not the held $heldMs",
-                )
-                assertTrue(
-                    parseStall.durationMs < dispatchStall.durationMs / 2,
-                    "parse took ${parseStall.durationMs}ms, close to the held dispatch",
-                )
+                // The injected clock moved only while dispatch was gated: the dispatch stage owns
+                // exactly that span, and parse (measured before the gate) owns none of it.
+                assertEquals(heldMs.toDouble(), dispatchStall.durationMs, "dispatch stall was not the held span")
+                assertEquals(0.0, parseStall.durationMs, "parse was charged for time spent in dispatch")
                 assertEquals(1, report.lines, "the held line's report covered more than its own window")
-                assertTrue(
-                    report.avgDispatchUs >= heldMs * 800.0,
+                assertEquals(
+                    heldMs * 1_000.0,
+                    report.avgDispatchUs,
                     "report dispatch average was ${report.avgDispatchUs}us, not the held $heldMs",
                 )
-                assertTrue(
-                    report.avgParseUs < report.avgDispatchUs / 2,
-                    "report parse average was ${report.avgParseUs}us, close to dispatch",
-                )
+                assertEquals(0.0, report.avgParseUs, "report parse average included the held dispatch")
             } finally {
                 release.countDown()
                 close()
@@ -1593,6 +1593,9 @@ class WraythFeedProfilingTest {
                 startClient(
                     socket,
                     BlockingWindowRegistry(blockedLine, dispatchEntered, releaseDispatch),
+                    // The publisher runs on the same virtual scheduler as the timer, so a deadline
+                    // assertion cannot miss a report still queued on a real dispatcher.
+                    feedPublisherDispatcher = timerDispatcher,
                     feedTimeSource = scheduler.timeSource,
                     feedTimerDispatcher = timerDispatcher,
                 )
@@ -1609,13 +1612,15 @@ class WraythFeedProfilingTest {
                 // This line parses early in the window, then its dispatch spans the cutoff.
                 socket.send(blockedLine)
                 assertTrue(dispatchEntered.await(10, TimeUnit.SECONDS), "the read loop never reached the blocked dispatch")
-                // Drive the clock to the first window's cutoff; the timer publishes it while the
-                // line is still dispatching, so callback delivery latency cannot move its deadline.
-                scheduler.advanceTimeBy(FeedProfiling.reportInterval.inWholeMilliseconds)
+                // Advance the virtual clock past the first window's cutoff; the timer publishes it
+                // while the line is still dispatching, so callback delivery latency cannot move it.
+                scheduler.advanceTimeBy(FeedProfiling.reportInterval.inWholeMilliseconds + 100)
                 scheduler.runCurrent()
                 val first = withTimeout(10.seconds) { firstReport.await() }
                 assertEquals(1, first.lines, "the first window did not publish on its cutoff")
-                // Only now let the in-flight line finish; its sample opens the next window at the cutoff.
+                // Only now let the in-flight line finish. It completes 100ms after the cutoff, so a
+                // regression that reopens the next window at dispatch completion would move its
+                // deadline and fail the assertion below.
                 releaseDispatch.countDown()
                 withTimeout(5.seconds) {
                     while (client.committedFeedSampleCount < 2 || client.feedTimerScheduleCount < 2 || !client.hasPendingFeedTimer) {
@@ -1623,8 +1628,10 @@ class WraythFeedProfilingTest {
                         delay(5.milliseconds)
                     }
                 }
-                // One millisecond before the second cutoff: no second report may have fired yet.
-                scheduler.advanceTimeBy(FeedProfiling.reportInterval.inWholeMilliseconds - 1)
+                // The next window opened at the first cutoff, 100ms before the in-flight line
+                // completed, so its deadline is one interval after that cutoff.
+                val secondCutoff = FeedProfiling.reportInterval.inWholeMilliseconds * 2
+                scheduler.advanceTimeBy(secondCutoff - 1 - scheduler.currentTime)
                 scheduler.runCurrent()
                 assertFalse(secondReport.isCompleted, "the next window published before its deadline")
                 // At the cutoff it must fire, with the in-flight line and a full window.

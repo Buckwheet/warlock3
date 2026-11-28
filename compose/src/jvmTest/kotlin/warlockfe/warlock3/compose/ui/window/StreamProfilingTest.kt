@@ -567,28 +567,69 @@ class StreamProfilingTest {
             val flushWindow = CompletableDeferred<StreamProfileSnapshot>()
             StreamProfiling.onReport = {
                 reports += it
-                if (it.ops == 1 && it.flushCount == 1) flushWindow.complete(it)
+                if (it.flushCount == 2) flushWindow.complete(it)
             }
             StreamProfiling.onStall = { stalls += it }
             val windowMs = StreamProfiling.reportInterval.inWholeMilliseconds + 100
+            val firstOpMs = 10L
+            val firstFlushMs = 40L
+            val secondFlushMs = 120L
             try {
+                // An earlier op with a short flush: one sample of the pair the window will average.
+                queue.submit("first-op") {
+                    Thread.sleep(firstOpMs)
+                    queue.scheduleFlush { Thread.sleep(firstFlushMs) }
+                }
+                queue.awaitFlushed()
+
                 queue.submit("slow-op") {
-                    // A flush long enough to stall; it is scheduled here but runs after the op.
-                    queue.scheduleFlush { Thread.sleep(windowMs) }
+                    // A different flush duration; it is scheduled here but runs after the op.
+                    queue.scheduleFlush { Thread.sleep(secondFlushMs) }
                     // Finish after the interval, so the window is already overdue when the flush runs.
                     Thread.sleep(windowMs)
                 }
-                // Nothing else is submitted: the flush that follows the op must close the window the
-                // op opened, instead of the op reporting alone and stranding its flush.
+                // The flush that follows the op must close the window the op opened, instead of the
+                // op reporting alone and stranding its flush.
                 val window = withTimeout(4 * windowMs) { flushWindow.await() }
 
-                val flush = stalls.firstOrNull { it.label == "flushAll" }
-                assertNotNull(flush, "a slow flush must stall: $stalls")
-                assertTrue(flush.waitedMs >= StreamProfiling.stallThreshold.inWholeMilliseconds)
-                assertTrue(window.avgFlushMs >= StreamProfiling.stallThreshold.inWholeMilliseconds)
-                assertTrue(window.maxFlushMs >= window.avgFlushMs)
-                assertTrue(window.avgWaitMs > 0.0, "the op that scheduled the flush was left out of its window")
-                assertTrue(window.avgExecMs > 0.0, "the op that scheduled the flush was left out of its window")
+                val flushStalls = stalls.filter { it.label == "flushAll" }
+                assertEquals(2, flushStalls.size, "both flushes must stall: $stalls")
+                assertTrue(flushStalls.all { it.waitedMs >= StreamProfiling.stallThreshold.inWholeMilliseconds })
+                assertTrue(flushStalls.any { it.waitedMs >= firstFlushMs * 0.8 }, "the first flush was not timed")
+                assertTrue(
+                    flushStalls.any { it.waitedMs >= secondFlushMs * 0.8 },
+                    "the second flush was not timed: $flushStalls",
+                )
+                assertTrue(window.ops >= 2, "the ops that scheduled the flushes were left out of the window")
+                assertTrue(window.topOps.contains("first-op"), "the first op was not summarized: ${window.topOps}")
+                assertTrue(window.topOps.contains("slow-op"), "the slow op was not summarized: ${window.topOps}")
+                assertEquals(2, window.flushCount)
+                // Two unequal flush samples: the average sits between them, the maximum is the larger.
+                val expectedAvgFlushMs = (firstFlushMs + secondFlushMs) / 2.0
+                assertTrue(
+                    window.avgFlushMs in (firstFlushMs * 0.8)..(secondFlushMs * 2.0),
+                    "average flush was ${window.avgFlushMs}ms, not the mean of $firstFlushMs and $secondFlushMs",
+                )
+                assertTrue(
+                    window.maxFlushMs >= secondFlushMs * 0.8,
+                    "maximum flush was ${window.maxFlushMs}ms, not the longer $secondFlushMs",
+                )
+                assertTrue(
+                    window.maxFlushMs > window.avgFlushMs,
+                    "average and maximum came from the same sample: avg=${window.avgFlushMs} max=${window.maxFlushMs}",
+                )
+                // Flush aggregates must not be copied from op execution, which dominated this window.
+                assertTrue(
+                    window.avgFlushMs < window.avgExecMs / 4,
+                    "flush average was ${window.avgFlushMs}ms against op average ${window.avgExecMs}ms",
+                )
+                assertTrue(
+                    window.maxFlushMs < window.maxExecMs / 4,
+                    "flush maximum was ${window.maxFlushMs}ms against op maximum ${window.maxExecMs}ms",
+                )
+                assertTrue(window.avgWaitMs > 0.0)
+                assertTrue(window.avgExecMs > 0.0)
+                assertTrue(expectedAvgFlushMs < window.avgExecMs)
             } finally {
                 scope.cancel()
             }
