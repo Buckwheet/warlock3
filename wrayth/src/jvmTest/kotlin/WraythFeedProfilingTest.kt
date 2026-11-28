@@ -1117,6 +1117,46 @@ class WraythFeedProfilingTest {
             }
         }
 
+    @Test
+    fun aRejectedOverdueTakeReArmsItsWindow() =
+        runBlocking {
+            val reported = CompletableDeferred<FeedProfileSnapshot>()
+            val timerGate = CompletableDeferred<Unit>()
+            FeedProfiling.enabled = true
+            FeedProfiling.reportInterval = 300.milliseconds
+            FeedProfiling.onReport = { reported.complete(it) }
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket)
+            try {
+                // Park the window's own timer, so only the read loop can decide the window is overdue.
+                client.beforeFeedTimerWait = { timerGate.await() }
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                withTimeout(5.seconds) { while (client.feedTimerScheduleCount == 0) delay(10.milliseconds) }
+                // Let the window pass its 300ms deadline while its timer stays parked.
+                delay(350.milliseconds)
+                // Extend the interval between the read loop's overdue decision and its take, so the
+                // take rejects the window on the longer deadline and must re-arm it.
+                client.afterFeedSampleAttempt = { FeedProfiling.reportInterval = 700.milliseconds }
+                socket.send("a goblin arrives")
+                withTimeout(5.seconds) { while (client.feedTimerScheduleCount < 2) delay(10.milliseconds) }
+                timerGate.complete(Unit)
+                // No further input: the re-armed timer itself must wait out the extended deadline.
+                val snapshot = withTimeout(10.seconds) { reported.await() }
+                assertEquals(2, snapshot.lines)
+                assertTrue(
+                    snapshot.windowMs >= 700,
+                    "the report published before the extended deadline: ${snapshot.windowMs}ms",
+                )
+                assertFalse(socket.isClosed, "the report only arrived because the connection closed")
+            } finally {
+                client.beforeFeedTimerWait = null
+                client.afterFeedSampleAttempt = null
+                timerGate.complete(Unit)
+                close()
+            }
+        }
+
     private suspend fun runClient(
         lines: List<String>,
         registry: WindowRegistry = RecordingWindowRegistry(),

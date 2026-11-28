@@ -611,11 +611,11 @@ class WraythClient(
                                     armFeedTimer(key, key.second.window)
                                 }
                             }
-                            // An overdue window is taken by the read loop, so its timer must not publish it twice.
+                            // An overdue window is taken here; a longer interval can reject the take, so re-arm it.
                             reportKey?.let { key ->
                                 val stale = feedTimerState.getAndUpdate { it.first to null }.second
                                 stale?.second?.cancel()
-                                takeFeedReport(key)
+                                if (takeFeedReport(key) == null) armFeedTimer(key, key.second.window)
                             }
                             if (committed) feedStall("dispatch", dispatchDuration, line.length, events.size, dispatchEndedAt!!)
                         }

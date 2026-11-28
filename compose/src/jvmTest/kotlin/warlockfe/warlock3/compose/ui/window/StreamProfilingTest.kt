@@ -562,6 +562,9 @@ class StreamProfilingTest {
     @Test
     fun `a throwing log writer does not stop the queue`() =
         runBlocking {
+            // Admitted while profiling is off, so the summary is written by flushAll() itself: there
+            // is no surrounding runOp to swallow a throwing writer.
+            StreamProfiling.enabled = false
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val queue = StreamWorkQueue(scope)
             val flushStalls = AtomicInteger()
@@ -591,23 +594,33 @@ class StreamProfilingTest {
                 },
             )
             val ran = AtomicInteger()
+            val started = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
             try {
-                // The op runs at once, so only the flush is slow enough to stall and log.
                 queue.submit("flush") {
                     ran.incrementAndGet()
-                    queue.scheduleFlush { Thread.sleep(60) }
+                    // Long enough to stall and to close the window from inside flushAll().
+                    queue.scheduleFlush { Thread.sleep(StreamProfiling.reportInterval.inWholeMilliseconds + 100) }
+                    started.complete(Unit)
+                    gate.await()
                 }
-                withTimeout(5_000) { queue.awaitFlushed() }
-
-                // Cross a window, then let a quick op close and report it. That line throws too.
-                delay(StreamProfiling.reportInterval.inWholeMilliseconds + 100)
-                queue.submit("after-window") { ran.incrementAndGet() }
-                withTimeout(5_000) { queue.awaitFlushed() }
+                started.await()
+                // Profiling starts while the already-running op cannot be wrapped any more.
+                StreamProfiling.enabled = true
+                gate.complete(Unit)
+                // The slow flush's stall and summary lines are both written by flushAll(); the
+                // consumer must survive them and still release this barrier.
+                withTimeout(10_000) { queue.awaitFlushed() }
 
                 assertTrue(flushStalls.get() >= 1, "the flush stall line was never written")
                 assertTrue(summaries.get() >= 1, "the summary line was never written")
+
+                // A separate op must still run after the throwing lines.
+                queue.submit("after-throw") { ran.incrementAndGet() }
+                withTimeout(5_000) { queue.awaitFlushed() }
                 assertEquals(2, ran.get(), "the queue stopped running ops after a throwing log writer")
             } finally {
+                gate.complete(Unit)
                 Logger.setLogWriters(savedWriters)
                 scope.cancel()
             }
