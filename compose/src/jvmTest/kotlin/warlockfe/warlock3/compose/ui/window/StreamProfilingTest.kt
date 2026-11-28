@@ -260,7 +260,11 @@ class StreamProfilingTest {
             val staleStalls = AtomicInteger()
             val reports = Collections.synchronizedList(mutableListOf<StreamProfileSnapshot>())
             val afterWindow = CompletableDeferred<StreamProfileSnapshot>()
-            StreamProfiling.onStall = { if (it.label == "stale-op") staleStalls.incrementAndGet() }
+            val refreshedStall = CompletableDeferred<StreamStallEvent>()
+            StreamProfiling.onStall = {
+                if (it.label == "stale-op") staleStalls.incrementAndGet()
+                if (it.label == "refresher") refreshedStall.complete(it)
+            }
             StreamProfiling.onReport = {
                 reports += it
                 if (it.topOps.contains("after-window")) afterWindow.complete(it)
@@ -309,13 +313,32 @@ class StreamProfilingTest {
                 queue.awaitFlushed()
 
                 assertEquals(2, runs.get(), "the stale op must still run")
-                assertEquals(0, staleStalls.get(), "a stall from the stopped run was published")
-                assertTrue(stallLogs.none { it.contains("stale-op") }, "a stale op logged a STALL: $stallLogs")
                 // Only the run that admitted the op may feed the stats; otherwise the stale op would
                 // have reset the fresh window above and suppressed this report.
                 val snapshot = withTimeout(5_000) { afterWindow.await() }
                 assertTrue(!snapshot.topOps.contains("stale-op"), "a stale op fed the fresh window: ${snapshot.topOps}")
                 assertTrue(!snapshot.topOps.contains("blocker"), "a stopped run's op fed the fresh window")
+
+                // Reports have priority over op stalls, so awaiting the report does not prove the
+                // stale op's telemetry was handled. Queue a distinct fresh op-wait stall behind it:
+                // op stalls drain FIFO, so its callback proves anything the stale op emitted first
+                // was already handled when the absence checks below run.
+                val refreshStarted = CompletableDeferred<Unit>()
+                val refreshGate = CompletableDeferred<Unit>()
+                queue.submit("refresher-blocker") {
+                    refreshStarted.complete(Unit)
+                    refreshGate.await()
+                }
+                refreshStarted.await()
+                queue.submit("refresher") {}
+                delay(60)
+                refreshGate.complete(Unit)
+                queue.awaitFlushed()
+                val refreshed = withTimeout(5_000) { refreshedStall.await() }
+                assertEquals("refresher", refreshed.label)
+                assertEquals(StreamProfiling.currentSession().runId, refreshed.runId)
+                assertEquals(0, staleStalls.get(), "a stall from the stopped run was published")
+                assertTrue(stallLogs.none { it.contains("stale-op") }, "a stale op logged a STALL: $stallLogs")
             } finally {
                 release.countDown()
                 gate.complete(Unit)
@@ -408,7 +431,13 @@ class StreamProfilingTest {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val queue = StreamWorkQueue(scope)
             val stalls = Collections.synchronizedList(mutableListOf<StreamStallEvent>())
-            StreamProfiling.onStall = { stalls += it }
+            val freshFlush = CompletableDeferred<StreamStallEvent>()
+            StreamProfiling.onStall = {
+                stalls += it
+                if (it.label == "flushAll" && it.runId == StreamProfiling.currentSession().runId) {
+                    freshFlush.complete(it)
+                }
+            }
             val holdNext = AtomicBoolean(true)
             val flushLogging = CountDownLatch(1)
             val releaseFlush = CountDownLatch(1)
@@ -445,13 +474,23 @@ class StreamProfilingTest {
                 drain.await(1)
                 assertTrue(stalls.none { it.label == "flushAll" }, "the replaced run's flush stall was published: $stalls")
 
-                // The restarted run's own slow flush must still reach the callback.
+                // The restarted run's own slow flush must still reach the callback. Await that exact
+                // payload: an unrelated op-wait stall handled first would otherwise satisfy a drain
+                // count before the flush stall arrives.
                 queue.submit("second") { queue.scheduleFlush { Thread.sleep(slowFlush) } }
                 queue.awaitFlushed()
-                drain.await(1)
-                val fresh = stalls.filter { it.label == "flushAll" }
-                assertEquals(1, fresh.size, "the fresh flush stall never published: $stalls")
-                assertEquals(StreamProfiling.currentSession().runId, fresh.single().runId)
+                val fresh = withTimeout(5_000) { freshFlush.await() }
+                assertEquals("flushAll", fresh.label)
+                assertEquals(
+                    StreamProfiling.currentSession().runId,
+                    fresh.runId,
+                    "the fresh flush stall came from the replaced run: $fresh",
+                )
+                assertTrue(
+                    fresh.waitedMs >= StreamProfiling.stallThreshold.inWholeMilliseconds,
+                    "the fresh flush was not a stall: ${fresh.waitedMs}ms",
+                )
+                assertEquals(1, stalls.count { it.label == "flushAll" }, "the fresh flush stall never published: $stalls")
             } finally {
                 releaseFlush.countDown()
                 Logger.setLogWriters(savedWriters)
@@ -465,7 +504,11 @@ class StreamProfilingTest {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val queue = StreamWorkQueue(scope)
             val reports = Collections.synchronizedList(mutableListOf<StreamProfileSnapshot>())
-            StreamProfiling.onReport = { reports += it }
+            val laterReport = CompletableDeferred<StreamProfileSnapshot>()
+            StreamProfiling.onReport = {
+                reports += it
+                if (it.topOps.contains("later-summary")) laterReport.complete(it)
+            }
             val reportLogging = CountDownLatch(1)
             val releaseReport = CountDownLatch(1)
             val savedWriters = Logger.config.logWriterList
@@ -510,11 +553,24 @@ class StreamProfilingTest {
                 delay(StreamProfiling.reportInterval.inWholeMilliseconds + 100)
 
                 // The new run's first op is short: its window must open at this op, so the idle time
-                // before it cannot be folded into a report. The drain barrier runs after every op's
-                // maybeReport, so a report from the first op would already have been emitted.
+                // before it cannot be folded into a report. Let that window expire and make a later op
+                // close it: awaiting that summary proves any earlier one already reached the callback,
+                // so the count below is final rather than a snapshot of a half-drained publisher.
                 queue.submit("fresh-first") {}
                 queue.awaitFlushed()
-                assertTrue(reports.isEmpty(), "an idle gap was folded into the restarted run's first report: $reports")
+                delay(StreamProfiling.reportInterval.inWholeMilliseconds + 100)
+                queue.submit("later-summary") {}
+                val later = withTimeout(5_000) { laterReport.await() }
+                assertEquals(
+                    1,
+                    reports.size,
+                    "an idle gap was folded into the restarted run's first report: $reports",
+                )
+                assertTrue(
+                    later.topOps.contains("fresh-first"),
+                    "the restarted run's window did not open at its first op: ${later.topOps}",
+                )
+                assertTrue(later.topOps.contains("later-summary"), "unexpected breakdown: ${later.topOps}")
             } finally {
                 releaseReport.countDown()
                 Logger.setLogWriters(savedWriters)
