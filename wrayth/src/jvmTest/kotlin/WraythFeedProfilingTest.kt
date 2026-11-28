@@ -111,6 +111,45 @@ class WraythFeedProfilingTest {
         }
 
     @Test
+    fun aScheduledStallReportsCompletionEvenIfItsPublisherNeverStarts() =
+        runBlocking {
+            val dispatcher = DrainableDispatcher()
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val drained = CountDownLatch(1)
+            FeedProfiling.enabled = true
+            // Long enough that only the stall handoff is scheduled within the test.
+            FeedProfiling.reportInterval = 30.seconds
+            FeedProfiling.stallThreshold = Duration.ZERO
+            FeedProfiling.onStall = { }
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket, ioDispatcher = dispatcher)
+            client.afterFeedStallPublisherFinished = { drained.countDown() }
+            // Hold the read loop after it schedules the stall but before the publisher can be run:
+            // a single-worker dispatcher keeps the queued publisher behind this gate.
+            client.beforeFeedSampleCommit = {
+                entered.countDown()
+                release.await()
+            }
+            try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "the read loop never reached the commit gate")
+                // Teardown retires the scheduled publisher before its body has run. The completion
+                // hook must still fire, so a fixture draining the handoff cannot hang waiting.
+                client.close()
+                release.countDown()
+                assertTrue(drained.await(10, TimeUnit.SECONDS), "a scheduled stall publisher never reported completion")
+            } finally {
+                client.beforeFeedSampleCommit = null
+                client.afterFeedStallPublisherFinished = null
+                release.countDown()
+                close()
+                dispatcher.shutdown()
+            }
+        }
+
+    @Test
     fun aRestartDuringADispatchKeepsOnlyFreshWork() =
         runBlocking {
             val reports = Collections.synchronizedList(mutableListOf<FeedProfileSnapshot>())
@@ -412,31 +451,45 @@ class WraythFeedProfilingTest {
         runBlocking {
             val socket = IdleSocket()
             val (client, close) = startClient(socket)
+            val atEof = CountDownLatch(1)
+            val releaseEof = CountDownLatch(1)
             val closing = CountDownLatch(1)
-            val release = CountDownLatch(1)
-            var publishedAtClose: Boolean? = null
-            socket.onClose = { publishedAtClose = client.disconnected.value }
+            val releaseClose = CountDownLatch(1)
+            val readLoopDisconnect = CountDownLatch(1)
+            // Hold the read loop at its EOF without suspending, so close() alone claims teardown.
+            socket.eofGate = {
+                atEof.countDown()
+                releaseEof.await()
+            }
             // Hold the transport close open like a busy transport, after it reports itself closed.
             socket.closeGate = {
                 closing.countDown()
-                release.await()
+                releaseClose.await()
             }
+            client.afterDisconnectAttempt = { readLoopDisconnect.countDown() }
             var closingThread: Thread? = null
             try {
                 client.connect("key")
+                socket.endInput()
+                assertTrue(atEof.await(10, TimeUnit.SECONDS), "the read loop never reached EOF")
+                // close() claims teardown and parks on the transport close the read loop does not own.
                 closingThread = thread { client.close() }
                 assertTrue(closing.await(10, TimeUnit.SECONDS), "close() never reached the transport")
                 withTimeout(5.seconds) { while (!socket.isClosed) delay(10.milliseconds) }
-                assertEquals(false, publishedAtClose, "disconnected was published before the socket close attempt")
-                assertFalse(client.disconnected.value, "close() published disconnected before the transport close returned")
-                release.countDown()
+                // Release the read loop while the transport close is still held: it must find the
+                // claim taken and retire without closing the transport or publishing completion.
+                releaseEof.countDown()
+                assertTrue(readLoopDisconnect.await(10, TimeUnit.SECONDS), "the read loop never reached its disconnect path")
+                assertFalse(client.disconnected.value, "a losing disconnect path published before the transport close returned")
+                releaseClose.countDown()
                 closingThread.join(10_000)
                 assertTrue(client.disconnected.value, "the close owner never published completion")
             } finally {
-                release.countDown()
+                releaseEof.countDown()
+                releaseClose.countDown()
                 client.afterDisconnectAttempt = null
+                socket.eofGate = null
                 socket.closeGate = null
-                socket.onClose = null
                 closingThread?.join(5_000)
                 close()
             }
@@ -1376,6 +1429,9 @@ private class IdleSocket : WarlockSocket {
     /** Runs after the socket reports itself closed but before [close] returns, holding teardown open. */
     var closeGate: (() -> Unit)? = null
 
+    /** Runs at input EOF before the read loop leaves it; blocks the loop without suspending. */
+    var eofGate: (() -> Unit)? = null
+
     private val closed = AtomicBoolean(false)
 
     override suspend fun connect(
@@ -1383,7 +1439,11 @@ private class IdleSocket : WarlockSocket {
         port: Int,
     ) = Unit
 
-    override suspend fun readLine(): String? = incoming.receiveCatching().getOrNull()
+    override suspend fun readLine(): String? {
+        val line = incoming.receiveCatching().getOrNull()
+        if (line == null) eofGate?.invoke()
+        return line
+    }
 
     override suspend fun readAvailable(min: Int): String? = readLine()?.let { it + "\n" }
 

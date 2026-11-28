@@ -446,11 +446,12 @@ class WraythClient(
             val item = FeedStall(event, "[$tag] STALL $stage $time ($detail) ending $endedAt", session.second)
             // A dedicated bounded handoff: a parked stall sink must never delay the read loop's EOF.
             if (feedStalls.trySend(item).isSuccess && feedStallPublisher?.isActive != true) {
+                // Published at schedule time so a test can await the drain before teardown, even
+                // when the EOF that follows lands before this publisher's body has started.
+                feedStallPublisherStarted = true
                 feedStallPublisher =
                     scope.launch {
-                        coroutineContext.job.invokeOnCompletion { afterFeedStallPublisherFinished?.invoke() }
                         feedPublisherStarted = true
-                        feedStallPublisherStarted = true
                         for (queued in feedStalls) {
                             // Our own close stops buffered telemetry; a peer EOF lets it drain.
                             if (!isActive || locallyClosed) break
@@ -463,6 +464,8 @@ class WraythClient(
                             runCatching { FeedProfiling.onStall?.invoke(queued.event) }
                         }
                     }
+                // Registered at launch, so a job cancelled before its body runs still reports completion.
+                feedStallPublisher?.invokeOnCompletion { afterFeedStallPublisherFinished?.invoke() }
             }
         }
 
