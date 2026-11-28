@@ -92,8 +92,10 @@ class StreamWorkQueue(
 
     // Runs on a blocking-aware dispatcher, tied to the queue's scope: a parked sink must not hold a
     // worker the stream consumers need, or a few stuck sinks would stop every queue from draining.
+    // Each publisher gets its own one-slot view, so parked sinks cannot occupy the shared IO workers
+    // that Wrayth uses for its socket reader and peer EOF observer.
     private fun publishTelemetry(channel: Channel<StreamTelemetry>) =
-        scope.launch(Dispatchers.IO) {
+        scope.launch(Dispatchers.IO.limitedParallelism(1)) {
             for (item in channel) {
                 if (!isActive) break
                 // Recheck before the write, then again before the sink: a Stop or restart between them must suppress the callback the first check allowed.

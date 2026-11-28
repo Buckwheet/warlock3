@@ -11,6 +11,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
@@ -28,24 +29,20 @@ import kotlin.time.Duration.Companion.milliseconds
 
 class StreamProfilingTest {
     private companion object {
-        // Size probes from the same knob kotlinx.coroutines uses for Dispatchers.Default.
+        // Size probes from the same knobs kotlinx.coroutines uses for its dispatchers.
         val defaultPoolSize: Int =
             (
                 System.getProperty("kotlinx.coroutines.scheduler.core.pool.size")?.toIntOrNull()
                     ?: Runtime.getRuntime().availableProcessors()
             ).coerceAtLeast(2)
 
-        init {
-            // Dispatchers.IO reads its limit once, when it is first touched. The starvation probe
-            // parks one publisher per Default worker, so give IO at least that many slots before
-            // any test here starts a queue; otherwise the parked latch times out before the probe.
-            val io =
+        // Dispatchers.IO reads this once, when it is first touched, so derive the probe size the same
+        // way rather than mutating the property from a companion init.
+        val ioPoolSize: Int =
+            (
                 System.getProperty("kotlinx.coroutines.io.parallelism")?.toIntOrNull()
                     ?: maxOf(64, Runtime.getRuntime().availableProcessors())
-            if (io < defaultPoolSize) {
-                System.setProperty("kotlinx.coroutines.io.parallelism", defaultPoolSize.toString())
-            }
-        }
+            ).coerceAtLeast(1)
     }
 
     @BeforeTest
@@ -733,14 +730,13 @@ class StreamProfilingTest {
         }
 
     @Test
-    fun `parked sinks in other queues do not occupy the consumer pool`() =
+    fun `parked sinks in other queues do not starve the Default or IO pools`() =
         runBlocking {
-            // One publisher per queue. Size the pool from the same knob kotlinx.coroutines uses,
-            // rather than capping it below the real size: on a larger pool an uncounted worker
-            // would still drain the probe and hide a publisher that had moved back to Default.
-            // The companion init gives Dispatchers.IO at least this many slots, so every parked
-            // publisher can start; otherwise the latch times out before the probe can run.
-            val workers = defaultPoolSize
+            // One publisher per queue. Size the park from the same knobs kotlinx.coroutines uses,
+            // rather than capping below the real size: on a larger pool an uncounted worker would
+            // still drain the probe and hide a publisher that had moved back to a shared dispatcher.
+            // Publishers now own a one-slot view each, so all of them can start concurrently.
+            val workers = maxOf(defaultPoolSize, ioPoolSize)
             val parked = CountDownLatch(workers)
             val release = CountDownLatch(1)
             StreamProfiling.onStall = {
@@ -752,17 +748,37 @@ class StreamProfilingTest {
             val probeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val probeQueue = StreamWorkQueue(probeScope)
             val flushed = CountDownLatch(1)
+            val drained = CountDownLatch(1)
+            val ioRan = CountDownLatch(1)
             try {
                 // Each queue's slow flush stalls, parking its publisher in the shared sink.
                 for (queue in blockers) {
                     queue.submit("slow-flush") { queue.scheduleFlush { Thread.sleep(30) } }
                 }
                 assertTrue(parked.await(20, TimeUnit.SECONDS), "not every queue parked its sink")
-                // Every worker the consumers run on is in a sink: a separate queue must still run
-                // its op and publish the flush it scheduled.
+                // Every sink is parked: a separate queue must still run its op and publish the
+                // flush it scheduled on the Default pool. Await the publish through a bounded latch
+                // so a starved Default pool fails here instead of leaving the barrier wait hanging.
                 probeQueue.submit("probe") { probeQueue.scheduleFlush { flushed.countDown() } }
-                withTimeout(10_000) { probeQueue.awaitFlushed() }
-                assertTrue(flushed.await(5, TimeUnit.SECONDS), "the probe flush never executed")
+                assertTrue(flushed.await(10, TimeUnit.SECONDS), "the probe flush never executed")
+                // Drain the probe queue's barrier and run ordinary IO from their own threads, so a
+                // starved pool fails the bounded latch instead of leaving a suspension waiting on a
+                // dispatcher slot that no worker will free.
+                thread(isDaemon = true) {
+                    runBlocking {
+                        probeQueue.awaitFlushed()
+                        drained.countDown()
+                    }
+                }
+                thread(isDaemon = true) {
+                    runBlocking {
+                        withContext(Dispatchers.IO) { ioRan.countDown() }
+                    }
+                }
+                assertTrue(drained.await(10, TimeUnit.SECONDS), "the probe queue never drained")
+                // Ordinary IO must also stay available: the publishers' views must not occupy the
+                // shared IO slots Wrayth uses for its socket reader and peer EOF observer.
+                assertTrue(ioRan.await(10, TimeUnit.SECONDS), "ordinary IO work was starved while the sinks were parked")
             } finally {
                 release.countDown()
                 (blockerScopes + probeScope).forEach { it.cancel() }
