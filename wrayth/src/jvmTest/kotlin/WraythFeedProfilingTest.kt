@@ -5,10 +5,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.SystemFileSystem
+import warlockfe.warlock3.core.client.WarlockSocket
 import warlockfe.warlock3.core.prefs.SettingsProblems
 import warlockfe.warlock3.core.prefs.config.ClientConfigStore
 import warlockfe.warlock3.core.prefs.repositories.CharacterRepository
@@ -235,10 +237,49 @@ class WraythFeedProfilingTest {
             assertEquals(0, stalls.get(), "a disabled feed reported a stall")
         }
 
+    @Test
+    fun anIdleConnectionPublishesItsCompletedWindow() =
+        runBlocking {
+            val reports = Collections.synchronizedList(mutableListOf<FeedProfileSnapshot>())
+            val reported = CountDownLatch(1)
+            FeedProfiling.enabled = true
+            // Long enough that the window completes only after the socket has gone quiet.
+            FeedProfiling.reportInterval = 2.seconds
+            FeedProfiling.onReport = {
+                reports += it
+                reported.countDown()
+            }
+            val socket = IdleSocket(listOf("<mode id=\"GAME\"/>", "a goblin arrives"))
+            val (client, close) = startClient(socket)
+            try {
+                client.connect("key")
+                // The read loop is blocked on an open socket with nothing more to read.
+                assertTrue(reported.await(10, TimeUnit.SECONDS), "the idle connection never published its window")
+                assertFalse(socket.isClosed, "the report only arrived because the connection closed")
+                assertEquals(2, reports.sumOf { it.lines }, "the completed window was not published")
+            } finally {
+                close()
+            }
+        }
+
     private suspend fun runClient(
         lines: List<String>,
         registry: WindowRegistry = RecordingWindowRegistry(),
     ) {
+        val (client, close) = startClient(ScriptedSocket(lines), registry)
+        try {
+            client.connect("key")
+            withTimeout(10.seconds) { client.disconnected.first { it } }
+        } finally {
+            close()
+        }
+    }
+
+    /** Starts a client over [socket], returning the teardown that also releases its log handle. */
+    private suspend fun startClient(
+        socket: WarlockSocket,
+        registry: WindowRegistry = RecordingWindowRegistry(),
+    ): Pair<WraythClient, suspend () -> Unit> {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val tempDir = Files.createTempDirectory("wrayth-feed").toString()
         val configStore = ClientConfigStore(tempDir, SystemFileSystem)
@@ -252,13 +293,10 @@ class WraythFeedProfilingTest {
                 windowRegistry = registry,
                 fileLogging = logging,
                 ioDispatcher = Dispatchers.IO,
-                socket = ScriptedSocket(lines),
+                socket = socket,
                 commandListStore = null,
             )
-        try {
-            client.connect("key")
-            withTimeout(10.seconds) { client.disconnected.first { it } }
-        } finally {
+        return client to {
             // Windows' NTFS keeps the log handle open until it is closed explicitly.
             try {
                 client.close()
@@ -292,4 +330,35 @@ private class BlockingWindowRegistry(
                 }
             }
         }
+}
+
+/** Serves [lines] and then holds the connection open, so the read loop waits with nothing to read. */
+private class IdleSocket(
+    lines: List<String>,
+) : WarlockSocket {
+    private val incoming = Channel<String>(Channel.UNLIMITED)
+
+    init {
+        lines.forEach { incoming.trySend(it) }
+    }
+
+    override var isClosed: Boolean = false
+        private set
+
+    override suspend fun connect(
+        host: String,
+        port: Int,
+    ) = Unit
+
+    override suspend fun readLine(): String? = incoming.receiveCatching().getOrNull()
+
+    override suspend fun readAvailable(min: Int): String? = readLine()?.let { it + "\n" }
+
+    override fun ready(): Boolean = !incoming.isEmpty
+
+    override suspend fun write(text: String) = Unit
+
+    override fun close() {
+        isClosed = true
+    }
 }

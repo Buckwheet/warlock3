@@ -14,6 +14,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.consumeEach
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -367,6 +368,7 @@ class WraythClient(
                 var dispatchSum = Duration.ZERO
                 var dispatchMax = Duration.ZERO
             }
+            val feedLock = Mutex()
             var feed = FeedStats()
             var session = FeedProfiling.currentSession()
             val feedStall: (String, Duration, Int, Int) -> Unit = stall@{ stage, time, chars, events ->
@@ -383,17 +385,16 @@ class WraythClient(
             }
 
             fun feedReport() {
+                val runId = FeedProfiling.currentRunId()
                 val elapsed = feed.window.elapsedNow()
-                if (elapsed < FeedProfiling.reportInterval || FeedProfiling.currentSession() != session) return
-                // Never label a stage with the login key: it is a credential.
+                if (feed.lines == 0 || elapsed < FeedProfiling.reportInterval || feed.runId != runId) return
                 val tag = characterId.value ?: characterName.value ?: "unidentified"
                 feedLogger.i {
                     "[$tag] ${feed.lines} lines/${feed.chars} chars/${feed.events} events in $elapsed" +
                         " | parse avg=${feed.parseSum / feed.lines} max=${feed.parseMax}" +
                         " | dispatch avg=${feed.dispatchSum / feed.lines} max=${feed.dispatchMax}"
                 }
-                // Stop or a restart may land while logging; only the run that emitted this may publish.
-                if (FeedProfiling.currentSession() != session) return
+                if (FeedProfiling.currentRunId() != runId) return
                 val snapshot =
                     FeedProfileSnapshot(
                         tag,
@@ -405,11 +406,18 @@ class WraythClient(
                         feed.parseMax.toMillisDouble(),
                         feed.dispatchSum.inWholeMicroseconds.toDouble() / feed.lines,
                         feed.dispatchMax.toMillisDouble(),
-                        session.second,
+                        runId,
                     )
                 runCatching { FeedProfiling.onReport?.invoke(snapshot) }
-                feed = FeedStats().also { it.runId = session.second }
+                feed = FeedStats().also { it.runId = runId }
             }
+            val feedReporter =
+                launch {
+                    while (true) {
+                        delay(FeedProfiling.reportInterval.takeIf { it > Duration.ZERO } ?: 1.seconds)
+                        feedLock.withLock { feedReport() }
+                    }
+                }
 
             while (!socket.isClosed) {
                 try {
@@ -436,27 +444,27 @@ class WraythClient(
                         logComplete { line }
                         debug(line)
                         session = FeedProfiling.currentSession()
-                        if (session.first && feed.runId != session.second) feed = FeedStats().also { it.runId = session.second }
                         val parseMark = if (session.first) TimeSource.Monotonic.markNow() else null
                         val events = protocolHandler.parseLine(line)
                         val parseDuration = parseMark?.elapsedNow() ?: Duration.ZERO
-                        // Finish the parse before dispatch can block, so a completed parse stall is
-                        // never delayed by (or lost to) the dispatch it precedes.
+                        // Publish the parse stall before dispatch, which can block on it.
                         if (session.first) feedStall("parse", parseDuration, line.length, events.size)
                         val dispatchMark = if (session.first) TimeSource.Monotonic.markNow() else null
                         events.forEach { handleEvent(it) }
                         val dispatchDuration = dispatchMark?.elapsedNow() ?: Duration.ZERO
-                        // A Stop or restart during dispatch leaves this line outside every window.
                         if (session.first && FeedProfiling.currentSession() == session) {
-                            feed.lines++
-                            feed.chars += line.length
-                            feed.events += events.size
-                            feed.parseSum += parseDuration
-                            if (parseDuration > feed.parseMax) feed.parseMax = parseDuration
-                            feed.dispatchSum += dispatchDuration
-                            if (dispatchDuration > feed.dispatchMax) feed.dispatchMax = dispatchDuration
-                            feedStall("dispatch", dispatchDuration, line.length, events.size)
-                            feedReport()
+                            feedLock.withLock {
+                                if (feed.runId != session.second) feed = FeedStats().also { it.runId = session.second }
+                                feed.lines++
+                                feed.chars += line.length
+                                feed.events += events.size
+                                feed.parseSum += parseDuration
+                                if (parseDuration > feed.parseMax) feed.parseMax = parseDuration
+                                feed.dispatchSum += dispatchDuration
+                                if (dispatchDuration > feed.dispatchMax) feed.dispatchMax = dispatchDuration
+                                feedStall("dispatch", dispatchDuration, line.length, events.size)
+                                feedReport()
+                            }
                         }
                     } else {
                         // This is the strange mode to read books and create characters
@@ -492,6 +500,7 @@ class WraythClient(
                     break
                 }
             }
+            feedReporter.cancel()
         }
     }
 

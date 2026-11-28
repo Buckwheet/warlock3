@@ -20,17 +20,13 @@ object FeedProfiling {
             session = if (session.first == value) session else value to session.second + 1
         }
 
-    @Volatile
-    var reportInterval: Duration = 5.seconds
+    @Volatile var reportInterval: Duration = 5.seconds
 
-    @Volatile
-    var stallThreshold: Duration = 15.milliseconds
+    @Volatile var stallThreshold: Duration = 15.milliseconds
 
-    @Volatile
-    var onReport: ((FeedProfileSnapshot) -> Unit)? = null
+    @Volatile var onReport: ((FeedProfileSnapshot) -> Unit)? = null
 
-    @Volatile
-    var onStall: ((FeedStallEvent) -> Unit)? = null
+    @Volatile var onStall: ((FeedStallEvent) -> Unit)? = null
 }
 
 data class FeedProfileSnapshot(

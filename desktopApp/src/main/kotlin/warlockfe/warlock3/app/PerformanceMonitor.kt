@@ -157,23 +157,21 @@ internal class PerformanceMonitor(
         }
     }
 
-    fun recordFeedReport(snapshot: FeedProfileSnapshot) {
+    fun recordFeedReport(snapshot: FeedProfileSnapshot): Unit =
         synchronized(lock) {
             if (!_state.value.enabled || snapshot.runId != FeedProfiling.currentRunId()) return
             feedReports.addLast(snapshot)
             while (feedReports.size > MAX_FEED_REPORTS) feedReports.removeFirst()
             _state.value = _state.value.copy(feedReports = feedReports.toList())
         }
-    }
 
-    fun recordFeedStall(event: FeedStallEvent) {
+    fun recordFeedStall(event: FeedStallEvent): Unit =
         synchronized(lock) {
             if (!_state.value.enabled || event.runId != FeedProfiling.currentRunId()) return
             feedStallEvents.addLast(event)
             while (feedStallEvents.size > MAX_FEED_STALLS) feedStallEvents.removeFirst()
             _state.value = _state.value.copy(feedStalls = feedStallEvents.toList())
         }
-    }
 
     // Only the CSV sampler advances [gcBaseline]; a manual sample advances its own interval, so it
     // neither re-reports work nor consumes the next row's interval.

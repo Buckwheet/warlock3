@@ -825,9 +825,17 @@ class PerformanceMonitorTest {
         val cleanups = mutableListOf<() -> Unit>()
         // Register through production's own wiring, so removing its teardown fails this test.
         registerPerformanceMonitor(monitor, cleanups)
+        // Both feed callbacks must reach the monitor through that registration, not just be non-null.
+        FeedProfiling.onStall!!.invoke(feedStall(runId = runId))
+        FeedProfiling.onReport!!.invoke(feedReport(runId = runId))
+        assertEquals(1, monitor.state.value.feedStalls.size, "the registered feed stall callback never reached the monitor")
+        assertEquals(1, monitor.state.value.feedReports.size, "the registered feed report callback never reached the monitor")
+        monitor.reset()
         val installedStall = StreamProfiling.onStall!!
         val installedReport = StreamProfiling.onReport!!
-        val entered = CountDownLatch(2)
+        val installedFeedStall = FeedProfiling.onStall!!
+        val installedFeedReport = FeedProfiling.onReport!!
+        val entered = CountDownLatch(4)
         val release = CountDownLatch(1)
         // Hold each registered callback at its entry until the cleanup has run.
         StreamProfiling.onStall = {
@@ -840,10 +848,22 @@ class PerformanceMonitorTest {
             release.await()
             installedReport(it)
         }
+        FeedProfiling.onStall = {
+            entered.countDown()
+            release.await()
+            installedFeedStall(it)
+        }
+        FeedProfiling.onReport = {
+            entered.countDown()
+            release.await()
+            installedFeedReport(it)
+        }
         val emitters =
             listOf(
                 thread { StreamProfiling.onStall?.invoke(stall(runId = runId)) },
                 thread { StreamProfiling.onReport?.invoke(snapshot(runId = runId)) },
+                thread { FeedProfiling.onStall?.invoke(feedStall(runId = runId)) },
+                thread { FeedProfiling.onReport?.invoke(feedReport(runId = runId)) },
             )
         try {
             assertTrue(entered.await(5, TimeUnit.SECONDS), "emissions did not reach their callbacks")
@@ -861,6 +881,16 @@ class PerformanceMonitorTest {
                 monitor.state.value.streamReports
                     .isEmpty(),
                 "an in-flight report committed after shutdown",
+            )
+            assertTrue(
+                monitor.state.value.feedStalls
+                    .isEmpty(),
+                "an in-flight feed stall committed after shutdown",
+            )
+            assertTrue(
+                monitor.state.value.feedReports
+                    .isEmpty(),
+                "an in-flight feed report committed after shutdown",
             )
             assertNull(StreamProfiling.onStall, "production cleanup left the stall callback connected")
             assertNull(StreamProfiling.onReport, "production cleanup left the report callback connected")
