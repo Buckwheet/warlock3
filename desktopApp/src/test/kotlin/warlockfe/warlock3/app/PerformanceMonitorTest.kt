@@ -22,6 +22,9 @@ import warlockfe.warlock3.compose.ui.window.StreamProfileSnapshot
 import warlockfe.warlock3.compose.ui.window.StreamProfiling
 import warlockfe.warlock3.compose.ui.window.StreamStallEvent
 import warlockfe.warlock3.compose.ui.window.StreamWorkQueue
+import warlockfe.warlock3.wrayth.network.FeedProfileSnapshot
+import warlockfe.warlock3.wrayth.network.FeedProfiling
+import warlockfe.warlock3.wrayth.network.FeedStallEvent
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
@@ -46,12 +49,18 @@ class PerformanceMonitorTest {
         StreamProfiling.enabled = false
         StreamProfiling.onReport = null
         StreamProfiling.onStall = null
+        FeedProfiling.enabled = false
+        FeedProfiling.onReport = null
+        FeedProfiling.onStall = null
     }
 
     private fun snapshot(
         tag: String = "main",
         ops: Int = 10,
         runId: Long,
+        flushCount: Int = 0,
+        avgFlushMs: Double = 0.0,
+        maxFlushMs: Double = 0.0,
     ) = StreamProfileSnapshot(
         tag = tag,
         ops = ops,
@@ -63,7 +72,34 @@ class PerformanceMonitorTest {
         peakDepth = 3,
         topOps = "say x$ops",
         runId = runId,
+        flushCount = flushCount,
+        avgFlushMs = avgFlushMs,
+        maxFlushMs = maxFlushMs,
     )
+
+    private fun feedReport(
+        tag: String = "main",
+        lines: Int = 10,
+    ) = FeedProfileSnapshot(
+        tag = tag,
+        lines = lines,
+        chars = 250L,
+        events = 12,
+        windowMs = 5_000,
+        avgParseUs = 120.5,
+        maxParseMs = 3.5,
+        avgDispatchUs = 80.25,
+        maxDispatchMs = 2.0,
+    )
+
+    private fun feedStall(stage: String = "parse") =
+        FeedStallEvent(
+            tag = "main",
+            stage = stage,
+            durationMs = 22.5,
+            detail = "chars=40 events=1",
+            timestamp = "2026-11-26T00:00:02Z",
+        )
 
     private fun stall(
         label: String = "say",
@@ -196,6 +232,52 @@ class PerformanceMonitorTest {
     }
 
     @Test
+    fun `feed reports keep only the newest 20`() {
+        val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
+        repeat(25) { monitor.recordFeedReport(feedReport(tag = "conn$it", lines = it)) }
+        val reports = monitor.state.value.feedReports
+        assertEquals(20, reports.size)
+        assertEquals("conn5", reports.first().tag)
+        assertEquals("conn24", reports.last().tag)
+    }
+
+    @Test
+    fun `feed stalls keep only the newest 20`() {
+        val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
+        repeat(25) { monitor.recordFeedStall(feedStall(stage = "dispatch$it")) }
+        val stalls = monitor.state.value.feedStalls
+        assertEquals(20, stalls.size)
+        assertEquals("dispatch5", stalls.first().stage)
+        assertEquals("dispatch24", stalls.last().stage)
+    }
+
+    @Test
+    fun `feed events are dropped while profiling is off`() {
+        val monitor = PerformanceMonitor()
+        monitor.recordFeedReport(feedReport())
+        monitor.recordFeedStall(feedStall())
+        assertTrue(
+            monitor.state.value.feedReports
+                .isEmpty(),
+        )
+        assertTrue(
+            monitor.state.value.feedStalls
+                .isEmpty(),
+        )
+    }
+
+    @Test
+    fun `setEnabled drives the feed profiler switch`() {
+        val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
+        assertTrue(FeedProfiling.enabled)
+        monitor.setEnabled(false)
+        assertFalse(FeedProfiling.enabled)
+    }
+
+    @Test
     fun `sample reads JVM counters and caps its history`() {
         val monitor = PerformanceMonitor()
         val sample = monitor.sample(windowCount = 2, tabCount = 3, connectedTabCount = 1)
@@ -252,14 +334,22 @@ class PerformanceMonitorTest {
         monitor.setEnabled(true)
         monitor.sample(1, 2, 1)
         val runId = monitor.state.value.runId
-        monitor.recordStreamReport(snapshot(tag = "main", ops = 12, runId = runId))
+        monitor.recordStreamReport(snapshot(tag = "main", ops = 12, runId = runId, flushCount = 4, avgFlushMs = 0.6, maxFlushMs = 1.2))
         monitor.recordStall(stall(runId = runId))
+        monitor.recordFeedReport(feedReport())
+        monitor.recordFeedStall(feedStall())
         val report = monitor.formatReport()
         assertTrue(report.contains("Profiling: enabled"))
         assertTrue(report.contains("Latest: heap="))
         assertTrue(report.contains("Peak: heap="))
         assertTrue(report.contains("[main] 12 ops"))
+        assertTrue(report.contains("flush 4 avg=0.6ms max=1.2ms"))
         assertTrue(report.contains("'say' waited=22.5ms depth=4"))
+        assertTrue(report.contains("Feed / Parse reports (1) / stalls (1):"))
+        assertTrue(report.contains("[main] 10 lines / 250 chars / 12 events in 5000ms"))
+        assertTrue(report.contains("parse avg=120.5us max=3.5ms"))
+        assertTrue(report.contains("dispatch avg=80.3us max=2.0ms"))
+        assertTrue(report.contains("[main] parse 22.5ms chars=40 events=1"))
     }
 
     @Test
@@ -270,6 +360,8 @@ class PerformanceMonitorTest {
         val runId = monitor.state.value.runId
         monitor.recordStreamReport(snapshot(runId = runId))
         monitor.recordStall(stall(runId = runId))
+        monitor.recordFeedReport(feedReport())
+        monitor.recordFeedStall(feedStall())
         monitor.sample(1, 1, 1)
 
         monitor.reset()
@@ -280,6 +372,8 @@ class PerformanceMonitorTest {
         assertEquals(0.0, state.frameMaxMs)
         assertTrue(state.streamReports.isEmpty())
         assertTrue(state.stalls.isEmpty())
+        assertTrue(state.feedReports.isEmpty())
+        assertTrue(state.feedStalls.isEmpty())
         assertTrue(state.samples.isEmpty())
     }
 
@@ -736,6 +830,8 @@ class PerformanceMonitorTest {
             )
             assertNull(StreamProfiling.onStall, "production cleanup left the stall callback connected")
             assertNull(StreamProfiling.onReport, "production cleanup left the report callback connected")
+            assertNull(FeedProfiling.onStall, "production cleanup left the feed stall callback connected")
+            assertNull(FeedProfiling.onReport, "production cleanup left the feed report callback connected")
         } finally {
             release.countDown()
             emitters.forEach { it.join(5_000) }

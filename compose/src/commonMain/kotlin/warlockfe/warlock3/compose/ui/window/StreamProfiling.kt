@@ -65,6 +65,9 @@ data class StreamProfileSnapshot(
     val peakDepth: Int,
     val topOps: String,
     val runId: Long = 0L,
+    val flushCount: Int = 0,
+    val avgFlushMs: Double = 0.0,
+    val maxFlushMs: Double = 0.0,
 )
 
 /** An op that sat in its queue longer than [StreamProfiling.stallThreshold] before running. */

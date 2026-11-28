@@ -137,6 +137,7 @@ import warlockfe.warlock3.core.sge.SimuGameCredentials
 import warlockfe.warlock3.core.sge.parseSalCredentials
 import warlockfe.warlock3.core.util.DesktopSoundPlayer
 import warlockfe.warlock3.core.util.WarlockDirs
+import warlockfe.warlock3.wrayth.network.FeedProfiling
 import java.io.File
 import kotlin.system.exitProcess
 import kotlin.time.Duration.Companion.seconds
@@ -224,10 +225,14 @@ internal fun registerPerformanceMonitor(
 ) {
     StreamProfiling.onReport = monitor::recordStreamReport
     StreamProfiling.onStall = monitor::recordStall
+    FeedProfiling.onReport = monitor::recordFeedReport
+    FeedProfiling.onStall = monitor::recordFeedStall
     cleanups += {
         monitor.setEnabled(false)
         StreamProfiling.onReport = null
         StreamProfiling.onStall = null
+        FeedProfiling.onReport = null
+        FeedProfiling.onStall = null
     }
 }
 

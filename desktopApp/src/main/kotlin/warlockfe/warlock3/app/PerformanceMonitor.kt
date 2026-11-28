@@ -6,6 +6,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import warlockfe.warlock3.compose.ui.window.StreamProfileSnapshot
 import warlockfe.warlock3.compose.ui.window.StreamProfiling
 import warlockfe.warlock3.compose.ui.window.StreamStallEvent
+import warlockfe.warlock3.wrayth.network.FeedProfileSnapshot
+import warlockfe.warlock3.wrayth.network.FeedProfiling
+import warlockfe.warlock3.wrayth.network.FeedStallEvent
 import java.io.File
 import java.lang.management.ManagementFactory
 import java.time.Instant
@@ -14,6 +17,8 @@ import kotlin.math.roundToLong
 private const val MAX_FRAMES = 120
 private const val MAX_STREAM_REPORTS = 20
 private const val MAX_STALLS = 20
+private const val MAX_FEED_REPORTS = 20
+private const val MAX_FEED_STALLS = 20
 private const val MAX_SAMPLES = 60
 private const val MB = 1024L * 1024L
 
@@ -43,6 +48,8 @@ internal data class PerformanceUiState(
     val frameMaxMs: Double = 0.0,
     val streamReports: List<StreamProfileSnapshot> = emptyList(),
     val stalls: List<StreamStallEvent> = emptyList(),
+    val feedReports: List<FeedProfileSnapshot> = emptyList(),
+    val feedStalls: List<FeedStallEvent> = emptyList(),
     val samples: List<PerformanceSample> = emptyList(),
 )
 
@@ -74,6 +81,8 @@ internal class PerformanceMonitor(
     private val frames = ArrayDeque<Long>()
     private val reports = ArrayDeque<StreamProfileSnapshot>()
     private val stallEvents = ArrayDeque<StreamStallEvent>()
+    private val feedReports = ArrayDeque<FeedProfileSnapshot>()
+    private val feedStallEvents = ArrayDeque<FeedStallEvent>()
     private val sampleHistory = ArrayDeque<PerformanceSample>()
     private val _state = MutableStateFlow(PerformanceUiState(enabled = initialEnabled))
     val state: StateFlow<PerformanceUiState> = _state.asStateFlow()
@@ -84,6 +93,7 @@ internal class PerformanceMonitor(
 
     init {
         StreamProfiling.enabled = initialEnabled
+        FeedProfiling.enabled = initialEnabled
         _state.value = _state.value.copy(runId = StreamProfiling.currentSession().runId)
         if (initialEnabled) manualGcBaseline = readGcTotals().also { gcBaseline = it }
     }
@@ -91,6 +101,7 @@ internal class PerformanceMonitor(
     fun setEnabled(enabled: Boolean) {
         synchronized(lock) {
             StreamProfiling.enabled = enabled
+            FeedProfiling.enabled = enabled
             // Take the run from the profiler itself; every transition starts a new one, so a sampler
             // or writer left behind by the old run can no longer publish into it.
             val runId = StreamProfiling.currentSession().runId
@@ -143,6 +154,25 @@ internal class PerformanceMonitor(
             stallEvents.addLast(event)
             while (stallEvents.size > MAX_STALLS) stallEvents.removeFirst()
             _state.value = state.copy(stalls = stallEvents.toList())
+        }
+    }
+
+    // Feed events carry no run identity of their own, so the enabled switch is all that gates them.
+    fun recordFeedReport(snapshot: FeedProfileSnapshot) {
+        synchronized(lock) {
+            if (!_state.value.enabled) return
+            feedReports.addLast(snapshot)
+            while (feedReports.size > MAX_FEED_REPORTS) feedReports.removeFirst()
+            _state.value = _state.value.copy(feedReports = feedReports.toList())
+        }
+    }
+
+    fun recordFeedStall(event: FeedStallEvent) {
+        synchronized(lock) {
+            if (!_state.value.enabled) return
+            feedStallEvents.addLast(event)
+            while (feedStallEvents.size > MAX_FEED_STALLS) feedStallEvents.removeFirst()
+            _state.value = _state.value.copy(feedStalls = feedStallEvents.toList())
         }
     }
 
@@ -204,6 +234,8 @@ internal class PerformanceMonitor(
             frames.clear()
             reports.clear()
             stallEvents.clear()
+            feedReports.clear()
+            feedStallEvents.clear()
             sampleHistory.clear()
             val current = _state.value
             manualGcBaseline = readGcTotals().also { gcBaseline = it }
@@ -305,12 +337,25 @@ internal class PerformanceMonitor(
             state.streamReports.takeLast(5).forEach {
                 appendLine(
                     "  [${it.tag}] ${it.ops} ops in ${it.windowMs}ms wait max=${formatDecimal(it.maxWaitMs)}" +
-                        " exec max=${formatDecimal(it.maxExecMs)} depth=${it.peakDepth} | ${it.topOps}",
+                        " exec max=${formatDecimal(it.maxExecMs)} depth=${it.peakDepth}" +
+                        " flush ${it.flushCount} avg=${formatDecimal(it.avgFlushMs)}ms max=${formatDecimal(it.maxFlushMs)}ms" +
+                        " | ${it.topOps}",
                 )
             }
             appendLine("Stalls (${state.stalls.size}):")
             state.stalls.takeLast(5).forEach {
                 appendLine("  ${it.timestamp} [${it.tag}] '${it.label}' waited=${formatDecimal(it.waitedMs)}ms depth=${it.queueDepth}")
+            }
+            appendLine("Feed / Parse reports (${state.feedReports.size}) / stalls (${state.feedStalls.size}):")
+            state.feedReports.takeLast(5).forEach {
+                appendLine(
+                    "  [${it.tag}] ${it.lines} lines / ${it.chars} chars / ${it.events} events in ${it.windowMs}ms" +
+                        " parse avg=${formatDecimal(it.avgParseUs)}us max=${formatDecimal(it.maxParseMs)}ms" +
+                        " dispatch avg=${formatDecimal(it.avgDispatchUs)}us max=${formatDecimal(it.maxDispatchMs)}ms",
+                )
+            }
+            state.feedStalls.takeLast(5).forEach {
+                appendLine("  ${it.timestamp} [${it.tag}] ${it.stage} ${formatDecimal(it.durationMs)}ms ${it.detail}")
             }
         }
     }

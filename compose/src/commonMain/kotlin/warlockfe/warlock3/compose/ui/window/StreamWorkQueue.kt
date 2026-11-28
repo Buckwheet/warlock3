@@ -114,6 +114,9 @@ class StreamWorkQueue(
 
     private fun flushAll() {
         if (pendingFlushes.isEmpty()) return
+        // The flush switch and run travel together, so a Stop mid-flush cannot publish into a later run.
+        val session = if (StreamProfiling.enabled) StreamProfiling.currentSession() else null
+        val mark = if (session != null) TimeSource.Monotonic.markNow() else null
         for (flushable in pendingFlushes) {
             try {
                 flushable.flush()
@@ -121,7 +124,23 @@ class StreamWorkQueue(
                 logger.e(e) { "Stream flush threw" }
             }
         }
+        val flushed = pendingFlushes.size
         pendingFlushes.clear()
+        if (session == null || mark == null || StreamProfiling.currentSession() != session) return
+        val flushDuration = mark.elapsedNow()
+        stats.startRunIfNeeded(session.runId)
+        stats.recordFlush(flushDuration)
+        if (flushDuration >= StreamProfiling.stallThreshold) {
+            // The stall happened in roughly [now - flushDuration, now]; match that against a JVM pause.
+            val endedAt = Clock.System.now()
+            logger.w { "[$tag] STALL: flushAll $flushDuration for $flushed streams ending $endedAt" }
+            runCatching {
+                StreamProfiling.onStall?.invoke(
+                    StreamStallEvent(tag, "flushAll", flushDuration.toMillisDouble(), flushed, endedAt.toString(), session.runId),
+                )
+            }
+        }
+        stats.maybeReport(logger, tag)
     }
 
     private fun completeBarriers() {
@@ -198,6 +217,9 @@ private class ProfileStats {
     private var maxWait = Duration.ZERO
     private var sumExec = Duration.ZERO
     private var maxExec = Duration.ZERO
+    private var flushCount = 0
+    private var sumFlush = Duration.ZERO
+    private var maxFlush = Duration.ZERO
     private var maxDepth = 0
     private val countByLabel = HashMap<String, Int>()
     private val execByLabel = HashMap<String, Duration>()
@@ -223,6 +245,12 @@ private class ProfileStats {
         execByLabel[label] = (execByLabel[label] ?: Duration.ZERO) + exec
     }
 
+    fun recordFlush(flush: Duration) {
+        flushCount++
+        sumFlush += flush
+        if (flush > maxFlush) maxFlush = flush
+    }
+
     fun maybeReport(
         logger: Logger,
         tag: String,
@@ -238,7 +266,9 @@ private class ProfileStats {
                     .joinToString(", ") { (label, total) -> "$label x${countByLabel[label]}=$total" }
             logger.i {
                 "[$tag] $count ops in $elapsed | queue-wait avg=${sumWait / count} max=$maxWait" +
-                    " | exec avg=${sumExec / count} max=$maxExec | peakDepth=$maxDepth | $breakdown"
+                    " | exec avg=${sumExec / count} max=$maxExec | peakDepth=$maxDepth" +
+                    " | flush $flushCount avg=${if (flushCount > 0) sumFlush / flushCount else Duration.ZERO} max=$maxFlush" +
+                    " | $breakdown"
             }
             // Stop (or a restart) may land while logging; only the run that took these samples publishes.
             if (StreamProfiling.currentSession().runId == runId) {
@@ -256,6 +286,9 @@ private class ProfileStats {
                             peakDepth = maxDepth,
                             topOps = breakdown,
                             runId = runId,
+                            flushCount = flushCount,
+                            avgFlushMs = if (flushCount > 0) (sumFlush / flushCount).toMillisDouble() else 0.0,
+                            maxFlushMs = maxFlush.toMillisDouble(),
                         ),
                     )
                 }
@@ -276,6 +309,9 @@ private class ProfileStats {
         maxWait = Duration.ZERO
         sumExec = Duration.ZERO
         maxExec = Duration.ZERO
+        flushCount = 0
+        sumFlush = Duration.ZERO
+        maxFlush = Duration.ZERO
         maxDepth = 0
         countByLabel.clear()
         execByLabel.clear()

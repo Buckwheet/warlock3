@@ -57,6 +57,8 @@ internal fun PerformanceDialog(
                 Text("Threads: ${sample.threads}")
             }
             if (state.enabled && logPath != null) Text("CSV: $logPath")
+            state.feedReports.lastOrNull()?.let { Text("Feed / Parse: ${it.lines} lines, parse max ${formatDecimal(it.maxParseMs)} ms") }
+            if (state.feedStalls.isNotEmpty()) Text("Feed stalls: ${state.feedStalls.size} (last ${state.feedStalls.last().stage})")
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 WarlockButton({ monitor.setEnabled(!state.enabled) }, if (state.enabled) "Stop profiling" else "Start profiling")
                 WarlockButton({ monitor.sample(windowCount, tabCount, connectedTabCount) }, "Sample now")
