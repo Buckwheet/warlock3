@@ -47,6 +47,7 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
+import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
 // The parse/dispatch telemetry WraythClient emits for the game feed while profiling is on.
@@ -1482,6 +1483,55 @@ class WraythFeedProfilingTest {
             } finally {
                 client.beforeFeedTimerWait = null
                 timerGate.complete(Unit)
+                close()
+            }
+        }
+
+    @Test
+    fun anInFlightLineDoesNotBackdateTheNextWindow() =
+        runBlocking {
+            val firstReport = CompletableDeferred<TimeMark>()
+            val secondReport = CompletableDeferred<Pair<FeedProfileSnapshot, TimeMark>>()
+            val dispatchEntered = CountDownLatch(1)
+            val releaseDispatch = CountDownLatch(1)
+            val blockedLine = "a goblin blocks the dispatch"
+            FeedProfiling.enabled = true
+            FeedProfiling.reportInterval = 1.seconds
+            FeedProfiling.onReport = { snapshot ->
+                val at = TimeSource.Monotonic.markNow()
+                if (!firstReport.isCompleted) firstReport.complete(at) else secondReport.complete(snapshot to at)
+            }
+            val socket = IdleSocket()
+            val (client, close) =
+                startClient(socket, BlockingWindowRegistry(blockedLine, dispatchEntered, releaseDispatch))
+            try {
+                client.connect("key")
+                // The first line opens the window and arms its timer.
+                socket.send("<mode id=\"GAME\"/>")
+                withTimeout(5.seconds) { while (client.feedTimerScheduleCount == 0) delay(10.milliseconds) }
+                // This line parses early in the window, then its dispatch spans the cutoff.
+                socket.send(blockedLine)
+                assertTrue(dispatchEntered.await(10, TimeUnit.SECONDS), "the read loop never reached the blocked dispatch")
+                val firstAt = withTimeout(10.seconds) { firstReport.await() }
+                // The first window published while the line was still dispatching; only now let it finish.
+                delay(200.milliseconds)
+                releaseDispatch.countDown()
+                val (second, secondAt) = withTimeout(10.seconds) { secondReport.await() }
+                // The next window opens at the cutoff, not at the parse mark captured before it closed.
+                // Backdating to that mark would publish an overlapping window as soon as dispatch ends.
+                val gap = firstAt.elapsedNow() - secondAt.elapsedNow()
+                assertTrue(
+                    gap >= FeedProfiling.reportInterval * 0.9,
+                    "the next window was backdated across the previous cutoff: ${gap.inWholeMilliseconds}ms after the first",
+                )
+                assertEquals(1, second.lines, "the in-flight line belongs to the next window")
+                assertTrue(
+                    second.windowMs >= FeedProfiling.reportInterval.inWholeMilliseconds,
+                    "the next window reported before a full interval: ${second.windowMs}ms",
+                )
+                assertFalse(socket.isClosed, "the report only arrived because the connection closed")
+            } finally {
+                releaseDispatch.countDown()
                 close()
             }
         }

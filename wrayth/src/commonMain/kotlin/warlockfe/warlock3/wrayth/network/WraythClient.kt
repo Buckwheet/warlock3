@@ -417,7 +417,7 @@ class WraythClient(
         class FeedStats {
             var runId = -1L
 
-            // Opened by the first line of a run, from that line's parse mark.
+            // Opened by a run's first line, or by the cutoff of the window just published.
             var window: TimeMark? = null
             var lines = 0
             var chars = 0L
@@ -546,6 +546,9 @@ class WraythClient(
                         "[$tag] ${feed.lines} lines/${feed.chars} chars/${feed.events} events in $elapsed | parse avg=${feed.parseSum / feed.lines} max=${feed.parseMax} | dispatch avg=${feed.dispatchSum / feed.lines} max=${feed.dispatchMax}",
                     )
                 state.stats = FeedStats()
+                // The next window opens at this window's cutoff, so a line still dispatching cannot backdate it.
+                state.stats.runId = current.second
+                state.stats.window = feed.window?.plus(FeedProfiling.reportInterval)
                 if (state.reports.trySend(payload).isSuccess && state.reportPublisher?.isActive != true) {
                     state.reportPublisher =
                         scope.launch(feedPublisherDispatcher.limitedParallelism(1)) {
@@ -649,11 +652,13 @@ class WraythClient(
                             state.lock.withLock {
                                 beforeFeedSampleCommit?.invoke()
                                 if (feedTimerState.value.first) return@withLock
-                                // A fresh run replaces the whole accumulator; its first line opens the window before parse.
+                                // A fresh run replaces the whole accumulator; its first line opens the window before parse, or at a cutoff it crossed.
                                 if (state.stats.runId != session.second || state.stats.lines == 0) {
+                                    val carry = state.stats.window.takeIf { state.stats.runId == session.second }
+                                    val carried = carry != null && parseMark != null && carry.elapsedNow() < parseMark.elapsedNow()
                                     state.stats = FeedStats()
                                     state.stats.runId = session.second
-                                    state.stats.window = parseMark
+                                    state.stats.window = if (carried) carry else parseMark
                                 }
                                 val feed = state.stats
                                 val windowStart = feed.window ?: return@withLock
