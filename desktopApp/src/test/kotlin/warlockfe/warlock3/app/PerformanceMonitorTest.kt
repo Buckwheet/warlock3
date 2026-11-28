@@ -2,6 +2,7 @@ package warlockfe.warlock3.app
 
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.runComposeUiTest
 import kotlinx.coroutines.CompletableDeferred
@@ -128,10 +129,17 @@ class PerformanceMonitorTest {
     @Test
     fun `recordFrameNanos ignores non-positive deltas`() {
         val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
+        monitor.recordFrameNanos(16_666_667)
+        val seededFps = monitor.state.value.fps
+        val seededMax = monitor.state.value.frameMaxMs
+        assertTrue(seededFps > 0)
+        assertTrue(seededMax > 0)
+
         monitor.recordFrameNanos(0)
         monitor.recordFrameNanos(-5)
-        assertEquals(0.0, monitor.state.value.fps)
-        assertEquals(0.0, monitor.state.value.frameMaxMs)
+        assertEquals(seededFps, monitor.state.value.fps)
+        assertEquals(seededMax, monitor.state.value.frameMaxMs)
     }
 
     @Test
@@ -786,17 +794,24 @@ class PerformanceMonitorTest {
         runComposeUiTest {
             val monitor = PerformanceMonitor()
             val group = GameWindowGroup(2L, GameState())
+            val frameRequests = AtomicInteger()
             setContent {
                 TabbedContent(
                     group.activeTab,
                     group::viewModelStoreOwner,
                     performanceMonitor = monitor,
                     frameTimingEnabled = false,
+                    awaitFrameNanos = {
+                        frameRequests.incrementAndGet()
+                        withFrameNanos { it }
+                    },
                 ) { BasicText("tab") }
             }
             repeat(3) { mainClock.advanceTimeByFrame() }
             waitForIdle()
             assertEquals(0.0, monitor.state.value.fps)
+            // The monitor discarding measurements would not prove the effect stayed out of the frame clock.
+            assertEquals(0, frameRequests.get())
         }
 
     @Test
@@ -853,10 +868,17 @@ class PerformanceMonitorTest {
             mainClock.autoAdvance = false
             val monitor = PerformanceMonitor()
             monitor.setEnabled(true)
-            setContent { FrameTimingEffect(monitor, true) }
+            val frameRequests = AtomicInteger()
+            setContent {
+                FrameTimingEffect(monitor, true) {
+                    frameRequests.incrementAndGet()
+                    withFrameNanos { it }
+                }
+            }
             repeat(3) { mainClock.advanceTimeByFrame() }
             waitForIdle()
             assertTrue(monitor.state.value.fps > 0)
+            assertTrue(frameRequests.get() > 0)
 
             // Stop reaches the monitor before the parent recomposes, so its flag still says enabled.
             monitor.setEnabled(false)
@@ -866,5 +888,11 @@ class PerformanceMonitorTest {
             waitForIdle()
             assertEquals(0.0, monitor.state.value.fps, "a frame was collected after Stop")
             assertEquals(0.0, monitor.state.value.frameMaxMs, 0.0)
+
+            // The effect must leave the frame clock itself: no later request may be made at all.
+            val settledRequests = frameRequests.get()
+            repeat(3) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            assertEquals(settledRequests, frameRequests.get(), "the stopped effect kept requesting frames")
         }
 }

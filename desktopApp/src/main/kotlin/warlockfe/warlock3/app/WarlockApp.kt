@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -18,6 +19,7 @@ import io.github.vinceglb.filekit.dialogs.compose.rememberFilePickerLauncher
 import io.github.vinceglb.filekit.dialogs.compose.rememberFileSaverLauncher
 import io.github.vinceglb.filekit.utils.toKotlinxIoPath
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import warlockfe.warlock3.compose.AppContainer
@@ -38,6 +40,8 @@ import warlockfe.warlock3.core.sge.SgeSettings
 internal fun FrameTimingEffect(
     monitor: PerformanceMonitor,
     enabled: Boolean,
+    // The frame clock is injectable so a test can count the requests the effect actually makes.
+    awaitFrameNanos: suspend () -> Long = { withFrameNanos { it } },
 ) {
     // Window-owned, never per-tab: switching tabs must not interrupt it; profiling off runs nothing.
     if (!enabled) return
@@ -45,15 +49,16 @@ internal fun FrameTimingEffect(
     // the parent passes down its new flag, and an effect restarted on that stopped run must not collect.
     val profile by
         remember(monitor) {
-            monitor.state.map { it.enabled to it.runId }
+            monitor.state.map { it.enabled to it.runId }.distinctUntilChanged()
         }.collectAsState(monitor.state.value.let { it.enabled to it.runId })
     if (!profile.first) return
     // Restart with the run: a frame that straddles a Stop/Start must not be credited to either run.
     val runId = profile.second
+    val frame = rememberUpdatedState(awaitFrameNanos)
     LaunchedEffect(monitor, runId) {
-        var last = withFrameNanos { it }
+        var last = frame.value()
         while (true) {
-            val now = withFrameNanos { it }
+            val now = frame.value()
             monitor.recordFrameNanos(now - last, runId)
             last = now
         }

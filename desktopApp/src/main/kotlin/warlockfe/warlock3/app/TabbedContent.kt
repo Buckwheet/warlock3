@@ -7,6 +7,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
@@ -26,11 +27,12 @@ internal fun TabbedContent(
     onTabUnmount: (GameState) -> Unit = {},
     performanceMonitor: PerformanceMonitor? = null,
     frameTimingEnabled: Boolean = false,
+    awaitFrameNanos: suspend () -> Long = { withFrameNanos { it } },
     content: @Composable (GameState) -> Unit,
 ) {
     // Frame timing belongs to the window, outside the keyed tab: a collector inside the tab would
     // restart on every switch, and not run at all while a closing tab is selected.
-    if (performanceMonitor != null) FrameTimingEffect(performanceMonitor, frameTimingEnabled)
+    if (performanceMonitor != null) FrameTimingEffect(performanceMonitor, frameTimingEnabled, awaitFrameNanos)
     if (activeTab.closing) return // its store is already cleared; composing it would start it again
     // Composition retires a selected tab's destinations, so the group needs the tab it actually released, not the one selected.
     val mount = rememberUpdatedState(onTabMount)

@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -34,17 +35,26 @@ internal fun PerformanceDialog(
     val clip = LocalClipboard.current
     val scope = rememberCoroutineScope()
     // No sampler of its own: the app's sampler drives refreshes, so Sample now cannot consume a CSV interval.
+    // Still take one JVM reading when the dialog opens without history, so memory, GC, and threads show
+    // even when profiling is off; a manual sample leaves the CSV's GC interval alone.
+    LaunchedEffect(monitor) {
+        val samples = monitor.state.value.samples
+        if (samples.isEmpty()) {
+            monitor.sample(windowCount, tabCount, connectedTabCount)
+        }
+    }
     val sample = state.samples.lastOrNull()
     WarlockDialog("Performance", onCloseRequest, 560.dp, 460.dp) {
         Column(Modifier.fillMaxSize(), Arrangement.spacedBy(8.dp)) {
             Text("Profiling: ${if (state.enabled) "enabled" else "disabled"}")
+            // Topology and live frame metrics are independent of the periodic samples.
+            Text("Windows: $windowCount  Tabs: $tabCount  Connected: $connectedTabCount")
+            Text("Frame rate: ${formatDecimal(state.fps)} fps, max ${formatDecimal(state.frameMaxMs)} ms")
             if (sample != null) {
                 Text("Heap: ${sample.heapUsedMb} / ${sample.heapCommittedMb} / ${sample.heapMaxMb} MB")
                 Text("Non-Heap: ${sample.nonHeapUsedMb} MB")
                 Text("GC: ${sample.gcCount} total, +${sample.gcDeltaCount} in ${sample.gcDeltaTimeMs} ms")
                 Text("Threads: ${sample.threads}")
-                Text("Windows: $windowCount  Tabs: $tabCount  Connected: $connectedTabCount")
-                Text("Frame rate: ${formatDecimal(sample.fps)} fps, max ${formatDecimal(sample.frameMaxMs)} ms")
             }
             if (state.enabled && logPath != null) Text("CSV: $logPath")
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

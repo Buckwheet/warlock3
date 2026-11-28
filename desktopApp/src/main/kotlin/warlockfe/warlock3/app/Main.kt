@@ -77,9 +77,11 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -326,9 +328,14 @@ private class WarlockCommand : CliktCommand() {
         // Tao windows: the native event loop owns the main thread and there is no AWT in the process.
         nucleusApplication(enableSingleInstance = false, exitProcessOnExit = false) {
             // One sampler for the app, alive only while profiling is on: switching it off cancels the loop.
-            val perfState by performanceMonitor.state.collectAsState()
-            val perfRun = perfState.runId
-            if (perfState.enabled) {
+            // Subscribe to the switch and run only: metric updates belong to the dialog, and letting them
+            // recompose the app would add UI work to the frames being measured.
+            val perfStatus by
+                remember(performanceMonitor) {
+                    performanceMonitor.state.map { it.enabled to it.runId }.distinctUntilChanged()
+                }.collectAsState(performanceMonitor.state.value.let { it.enabled to it.runId })
+            val (perfEnabled, perfRun) = perfStatus
+            if (perfEnabled) {
                 // Keyed on the run, so Stop cancels this sampler and a restart starts a fresh one.
                 LaunchedEffect(perfRun) {
                     while (true) {
@@ -556,7 +563,7 @@ private class WarlockCommand : CliktCommand() {
                                         group::tabMount,
                                         group::tabUnmount,
                                         performanceMonitor,
-                                        perfState.enabled && windowGroups.firstOrNull { !it.closing } === group,
+                                        perfEnabled && windowGroups.firstOrNull { !it.closing } === group,
                                     ) { tab ->
                                         if (crashReportingConsent == null && !crashNoticeClosed &&
                                             tab === allGames.firstOrNull()
