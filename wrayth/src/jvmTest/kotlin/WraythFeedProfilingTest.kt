@@ -529,13 +529,108 @@ class WraythFeedProfilingTest {
                 client.disconnect()
                 // Disconnect must retire the timer now, without waiting for the held read loop to unwind.
                 assertFalse(client.hasPendingFeedTimer, "disconnect left the timer armed while dispatch was held")
+                // Hold the checks below until the read loop has finished its own disconnect path.
+                val loopExited = CountDownLatch(1)
+                client.afterDisconnectAttempt = { loopExited.countDown() }
                 release.countDown()
-                withTimeout(5.seconds) { while (!client.disconnected.value) delay(10.milliseconds) }
-                delay(100.milliseconds)
+                assertTrue(loopExited.await(10, TimeUnit.SECONDS), "the read loop never finished its disconnect path")
                 assertEquals(scheduled, client.feedTimerScheduleCount, "a timer was armed after disconnect")
                 assertFalse(client.hasPendingFeedTimer, "a timer stayed armed after disconnect")
             } finally {
                 release.countDown()
+                client.afterDisconnectAttempt = null
+                close()
+            }
+        }
+
+    @Test
+    fun aRetiredSampleDoesNotLogOrPublishItsDispatchStall() =
+        runBlocking {
+            val logged = AtomicInteger()
+            val stalls = AtomicInteger()
+            val loopExited = CountDownLatch(1)
+            FeedProfiling.enabled = true
+            // Long enough that only the explicit disconnect retires this run.
+            FeedProfiling.reportInterval = 30.seconds
+            // Every dispatch duration qualifies, so retirement is the only reason to stay silent.
+            FeedProfiling.stallThreshold = Duration.ZERO
+            FeedProfiling.onReport = { }
+            // The parse stage's own stall is unrelated; only the dispatch stall must stay silent.
+            FeedProfiling.onStall = { if (it.stage == "dispatch") stalls.incrementAndGet() }
+            val savedWriters = Logger.config.logWriterList
+            Logger.setLogWriters(
+                object : LogWriter() {
+                    override fun log(
+                        severity: Severity,
+                        message: String,
+                        tag: String,
+                        throwable: Throwable?,
+                    ) {
+                        if (tag == "WraythFeed" && "STALL dispatch" in message) logged.incrementAndGet()
+                    }
+                },
+            )
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket)
+            // Retire after the sample commits but before its dispatch stall checks retirement.
+            client.afterFeedSampleAttempt = { client.disconnect() }
+            client.afterDisconnectAttempt = { loopExited.countDown() }
+            try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                assertTrue(loopExited.await(10, TimeUnit.SECONDS), "the read loop never finished its disconnect path")
+                assertEquals(1, client.committedFeedSampleCount, "the sample never committed before retirement")
+                assertEquals(0, logged.get(), "a committed sample logged a stall after retirement")
+                assertEquals(0, stalls.get(), "a committed sample published a stall after retirement")
+            } finally {
+                client.afterFeedSampleAttempt = null
+                client.afterDisconnectAttempt = null
+                Logger.setLogWriters(savedWriters)
+                close()
+            }
+        }
+
+    @Test
+    fun aStallRetiredWhileLoggingDoesNotPublish() =
+        runBlocking {
+            val logged = AtomicInteger()
+            val stalls = AtomicInteger()
+            val loopExited = CountDownLatch(1)
+            FeedProfiling.enabled = true
+            FeedProfiling.reportInterval = 30.seconds
+            FeedProfiling.stallThreshold = Duration.ZERO
+            FeedProfiling.onReport = { }
+            FeedProfiling.onStall = { stalls.incrementAndGet() }
+            lateinit var client: WraythClient
+            val savedWriters = Logger.config.logWriterList
+            Logger.setLogWriters(
+                object : LogWriter() {
+                    override fun log(
+                        severity: Severity,
+                        message: String,
+                        tag: String,
+                        throwable: Throwable?,
+                    ) {
+                        if (tag != "WraythFeed" || "STALL" !in message) return
+                        logged.incrementAndGet()
+                        // Retire after the stall's first guard but while its log line is being written.
+                        if (logged.get() == 1) client.disconnect()
+                    }
+                },
+            )
+            val socket = IdleSocket()
+            val (started, close) = startClient(socket)
+            client = started
+            client.afterDisconnectAttempt = { loopExited.countDown() }
+            try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                assertTrue(loopExited.await(10, TimeUnit.SECONDS), "the read loop never finished its disconnect path")
+                assertEquals(1, logged.get(), "the stall was never logged")
+                assertEquals(0, stalls.get(), "a stall retired during logging was published")
+            } finally {
+                client.afterDisconnectAttempt = null
+                Logger.setLogWriters(savedWriters)
                 close()
             }
         }
@@ -570,19 +665,27 @@ class WraythFeedProfilingTest {
             val (client, close) = startClient(socket, registry)
             val closing = CountDownLatch(1)
             val release = CountDownLatch(1)
+            val loopExited = CountDownLatch(1)
             // The first close reports itself closed, then holds teardown open like a busy transport.
             socket.closeGate = {
                 closing.countDown()
                 release.await()
             }
+            client.afterDisconnectAttempt = { loopExited.countDown() }
             var disconnecting: Thread? = null
             try {
                 client.connect("key")
                 disconnecting = thread { client.disconnect() }
                 assertTrue(closing.await(10, TimeUnit.SECONDS), "the first close never started")
-                // The read loop wakes on the closed transport and finds the close already owned.
-                delay(500.milliseconds)
+                // The read loop wakes on the closed transport and finds the close already owned; wait
+                // for it to finish that path instead of assuming it got there within a fixed delay.
+                assertTrue(loopExited.await(10, TimeUnit.SECONDS), "the read loop never finished its disconnect path")
                 assertFalse(client.disconnected.value, "a racing read loop published disconnected before close returned")
+                assertEquals(
+                    0,
+                    registry.lines("main").count { "Connection closed by server." in it },
+                    "the read loop announced a close it did not own",
+                )
                 release.countDown()
                 disconnecting.join(10_000)
                 withTimeout(10.seconds) { client.disconnected.first { it } }
@@ -595,6 +698,7 @@ class WraythFeedProfilingTest {
                 assertTrue(client.disconnected.value, "the close owner never published completion")
             } finally {
                 release.countDown()
+                client.afterDisconnectAttempt = null
                 socket.closeGate = null
                 disconnecting?.join(5_000)
                 close()

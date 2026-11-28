@@ -188,6 +188,8 @@ class WraythClient(
 
     @Volatile internal var afterFeedReportHandled: (() -> Unit)? = null
 
+    @Volatile internal var afterDisconnectAttempt: (() -> Unit)? = null
+
     private val feedTimer: Pair<Any, Job>? get() = feedTimerState.value.second
 
     internal val hasPendingFeedTimer: Boolean get() = feedTimer?.second?.isActive == true
@@ -1361,6 +1363,8 @@ class WraythClient(
             )
             closeTransport()
         }
+        // Signals that the read loop finished its disconnect path, claimed or not.
+        afterDisconnectAttempt?.invoke()
     }
 
     // Retire now: the read loop may still be held in dispatch, and a retired timer blocks new samples.
