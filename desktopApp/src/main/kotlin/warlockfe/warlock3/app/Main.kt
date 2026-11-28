@@ -70,6 +70,7 @@ import dev.nucleusframework.updater.UpdateResult
 import dev.nucleusframework.updater.provider.GitHubProvider
 import io.github.vinceglb.filekit.FileKit
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
@@ -189,21 +190,27 @@ internal fun acquireSingleInstance(
 ): SingleInstanceResult {
     if (!singleInstance || stdin || hasInputFiles || profile) return SingleInstanceResult(null, false, false)
     var refused = false
+    // Only a completed handshake can delegate. If opening the lock file or contacting the peer throws,
+    // the outcome is unknown to us, so this process must open its own window instead of exiting.
+    var delegated = false
     val endpoint =
         runCatching {
-            SingleInstanceHelper.acquireOrDelegate(
-                portFile,
-                logger,
-                request,
-                onBeginShutdown = onBeginShutdown,
-                onQuery = onQuery,
-                onRefused = { refused = true },
-                onLaunchReceived = onLaunchReceived,
-            )
+            SingleInstanceHelper
+                .acquireOrDelegate(
+                    portFile,
+                    logger,
+                    request,
+                    onBeginShutdown = onBeginShutdown,
+                    onQuery = onQuery,
+                    onRefused = { refused = true },
+                    onLaunchReceived = onLaunchReceived,
+                ).also {
+                    // A null endpoint with no refusal means the running instance took the launch (or the
+                    // outcome was already committed there), so this process must exit rather than open.
+                    delegated = it == null && !refused
+                }
         }.onFailure { logger.e(it) { "Could not start the single-instance listener" } }.getOrNull()
-    // A null endpoint with no refusal means the running instance took the launch (or the outcome was
-    // unknown but already committed there), so this process must exit rather than open its own window.
-    return SingleInstanceResult(endpoint, endpoint == null && !refused, refused)
+    return SingleInstanceResult(endpoint, delegated, refused)
 }
 
 /**
@@ -222,6 +229,36 @@ internal fun registerPerformanceMonitor(
         StreamProfiling.onReport = null
         StreamProfiling.onStall = null
     }
+}
+
+/**
+ * Takes one sample on [ioDispatcher] and logs it, returning whether a line was published. The run is
+ * rechecked on the caller's context immediately before logging: a Stop or restart that committed
+ * while the IO sample was in flight — but before Compose cancels the old sampler effect — must not
+ * publish a summary for the run that no longer exists.
+ */
+internal suspend fun sampleAndLogPerformance(
+    monitor: PerformanceMonitor,
+    perfLogFile: File,
+    perfLogger: Logger,
+    perfRun: Long,
+    windows: Int,
+    tabs: Int,
+    connected: Int,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+): Boolean {
+    // Sample and append under the CSV lock so rows stay in sampling order.
+    val result =
+        withContext(ioDispatcher) {
+            monitor.sampleAndAppend(perfLogFile, windows, tabs, connected, perfRun)
+        }
+    if (result == null) return false
+    val current = monitor.state.value
+    if (!current.enabled || current.runId != perfRun) return false
+    val (sample, written) = result
+    perfLogger.i { monitor.formatSummary(sample) }
+    if (!written) perfLogger.e { "Could not write $perfLogFile" }
+    return true
 }
 
 private class WarlockCommand : CliktCommand() {
@@ -386,15 +423,19 @@ private class WarlockCommand : CliktCommand() {
                         val tabs = tabsSnapshot.size
                         val connected = tabsSnapshot.count { it.screen is GameScreen.ConnectedGameState }
                         // Sample and append under the CSV lock so rows stay in sampling order.
-                        val result =
-                            withContext(Dispatchers.IO) {
-                                performanceMonitor.sampleAndAppend(perfLogFile, windows, tabs, connected, perfRun)
-                            }
-                        // A cancelled sampler that was waiting for the lock must not publish here.
-                        if (result == null) return@LaunchedEffect
-                        val (sample, written) = result
-                        perfLogger.i { performanceMonitor.formatSummary(sample) }
-                        if (!written) perfLogger.e { "Could not write $perfLogFile" }
+                        val logged =
+                            sampleAndLogPerformance(
+                                performanceMonitor,
+                                perfLogFile,
+                                perfLogger,
+                                perfRun,
+                                windows,
+                                tabs,
+                                connected,
+                            )
+                        // A cancelled sampler, or one whose run stopped/restarted while sampling, must not
+                        // keep looping or publish a line for the old run.
+                        if (!logged) return@LaunchedEffect
                         delay(5.seconds)
                     }
                 }

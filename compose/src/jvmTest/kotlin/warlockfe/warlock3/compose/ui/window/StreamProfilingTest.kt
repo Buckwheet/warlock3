@@ -384,12 +384,10 @@ class StreamProfilingTest {
                 delay(StreamProfiling.reportInterval.inWholeMilliseconds + 100)
 
                 // The new run's first op is short: its window must open at this op, so the idle time
-                // before it cannot be folded into a report.
-                val ran = CompletableDeferred<Unit>()
-                queue.submit("fresh-first") { ran.complete(Unit) }
-                withTimeout(5_000) { ran.await() }
-                // Give the consumer time to reach maybeReport before asserting it stayed silent.
-                delay(100)
+                // before it cannot be folded into a report. The drain barrier runs after every op's
+                // maybeReport, so a report from the first op would already have been emitted.
+                queue.submit("fresh-first") {}
+                queue.awaitFlushed()
                 assertTrue(reports.isEmpty(), "an idle gap was folded into the restarted run's first report: $reports")
             } finally {
                 releaseReport.countDown()

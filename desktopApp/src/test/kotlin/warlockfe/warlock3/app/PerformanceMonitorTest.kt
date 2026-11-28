@@ -5,13 +5,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.runComposeUiTest
+import co.touchlab.kermit.LogWriter
 import co.touchlab.kermit.Logger
+import co.touchlab.kermit.Severity
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.window.StreamProfileSnapshot
@@ -27,6 +31,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -1000,5 +1005,143 @@ class PerformanceMonitorTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `an unusable single-instance lock path falls back to a local launch`() {
+        val dir = Files.createTempDirectory("warlock-lock-failure").toFile()
+        val logger = Logger.withTag("PerformanceMonitorTest")
+        try {
+            // A regular file where the lock file's parent directory should be makes opening the lock
+            // throw, which must not be mistaken for another instance taking the launch.
+            val notADirectory = File(dir, "not-a-directory").apply { writeText("x") }
+            val result =
+                acquireSingleInstance(
+                    singleInstance = true,
+                    stdin = false,
+                    hasInputFiles = false,
+                    profile = false,
+                    portFile = File(notADirectory, "single_instance.port"),
+                    logger = logger,
+                    request = LaunchRequest(),
+                    onBeginShutdown = {},
+                    onQuery = { null },
+                    onLaunchReceived = { _, _, _ -> true },
+                )
+            assertNull(result.endpoint, "an unusable lock path produced an endpoint")
+            assertFalse(result.delegated, "an unusable lock path would make the launcher exit without a window")
+            assertFalse(result.refused)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a Stop landing after the IO sample suppresses the sampler log line`() {
+        val dir = Files.createTempDirectory("perf-sampler-log-stop")
+        val file = dir.resolve("perf.csv").toFile()
+        val perfLines = AtomicInteger()
+        val savedWriters = Logger.config.logWriterList
+        val caller = ManualDispatcher()
+        val io = ManualDispatcher()
+        var result: Boolean? = null
+        try {
+            Logger.setLogWriters(
+                object : LogWriter() {
+                    override fun log(
+                        severity: Severity,
+                        message: String,
+                        tag: String,
+                        throwable: Throwable?,
+                    ) {
+                        if (tag == "Perf") perfLines.incrementAndGet()
+                    }
+                },
+            )
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            val run = monitor.state.value.runId
+            // A scope of its own: the resumption must stay parked until this test releases it, so it
+            // cannot be a child of a runBlocking that would wait for it.
+            val scope = CoroutineScope(caller + SupervisorJob())
+            try {
+                scope.launch {
+                    result =
+                        sampleAndLogPerformance(
+                            monitor = monitor,
+                            perfLogFile = file,
+                            perfLogger = Logger.withTag("Perf"),
+                            perfRun = run,
+                            windows = 1,
+                            tabs = 1,
+                            connected = 0,
+                            ioDispatcher = io,
+                        )
+                }
+                // Run the coroutine up to its IO suspension, then complete the IO sample exactly.
+                caller.runNext()
+                io.runNext()
+                // Stop commits after the sample finished but before its continuation runs on the caller.
+                monitor.setEnabled(false)
+                caller.runNext()
+            } finally {
+                scope.cancel()
+            }
+            assertEquals(false, result, "the sampler logged for a run that had already stopped")
+            assertEquals(0, perfLines.get(), "a stopped run still published its summary")
+
+            // A fresh run still publishes, so the silence above came from the run check, not a dead logger.
+            val freshCaller = ManualDispatcher()
+            val freshIo = ManualDispatcher()
+            var freshResult: Boolean? = null
+            monitor.setEnabled(true)
+            val freshRun = monitor.state.value.runId
+            val freshScope = CoroutineScope(freshCaller + SupervisorJob())
+            try {
+                freshScope.launch {
+                    freshResult =
+                        sampleAndLogPerformance(
+                            monitor = monitor,
+                            perfLogFile = file,
+                            perfLogger = Logger.withTag("Perf"),
+                            perfRun = freshRun,
+                            windows = 1,
+                            tabs = 1,
+                            connected = 0,
+                            ioDispatcher = freshIo,
+                        )
+                }
+                freshCaller.runNext()
+                freshIo.runNext()
+                freshCaller.runNext()
+            } finally {
+                freshScope.cancel()
+            }
+            assertEquals(true, freshResult, "the fresh run did not sample and log")
+            assertEquals(1, perfLines.get(), "the fresh run did not publish its summary")
+        } finally {
+            Logger.setLogWriters(savedWriters)
+            dir.toFile().deleteRecursively()
+        }
+    }
+}
+
+/**
+ * Runs only the work it is handed when the test pumps it, so a resumption can be parked between a
+ * child dispatcher finishing and the caller continuing.
+ */
+private class ManualDispatcher : CoroutineDispatcher() {
+    private val queue = LinkedBlockingQueue<Runnable>()
+
+    override fun dispatch(
+        context: CoroutineContext,
+        block: Runnable,
+    ) {
+        queue.add(block)
+    }
+
+    fun runNext() {
+        val next = queue.poll(5, TimeUnit.SECONDS) ?: error("nothing was dispatched")
+        next.run()
     }
 }
