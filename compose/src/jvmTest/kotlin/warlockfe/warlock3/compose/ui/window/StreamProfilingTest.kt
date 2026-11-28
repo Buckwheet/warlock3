@@ -124,8 +124,10 @@ class StreamProfilingTest {
         runBlocking {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val queue = StreamWorkQueue(scope)
+            // Capture the first report unconditionally: dropping a premature one would only surface
+            // the missing flush as a timeout instead of failing on the count it actually reported.
             val report = CompletableDeferred<StreamProfileSnapshot>()
-            StreamProfiling.onReport = { if (it.flushCount > 0) report.complete(it) }
+            StreamProfiling.onReport = { report.complete(it) }
             try {
                 // Nothing is submitted after this op: the window may only close from the flush that
                 // follows it, and that flush must land in the same window as the op that scheduled it.
