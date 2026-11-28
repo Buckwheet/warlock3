@@ -76,7 +76,17 @@ class GameViewModelClientEventsTest {
     fun tearDown() {
         Dispatchers.resetMain()
         if (::database.isInitialized) database.close()
-        dir.deleteRecursively()
+        // Windows NTFS can keep Room/SQLite WAL handles mapped briefly after close() returns.
+        val deadline = System.nanoTime() + 2_000_000_000L
+        while (true) {
+            try {
+                dir.deleteRecursively()
+                return
+            } catch (e: java.nio.file.FileSystemException) {
+                if (System.nanoTime() >= deadline) throw e
+                Thread.sleep(25)
+            }
+        }
     }
 
     /**
@@ -161,7 +171,11 @@ class GameViewModelClientEventsTest {
             openPrefsDatabase(
                 directory = Path(dir.toString()),
                 fileSystem = SystemFileSystem,
-                builderFactory = { filename -> Room.databaseBuilder<PrefsDatabase>(name = filename) },
+                builderFactory = { filename ->
+                    Room
+                        .databaseBuilder<PrefsDatabase>(name = filename)
+                        .setQueryCoroutineContext(ioDispatcher)
+                },
             )
         return AppContainer(
             database = database,
@@ -211,6 +225,8 @@ class GameViewModelClientEventsTest {
                     if (!job.isCompleted) Thread.sleep(5)
                 }
                 app.close()
+                database.close()
+                advanceUntilIdle()
             }
         }
 
