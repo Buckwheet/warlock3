@@ -954,31 +954,45 @@ class PerformanceMonitorTest {
                 )
             try {
                 // A forwarded launch carries no --profile, so a profiled launch must never be forwarded.
-                val endpoint =
-                    SingleInstanceLaunch.acquireOrDelegate(
+                val result =
+                    acquireSingleInstance(
+                        singleInstance = true,
+                        stdin = false,
+                        hasInputFiles = false,
+                        profile = true,
                         portFile = portFile,
                         logger = logger,
                         request = LaunchRequest(autoConnectName = "Profiled"),
                         onBeginShutdown = {},
                         onQuery = { null },
-                        onRefused = {},
                         onLaunchReceived = { _, _, _ -> true },
-                        profile = true,
                     )
-                assertNull(endpoint, "a profiled launch acquired the running instance's endpoint")
+                assertNull(result.endpoint, "a profiled launch acquired the running instance's endpoint")
+                assertFalse(result.delegated, "a profiled launch was treated as delegated and would exit")
+                assertFalse(result.refused)
                 assertNull(
                     received.poll(300, TimeUnit.MILLISECONDS),
                     "the running instance received a forwarded profiled launch",
                 )
 
-                // The primary was live the whole time: an ordinary launch still reaches it.
-                assertTrue(
-                    SingleInstanceHelper.tryDelegateToExisting(
-                        portFile,
-                        LaunchRequest(autoConnectName = "Plain"),
-                        logger,
-                    ),
-                )
+                // The primary was live the whole time: an ordinary launch still reaches it, and the
+                // helper distinguishes that delegation from the profiled launch's local bypass.
+                val delegated =
+                    acquireSingleInstance(
+                        singleInstance = true,
+                        stdin = false,
+                        hasInputFiles = false,
+                        profile = false,
+                        portFile = portFile,
+                        logger = logger,
+                        request = LaunchRequest(autoConnectName = "Plain"),
+                        onBeginShutdown = {},
+                        onQuery = { null },
+                        onLaunchReceived = { _, _, _ -> true },
+                    )
+                assertNull(delegated.endpoint)
+                assertTrue(delegated.delegated, "an ordinary launch did not delegate to the running instance")
+                assertFalse(delegated.refused)
                 assertEquals("Plain", received.poll(5, TimeUnit.SECONDS)?.autoConnectName)
             } finally {
                 primary.close()

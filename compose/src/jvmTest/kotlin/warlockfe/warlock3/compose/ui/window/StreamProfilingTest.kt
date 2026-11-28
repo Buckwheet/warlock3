@@ -342,6 +342,63 @@ class StreamProfilingTest {
         }
 
     @Test
+    fun `a restart while a report logs does not open the new window before its first op`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val queue = StreamWorkQueue(scope)
+            val reports = Collections.synchronizedList(mutableListOf<StreamProfileSnapshot>())
+            StreamProfiling.onReport = { reports += it }
+            val reportLogging = CountDownLatch(1)
+            val releaseReport = CountDownLatch(1)
+            val savedWriters = Logger.config.logWriterList
+            Logger.setLogWriters(
+                object : LogWriter() {
+                    override fun log(
+                        severity: Severity,
+                        message: String,
+                        tag: String,
+                        throwable: Throwable?,
+                    ) {
+                        if (tag != "StreamWorkQueue") return
+                        if (" ops in " in message) {
+                            reportLogging.countDown()
+                            releaseReport.await()
+                        }
+                    }
+                },
+            )
+            try {
+                // Build a full window for the first run and stop inside its summary line.
+                queue.submit("warmup") {}
+                delay(StreamProfiling.reportInterval.inWholeMilliseconds + 100)
+                queue.submit("report") {}
+                assertTrue(reportLogging.await(5, TimeUnit.SECONDS), "the report never reached the log writer")
+
+                // Stop and restart while the old report is still logging. Its final reset must keep the
+                // old run's id, or it would open the new run's window before the new run does any work.
+                StreamProfiling.enabled = false
+                StreamProfiling.enabled = true
+                releaseReport.countDown()
+
+                // Leave the restarted run idle for longer than a whole report interval.
+                delay(StreamProfiling.reportInterval.inWholeMilliseconds + 100)
+
+                // The new run's first op is short: its window must open at this op, so the idle time
+                // before it cannot be folded into a report.
+                val ran = CompletableDeferred<Unit>()
+                queue.submit("fresh-first") { ran.complete(Unit) }
+                withTimeout(5_000) { ran.await() }
+                // Give the consumer time to reach maybeReport before asserting it stayed silent.
+                delay(100)
+                assertTrue(reports.isEmpty(), "an idle gap was folded into the restarted run's first report: $reports")
+            } finally {
+                releaseReport.countDown()
+                Logger.setLogWriters(savedWriters)
+                scope.cancel()
+            }
+        }
+
+    @Test
     fun `a throwing stall callback does not drop the stalled op`() =
         runBlocking {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)

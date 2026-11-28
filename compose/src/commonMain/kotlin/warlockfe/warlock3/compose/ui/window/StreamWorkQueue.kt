@@ -261,7 +261,11 @@ private class ProfileStats {
                 }
             }
         }
-        reset(StreamProfiling.currentSession().runId)
+        // Re-baseline to the run whose window just closed, not whatever run is current now. If Stop
+        // and a restart landed while the report was logging, `currentSession()` is the new run and
+        // resetting to it would open the new window early, folding an idle gap into its first report.
+        // Leaving the old run id in place lets `startRunIfNeeded` open the new window on its first op.
+        reset(runId)
     }
 
     private fun reset(runId: Long) {

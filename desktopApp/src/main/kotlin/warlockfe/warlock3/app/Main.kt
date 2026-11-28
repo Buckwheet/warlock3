@@ -162,29 +162,48 @@ internal fun openForwardedTab(
     if (group != null) group.addTab(tab, select = true) else addGroup(tab)
 }
 
-/** A profiled launch must stay local: a forwarded LaunchRequest carries no --profile. */
-internal object SingleInstanceLaunch {
-    fun acquireOrDelegate(
-        portFile: File,
-        logger: Logger,
-        request: LaunchRequest,
-        onBeginShutdown: () -> Unit,
-        onQuery: (String) -> Boolean?,
-        onRefused: () -> Unit,
-        onLaunchReceived: (LaunchRequest, Long, String?) -> Boolean,
-        profile: Boolean,
-    ): SingleInstanceListener? {
-        if (profile) return null
-        return SingleInstanceHelper.acquireOrDelegate(
-            portFile = portFile,
-            logger = logger,
-            request = request,
-            onBeginShutdown = onBeginShutdown,
-            onQuery = onQuery,
-            onRefused = onRefused,
-            onLaunchReceived = onLaunchReceived,
-        )
-    }
+/** Outcome of a single-instance attempt: the endpoint this process owns, or a delegation/bypass. */
+internal data class SingleInstanceResult(
+    val endpoint: AutoCloseable?,
+    val delegated: Boolean,
+    val refused: Boolean,
+)
+
+/**
+ * Runs the single-instance handshake, keeping every bypass and outcome in one place: a `--stdin`,
+ * `--input`, `--single-instance false`, or `--profile` launch must stay local and never contact or
+ * forward to a running instance. A profiled launch especially cannot be forwarded, because a
+ * `LaunchRequest` carries no `--profile` and its sampler must run in this process.
+ */
+internal fun acquireSingleInstance(
+    singleInstance: Boolean,
+    stdin: Boolean,
+    hasInputFiles: Boolean,
+    profile: Boolean,
+    portFile: File,
+    logger: Logger,
+    request: LaunchRequest,
+    onBeginShutdown: () -> Unit,
+    onQuery: (String) -> Boolean?,
+    onLaunchReceived: (LaunchRequest, Long, String?) -> Boolean,
+): SingleInstanceResult {
+    if (!singleInstance || stdin || hasInputFiles || profile) return SingleInstanceResult(null, false, false)
+    var refused = false
+    val endpoint =
+        runCatching {
+            SingleInstanceHelper.acquireOrDelegate(
+                portFile,
+                logger,
+                request,
+                onBeginShutdown = onBeginShutdown,
+                onQuery = onQuery,
+                onRefused = { refused = true },
+                onLaunchReceived = onLaunchReceived,
+            )
+        }.onFailure { logger.e(it) { "Could not start the single-instance listener" } }.getOrNull()
+    // A null endpoint with no refusal means the running instance took the launch (or the outcome was
+    // unknown but already committed there), so this process must exit rather than open its own window.
+    return SingleInstanceResult(endpoint, endpoint == null && !refused, refused)
 }
 
 /**
@@ -271,30 +290,25 @@ private class WarlockCommand : CliktCommand() {
         val perfLogFile = File(appDirs.getUserDataDir(), "perf-${ProcessHandle.current().pid()}.csv")
         val perfLogger = Logger.withTag("Perf")
 
-        val ownsEndpoint = singleInstance && !stdin && inputFiles.isEmpty()
         val portFile = File(appDirs.getUserConfigDir(), "single_instance.port")
         val admissionLock = Any()
         val admission = LaunchAdmission(admissionLock)
-        var delegated = false
-        var refused = false
-        val endpoint =
-            if (!ownsEndpoint) {
-                null
-            } else {
-                runCatching {
-                    SingleInstanceLaunch
-                        .acquireOrDelegate(
-                            portFile = portFile,
-                            logger = logger,
-                            request = launchRequest(),
-                            onBeginShutdown = admission::refuseAll,
-                            onQuery = admission::statusOf,
-                            onRefused = { refused = true },
-                            onLaunchReceived = admission::admit,
-                            profile = profile,
-                        ).also { delegated = it == null && !refused && !profile }
-                }.onFailure { logger.e(it) { "Could not start the single-instance listener" } }.getOrNull()
-            }
+        val singleInstanceResult =
+            acquireSingleInstance(
+                singleInstance,
+                stdin,
+                inputFiles.isNotEmpty(),
+                profile,
+                portFile,
+                logger,
+                launchRequest(),
+                admission::refuseAll,
+                admission::statusOf,
+                admission::admit,
+            )
+        val endpoint = singleInstanceResult.endpoint
+        val delegated = singleInstanceResult.delegated
+        val refused = singleInstanceResult.refused
         if (delegated) {
             logger.i { "Forwarded this launch to the running Warlock instance" }
             exitProcess(0)
