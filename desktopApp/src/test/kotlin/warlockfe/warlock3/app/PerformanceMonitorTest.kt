@@ -547,6 +547,45 @@ class PerformanceMonitorTest {
     }
 
     @Test
+    fun `a sampler stopped between its sample and append writes no CSV row`() {
+        val dir = Files.createTempDirectory("perf-csv-late-stop")
+        val file = dir.resolve("perf.csv").toFile()
+        val held = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        val result = AtomicReference<Pair<PerformanceSample, Boolean>?>()
+        var totals = 0L
+        val monitor =
+            PerformanceMonitor(
+                gcReader = { GcTotals(++totals, 0) },
+                // Parking here leaves the gap admission must close: the sample is committed, the
+                // writer has yet to append, and Stop can land before the row starts.
+                afterCsvSample = {
+                    held.countDown()
+                    release.await()
+                },
+            )
+        monitor.setEnabled(true)
+        val writer =
+            thread {
+                result.set(monitor.sampleAndAppend(file, 1, 1, 0, monitor.state.value.runId))
+                done.countDown()
+            }
+        try {
+            assertTrue(held.await(5, TimeUnit.SECONDS), "the sampler never reached the append boundary")
+            monitor.setEnabled(false)
+            release.countDown()
+            assertTrue(done.await(5, TimeUnit.SECONDS), "the sampler did not finish")
+            assertNull(result.get(), "a sampler from the stopped run admitted its row")
+            assertFalse(file.exists(), "a sampler stopped before its append wrote a CSV row")
+        } finally {
+            release.countDown()
+            writer.join(5_000)
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun `manual samples leave the CSV GC interval untouched`() {
         var totals = GcTotals(1, 10)
         val monitor = PerformanceMonitor(gcReader = { totals })

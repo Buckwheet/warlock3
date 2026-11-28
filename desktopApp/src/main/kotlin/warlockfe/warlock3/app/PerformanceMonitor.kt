@@ -262,9 +262,20 @@ internal class PerformanceMonitor(
                 sampleLocked(windowCount, tabCount, connectedTabCount, advanceGcBaseline = true, requiredRunId = runId)
                     ?: return@synchronized null
             afterCsvSample()
+            // Admission is the point of no return, taken under the same lock as the run transition:
+            // a Stop that committed first rejects this row, while a row admitted first may finish.
+            if (!admitWrite(runId)) return@synchronized null
             sample to runCatching { writeCsv(file, sample) }.isSuccess
         }
     }
+
+    // Atomic with [setEnabled]'s transition, so Stop cannot land between admitting a row and
+    // starting its append.
+    private fun admitWrite(runId: Long): Boolean =
+        synchronized(lock) {
+            val state = _state.value
+            state.enabled && state.runId == runId
+        }
 
     private fun writeCsv(
         file: File,
