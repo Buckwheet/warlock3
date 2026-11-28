@@ -369,7 +369,6 @@ class WraythClient(
             }
             var feed = FeedStats()
             var session = FeedProfiling.currentSession()
-
             val feedStall: (String, Duration, Int, Int) -> Unit = stall@{ stage, time, chars, events ->
                 if (time < FeedProfiling.stallThreshold || FeedProfiling.currentSession() != session) return@stall
                 // Never label a stage with the login key: it is a credential.

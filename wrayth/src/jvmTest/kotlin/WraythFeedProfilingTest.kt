@@ -65,7 +65,9 @@ class WraythFeedProfilingTest {
             assertTrue(reports.isNotEmpty(), "the client emitted no feed report")
             assertEquals(lines.size, reports.sumOf { it.lines }, "every parsed line is counted")
             assertEquals(lines.sumOf { it.length.toLong() }, reports.sumOf { it.chars }, "every line's characters are counted")
-            assertTrue(reports.sumOf { it.events } > 0, "parsed events are counted")
+            // Each fixture line produces a different number of events: mode = 2, the 200 bold runs
+            // (push, text, pop each) plus its EOL = 601, the plain line = 2. Counting lines would be 3.
+            assertEquals(listOf(2, 601, 2), reports.map { it.events }, "parsed events are counted, not lines")
             // Timed by the production read loop, so hardcoding either average to zero fails here.
             assertTrue(reports.any { it.avgParseUs > 0.0 }, "no report carried a parse sample")
             assertTrue(reports.any { it.avgDispatchUs > 0.0 }, "no report carried a dispatch sample")

@@ -342,6 +342,59 @@ class StreamProfilingTest {
         }
 
     @Test
+    fun `a restart while a flush stall logs keeps only the fresh stall`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val queue = StreamWorkQueue(scope)
+            val stalls = Collections.synchronizedList(mutableListOf<StreamStallEvent>())
+            StreamProfiling.onStall = { stalls += it }
+            val holdNext = AtomicBoolean(true)
+            val flushLogging = CountDownLatch(1)
+            val releaseFlush = CountDownLatch(1)
+            val savedWriters = Logger.config.logWriterList
+            Logger.setLogWriters(
+                object : LogWriter() {
+                    override fun log(
+                        severity: Severity,
+                        message: String,
+                        tag: String,
+                        throwable: Throwable?,
+                    ) {
+                        if (tag == "StreamWorkQueue" &&
+                            message.contains("STALL: flushAll") &&
+                            holdNext.compareAndSet(true, false)
+                        ) {
+                            flushLogging.countDown()
+                            releaseFlush.await()
+                        }
+                    }
+                },
+            )
+            val slowFlush = 60L
+            try {
+                queue.submit("first") { queue.scheduleFlush { Thread.sleep(slowFlush) } }
+                assertTrue(flushLogging.await(5, TimeUnit.SECONDS), "the flush stall never reached the log writer")
+                // Stop and restart while the stale stall is still being written to the log.
+                StreamProfiling.enabled = false
+                StreamProfiling.enabled = true
+                releaseFlush.countDown()
+                queue.awaitFlushed()
+                assertTrue(stalls.none { it.label == "flushAll" }, "the replaced run's flush stall was published: $stalls")
+
+                // The restarted run's own slow flush must still reach the callback.
+                queue.submit("second") { queue.scheduleFlush { Thread.sleep(slowFlush) } }
+                queue.awaitFlushed()
+                val fresh = stalls.filter { it.label == "flushAll" }
+                assertEquals(1, fresh.size, "the fresh flush stall never published: $stalls")
+                assertEquals(StreamProfiling.currentSession().runId, fresh.single().runId)
+            } finally {
+                releaseFlush.countDown()
+                Logger.setLogWriters(savedWriters)
+                scope.cancel()
+            }
+        }
+
+    @Test
     fun `a restart while a report logs does not open the new window before its first op`() =
         runBlocking {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)

@@ -134,7 +134,7 @@ class StreamWorkQueue(
             val endedAt = Clock.System.now()
             logger.w { "[$tag] STALL: flushAll $flushDuration for $flushed streams ending $endedAt" }
             runCatching {
-                StreamProfiling.onStall?.invoke(
+                StreamProfiling.onStall?.takeIf { StreamProfiling.currentSession() == session }?.invoke(
                     StreamStallEvent(tag, "flushAll", flushDuration.toMillisDouble(), flushed, endedAt.toString(), session.runId),
                 )
             }

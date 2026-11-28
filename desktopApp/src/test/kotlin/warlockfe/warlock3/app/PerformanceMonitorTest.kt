@@ -367,6 +367,7 @@ class PerformanceMonitorTest {
         val runId = monitor.state.value.runId
         monitor.recordStreamReport(snapshot(tag = "main", ops = 12, runId = runId, flushCount = 4, avgFlushMs = 0.6, maxFlushMs = 1.2))
         monitor.recordStall(stall(runId = runId))
+        monitor.recordStall(stall(label = "flushAll", runId = runId))
         monitor.recordFeedReport(feedReport())
         monitor.recordFeedStall(feedStall())
         val report = monitor.formatReport()
@@ -376,6 +377,8 @@ class PerformanceMonitorTest {
         assertTrue(report.contains("[main] 12 ops"))
         assertTrue(report.contains("flush 4 avg=0.6ms max=1.2ms"))
         assertTrue(report.contains("'say' waited=22.5ms depth=4"))
+        // A flush stall's duration is publish time and its count is streams, not queue wait/depth.
+        assertTrue(report.contains("'flushAll' flush=22.5ms streams=4"))
         assertTrue(report.contains("Feed / Parse reports (1) / stalls (1):"))
         assertTrue(report.contains("[main] 10 lines / 250 chars / 12 events in 5000ms"))
         assertTrue(report.contains("parse avg=120.5us max=3.5ms"))

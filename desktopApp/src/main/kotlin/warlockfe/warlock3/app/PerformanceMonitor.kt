@@ -159,21 +159,19 @@ internal class PerformanceMonitor(
 
     fun recordFeedReport(snapshot: FeedProfileSnapshot) {
         synchronized(lock) {
-            val state = _state.value
-            if (!state.enabled || snapshot.runId != FeedProfiling.currentRunId()) return
+            if (!_state.value.enabled || snapshot.runId != FeedProfiling.currentRunId()) return
             feedReports.addLast(snapshot)
             while (feedReports.size > MAX_FEED_REPORTS) feedReports.removeFirst()
-            _state.value = state.copy(feedReports = feedReports.toList())
+            _state.value = _state.value.copy(feedReports = feedReports.toList())
         }
     }
 
     fun recordFeedStall(event: FeedStallEvent) {
         synchronized(lock) {
-            val state = _state.value
-            if (!state.enabled || event.runId != FeedProfiling.currentRunId()) return
+            if (!_state.value.enabled || event.runId != FeedProfiling.currentRunId()) return
             feedStallEvents.addLast(event)
             while (feedStallEvents.size > MAX_FEED_STALLS) feedStallEvents.removeFirst()
-            _state.value = state.copy(feedStalls = feedStallEvents.toList())
+            _state.value = _state.value.copy(feedStalls = feedStallEvents.toList())
         }
     }
 
@@ -345,7 +343,8 @@ internal class PerformanceMonitor(
             }
             appendLine("Stalls (${state.stalls.size}):")
             state.stalls.takeLast(5).forEach {
-                appendLine("  ${it.timestamp} [${it.tag}] '${it.label}' waited=${formatDecimal(it.waitedMs)}ms depth=${it.queueDepth}")
+                val (metric, unit) = if (it.label == "flushAll") "flush" to "streams" else "waited" to "depth"
+                appendLine("  ${it.timestamp} [${it.tag}] '${it.label}' $metric=${formatDecimal(it.waitedMs)}ms $unit=${it.queueDepth}")
             }
             appendLine("Feed / Parse reports (${state.feedReports.size}) / stalls (${state.feedStalls.size}):")
             state.feedReports.takeLast(5).forEach {
