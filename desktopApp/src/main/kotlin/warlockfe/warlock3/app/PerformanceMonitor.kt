@@ -159,19 +159,21 @@ internal class PerformanceMonitor(
 
     fun recordFeedReport(snapshot: FeedProfileSnapshot) {
         synchronized(lock) {
-            if (!_state.value.enabled) return
+            val state = _state.value
+            if (!state.enabled || snapshot.runId != FeedProfiling.currentRunId()) return
             feedReports.addLast(snapshot)
             while (feedReports.size > MAX_FEED_REPORTS) feedReports.removeFirst()
-            _state.value = _state.value.copy(feedReports = feedReports.toList())
+            _state.value = state.copy(feedReports = feedReports.toList())
         }
     }
 
     fun recordFeedStall(event: FeedStallEvent) {
         synchronized(lock) {
-            if (!_state.value.enabled) return
+            val state = _state.value
+            if (!state.enabled || event.runId != FeedProfiling.currentRunId()) return
             feedStallEvents.addLast(event)
             while (feedStallEvents.size > MAX_FEED_STALLS) feedStallEvents.removeFirst()
-            _state.value = _state.value.copy(feedStalls = feedStallEvents.toList())
+            _state.value = state.copy(feedStalls = feedStallEvents.toList())
         }
     }
 

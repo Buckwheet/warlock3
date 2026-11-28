@@ -6,12 +6,13 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 object FeedProfiling {
-    // The switch and the run it belongs to travel as one value, so a read loop can tell the run it
-    // captured from its successor; every toggle starts a new run.
+    // The switch and its run travel as one value, so a read loop can tell the run it captured from its successor.
     @Volatile
     private var session = false to 0L
 
     fun currentSession(): Pair<Boolean, Long> = session
+
+    fun currentRunId(): Long = session.second
 
     var enabled: Boolean
         get() = session.first
@@ -42,6 +43,7 @@ data class FeedProfileSnapshot(
     val maxParseMs: Double,
     val avgDispatchUs: Double,
     val maxDispatchMs: Double,
+    val runId: Long = 0L,
 )
 
 data class FeedStallEvent(
@@ -50,6 +52,7 @@ data class FeedStallEvent(
     val durationMs: Double,
     val detail: String,
     val timestamp: String,
+    val runId: Long = 0L,
 )
 
 internal fun Duration.toMillisDouble(): Double = inWholeMicroseconds / 1000.0

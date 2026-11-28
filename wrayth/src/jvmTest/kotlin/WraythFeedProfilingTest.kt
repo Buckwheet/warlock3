@@ -1,3 +1,6 @@
+import co.touchlab.kermit.LogWriter
+import co.touchlab.kermit.Logger
+import co.touchlab.kermit.Severity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -134,6 +137,82 @@ class WraythFeedProfilingTest {
                 stalls.any { it.stage == "dispatch" && it.detail.startsWith("chars=${blockedLine.length} ") },
                 "a dispatch finishing after Stop published a stall: $stalls",
             )
+        }
+
+    @Test
+    fun aParseStallIsPublishedBeforeDispatchReturns() =
+        runBlocking {
+            val blockedLine = "a goblin arrives in the blocked line"
+            FeedProfiling.enabled = true
+            FeedProfiling.stallThreshold = Duration.ZERO
+            val parseSeen = CountDownLatch(1)
+            FeedProfiling.onStall = {
+                if (it.stage == "parse" && it.detail.startsWith("chars=${blockedLine.length} ")) parseSeen.countDown()
+            }
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val run =
+                thread {
+                    runBlocking {
+                        runClient(listOf("<mode id=\"GAME\"/>", blockedLine), BlockingWindowRegistry(blockedLine, entered, release))
+                    }
+                }
+            try {
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "the blocked line never reached dispatch")
+                // Dispatch is still blocked here; the parse measurement finished before it started.
+                assertTrue(parseSeen.await(5, TimeUnit.SECONDS), "the parse stall waited for dispatch to return")
+            } finally {
+                release.countDown()
+                run.join(5_000)
+            }
+        }
+
+    @Test
+    fun aRestartWhileAFeedReportWaitsToPublishDropsTheOldRun() =
+        runBlocking {
+            val reports = Collections.synchronizedList(mutableListOf<FeedProfileSnapshot>())
+            FeedProfiling.enabled = true
+            val oldRunId = FeedProfiling.currentRunId()
+            FeedProfiling.reportInterval = Duration.ZERO
+            FeedProfiling.onReport = { reports += it }
+            val logging = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val savedWriters = Logger.config.logWriterList
+            Logger.setLogWriters(
+                object : LogWriter() {
+                    override fun log(
+                        severity: Severity,
+                        message: String,
+                        tag: String,
+                        throwable: Throwable?,
+                    ) {
+                        if (tag == "WraythFeed" && " lines/" in message) {
+                            logging.countDown()
+                            release.await()
+                        }
+                    }
+                },
+            )
+            val run =
+                thread {
+                    runBlocking { runClient(listOf("<mode id=\"GAME\"/>", "a goblin arrives")) }
+                }
+            try {
+                assertTrue(logging.await(10, TimeUnit.SECONDS), "the report never reached the log writer")
+                // Stop and restart while the old run's payload is waiting to publish.
+                FeedProfiling.enabled = false
+                FeedProfiling.enabled = true
+                val freshRunId = FeedProfiling.currentRunId()
+                release.countDown()
+                run.join(10_000)
+
+                assertFalse(reports.any { it.runId == oldRunId }, "the replaced run's report was published: $reports")
+                assertTrue(reports.any { it.runId == freshRunId }, "the fresh run never reported: $reports")
+            } finally {
+                release.countDown()
+                Logger.setLogWriters(savedWriters)
+                run.join(5_000)
+            }
         }
 
     @Test

@@ -80,6 +80,7 @@ class PerformanceMonitorTest {
     private fun feedReport(
         tag: String = "main",
         lines: Int = 10,
+        runId: Long = FeedProfiling.currentRunId(),
     ) = FeedProfileSnapshot(
         tag = tag,
         lines = lines,
@@ -90,16 +91,20 @@ class PerformanceMonitorTest {
         maxParseMs = 3.5,
         avgDispatchUs = 80.25,
         maxDispatchMs = 2.0,
+        runId = runId,
     )
 
-    private fun feedStall(stage: String = "parse") =
-        FeedStallEvent(
-            tag = "main",
-            stage = stage,
-            durationMs = 22.5,
-            detail = "chars=40 events=1",
-            timestamp = "2026-11-26T00:00:02Z",
-        )
+    private fun feedStall(
+        stage: String = "parse",
+        runId: Long = FeedProfiling.currentRunId(),
+    ) = FeedStallEvent(
+        tag = "main",
+        stage = stage,
+        durationMs = 22.5,
+        detail = "chars=40 events=1",
+        timestamp = "2026-11-26T00:00:02Z",
+        runId = runId,
+    )
 
     private fun stall(
         label: String = "say",
@@ -266,6 +271,32 @@ class PerformanceMonitorTest {
             monitor.state.value.feedStalls
                 .isEmpty(),
         )
+    }
+
+    @Test
+    fun `feed events from a replaced run are dropped`() {
+        val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
+        val staleRunId = FeedProfiling.currentRunId()
+        // Stop and restart: the monitor now belongs to a new run, so the old payload must not land.
+        monitor.setEnabled(false)
+        monitor.setEnabled(true)
+        monitor.recordFeedReport(feedReport(runId = staleRunId))
+        monitor.recordFeedStall(feedStall(runId = staleRunId))
+        assertTrue(
+            monitor.state.value.feedReports
+                .isEmpty(),
+        )
+        assertTrue(
+            monitor.state.value.feedStalls
+                .isEmpty(),
+        )
+
+        // The replacement run's own payload is still accepted.
+        monitor.recordFeedReport(feedReport())
+        monitor.recordFeedStall(feedStall())
+        assertEquals(1, monitor.state.value.feedReports.size)
+        assertEquals(1, monitor.state.value.feedStalls.size)
     }
 
     @Test

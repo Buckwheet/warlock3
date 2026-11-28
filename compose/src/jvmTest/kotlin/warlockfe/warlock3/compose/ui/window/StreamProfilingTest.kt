@@ -468,4 +468,41 @@ class StreamProfilingTest {
                 scope.cancel()
             }
         }
+
+    @Test
+    fun `a first flush after profiling starts reports without another submission`() =
+        runBlocking {
+            // The op is admitted while profiling is off, so it is unwrapped. Its flush is then the
+            // new run's first sample, and must open the window before flushing, not after.
+            StreamProfiling.enabled = false
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val queue = StreamWorkQueue(scope)
+            val firstFlushReport = CompletableDeferred<StreamProfileSnapshot>()
+            StreamProfiling.onReport = { if (it.flushCount == 1) firstFlushReport.complete(it) }
+            val windowMs = StreamProfiling.reportInterval.inWholeMilliseconds + 100
+            val started = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            try {
+                queue.submit("pre-run") {
+                    queue.scheduleFlush { Thread.sleep(windowMs) }
+                    started.complete(Unit)
+                    gate.await()
+                }
+                started.await()
+                // Profiling starts while the already-running op cannot be wrapped any more.
+                StreamProfiling.enabled = true
+                gate.complete(Unit)
+                // Nothing else is ever submitted: only this flush can close the window.
+                val window = withTimeout(4 * windowMs) { firstFlushReport.await() }
+                assertEquals(0, window.ops, "the unprofiled op must not be counted")
+                assertEquals(1, window.flushCount)
+                assertTrue(
+                    window.windowMs >= StreamProfiling.reportInterval.inWholeMilliseconds,
+                    "the flush window only covered ${window.windowMs}ms",
+                )
+            } finally {
+                gate.complete(Unit)
+                scope.cancel()
+            }
+        }
 }

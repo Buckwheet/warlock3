@@ -114,7 +114,9 @@ class StreamWorkQueue(
 
     private fun flushAll() {
         if (pendingFlushes.isEmpty()) return
-        val session = if (StreamProfiling.enabled) StreamProfiling.currentSession() else null
+        val session = StreamProfiling.currentSession().takeIf { it.enabled }
+        // Open the window before flushing: the flush may itself be the run's first (and only) sample.
+        if (session != null) stats.startRunIfNeeded(session.runId)
         val mark = if (session != null) TimeSource.Monotonic.markNow() else null
         for (flushable in pendingFlushes) {
             try {
@@ -127,7 +129,6 @@ class StreamWorkQueue(
         pendingFlushes.clear()
         if (session == null || mark == null || StreamProfiling.currentSession() != session) return
         val flushDuration = mark.elapsedNow()
-        stats.startRunIfNeeded(session.runId)
         stats.recordFlush(flushDuration)
         if (flushDuration >= StreamProfiling.stallThreshold) {
             val endedAt = Clock.System.now()
@@ -257,7 +258,6 @@ private class ProfileStats {
         if (elapsed < StreamProfiling.reportInterval) return
         val runId = windowRunId
         val current = StreamProfiling.currentSession()
-        // A window can hold flushes but no ops: an op can close the previous window just before one.
         if ((count > 0 || flushCount > 0) && current.enabled && current.runId == runId) {
             val breakdown =
                 execByLabel.entries

@@ -356,7 +356,6 @@ class WraythClient(
 
             val protocolHandler = WraythProtocolHandler()
 
-            // Feed profiling for this read loop only: single-threaded, and skipped entirely while off.
             class FeedStats {
                 var runId = -1L
                 var window = TimeSource.Monotonic.markNow()
@@ -369,51 +368,47 @@ class WraythClient(
                 var dispatchMax = Duration.ZERO
             }
             var feed = FeedStats()
+            var session = FeedProfiling.currentSession()
 
-            fun feedStall(
-                tag: String,
-                stage: String,
-                duration: Duration,
-                chars: Int,
-                events: Int,
-            ) {
-                if (duration < FeedProfiling.stallThreshold) return
+            val feedStall: (String, Duration, Int, Int) -> Unit = stall@{ stage, time, chars, events ->
+                if (time < FeedProfiling.stallThreshold || FeedProfiling.currentSession() != session) return@stall
+                // Never label a stage with the login key: it is a credential.
+                val tag = characterId.value ?: characterName.value ?: "unidentified"
                 val endedAt = Clock.System.now()
-                feedLogger.w { "[$tag] STALL $stage $duration (chars=$chars events=$events) ending $endedAt" }
-                runCatching {
-                    val event = FeedStallEvent(tag, stage, duration.toMillisDouble(), "chars=$chars events=$events", endedAt.toString())
-                    FeedProfiling.onStall?.invoke(event)
-                }
+                val detail = "chars=$chars events=$events"
+                feedLogger.w { "[$tag] STALL $stage $time ($detail) ending $endedAt" }
+                // Stop or a restart may land while logging; only the run that emitted this may publish.
+                if (FeedProfiling.currentSession() != session) return@stall
+                val event = FeedStallEvent(tag, stage, time.toMillisDouble(), detail, endedAt.toString(), session.second)
+                runCatching { FeedProfiling.onStall?.invoke(event) }
             }
 
-            fun feedReport(
-                session: Pair<Boolean, Long>,
-                tag: String,
-            ) {
+            fun feedReport() {
                 val elapsed = feed.window.elapsedNow()
-                if (elapsed < FeedProfiling.reportInterval) return
-                // Stop or a restart may land while this line ran; only its own run may publish.
-                if (FeedProfiling.currentSession() != session) return
+                if (elapsed < FeedProfiling.reportInterval || FeedProfiling.currentSession() != session) return
+                // Never label a stage with the login key: it is a credential.
+                val tag = characterId.value ?: characterName.value ?: "unidentified"
                 feedLogger.i {
                     "[$tag] ${feed.lines} lines/${feed.chars} chars/${feed.events} events in $elapsed" +
                         " | parse avg=${feed.parseSum / feed.lines} max=${feed.parseMax}" +
                         " | dispatch avg=${feed.dispatchSum / feed.lines} max=${feed.dispatchMax}"
                 }
-                runCatching {
-                    FeedProfiling.onReport?.invoke(
-                        FeedProfileSnapshot(
-                            tag,
-                            feed.lines,
-                            feed.chars,
-                            feed.events,
-                            elapsed.inWholeMilliseconds,
-                            feed.parseSum.inWholeMicroseconds.toDouble() / feed.lines,
-                            feed.parseMax.toMillisDouble(),
-                            feed.dispatchSum.inWholeMicroseconds.toDouble() / feed.lines,
-                            feed.dispatchMax.toMillisDouble(),
-                        ),
+                // Stop or a restart may land while logging; only the run that emitted this may publish.
+                if (FeedProfiling.currentSession() != session) return
+                val snapshot =
+                    FeedProfileSnapshot(
+                        tag,
+                        feed.lines,
+                        feed.chars,
+                        feed.events,
+                        elapsed.inWholeMilliseconds,
+                        feed.parseSum.inWholeMicroseconds.toDouble() / feed.lines,
+                        feed.parseMax.toMillisDouble(),
+                        feed.dispatchSum.inWholeMicroseconds.toDouble() / feed.lines,
+                        feed.dispatchMax.toMillisDouble(),
+                        session.second,
                     )
-                }
+                runCatching { FeedProfiling.onReport?.invoke(snapshot) }
                 feed = FeedStats().also { it.runId = session.second }
             }
 
@@ -441,18 +436,19 @@ class WraythClient(
                         }
                         logComplete { line }
                         debug(line)
-                        val session = FeedProfiling.currentSession()
+                        session = FeedProfiling.currentSession()
                         if (session.first && feed.runId != session.second) feed = FeedStats().also { it.runId = session.second }
                         val parseMark = if (session.first) TimeSource.Monotonic.markNow() else null
                         val events = protocolHandler.parseLine(line)
-                        val dispatchMark = if (session.first) TimeSource.Monotonic.markNow() else null
                         val parseDuration = parseMark?.elapsedNow() ?: Duration.ZERO
+                        // Finish the parse before dispatch can block, so a completed parse stall is
+                        // never delayed by (or lost to) the dispatch it precedes.
+                        if (session.first) feedStall("parse", parseDuration, line.length, events.size)
+                        val dispatchMark = if (session.first) TimeSource.Monotonic.markNow() else null
                         events.forEach { handleEvent(it) }
                         val dispatchDuration = dispatchMark?.elapsedNow() ?: Duration.ZERO
                         // A Stop or restart during dispatch leaves this line outside every window.
                         if (session.first && FeedProfiling.currentSession() == session) {
-                            // Never label a stage with the login key: it is a credential.
-                            val tag = characterId.value ?: characterName.value ?: "unidentified"
                             feed.lines++
                             feed.chars += line.length
                             feed.events += events.size
@@ -460,9 +456,8 @@ class WraythClient(
                             if (parseDuration > feed.parseMax) feed.parseMax = parseDuration
                             feed.dispatchSum += dispatchDuration
                             if (dispatchDuration > feed.dispatchMax) feed.dispatchMax = dispatchDuration
-                            feedStall(tag, "parse", parseDuration, line.length, events.size)
-                            feedStall(tag, "dispatch", dispatchDuration, line.length, events.size)
-                            feedReport(session, tag)
+                            feedStall("dispatch", dispatchDuration, line.length, events.size)
+                            feedReport()
                         }
                     } else {
                         // This is the strange mode to read books and create characters
