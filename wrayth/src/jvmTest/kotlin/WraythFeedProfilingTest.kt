@@ -5,12 +5,15 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.core.client.WarlockSocket
@@ -47,7 +50,6 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
-import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
 // The parse/dispatch telemetry WraythClient emits for the game feed while profiling is on.
@@ -89,6 +91,89 @@ class WraythFeedProfilingTest {
             // Before the character is identified, the label must not be the login key.
             assertEquals("unidentified", reports.first().tag)
             assertFalse(reports.any { it.tag == "key" }, "the feed report leaked the login key")
+        }
+
+    @Test
+    fun aHeldDispatchIsChargedToDispatch() =
+        runBlocking {
+            val reports = Collections.synchronizedList(mutableListOf<FeedProfileSnapshot>())
+            val stalls = Collections.synchronizedList(mutableListOf<FeedStallEvent>())
+            val blockedLine = "a goblin is held in dispatch"
+            val heldMs = 60L
+            FeedProfiling.enabled = true
+            // Report every line, and capture both stages' stalls, so dispatch and parse are both visible.
+            FeedProfiling.reportInterval = Duration.ZERO
+            FeedProfiling.stallThreshold = Duration.ZERO
+            FeedProfiling.onReport = { reports += it }
+            FeedProfiling.onStall = { stalls += it }
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket, BlockingWindowRegistry(blockedLine, entered, release))
+            try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                socket.send(blockedLine)
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "the blocked line never reached dispatch")
+                // Hold dispatch, not parse, for a known span.
+                delay(heldMs.milliseconds)
+                release.countDown()
+                val report =
+                    withTimeout(10.seconds) {
+                        var found: FeedProfileSnapshot? = null
+                        while (found == null) {
+                            found = synchronized(reports) { reports.firstOrNull { it.chars == blockedLine.length.toLong() } }
+                            if (found == null) delay(10.milliseconds)
+                        }
+                        found
+                    }
+                val dispatchStall =
+                    withTimeout(10.seconds) {
+                        var found: FeedStallEvent? = null
+                        while (found == null) {
+                            found =
+                                synchronized(stalls) {
+                                    stalls.firstOrNull { it.stage == "dispatch" && it.detail.startsWith("chars=${blockedLine.length} ") }
+                                }
+                            if (found == null) delay(10.milliseconds)
+                        }
+                        found
+                    }
+                val parseStall =
+                    withTimeout(10.seconds) {
+                        var found: FeedStallEvent? = null
+                        while (found == null) {
+                            found =
+                                synchronized(stalls) {
+                                    stalls.firstOrNull { it.stage == "parse" && it.detail.startsWith("chars=${blockedLine.length} ") }
+                                }
+                            if (found == null) delay(10.milliseconds)
+                        }
+                        found
+                    }
+                // The held line was in dispatch, not parse: a dispatch that reported the parse mark
+                // would fail both the stall and the report assertions below.
+                assertTrue(
+                    dispatchStall.durationMs >= heldMs * 0.8,
+                    "dispatch stall was ${dispatchStall.durationMs}ms, not the held $heldMs",
+                )
+                assertTrue(
+                    parseStall.durationMs < dispatchStall.durationMs / 2,
+                    "parse took ${parseStall.durationMs}ms, close to the held dispatch",
+                )
+                assertEquals(1, report.lines, "the held line's report covered more than its own window")
+                assertTrue(
+                    report.avgDispatchUs >= heldMs * 800.0,
+                    "report dispatch average was ${report.avgDispatchUs}us, not the held $heldMs",
+                )
+                assertTrue(
+                    report.avgParseUs < report.avgDispatchUs / 2,
+                    "report parse average was ${report.avgParseUs}us, close to dispatch",
+                )
+            } finally {
+                release.countDown()
+                close()
+            }
         }
 
     @Test
@@ -1487,43 +1572,65 @@ class WraythFeedProfilingTest {
             }
         }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun anInFlightLineDoesNotBackdateTheNextWindow() =
         runBlocking {
-            val firstReport = CompletableDeferred<TimeMark>()
-            val secondReport = CompletableDeferred<Pair<FeedProfileSnapshot, TimeMark>>()
+            val scheduler = TestCoroutineScheduler()
+            val timerDispatcher = StandardTestDispatcher(scheduler)
+            val firstReport = CompletableDeferred<FeedProfileSnapshot>()
+            val secondReport = CompletableDeferred<FeedProfileSnapshot>()
             val dispatchEntered = CountDownLatch(1)
             val releaseDispatch = CountDownLatch(1)
             val blockedLine = "a goblin blocks the dispatch"
             FeedProfiling.enabled = true
             FeedProfiling.reportInterval = 1.seconds
             FeedProfiling.onReport = { snapshot ->
-                val at = TimeSource.Monotonic.markNow()
-                if (!firstReport.isCompleted) firstReport.complete(at) else secondReport.complete(snapshot to at)
+                if (!firstReport.isCompleted) firstReport.complete(snapshot) else secondReport.complete(snapshot)
             }
             val socket = IdleSocket()
             val (client, close) =
-                startClient(socket, BlockingWindowRegistry(blockedLine, dispatchEntered, releaseDispatch))
+                startClient(
+                    socket,
+                    BlockingWindowRegistry(blockedLine, dispatchEntered, releaseDispatch),
+                    feedTimeSource = scheduler.timeSource,
+                    feedTimerDispatcher = timerDispatcher,
+                )
             try {
                 client.connect("key")
-                // The first line opens the window and arms its timer.
+                // The first line opens the window at the scheduler's origin and arms its timer.
                 socket.send("<mode id=\"GAME\"/>")
-                withTimeout(5.seconds) { while (client.feedTimerScheduleCount == 0) delay(10.milliseconds) }
+                withTimeout(5.seconds) {
+                    while (!client.hasPendingFeedTimer) {
+                        scheduler.runCurrent()
+                        delay(5.milliseconds)
+                    }
+                }
                 // This line parses early in the window, then its dispatch spans the cutoff.
                 socket.send(blockedLine)
                 assertTrue(dispatchEntered.await(10, TimeUnit.SECONDS), "the read loop never reached the blocked dispatch")
-                val firstAt = withTimeout(10.seconds) { firstReport.await() }
-                // The first window published while the line was still dispatching; only now let it finish.
-                delay(200.milliseconds)
+                // Drive the clock to the first window's cutoff; the timer publishes it while the
+                // line is still dispatching, so callback delivery latency cannot move its deadline.
+                scheduler.advanceTimeBy(FeedProfiling.reportInterval.inWholeMilliseconds)
+                scheduler.runCurrent()
+                val first = withTimeout(10.seconds) { firstReport.await() }
+                assertEquals(1, first.lines, "the first window did not publish on its cutoff")
+                // Only now let the in-flight line finish; its sample opens the next window at the cutoff.
                 releaseDispatch.countDown()
-                val (second, secondAt) = withTimeout(10.seconds) { secondReport.await() }
-                // The next window opens at the cutoff, not at the parse mark captured before it closed.
-                // Backdating to that mark would publish an overlapping window as soon as dispatch ends.
-                val gap = firstAt.elapsedNow() - secondAt.elapsedNow()
-                assertTrue(
-                    gap >= FeedProfiling.reportInterval * 0.9,
-                    "the next window was backdated across the previous cutoff: ${gap.inWholeMilliseconds}ms after the first",
-                )
+                withTimeout(5.seconds) {
+                    while (client.committedFeedSampleCount < 2 || client.feedTimerScheduleCount < 2 || !client.hasPendingFeedTimer) {
+                        scheduler.runCurrent()
+                        delay(5.milliseconds)
+                    }
+                }
+                // One millisecond before the second cutoff: no second report may have fired yet.
+                scheduler.advanceTimeBy(FeedProfiling.reportInterval.inWholeMilliseconds - 1)
+                scheduler.runCurrent()
+                assertFalse(secondReport.isCompleted, "the next window published before its deadline")
+                // At the cutoff it must fire, with the in-flight line and a full window.
+                scheduler.advanceTimeBy(1)
+                scheduler.runCurrent()
+                val second = withTimeout(10.seconds) { secondReport.await() }
                 assertEquals(1, second.lines, "the in-flight line belongs to the next window")
                 assertTrue(
                     second.windowMs >= FeedProfiling.reportInterval.inWholeMilliseconds,
@@ -1565,6 +1672,8 @@ class WraythFeedProfilingTest {
         registry: WindowRegistry = RecordingWindowRegistry(),
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
         feedPublisherDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        feedTimeSource: TimeSource = TimeSource.Monotonic,
+        feedTimerDispatcher: CoroutineDispatcher = Dispatchers.Default,
     ): Pair<WraythClient, suspend () -> Unit> {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val tempDir = Files.createTempDirectory("wrayth-feed").toString()
@@ -1582,6 +1691,8 @@ class WraythFeedProfilingTest {
                 socket = socket,
                 commandListStore = null,
                 feedPublisherDispatcher = feedPublisherDispatcher,
+                feedTimeSource = feedTimeSource,
+                feedTimerDispatcher = feedTimerDispatcher,
             )
         return client to {
             // Windows' NTFS keeps the log handle open until it is closed explicitly.

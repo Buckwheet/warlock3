@@ -5,16 +5,21 @@ import co.touchlab.kermit.Logger
 import co.touchlab.kermit.Severity
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -747,9 +752,28 @@ class StreamProfilingTest {
             val blockers = blockerScopes.map { StreamWorkQueue(it) }
             val probeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val probeQueue = StreamWorkQueue(probeScope)
+            // The probes get their own threads, so a starved Default/IO pool fails the bounded
+            // latches instead of leaving the probes suspended with no dispatcher to resume them.
+            val probeDispatcher =
+                Executors
+                    .newFixedThreadPool(2) { runnable ->
+                        Thread(runnable, "profiling-probe").apply {
+                            isDaemon = true
+                        }
+                    }.asCoroutineDispatcher()
+            val probeJobsScope = CoroutineScope(SupervisorJob() + probeDispatcher)
             val flushed = CountDownLatch(1)
             val drained = CountDownLatch(1)
             val ioRan = CountDownLatch(1)
+            val drainedProbe: Job =
+                probeJobsScope.launch(start = CoroutineStart.LAZY) {
+                    withTimeout(10_000) { probeQueue.awaitFlushed() }
+                    drained.countDown()
+                }
+            val ioProbe: Job =
+                probeJobsScope.launch(start = CoroutineStart.LAZY) {
+                    withTimeout(10_000) { withContext(Dispatchers.IO) { ioRan.countDown() } }
+                }
             try {
                 // Each queue's slow flush stalls, parking its publisher in the shared sink.
                 for (queue in blockers) {
@@ -764,24 +788,20 @@ class StreamProfilingTest {
                 // Drain the probe queue's barrier and run ordinary IO from their own threads, so a
                 // starved pool fails the bounded latch instead of leaving a suspension waiting on a
                 // dispatcher slot that no worker will free.
-                thread(isDaemon = true) {
-                    runBlocking {
-                        probeQueue.awaitFlushed()
-                        drained.countDown()
-                    }
-                }
-                thread(isDaemon = true) {
-                    runBlocking {
-                        withContext(Dispatchers.IO) { ioRan.countDown() }
-                    }
-                }
+                drainedProbe.start()
+                ioProbe.start()
                 assertTrue(drained.await(10, TimeUnit.SECONDS), "the probe queue never drained")
                 // Ordinary IO must also stay available: the publishers' views must not occupy the
                 // shared IO slots Wrayth uses for its socket reader and peer EOF observer.
                 assertTrue(ioRan.await(10, TimeUnit.SECONDS), "ordinary IO work was starved while the sinks were parked")
             } finally {
                 release.countDown()
-                (blockerScopes + probeScope).forEach { it.cancel() }
+                drainedProbe.cancel()
+                ioProbe.cancel()
+                (blockerScopes + probeScope + probeJobsScope).forEach { it.cancel() }
+                drainedProbe.join()
+                ioProbe.join()
+                probeDispatcher.close()
             }
         }
 

@@ -167,6 +167,9 @@ class WraythClient(
     // Telemetry sinks can block, so each publisher gets its own I/O slot instead of the read loop's.
     // A test seam, to park a publisher on a chosen dispatcher.
     private val feedPublisherDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    // Test seams: drive the feed's window clock and idle timer without waiting out real time.
+    private val feedTimeSource: TimeSource = TimeSource.Monotonic,
+    private val feedTimerDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : WarlockClient {
     private val writeContext = ioDispatcher.limitedParallelism(1)
 
@@ -573,7 +576,7 @@ class WraythClient(
             windowStart: TimeMark,
         ) {
             val job =
-                scope.launch(start = CoroutineStart.LAZY) {
+                scope.launch(feedTimerDispatcher, start = CoroutineStart.LAZY) {
                     beforeFeedTimerWait?.invoke()
                     while (true) {
                         val current = FeedProfiling.currentSession()
@@ -634,14 +637,14 @@ class WraythClient(
                         debug(line)
                         session = FeedProfiling.currentSession()
                         val state = if (session.first) ensureFeedState() else null
-                        val parseMark = if (session.first) TimeSource.Monotonic.markNow() else null
+                        val parseMark = if (session.first) feedTimeSource.markNow() else null
                         val events = protocolHandler.parseLine(line)
                         val parseDuration = parseMark?.elapsedNow() ?: Duration.ZERO
                         // Stamped when the stage ends, so a later lock or logging delay cannot shift it.
                         val parseEndedAt = if (session.first) Clock.System.now() else null
                         // Publish the parse stall before dispatch, which can block on it.
                         if (session.first) feedStall("parse", parseDuration, line.length, events.size, parseEndedAt!!)
-                        val dispatchMark = if (session.first) TimeSource.Monotonic.markNow() else null
+                        val dispatchMark = if (session.first) feedTimeSource.markNow() else null
                         events.forEach { handleEvent(it) }
                         val dispatchDuration = dispatchMark?.elapsedNow() ?: Duration.ZERO
                         val dispatchEndedAt = if (session.first) Clock.System.now() else null
