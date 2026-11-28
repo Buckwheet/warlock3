@@ -158,6 +158,7 @@ class PerformanceMonitorTest {
         val monitor = PerformanceMonitor(initialEnabled = true)
         assertTrue(monitor.state.value.enabled)
         assertTrue(StreamProfiling.enabled)
+        assertTrue(FeedProfiling.enabled, "the CLI path must instrument the feed as well as the stream queue")
     }
 
     @Test

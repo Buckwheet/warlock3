@@ -1,6 +1,7 @@
 import co.touchlab.kermit.LogWriter
 import co.touchlab.kermit.Logger
 import co.touchlab.kermit.Severity
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -786,11 +787,12 @@ class WraythFeedProfilingTest {
     @Test
     fun aDispatchStallIsStampedWhenDispatchEnds() =
         runBlocking {
-            val stalls = Collections.synchronizedList(mutableListOf<FeedStallEvent>())
+            // Completed from a background thread; awaiting carries the payload, so no list iteration.
+            val dispatchStall = CompletableDeferred<FeedStallEvent>()
             FeedProfiling.enabled = true
             FeedProfiling.reportInterval = Duration.ZERO
             FeedProfiling.stallThreshold = Duration.ZERO
-            FeedProfiling.onStall = { stalls += it }
+            FeedProfiling.onStall = { if (it.stage == "dispatch") dispatchStall.complete(it) }
             val socket = IdleSocket()
             val (client, close) = startClient(socket)
             // The cutoff sits between dispatch ending and the commit finishing: a stall stamped only
@@ -804,10 +806,9 @@ class WraythFeedProfilingTest {
                 }
                 client.connect("key")
                 socket.send("<mode id=\"GAME\"/>")
-                withTimeout(10.seconds) { while (stalls.none { it.stage == "dispatch" }) delay(10.milliseconds) }
-                val dispatchStall = stalls.first { it.stage == "dispatch" }
+                val stall = withTimeout(10.seconds) { dispatchStall.await() }
                 assertTrue(
-                    Instant.parse(dispatchStall.timestamp) < commitEndedAt.get(),
+                    Instant.parse(stall.timestamp) < commitEndedAt.get(),
                     "the dispatch stall was stamped after the commit wait instead of when dispatch ended",
                 )
             } finally {
@@ -913,6 +914,67 @@ class WraythFeedProfilingTest {
                 assertEquals(1, logged.get(), "a report queued before Stop was logged after it")
             } finally {
                 client.afterFeedReportHandled = null
+                release.countDown()
+                Logger.setLogWriters(savedWriters)
+                close()
+            }
+        }
+
+    @Test
+    fun closeStopsReportsQueuedBehindABlockedPublisher() =
+        runBlocking {
+            val calls = AtomicInteger()
+            val logged = AtomicInteger()
+            val secondQueued = CountDownLatch(1)
+            val finished = CountDownLatch(1)
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val secondLine = "a second line"
+            FeedProfiling.enabled = true
+            // A zero window puts the second line's report in the publisher's queue while the first parks.
+            FeedProfiling.reportInterval = Duration.ZERO
+            FeedProfiling.stallThreshold = Duration.ZERO
+            FeedProfiling.onReport = {
+                if (calls.incrementAndGet() == 1) {
+                    entered.countDown()
+                    release.await()
+                }
+            }
+            FeedProfiling.onStall = {
+                // The overdue path queues the line's report before it publishes its dispatch stall.
+                if (it.stage == "dispatch" && it.detail.startsWith("chars=${secondLine.length} ")) secondQueued.countDown()
+            }
+            val savedWriters = Logger.config.logWriterList
+            Logger.setLogWriters(
+                object : LogWriter() {
+                    override fun log(
+                        severity: Severity,
+                        message: String,
+                        tag: String,
+                        throwable: Throwable?,
+                    ) {
+                        if (tag == "WraythFeed" && " lines/" in message) logged.incrementAndGet()
+                    }
+                },
+            )
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket)
+            client.afterFeedPublisherFinished = { finished.countDown() }
+            try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "the report sink was never called")
+                socket.send(secondLine)
+                assertTrue(secondQueued.await(10, TimeUnit.SECONDS), "the second report was never queued")
+                // Close cancels the publisher while its sink is parked; profiling stays on throughout.
+                client.close()
+                assertTrue(FeedProfiling.enabled, "the test only proves the client's own retirement when profiling stays on")
+                release.countDown()
+                assertTrue(finished.await(10, TimeUnit.SECONDS), "the publisher never finished after close")
+                assertEquals(1, calls.get(), "a report buffered when close() ran still reached the sink")
+                assertEquals(1, logged.get(), "a report buffered when close() ran was logged after it")
+            } finally {
+                client.afterFeedPublisherFinished = null
                 release.countDown()
                 Logger.setLogWriters(savedWriters)
                 close()

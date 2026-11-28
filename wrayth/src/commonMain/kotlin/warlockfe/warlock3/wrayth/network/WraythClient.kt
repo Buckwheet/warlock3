@@ -30,6 +30,8 @@ import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -190,6 +192,8 @@ class WraythClient(
     @Volatile internal var afterFeedTimerInstallAttempt: (() -> Unit)? = null
 
     @Volatile internal var afterFeedReportHandled: (() -> Unit)? = null
+
+    @Volatile internal var afterFeedPublisherFinished: (() -> Unit)? = null
 
     @Volatile internal var afterDisconnectAttempt: (() -> Unit)? = null
 
@@ -431,13 +435,19 @@ class WraythClient(
         var feedPublisher: Job? = null
 
         // Logging and the callback run here, off the lock, so a slow sink never delays the read loop.
-        fun publishFeedReport(payload: FeedReport) {
+        fun publishFeedReport(
+            payload: FeedReport,
+            isPublisherActive: () -> Boolean,
+        ) {
             // Check the run before logging: a payload queued before Stop must not log after it.
             val before = FeedProfiling.currentSession()
             if (!before.first || before.second != payload.snapshot.runId) return
+            // A parked sink can return after close() cancelled the publisher, so check it here too.
+            if (!isPublisherActive()) return
             feedLogger.i { payload.logMessage }
             val current = FeedProfiling.currentSession()
             if (!current.first || current.second != payload.snapshot.runId) return
+            if (!isPublisherActive()) return
             runCatching { FeedProfiling.onReport?.invoke(payload.snapshot) }
         }
 
@@ -471,9 +481,12 @@ class WraythClient(
                 if (feedReports.trySend(payload).isSuccess && feedPublisher?.isActive != true) {
                     feedPublisher =
                         scope.launch {
+                            // Lets a test await the publisher's end, where close() stops buffered telemetry.
+                            coroutineContext.job.invokeOnCompletion { afterFeedPublisherFinished?.invoke() }
                             feedPublisherStarted = true
                             for (p in feedReports) {
-                                publishFeedReport(p)
+                                if (!isActive) break
+                                publishFeedReport(p) { isActive }
                                 afterFeedReportHandled?.invoke()
                             }
                         }
