@@ -1518,6 +1518,9 @@ class WraythClient(
     override fun getComponent(name: String): StyledString? = components.getIgnoringCase(name)
 
     override fun close() {
+        // Retire feed admission before cancelling: a read loop parked in its commit gate is not
+        // cancellable there and could otherwise commit a sample and publish a stall after close.
+        retireFeedTimer()
         scope.cancel()
         // Off [scope], which was just cancelled: the logger is retired even after the session ends.
         CoroutineScope(ioDispatcher).launch {

@@ -1,6 +1,7 @@
 import co.touchlab.kermit.LogWriter
 import co.touchlab.kermit.Logger
 import co.touchlab.kermit.Severity
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -28,10 +29,13 @@ import warlockfe.warlock3.wrayth.network.WraythClient
 import java.nio.file.Files
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -339,10 +343,14 @@ class WraythFeedProfilingTest {
             FeedProfiling.onReport = { reports.incrementAndGet() }
             FeedProfiling.onStall = { stalls.incrementAndGet() }
 
-            val (client, close) = startClient(ScriptedSocket(listOf("<mode id=\"GAME\"/>", "a goblin arrives")))
+            val dispatcher = DrainableDispatcher()
+            val (client, close) = startClient(ScriptedSocket(listOf("<mode id=\"GAME\"/>", "a goblin arrives")), ioDispatcher = dispatcher)
             try {
                 client.connect("key")
                 withTimeout(10.seconds) { client.disconnected.first { it } }
+                // Run everything the client scheduled, so an eagerly launched publisher cannot sit
+                // queued past the assertion and be cancelled by teardown unnoticed.
+                dispatcher.awaitIdle()
 
                 assertEquals(0, reports.get(), "a disabled feed reported")
                 assertEquals(0, stalls.get(), "a disabled feed reported a stall")
@@ -354,6 +362,7 @@ class WraythFeedProfilingTest {
                 assertFalse(client.feedPublisherStarted, "a disabled feed started a report publisher")
             } finally {
                 close()
+                dispatcher.shutdown()
             }
         }
 
@@ -735,6 +744,46 @@ class WraythFeedProfilingTest {
         }
 
     @Test
+    fun closeRetiresFeedSamplesBeforeCancellingTheScope() =
+        runBlocking {
+            val stalls = Collections.synchronizedList(mutableListOf<FeedStallEvent>())
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val resumed = CountDownLatch(1)
+            FeedProfiling.enabled = true
+            // Long enough that only the parked line's own sample is at stake.
+            FeedProfiling.reportInterval = 30.seconds
+            FeedProfiling.stallThreshold = Duration.ZERO
+            FeedProfiling.onStall = { stalls += it }
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket)
+            // Park the read loop inside its sample commit, where scope cancellation cannot reach it.
+            client.beforeFeedSampleCommit = {
+                entered.countDown()
+                release.await()
+            }
+            try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "the read loop never entered the sample commit")
+                client.close()
+                client.afterFeedSampleAttempt = { resumed.countDown() }
+                release.countDown()
+                assertTrue(resumed.await(10, TimeUnit.SECONDS), "the read loop never left the commit gate")
+                assertEquals(0, client.committedFeedSampleCount, "close() let a parked read loop commit its sample")
+                assertTrue(
+                    stalls.none { it.stage == "dispatch" },
+                    "close() let a parked read loop publish a dispatch stall",
+                )
+            } finally {
+                client.beforeFeedSampleCommit = null
+                client.afterFeedSampleAttempt = null
+                release.countDown()
+                close()
+            }
+        }
+
+    @Test
     fun aDispatchStallIsStampedWhenDispatchEnds() =
         runBlocking {
             val stalls = Collections.synchronizedList(mutableListOf<FeedStallEvent>())
@@ -744,16 +793,21 @@ class WraythFeedProfilingTest {
             FeedProfiling.onStall = { stalls += it }
             val socket = IdleSocket()
             val (client, close) = startClient(socket)
+            // The cutoff sits between dispatch ending and the commit finishing: a stall stamped only
+            // after the commit can never precede it, while one stamped at stage end always does.
+            val commitEndedAt = AtomicReference<Instant>()
             try {
                 // Hold the sample's commit so a timestamp read after it lands visibly later.
-                client.beforeFeedSampleCommit = { Thread.sleep(100) }
+                client.beforeFeedSampleCommit = {
+                    Thread.sleep(100)
+                    commitEndedAt.set(Clock.System.now())
+                }
                 client.connect("key")
                 socket.send("<mode id=\"GAME\"/>")
                 withTimeout(10.seconds) { while (stalls.none { it.stage == "dispatch" }) delay(10.milliseconds) }
-                val postWaitInstant = Clock.System.now()
                 val dispatchStall = stalls.first { it.stage == "dispatch" }
                 assertTrue(
-                    Instant.parse(dispatchStall.timestamp) < postWaitInstant,
+                    Instant.parse(dispatchStall.timestamp) < commitEndedAt.get(),
                     "the dispatch stall was stamped after the commit wait instead of when dispatch ended",
                 )
             } finally {
@@ -953,6 +1007,7 @@ class WraythFeedProfilingTest {
     private suspend fun startClient(
         socket: WarlockSocket,
         registry: WindowRegistry = RecordingWindowRegistry(),
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     ): Pair<WraythClient, suspend () -> Unit> {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val tempDir = Files.createTempDirectory("wrayth-feed").toString()
@@ -966,7 +1021,7 @@ class WraythFeedProfilingTest {
                 characterRepository = CharacterRepository(configStore),
                 windowRegistry = registry,
                 fileLogging = logging,
-                ioDispatcher = Dispatchers.IO,
+                ioDispatcher = ioDispatcher,
                 socket = socket,
                 commandListStore = null,
             )
@@ -1004,6 +1059,50 @@ private class BlockingWindowRegistry(
                 }
             }
         }
+}
+
+/**
+ * A single-worker dispatcher whose scheduled work a test can wait to finish. Without it, a publisher
+ * launched separately from the read loop could still be queued when the assertion runs — and teardown
+ * would cancel it before it set its flag, letting an eager publisher regression pass unnoticed.
+ */
+private class DrainableDispatcher : CoroutineDispatcher() {
+    private val executor = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "feed-drain").apply { isDaemon = true } }
+    private val queued = AtomicInteger()
+    private val running = AtomicInteger()
+
+    override fun dispatch(
+        context: CoroutineContext,
+        block: Runnable,
+    ) {
+        queued.incrementAndGet()
+        executor.execute {
+            running.incrementAndGet()
+            queued.decrementAndGet()
+            try {
+                block.run()
+            } finally {
+                running.decrementAndGet()
+            }
+        }
+    }
+
+    /** Waits until the worker has run everything, including work scheduled while draining. */
+    fun awaitIdle() {
+        var idleSince = System.nanoTime()
+        while (System.nanoTime() - idleSince < 100_000_000) {
+            if (queued.get() == 0 && running.get() == 0) {
+                Thread.sleep(2)
+            } else {
+                idleSince = System.nanoTime()
+                Thread.sleep(2)
+            }
+        }
+    }
+
+    fun shutdown() {
+        executor.shutdownNow()
+    }
 }
 
 /** Holds the connection open with nothing to read until a test [send]s a line. */
