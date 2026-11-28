@@ -1734,6 +1734,13 @@ class WraythFeedProfilingTest {
                 }
                 val first = reports.single()
                 assertEquals(1, first.lines, "the late line was counted in the expired window")
+                // Window 1 ends at the cutoff window 2 starts from, so the 100ms between the cutoff
+                // and the late commit is counted in neither summary.
+                assertEquals(
+                    FeedProfiling.reportInterval.inWholeMilliseconds,
+                    first.windowMs,
+                    "window 1's duration must end at window 2's start: ${first.windowMs}ms",
+                )
                 withTimeout(5.seconds) {
                     while (timerArms.get() < 2) {
                         scheduler.runCurrent()
@@ -1761,9 +1768,10 @@ class WraythFeedProfilingTest {
                 }
                 val second = reports[1]
                 assertEquals(1, second.lines, "the late line must open the next window")
-                assertTrue(
-                    second.windowMs >= FeedProfiling.reportInterval.inWholeMilliseconds,
-                    "window 2 did not open at the first cutoff: ${second.windowMs}ms",
+                assertEquals(
+                    FeedProfiling.reportInterval.inWholeMilliseconds,
+                    second.windowMs,
+                    "window 2 did not cover exactly the interval after the first cutoff: ${second.windowMs}ms",
                 )
                 assertFalse(socket.isClosed, "the report only arrived because the connection closed")
             } finally {

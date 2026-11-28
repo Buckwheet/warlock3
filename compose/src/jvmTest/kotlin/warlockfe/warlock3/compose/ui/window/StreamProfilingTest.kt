@@ -28,6 +28,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
@@ -773,6 +774,70 @@ class StreamProfilingTest {
                 withTimeout(5_000) { queue.awaitFlushed() }
             } finally {
                 releaseSink.complete(Unit)
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `a burst of op-wait stalls leaves the flush slot for a slow flush`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val queue = StreamWorkQueue(scope)
+            val stalls = Collections.synchronizedList(mutableListOf<StreamStallEvent>())
+            val flushStall = CompletableDeferred<StreamStallEvent>()
+            val publisherParked = CompletableDeferred<Unit>()
+            val releasePublisher = CompletableDeferred<Unit>()
+            StreamProfiling.onStall = {
+                stalls += it
+                if (it.label == "flushAll") {
+                    flushStall.complete(it)
+                } else if (!publisherParked.isCompleted) {
+                    // Park on the first op-wait stall, so the rest queue behind it in the handoff.
+                    publisherParked.complete(Unit)
+                    runBlocking { releasePublisher.await() }
+                }
+            }
+            val started = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            val queuedOps = 12
+            val slowFlush = 60L
+            try {
+                queue.submit("blocker") {
+                    started.complete(Unit)
+                    gate.await()
+                }
+                started.await()
+                // Each of these waits behind the held blocker past the stall threshold, so on their
+                // own they outnumber the handoff's capacity.
+                repeat(queuedOps) { i ->
+                    queue.submit("queued-$i") {
+                        if (i == queuedOps - 1) queue.scheduleFlush { Thread.sleep(slowFlush) }
+                    }
+                }
+                delay(60)
+                gate.complete(Unit)
+                // The post-drain flush runs while the parked publisher still holds the handoff.
+                withTimeout(5_000) { queue.awaitFlushed() }
+                withTimeout(5_000) { publisherParked.await() }
+                assertFalse(
+                    flushStall.isCompleted,
+                    "the flush stall reached the sink while op-wait stalls filled the handoff: $stalls",
+                )
+                releasePublisher.complete(Unit)
+                val reported = withTimeout(5_000) { flushStall.await() }
+                assertEquals("flushAll", reported.label)
+                assertTrue(
+                    reported.waitedMs >= slowFlush * 0.8,
+                    "the slow flush was not timed: ${reported.waitedMs}ms",
+                )
+                // The burst really did exceed the handoff, or this proves nothing.
+                assertTrue(
+                    stalls.count { it.label != "flushAll" } < queuedOps,
+                    "the handoff never overfilled, so the flush slot was not needed: $stalls",
+                )
+            } finally {
+                releasePublisher.complete(Unit)
+                gate.complete(Unit)
                 scope.cancel()
             }
         }

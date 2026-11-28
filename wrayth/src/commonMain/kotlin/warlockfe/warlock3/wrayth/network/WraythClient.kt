@@ -527,11 +527,15 @@ class WraythClient(
         ): FeedReport? {
             val feed = state.stats
             val current = FeedProfiling.currentSession()
+            val interval = FeedProfiling.reportInterval
             val elapsed = (feed.window ?: return null).elapsedNow()
             val stale = key != null && (key.first != feed.runId || key.second !== feed)
-            val ready = elapsed >= FeedProfiling.reportInterval
+            val ready = elapsed >= interval
             if (feedTimerState.value.first) return null
             if (!current.first || feed.lines == 0 || !ready || feed.runId != current.second || stale) return null
+            // A window covers exactly one interval: its successor opens at that cutoff, so charging
+            // the overshoot here as well would count it in both summaries.
+            val windowElapsed = minOf(elapsed, interval)
             val tag = characterId.value ?: characterName.value ?: "unidentified"
             val payload =
                 FeedReport(
@@ -540,19 +544,19 @@ class WraythClient(
                         feed.lines,
                         feed.chars,
                         feed.events,
-                        elapsed.inWholeMilliseconds,
+                        windowElapsed.inWholeMilliseconds,
                         feed.parseSum.inWholeMicroseconds.toDouble() / feed.lines,
                         feed.parseMax.toMillisDouble(),
                         feed.dispatchSum.inWholeMicroseconds.toDouble() / feed.lines,
                         feed.dispatchMax.toMillisDouble(),
                         current.second,
                     ),
-                    "[$tag] ${feed.lines} lines/${feed.chars} chars/${feed.events} events in $elapsed | parse avg=${feed.parseSum / feed.lines} max=${feed.parseMax} | dispatch avg=${feed.dispatchSum / feed.lines} max=${feed.dispatchMax}",
+                    "[$tag] ${feed.lines} lines/${feed.chars} chars/${feed.events} events in $windowElapsed | parse avg=${feed.parseSum / feed.lines} max=${feed.parseMax} | dispatch avg=${feed.dispatchSum / feed.lines} max=${feed.dispatchMax}",
                 )
             state.stats = FeedStats()
             // The next window opens at this window's cutoff, so a line still dispatching cannot backdate it.
             state.stats.runId = current.second
-            state.stats.window = feed.window?.plus(FeedProfiling.reportInterval)
+            state.stats.window = feed.window?.plus(interval)
             if (state.reports.trySend(payload).isSuccess && state.reportPublisher?.isActive != true) {
                 state.reportPublisher =
                     scope.launch(feedPublisherDispatcher.limitedParallelism(1)) {
