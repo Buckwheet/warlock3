@@ -723,6 +723,9 @@ class WraythClient(
             logger.d { "Sent FE info" }
             try {
                 feedLoop()
+                // A peer EOF can land after a window's deadline but before its timer runs; take the
+                // overdue window now, since the teardown below retires the timer and seals its channel.
+                if (!locallyClosed && !feedTimerState.value.first) takeFeedReport()
             } finally {
                 // Stopping or losing the connection retires any timer armed for this read loop.
                 retireFeedTimer()

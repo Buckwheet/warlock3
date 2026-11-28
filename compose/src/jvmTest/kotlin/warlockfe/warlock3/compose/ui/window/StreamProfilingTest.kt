@@ -714,29 +714,39 @@ class StreamProfilingTest {
     @Test
     fun `parked sinks in other queues do not occupy the consumer pool`() =
         runBlocking {
-            // One publisher per queue; parking one on every worker the consumer pool has leaves no
-            // worker for any stream to drain on. Two queues reproduce it on a two-worker JVM.
-            val workers = Runtime.getRuntime().availableProcessors().coerceIn(2, 32)
+            // One publisher per queue. Size the pool from the same knob kotlinx.coroutines uses,
+            // rather than capping it below the real size: on a larger pool an uncounted worker
+            // would still drain the probe and hide a publisher that had moved back to Default.
+            val workers =
+                (
+                    System.getProperty("kotlinx.coroutines.scheduler.core.pool.size")?.toIntOrNull()
+                        ?: Runtime.getRuntime().availableProcessors()
+                ).coerceAtLeast(2)
             val parked = CountDownLatch(workers)
             val release = CountDownLatch(1)
             StreamProfiling.onStall = {
                 parked.countDown()
                 release.await()
             }
-            val scopes = (1..workers).map { CoroutineScope(SupervisorJob() + Dispatchers.Default) }
-            val queues = scopes.map { StreamWorkQueue(it) }
+            val blockerScopes = (1..workers).map { CoroutineScope(SupervisorJob() + Dispatchers.Default) }
+            val blockers = blockerScopes.map { StreamWorkQueue(it) }
+            val probeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val probeQueue = StreamWorkQueue(probeScope)
+            val flushed = CountDownLatch(1)
             try {
                 // Each queue's slow flush stalls, parking its publisher in the shared sink.
-                for (queue in queues) {
+                for (queue in blockers) {
                     queue.submit("slow-flush") { queue.scheduleFlush { Thread.sleep(30) } }
                 }
                 assertTrue(parked.await(20, TimeUnit.SECONDS), "not every queue parked its sink")
-                // Every worker is in a sink: a consumer must still drain and publish this op.
-                queues.first().submit("after-park") {}
-                withTimeout(10_000) { queues.first().awaitFlushed() }
+                // Every worker the consumers run on is in a sink: a separate queue must still run
+                // its op and publish the flush it scheduled.
+                probeQueue.submit("probe") { probeQueue.scheduleFlush { flushed.countDown() } }
+                withTimeout(10_000) { probeQueue.awaitFlushed() }
+                assertTrue(flushed.await(5, TimeUnit.SECONDS), "the probe flush never executed")
             } finally {
                 release.countDown()
-                scopes.forEach { it.cancel() }
+                (blockerScopes + probeScope).forEach { it.cancel() }
             }
         }
 

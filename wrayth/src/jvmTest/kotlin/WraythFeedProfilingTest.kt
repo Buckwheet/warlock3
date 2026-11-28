@@ -1431,6 +1431,53 @@ class WraythFeedProfilingTest {
             }
         }
 
+    @Test
+    fun aPeerEofPublishesAWindowItsParkedTimerCouldNot() =
+        runBlocking {
+            val reported = CompletableDeferred<FeedProfileSnapshot>()
+            val reportCount = AtomicInteger()
+            val timerStarted = CountDownLatch(1)
+            val timerGate = CompletableDeferred<Unit>()
+            FeedProfiling.enabled = true
+            FeedProfiling.reportInterval = 300.milliseconds
+            FeedProfiling.onReport = {
+                reportCount.incrementAndGet()
+                reported.complete(it)
+            }
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket)
+            try {
+                // Hold the window's own timer past its deadline, so only the EOF path can resolve it.
+                client.beforeFeedTimerWait = {
+                    timerStarted.countDown()
+                    timerGate.await()
+                }
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                assertTrue(timerStarted.await(10, TimeUnit.SECONDS), "the window timer never started")
+                // The window's deadline passes while its timer is still parked.
+                delay(350.milliseconds)
+                // Peer EOF ends the read loop before the parked timer can publish anything.
+                socket.endInput()
+                withTimeout(5.seconds) { client.disconnected.first { it } }
+                // The overdue window must have been handed off, not discarded with the timer.
+                val snapshot = withTimeout(5.seconds) { reported.await() }
+                assertEquals(1, snapshot.lines, "the overdue window was not handed off on EOF")
+                assertTrue(
+                    snapshot.windowMs >= FeedProfiling.reportInterval.inWholeMilliseconds,
+                    "the report did not cover the overdue window: ${snapshot.windowMs}ms",
+                )
+                // Release the held timer; teardown retired it, so the window cannot publish twice.
+                timerGate.complete(Unit)
+                delay(100.milliseconds)
+                assertEquals(1, reportCount.get(), "the retired timer published a duplicate report")
+            } finally {
+                client.beforeFeedTimerWait = null
+                timerGate.complete(Unit)
+                close()
+            }
+        }
+
     private suspend fun runClient(
         lines: List<String>,
         registry: WindowRegistry = RecordingWindowRegistry(),
