@@ -27,6 +27,27 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 
 class StreamProfilingTest {
+    private companion object {
+        // Size probes from the same knob kotlinx.coroutines uses for Dispatchers.Default.
+        val defaultPoolSize: Int =
+            (
+                System.getProperty("kotlinx.coroutines.scheduler.core.pool.size")?.toIntOrNull()
+                    ?: Runtime.getRuntime().availableProcessors()
+            ).coerceAtLeast(2)
+
+        init {
+            // Dispatchers.IO reads its limit once, when it is first touched. The starvation probe
+            // parks one publisher per Default worker, so give IO at least that many slots before
+            // any test here starts a queue; otherwise the parked latch times out before the probe.
+            val io =
+                System.getProperty("kotlinx.coroutines.io.parallelism")?.toIntOrNull()
+                    ?: maxOf(64, Runtime.getRuntime().availableProcessors())
+            if (io < defaultPoolSize) {
+                System.setProperty("kotlinx.coroutines.io.parallelism", defaultPoolSize.toString())
+            }
+        }
+    }
+
     @BeforeTest
     fun enableProfiling() {
         StreamProfiling.enabled = true
@@ -717,11 +738,9 @@ class StreamProfilingTest {
             // One publisher per queue. Size the pool from the same knob kotlinx.coroutines uses,
             // rather than capping it below the real size: on a larger pool an uncounted worker
             // would still drain the probe and hide a publisher that had moved back to Default.
-            val workers =
-                (
-                    System.getProperty("kotlinx.coroutines.scheduler.core.pool.size")?.toIntOrNull()
-                        ?: Runtime.getRuntime().availableProcessors()
-                ).coerceAtLeast(2)
+            // The companion init gives Dispatchers.IO at least this many slots, so every parked
+            // publisher can start; otherwise the latch times out before the probe can run.
+            val workers = defaultPoolSize
             val parked = CountDownLatch(workers)
             val release = CountDownLatch(1)
             StreamProfiling.onStall = {

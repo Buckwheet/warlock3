@@ -11,6 +11,8 @@ import kotlinx.collections.immutable.toPersistentList
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
@@ -162,6 +164,9 @@ class WraythClient(
     // The lines of the streams scripts are watching; the parse loop skips the rest. Given by a
     // test, to count what is sent.
     private val streamLineFeed: StreamLineFeed = StreamLineFeed(),
+    // Telemetry sinks can block, so each publisher gets its own I/O slot instead of the read loop's.
+    // A test seam, to park a publisher on a chosen dispatcher.
+    private val feedPublisherDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : WarlockClient {
     private val writeContext = ioDispatcher.limitedParallelism(1)
 
@@ -475,7 +480,7 @@ class WraythClient(
                 // Published at schedule time so a test can await the drain before teardown, even when the EOF lands before this body starts.
                 feedStallPublisherStarted = true
                 state.stallPublisher =
-                    scope.launch {
+                    scope.launch(feedPublisherDispatcher.limitedParallelism(1)) {
                         for (queued in state.stalls) {
                             // Our own close stops buffered telemetry; a peer EOF lets it drain.
                             if (!isActive || locallyClosed) break
@@ -543,7 +548,7 @@ class WraythClient(
                 state.stats = FeedStats()
                 if (state.reports.trySend(payload).isSuccess && state.reportPublisher?.isActive != true) {
                     state.reportPublisher =
-                        scope.launch {
+                        scope.launch(feedPublisherDispatcher.limitedParallelism(1)) {
                             coroutineContext.job.invokeOnCompletion { afterFeedPublisherFinished?.invoke() }
                             feedPublisherStarted = true
                             for (p in state.reports) {

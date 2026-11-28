@@ -123,10 +123,10 @@ class WraythFeedProfilingTest {
             FeedProfiling.stallThreshold = Duration.ZERO
             FeedProfiling.onStall = { }
             val socket = IdleSocket()
-            val (client, close) = startClient(socket, ioDispatcher = dispatcher)
+            val (client, close) = startClient(socket, ioDispatcher = dispatcher, feedPublisherDispatcher = dispatcher)
             client.afterFeedStallPublisherFinished = { drained.countDown() }
             // Hold the read loop after it schedules the stall but before the publisher can be run:
-            // a single-worker dispatcher keeps the queued publisher behind this gate.
+            // one worker shared with the publisher keeps the queued job behind this gate.
             client.beforeFeedSampleCommit = {
                 entered.countDown()
                 release.await()
@@ -397,7 +397,8 @@ class WraythFeedProfilingTest {
                 release.await()
             }
             val socket = IdleSocket()
-            val (client, close) = startClient(socket)
+            // One network worker: the read loop must still reach EOF while the sink is parked.
+            val (client, close) = startClient(socket, ioDispatcher = Dispatchers.IO.limitedParallelism(1))
             try {
                 client.connect("key")
                 socket.send("<mode id=\"GAME\"/>")
@@ -429,7 +430,8 @@ class WraythFeedProfilingTest {
                 }
             }
             val socket = IdleSocket()
-            val (client, close) = startClient(socket)
+            // One network worker: the read loop must still reach EOF while the sink is parked.
+            val (client, close) = startClient(socket, ioDispatcher = Dispatchers.IO.limitedParallelism(1))
             try {
                 client.connect("key")
                 socket.send("<mode id=\"GAME\"/>")
@@ -1439,13 +1441,16 @@ class WraythFeedProfilingTest {
             val timerStarted = CountDownLatch(1)
             val timerGate = CompletableDeferred<Unit>()
             FeedProfiling.enabled = true
-            FeedProfiling.reportInterval = 300.milliseconds
+            // Effectively unbounded: the first line must arm a timer, never be reported inline,
+            // however long a slow first parse or dispatch takes.
+            FeedProfiling.reportInterval = 30.seconds
             FeedProfiling.onReport = {
                 reportCount.incrementAndGet()
                 reported.complete(it)
             }
             val socket = IdleSocket()
-            val (client, close) = startClient(socket)
+            // One network worker: the timer parks while the read loop still reaches peer EOF.
+            val (client, close) = startClient(socket, ioDispatcher = Dispatchers.IO.limitedParallelism(1))
             try {
                 // Hold the window's own timer past its deadline, so only the EOF path can resolve it.
                 client.beforeFeedTimerWait = {
@@ -1455,7 +1460,10 @@ class WraythFeedProfilingTest {
                 client.connect("key")
                 socket.send("<mode id=\"GAME\"/>")
                 assertTrue(timerStarted.await(10, TimeUnit.SECONDS), "the window timer never started")
-                // The window's deadline passes while its timer is still parked.
+                // Now that the timer has reached the gate, shorten the interval so the window it
+                // holds becomes overdue while its timer stays parked.
+                FeedProfiling.reportInterval = 300.milliseconds
+                // The window opened at or before the timer started, so this covers its deadline.
                 delay(350.milliseconds)
                 // Peer EOF ends the read loop before the parked timer can publish anything.
                 socket.endInput()
@@ -1506,6 +1514,7 @@ class WraythFeedProfilingTest {
         socket: WarlockSocket,
         registry: WindowRegistry = RecordingWindowRegistry(),
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        feedPublisherDispatcher: CoroutineDispatcher = Dispatchers.IO,
     ): Pair<WraythClient, suspend () -> Unit> {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val tempDir = Files.createTempDirectory("wrayth-feed").toString()
@@ -1522,6 +1531,7 @@ class WraythFeedProfilingTest {
                 ioDispatcher = ioDispatcher,
                 socket = socket,
                 commandListStore = null,
+                feedPublisherDispatcher = feedPublisherDispatcher,
             )
         return client to {
             // Windows' NTFS keeps the log handle open until it is closed explicitly.
