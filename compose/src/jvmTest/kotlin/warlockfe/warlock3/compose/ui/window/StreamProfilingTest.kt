@@ -786,7 +786,9 @@ class StreamProfilingTest {
             val stalls = Collections.synchronizedList(mutableListOf<StreamStallEvent>())
             val messages = Collections.synchronizedList(mutableListOf<String>())
             val flushStall = CompletableDeferred<StreamStallEvent>()
-            val longFlushStall = CompletableDeferred<StreamStallEvent>()
+            // The second flush touches two streams, the first only one: a scheduler delay that
+            // lengthens the first flush can no longer be mistaken for the second.
+            val twoStreamFlushStall = CompletableDeferred<StreamStallEvent>()
             val summary = CompletableDeferred<StreamProfileSnapshot>()
             val publisherParked = CompletableDeferred<Unit>()
             val releasePublisher = CompletableDeferred<Unit>()
@@ -795,8 +797,11 @@ class StreamProfilingTest {
             StreamProfiling.onStall = {
                 stalls += it
                 if (it.label == "flushAll") {
-                    flushStall.complete(it)
-                    if (it.waitedMs >= slowFlush * 1.5) longFlushStall.complete(it)
+                    if (it.queueDepth == 1) {
+                        flushStall.complete(it)
+                    } else if (it.queueDepth == 2) {
+                        twoStreamFlushStall.complete(it)
+                    }
                 } else if (!publisherParked.isCompleted) {
                     // Park on the first op-wait stall, so everything after it queues undrained.
                     publisherParked.complete(Unit)
@@ -841,19 +846,22 @@ class StreamProfilingTest {
                 delay(StreamProfiling.reportInterval.inWholeMilliseconds + 100)
                 queue.submit("closes-window") {}
                 // A slow flush fills the handoff beside the summary; the next one must not inherit
-                // that loss, so give it a duration the first stall cannot be mistaken for.
-                repeat(2) { index ->
-                    val flushMs = if (index == 1) slowFlush * 2 else slowFlush
-                    queue.submit("slow-flush-$index") { queue.scheduleFlush { Thread.sleep(flushMs) } }
-                    withTimeout(10_000) { queue.awaitFlushed() }
+                // that loss, so give it its own stream count: one stream, then two.
+                queue.submit("slow-flush-0") { queue.scheduleFlush { Thread.sleep(slowFlush) } }
+                withTimeout(10_000) { queue.awaitFlushed() }
+                queue.submit("slow-flush-1") {
+                    queue.scheduleFlush { Thread.sleep(slowFlush) }
+                    queue.scheduleFlush { Thread.sleep(slowFlush) }
                 }
+                withTimeout(10_000) { queue.awaitFlushed() }
                 assertFalse(summary.isCompleted, "the summary reached the sink while the publisher was parked")
                 assertFalse(flushStall.isCompleted, "the flush stall reached the sink while the publisher was parked")
-                assertFalse(longFlushStall.isCompleted, "the second flush stall reached the sink while parked")
+                assertFalse(twoStreamFlushStall.isCompleted, "the second flush stall reached the sink while parked")
                 releasePublisher.complete(Unit)
 
-                val reported = withTimeout(5_000) { longFlushStall.await() }
+                val reported = withTimeout(5_000) { twoStreamFlushStall.await() }
                 assertEquals("flushAll", reported.label)
+                assertEquals(2, reported.queueDepth, "the second flush was not the two-stream one: $reported")
                 assertTrue(
                     reported.waitedMs >= slowFlush * 1.5,
                     "the long flush was not timed: ${reported.waitedMs}ms",
@@ -865,14 +873,15 @@ class StreamProfilingTest {
                     stalls.count { it.label != "flushAll" } < queuedOps + 3,
                     "the handoff never overfilled, so independent capacity was not needed: $stalls",
                 )
-                // Neither kind may crowd out the other: both the summary and the stall were logged.
-                assertTrue(
-                    messages.any { "STALL: flushAll" in it },
-                    "the slow flush was never logged: $messages",
-                )
+                // Neither kind may crowd out the other: both the summary and the two-stream flush were
+                // logged, the latter matched to its own stream count rather than to either flush's time.
                 assertTrue(
                     messages.any { " ops in " in it },
                     "the window summary was never logged: $messages",
+                )
+                assertTrue(
+                    messages.any { "STALL: flushAll" in it && "for 2 streams" in it },
+                    "the second flush was never logged with its stream count: $messages",
                 )
             } finally {
                 releasePublisher.complete(Unit)
@@ -880,6 +889,75 @@ class StreamProfilingTest {
                 Logger.setLogWriters(savedWriters)
                 scope.cancel()
             }
+        }
+
+    @Test
+    fun `cancelling the queue while a sink is parked drops its buffered telemetry`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val queue = StreamWorkQueue(scope)
+            val messages = Collections.synchronizedList(mutableListOf<String>())
+            val parked = CompletableDeferred<Unit>()
+            val releaseSink = CompletableDeferred<Unit>()
+            var parkedLabel: String? = null
+            // The publisher logs an item before invoking its sink, so the item that parks it was
+            // already written; the ones queued behind it must never be written after cancellation.
+            StreamProfiling.onStall = { event ->
+                if (parkedLabel == null) {
+                    parkedLabel = event.label
+                    parked.complete(Unit)
+                    runBlocking { releaseSink.await() }
+                }
+            }
+            val savedWriters = Logger.config.logWriterList
+            Logger.setLogWriters(
+                object : LogWriter() {
+                    override fun log(
+                        severity: Severity,
+                        message: String,
+                        tag: String,
+                        throwable: Throwable?,
+                    ) {
+                        if (tag == "StreamWorkQueue") messages += message
+                    }
+                },
+            )
+            val started = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            val queuedOps = 6
+            val scopeJob = scope.coroutineContext[Job]!!
+            try {
+                queue.submit("blocker") {
+                    started.complete(Unit)
+                    gate.await()
+                }
+                started.await()
+                // Each waits behind the blocker past the threshold, so each enqueues an op-wait stall.
+                repeat(queuedOps) { index -> queue.submit("queued-$index") {} }
+                delay(60)
+                gate.complete(Unit)
+                withTimeout(10_000) { parked.await() }
+                // The barrier proves every queued stall is now buffered behind the parked sink.
+                withTimeout(10_000) { queue.awaitFlushed() }
+                scope.cancel()
+            } finally {
+                releaseSink.complete(Unit)
+                // Let the parked publisher return and settle before judging what it wrote.
+                withTimeout(5_000) { scopeJob.join() }
+                Logger.setLogWriters(savedWriters)
+            }
+
+            val parkedItem = parkedLabel
+            assertNotNull(parkedItem)
+            assertTrue(messages.any { "'$parkedItem'" in it }, "the parked item should have been logged: $messages")
+            val leaked =
+                messages.filter { message ->
+                    (0 until queuedOps).any { index ->
+                        val label = "queued-$index"
+                        label != parkedItem && "'$label'" in message
+                    }
+                }
+            assertTrue(leaked.isEmpty(), "buffered telemetry was logged after cancellation: $leaked")
         }
 
     @Test

@@ -108,6 +108,8 @@ class StreamWorkQueue(
                             ?: handoff.flushStalls.tryReceive().getOrNull()
                             ?: handoff.opStalls.tryReceive().getOrNull()
                             ?: break
+                    // Cancellation can arrive while a sink is parked; stop before writing anything else.
+                    if (!isActive) break
                     // Recheck before the write, then again before the sink: a Stop or restart between them must suppress the callback the first check allowed.
                     val live = StreamProfiling.currentSession()
                     if (live.enabled && live.runId == item.runId) {
