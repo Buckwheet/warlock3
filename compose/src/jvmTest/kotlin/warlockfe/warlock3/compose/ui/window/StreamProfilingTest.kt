@@ -431,4 +431,41 @@ class StreamProfilingTest {
                 scope.cancel()
             }
         }
+
+    @Test
+    fun `a flush-only window still reports its flushes with zero-op averages`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val queue = StreamWorkQueue(scope)
+            val reports = Collections.synchronizedList(mutableListOf<StreamProfileSnapshot>())
+            val stalls = Collections.synchronizedList(mutableListOf<StreamStallEvent>())
+            val flushWindow = CompletableDeferred<StreamProfileSnapshot>()
+            StreamProfiling.onReport = {
+                reports += it
+                if (it.ops == 0 && it.flushCount == 1) flushWindow.complete(it)
+            }
+            StreamProfiling.onStall = { stalls += it }
+            val windowMs = StreamProfiling.reportInterval.inWholeMilliseconds + 100
+            try {
+                queue.submit("slow-op") {
+                    // A flush long enough to stall; it is scheduled here but runs after the op.
+                    queue.scheduleFlush { Thread.sleep(windowMs) }
+                    // Finish after the interval, so this op's own report closes the window before
+                    // the flush is recorded; the flush then lands in a window with no ops.
+                    Thread.sleep(windowMs)
+                }
+                // Nothing else is submitted, so only the flush lands in the window the op closed.
+                val window = withTimeout(4 * windowMs) { flushWindow.await() }
+
+                val flush = stalls.firstOrNull { it.label == "flushAll" }
+                assertNotNull(flush, "a slow flush must stall: $stalls")
+                assertTrue(flush.waitedMs >= StreamProfiling.stallThreshold.inWholeMilliseconds)
+                assertTrue(window.avgFlushMs >= StreamProfiling.stallThreshold.inWholeMilliseconds)
+                assertTrue(window.maxFlushMs >= window.avgFlushMs)
+                assertEquals(0.0, window.avgWaitMs, "an op-less window must not average zero ops")
+                assertEquals(0.0, window.avgExecMs, "an op-less window must not average zero ops")
+            } finally {
+                scope.cancel()
+            }
+        }
 }

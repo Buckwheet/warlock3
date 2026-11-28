@@ -5,24 +5,26 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
-/**
- * Instruments the game feed's two stages: parsing a line and dispatching the events it produced (which
- * absorbs trigger/script work and work-queue backpressure). Disabled by default; while off the read
- * loop takes no clock reads and allocates nothing per line.
- */
 object FeedProfiling {
-    // Written from the desktop UI thread and read from every connection's read loop.
+    // The switch and the run it belongs to travel as one value, so a read loop can tell the run it
+    // captured from its successor; every toggle starts a new run.
     @Volatile
-    var enabled: Boolean = false
+    private var session = false to 0L
+
+    fun currentSession(): Pair<Boolean, Long> = session
+
+    var enabled: Boolean
+        get() = session.first
+        set(value) {
+            session = if (session.first == value) session else value to session.second + 1
+        }
 
     @Volatile
     var reportInterval: Duration = 5.seconds
 
-    // A stage this slow is logged at once with a wall-clock timestamp, to line it up with a GC pause.
     @Volatile
     var stallThreshold: Duration = 15.milliseconds
 
-    // Optional consumers, so the desktop performance monitor can surface what the client produces.
     @Volatile
     var onReport: ((FeedProfileSnapshot) -> Unit)? = null
 

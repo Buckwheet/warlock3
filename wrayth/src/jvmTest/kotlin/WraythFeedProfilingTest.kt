@@ -11,14 +11,21 @@ import warlockfe.warlock3.core.prefs.config.ClientConfigStore
 import warlockfe.warlock3.core.prefs.repositories.CharacterRepository
 import warlockfe.warlock3.core.prefs.repositories.ClientSettingRepository
 import warlockfe.warlock3.core.prefs.repositories.LoggingRepository
+import warlockfe.warlock3.core.text.StyledString
 import warlockfe.warlock3.core.util.WarlockDirs
+import warlockfe.warlock3.core.window.TextStream
+import warlockfe.warlock3.core.window.WindowRegistry
 import warlockfe.warlock3.wrayth.network.FeedProfileSnapshot
 import warlockfe.warlock3.wrayth.network.FeedProfiling
 import warlockfe.warlock3.wrayth.network.FeedStallEvent
 import warlockfe.warlock3.wrayth.network.WraythClient
 import java.nio.file.Files
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -47,17 +54,21 @@ class WraythFeedProfilingTest {
             // Report after every line, so the test does not wait out a real reporting window.
             FeedProfiling.reportInterval = Duration.ZERO
             FeedProfiling.onReport = { reports += it }
-            val lines = listOf("<mode id=\"GAME\"/>", "a goblin arrives")
+            // Long enough that the production loop's own clock reads land above a microsecond.
+            val lines = listOf("<mode id=\"GAME\"/>", "<pushBold/>bold text<popBold/>".repeat(200), "a goblin arrives")
 
             runClient(lines)
 
             assertTrue(reports.isNotEmpty(), "the client emitted no feed report")
-            assertEquals(2, reports.sumOf { it.lines }, "every parsed line is counted")
-            assertEquals(33L, reports.sumOf { it.chars }, "every line's characters are counted")
+            assertEquals(lines.size, reports.sumOf { it.lines }, "every parsed line is counted")
+            assertEquals(lines.sumOf { it.length.toLong() }, reports.sumOf { it.chars }, "every line's characters are counted")
             assertTrue(reports.sumOf { it.events } > 0, "parsed events are counted")
-            // Timed by the production read loop, so the fields carry samples rather than zeros.
-            assertTrue(reports.all { it.avgParseUs >= 0.0 && it.avgDispatchUs >= 0.0 })
-            assertEquals("key", reports.first().tag, "the session is labelled by its connection key")
+            // Timed by the production read loop, so hardcoding either average to zero fails here.
+            assertTrue(reports.any { it.avgParseUs > 0.0 }, "no report carried a parse sample")
+            assertTrue(reports.any { it.avgDispatchUs > 0.0 }, "no report carried a dispatch sample")
+            // Before the character is identified, the label must not be the login key.
+            assertEquals("unidentified", reports.first().tag)
+            assertFalse(reports.any { it.tag == "key" }, "the feed report leaked the login key")
         }
 
     @Test
@@ -76,6 +87,53 @@ class WraythFeedProfilingTest {
             assertTrue(stalls.all { it.detail.startsWith("chars=") && it.detail.contains(" events=") })
             // The raw game text (which can hold commands and typed passwords) is never emitted.
             assertFalse(stalls.any { "secret-password" in it.detail })
+            // Nor is the login key, on any rendered surface.
+            assertFalse(stalls.any { it.tag == "key" }, "a feed stall leaked the login key")
+        }
+
+    @Test
+    fun aRestartDuringADispatchKeepsOnlyFreshWork() =
+        runBlocking {
+            val reports = Collections.synchronizedList(mutableListOf<FeedProfileSnapshot>())
+            val stalls = Collections.synchronizedList(mutableListOf<FeedStallEvent>())
+            FeedProfiling.enabled = true
+            FeedProfiling.reportInterval = Duration.ZERO
+            // Everything is a stall, so a dispatch finishing after the restart would be visible.
+            FeedProfiling.stallThreshold = Duration.ZERO
+            FeedProfiling.onReport = { reports += it }
+            FeedProfiling.onStall = { stalls += it }
+            val blockedLine = "a goblin arrives in the blocked line"
+            val freshLine = "ok"
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val run =
+                thread {
+                    runBlocking {
+                        runClient(
+                            listOf("<mode id=\"GAME\"/>", blockedLine, freshLine),
+                            BlockingWindowRegistry(blockedLine, entered, release),
+                        )
+                    }
+                }
+            try {
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "the first line never reached dispatch")
+                // Stop and restart while that line sits in dispatch, so its activation is replaced.
+                FeedProfiling.enabled = false
+                FeedProfiling.enabled = true
+                release.countDown()
+                run.join(10_000)
+            } finally {
+                release.countDown()
+                run.join(5_000)
+            }
+
+            // Only the fresh line's window may report; the blocked line finished under no window.
+            assertFalse(reports.any { it.chars == blockedLine.length.toLong() }, "a stale line fed a report: $reports")
+            assertTrue(reports.any { it.chars == freshLine.length.toLong() }, "the fresh line never reported: $reports")
+            assertFalse(
+                stalls.any { it.stage == "dispatch" && it.detail.startsWith("chars=${blockedLine.length} ") },
+                "a dispatch finishing after Stop published a stall: $stalls",
+            )
         }
 
     @Test
@@ -96,7 +154,10 @@ class WraythFeedProfilingTest {
             assertEquals(0, stalls.get(), "a disabled feed reported a stall")
         }
 
-    private suspend fun runClient(lines: List<String>) {
+    private suspend fun runClient(
+        lines: List<String>,
+        registry: WindowRegistry = RecordingWindowRegistry(),
+    ) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val tempDir = Files.createTempDirectory("wrayth-feed").toString()
         val configStore = ClientConfigStore(tempDir, SystemFileSystem)
@@ -107,7 +168,7 @@ class WraythFeedProfilingTest {
         val client =
             WraythClient(
                 characterRepository = CharacterRepository(configStore),
-                windowRegistry = RecordingWindowRegistry(),
+                windowRegistry = registry,
                 fileLogging = logging,
                 ioDispatcher = Dispatchers.IO,
                 socket = ScriptedSocket(lines),
@@ -126,4 +187,28 @@ class WraythFeedProfilingTest {
             }
         }
     }
+}
+
+/** Blocks [blockedText]'s append to main while dispatch runs, so a test can toggle profiling mid-dispatch. */
+private class BlockingWindowRegistry(
+    private val blockedText: String,
+    private val entered: CountDownLatch,
+    private val release: CountDownLatch,
+) : WindowRegistry by RecordingWindowRegistry() {
+    private val blocked = AtomicBoolean(false)
+
+    override fun getOrCreateStream(name: String): TextStream =
+        object : TextStream by RecordingStream(name) {
+            override suspend fun appendLine(
+                text: StyledString,
+                ignoreWhenBlank: Boolean,
+                showWhenClosed: String?,
+            ) {
+                // The debug stream sees the raw line before parsing; only main's append is dispatch.
+                if (name == "main" && text.toText().contains(blockedText) && blocked.compareAndSet(false, true)) {
+                    entered.countDown()
+                    release.await()
+                }
+            }
+        }
 }

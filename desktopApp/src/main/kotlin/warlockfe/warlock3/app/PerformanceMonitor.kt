@@ -157,7 +157,6 @@ internal class PerformanceMonitor(
         }
     }
 
-    // Feed events carry no run identity of their own, so the enabled switch is all that gates them.
     fun recordFeedReport(snapshot: FeedProfileSnapshot) {
         synchronized(lock) {
             if (!_state.value.enabled) return

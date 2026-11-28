@@ -355,16 +355,20 @@ class WraythClient(
             logger.d { "Sent FE info" }
 
             val protocolHandler = WraythProtocolHandler()
+
             // Feed profiling for this read loop only: single-threaded, and skipped entirely while off.
-            val feedTag = { characterId.value ?: characterName.value ?: key }
-            var feedWindow = TimeSource.Monotonic.markNow()
-            var feedLines = 0
-            var feedChars = 0L
-            var feedEvents = 0
-            var parseSum = Duration.ZERO
-            var parseMax = Duration.ZERO
-            var dispatchSum = Duration.ZERO
-            var dispatchMax = Duration.ZERO
+            class FeedStats {
+                var runId = -1L
+                var window = TimeSource.Monotonic.markNow()
+                var lines = 0
+                var chars = 0L
+                var events = 0
+                var parseSum = Duration.ZERO
+                var parseMax = Duration.ZERO
+                var dispatchSum = Duration.ZERO
+                var dispatchMax = Duration.ZERO
+            }
+            var feed = FeedStats()
 
             fun feedStall(
                 tag: String,
@@ -377,45 +381,40 @@ class WraythClient(
                 val endedAt = Clock.System.now()
                 feedLogger.w { "[$tag] STALL $stage $duration (chars=$chars events=$events) ending $endedAt" }
                 runCatching {
-                    FeedProfiling.onStall?.invoke(
-                        FeedStallEvent(tag, stage, duration.toMillisDouble(), "chars=$chars events=$events", endedAt.toString()),
-                    )
+                    val event = FeedStallEvent(tag, stage, duration.toMillisDouble(), "chars=$chars events=$events", endedAt.toString())
+                    FeedProfiling.onStall?.invoke(event)
                 }
             }
 
-            fun feedReport() {
-                val elapsed = feedWindow.elapsedNow()
+            fun feedReport(
+                session: Pair<Boolean, Long>,
+                tag: String,
+            ) {
+                val elapsed = feed.window.elapsedNow()
                 if (elapsed < FeedProfiling.reportInterval) return
-                if (feedLines > 0 && FeedProfiling.enabled) {
-                    val label = feedTag()
-                    feedLogger.i {
-                        "[$label] $feedLines lines/$feedChars chars/$feedEvents events in $elapsed" +
-                            " | parse avg=${parseSum / feedLines} max=$parseMax | dispatch avg=${dispatchSum / feedLines} max=$dispatchMax"
-                    }
-                    runCatching {
-                        FeedProfiling.onReport?.invoke(
-                            FeedProfileSnapshot(
-                                label,
-                                feedLines,
-                                feedChars,
-                                feedEvents,
-                                elapsed.inWholeMilliseconds,
-                                parseSum.inWholeMicroseconds.toDouble() / feedLines,
-                                parseMax.toMillisDouble(),
-                                dispatchSum.inWholeMicroseconds.toDouble() / feedLines,
-                                dispatchMax.toMillisDouble(),
-                            ),
-                        )
-                    }
+                // Stop or a restart may land while this line ran; only its own run may publish.
+                if (FeedProfiling.currentSession() != session) return
+                feedLogger.i {
+                    "[$tag] ${feed.lines} lines/${feed.chars} chars/${feed.events} events in $elapsed" +
+                        " | parse avg=${feed.parseSum / feed.lines} max=${feed.parseMax}" +
+                        " | dispatch avg=${feed.dispatchSum / feed.lines} max=${feed.dispatchMax}"
                 }
-                feedWindow = TimeSource.Monotonic.markNow()
-                feedLines = 0
-                feedChars = 0
-                feedEvents = 0
-                parseSum = Duration.ZERO
-                parseMax = Duration.ZERO
-                dispatchSum = Duration.ZERO
-                dispatchMax = Duration.ZERO
+                runCatching {
+                    FeedProfiling.onReport?.invoke(
+                        FeedProfileSnapshot(
+                            tag,
+                            feed.lines,
+                            feed.chars,
+                            feed.events,
+                            elapsed.inWholeMilliseconds,
+                            feed.parseSum.inWholeMicroseconds.toDouble() / feed.lines,
+                            feed.parseMax.toMillisDouble(),
+                            feed.dispatchSum.inWholeMicroseconds.toDouble() / feed.lines,
+                            feed.dispatchMax.toMillisDouble(),
+                        ),
+                    )
+                }
+                feed = FeedStats().also { it.runId = session.second }
             }
 
             while (!socket.isClosed) {
@@ -442,28 +441,28 @@ class WraythClient(
                         }
                         logComplete { line }
                         debug(line)
-                        if (FeedProfiling.enabled) {
-                            val tag = feedTag()
-                            val parseMark = TimeSource.Monotonic.markNow()
-                            val events = protocolHandler.parseLine(line)
-                            val parseDuration = parseMark.elapsedNow()
-                            feedLines++
-                            feedChars += line.length
-                            feedEvents += events.size
-                            parseSum += parseDuration
-                            if (parseDuration > parseMax) parseMax = parseDuration
+                        val session = FeedProfiling.currentSession()
+                        if (session.first && feed.runId != session.second) feed = FeedStats().also { it.runId = session.second }
+                        val parseMark = if (session.first) TimeSource.Monotonic.markNow() else null
+                        val events = protocolHandler.parseLine(line)
+                        val dispatchMark = if (session.first) TimeSource.Monotonic.markNow() else null
+                        val parseDuration = parseMark?.elapsedNow() ?: Duration.ZERO
+                        events.forEach { handleEvent(it) }
+                        val dispatchDuration = dispatchMark?.elapsedNow() ?: Duration.ZERO
+                        // A Stop or restart during dispatch leaves this line outside every window.
+                        if (session.first && FeedProfiling.currentSession() == session) {
+                            // Never label a stage with the login key: it is a credential.
+                            val tag = characterId.value ?: characterName.value ?: "unidentified"
+                            feed.lines++
+                            feed.chars += line.length
+                            feed.events += events.size
+                            feed.parseSum += parseDuration
+                            if (parseDuration > feed.parseMax) feed.parseMax = parseDuration
+                            feed.dispatchSum += dispatchDuration
+                            if (dispatchDuration > feed.dispatchMax) feed.dispatchMax = dispatchDuration
                             feedStall(tag, "parse", parseDuration, line.length, events.size)
-                            val dispatchMark = TimeSource.Monotonic.markNow()
-                            events.forEach { handleEvent(it) }
-                            val dispatchDuration = dispatchMark.elapsedNow()
-                            dispatchSum += dispatchDuration
-                            if (dispatchDuration > dispatchMax) dispatchMax = dispatchDuration
                             feedStall(tag, "dispatch", dispatchDuration, line.length, events.size)
-                            feedReport()
-                        } else {
-                            // Default path: no clock read and no allocation per line.
-                            val events = protocolHandler.parseLine(line)
-                            events.forEach { handleEvent(it) }
+                            feedReport(session, tag)
                         }
                     } else {
                         // This is the strange mode to read books and create characters

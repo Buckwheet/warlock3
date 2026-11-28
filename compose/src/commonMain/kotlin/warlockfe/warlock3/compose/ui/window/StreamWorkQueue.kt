@@ -114,7 +114,6 @@ class StreamWorkQueue(
 
     private fun flushAll() {
         if (pendingFlushes.isEmpty()) return
-        // The flush switch and run travel together, so a Stop mid-flush cannot publish into a later run.
         val session = if (StreamProfiling.enabled) StreamProfiling.currentSession() else null
         val mark = if (session != null) TimeSource.Monotonic.markNow() else null
         for (flushable in pendingFlushes) {
@@ -131,7 +130,6 @@ class StreamWorkQueue(
         stats.startRunIfNeeded(session.runId)
         stats.recordFlush(flushDuration)
         if (flushDuration >= StreamProfiling.stallThreshold) {
-            // The stall happened in roughly [now - flushDuration, now]; match that against a JVM pause.
             val endedAt = Clock.System.now()
             logger.w { "[$tag] STALL: flushAll $flushDuration for $flushed streams ending $endedAt" }
             runCatching {
@@ -259,16 +257,16 @@ private class ProfileStats {
         if (elapsed < StreamProfiling.reportInterval) return
         val runId = windowRunId
         val current = StreamProfiling.currentSession()
-        if (count > 0 && current.enabled && current.runId == runId) {
+        // A window can hold flushes but no ops: an op can close the previous window just before one.
+        if ((count > 0 || flushCount > 0) && current.enabled && current.runId == runId) {
             val breakdown =
                 execByLabel.entries
                     .sortedByDescending { it.value }
                     .joinToString(", ") { (label, total) -> "$label x${countByLabel[label]}=$total" }
             logger.i {
-                "[$tag] $count ops in $elapsed | queue-wait avg=${sumWait / count} max=$maxWait" +
-                    " | exec avg=${sumExec / count} max=$maxExec | peakDepth=$maxDepth" +
-                    " | flush $flushCount avg=${if (flushCount > 0) sumFlush / flushCount else Duration.ZERO} max=$maxFlush" +
-                    " | $breakdown"
+                "[$tag] $count ops in $elapsed | queue-wait avg=${sumWait / count.coerceAtLeast(1)} max=$maxWait" +
+                    " | exec avg=${sumExec / count.coerceAtLeast(1)} max=$maxExec | peakDepth=$maxDepth" +
+                    " | flush $flushCount avg=${sumFlush / flushCount.coerceAtLeast(1)} max=$maxFlush | $breakdown"
             }
             // Stop (or a restart) may land while logging; only the run that took these samples publishes.
             if (StreamProfiling.currentSession().runId == runId) {
@@ -279,15 +277,15 @@ private class ProfileStats {
                             tag = tag,
                             ops = count,
                             windowMs = elapsed.inWholeMilliseconds,
-                            avgWaitMs = (sumWait / count).toMillisDouble(),
+                            avgWaitMs = (sumWait / count.coerceAtLeast(1)).toMillisDouble(),
                             maxWaitMs = maxWait.toMillisDouble(),
-                            avgExecMs = (sumExec / count).toMillisDouble(),
+                            avgExecMs = (sumExec / count.coerceAtLeast(1)).toMillisDouble(),
                             maxExecMs = maxExec.toMillisDouble(),
                             peakDepth = maxDepth,
                             topOps = breakdown,
                             runId = runId,
                             flushCount = flushCount,
-                            avgFlushMs = if (flushCount > 0) (sumFlush / flushCount).toMillisDouble() else 0.0,
+                            avgFlushMs = (sumFlush / flushCount.coerceAtLeast(1)).toMillisDouble(),
                             maxFlushMs = maxFlush.toMillisDouble(),
                         ),
                     )
