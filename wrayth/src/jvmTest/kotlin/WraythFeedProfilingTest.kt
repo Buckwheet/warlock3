@@ -37,9 +37,11 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 import kotlin.time.TimeSource
 
 // The parse/dispatch telemetry WraythClient emits for the game feed while profiling is on.
@@ -347,6 +349,9 @@ class WraythFeedProfilingTest {
                 // Not even a timer may be scheduled while the profiler is off.
                 assertEquals(0, client.feedTimerScheduleCount, "a disabled feed armed a timer")
                 assertFalse(client.hasPendingFeedTimer, "a disabled feed left a timer pending")
+                // The read loop committed no samples and started no publisher to drain them.
+                assertEquals(0, client.committedFeedSampleCount, "a disabled feed committed a sample")
+                assertFalse(client.feedPublisherStarted, "a disabled feed started a report publisher")
             } finally {
                 close()
             }
@@ -701,6 +706,58 @@ class WraythFeedProfilingTest {
                 client.afterDisconnectAttempt = null
                 socket.closeGate = null
                 disconnecting?.join(5_000)
+                close()
+            }
+        }
+
+    @Test
+    fun aBlockedServerCloseNoticeDoesNotHoldTheTransportOpen() =
+        runBlocking {
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            // Hold the read loop's server-close notice mid-append, where a full stream queue would.
+            val registry = BlockingWindowRegistry("Connection closed by server.", entered, release)
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket, registry)
+            try {
+                client.connect("key")
+                socket.endInput()
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "the server-close notice was never blocked")
+                // The read loop claimed the disconnect, but its notice is still parked. A local
+                // disconnect must still release the transport and publish that release.
+                client.disconnect()
+                assertTrue(socket.isClosed, "a blocked server-close notice held the transport open")
+                assertTrue(client.disconnected.value, "a blocked server-close notice left the close unpublished")
+            } finally {
+                release.countDown()
+                close()
+            }
+        }
+
+    @Test
+    fun aDispatchStallIsStampedWhenDispatchEnds() =
+        runBlocking {
+            val stalls = Collections.synchronizedList(mutableListOf<FeedStallEvent>())
+            FeedProfiling.enabled = true
+            FeedProfiling.reportInterval = Duration.ZERO
+            FeedProfiling.stallThreshold = Duration.ZERO
+            FeedProfiling.onStall = { stalls += it }
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket)
+            try {
+                // Hold the sample's commit so a timestamp read after it lands visibly later.
+                client.beforeFeedSampleCommit = { Thread.sleep(100) }
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                withTimeout(10.seconds) { while (stalls.none { it.stage == "dispatch" }) delay(10.milliseconds) }
+                val postWaitInstant = Clock.System.now()
+                val dispatchStall = stalls.first { it.stage == "dispatch" }
+                assertTrue(
+                    Instant.parse(dispatchStall.timestamp) < postWaitInstant,
+                    "the dispatch stall was stamped after the commit wait instead of when dispatch ended",
+                )
+            } finally {
+                client.beforeFeedSampleCommit = null
                 close()
             }
         }

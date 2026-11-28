@@ -184,6 +184,9 @@ class WraythClient(
 
     @Volatile internal var committedFeedSampleCount: Int = 0
 
+    // Proves a report publisher actually started; a feed that never reports starts none.
+    @Volatile internal var feedPublisherStarted: Boolean = false
+
     @Volatile internal var afterFeedTimerInstallAttempt: (() -> Unit)? = null
 
     @Volatile internal var afterFeedReportHandled: (() -> Unit)? = null
@@ -410,11 +413,10 @@ class WraythClient(
         val feedLock = Mutex()
         var feed = FeedStats()
         var session = FeedProfiling.currentSession()
-        val feedStall: (String, Duration, Int, Int) -> Unit = stall@{ stage, time, chars, events ->
+        val feedStall: (String, Duration, Int, Int, Instant) -> Unit = stall@{ stage, time, chars, events, endedAt ->
             if (time < FeedProfiling.stallThreshold || feedTimerState.value.first || FeedProfiling.currentSession() != session) return@stall
             // Never label a stage with the login key: it is a credential.
             val tag = characterId.value ?: characterName.value ?: "unidentified"
-            val endedAt = Clock.System.now()
             val detail = "chars=$chars events=$events"
             feedLogger.w { "[$tag] STALL $stage $time ($detail) ending $endedAt" }
             // Retirement or a restart may land while logging; only the live run that emitted this may publish.
@@ -469,6 +471,7 @@ class WraythClient(
                 if (feedReports.trySend(payload).isSuccess && feedPublisher?.isActive != true) {
                     feedPublisher =
                         scope.launch {
+                            feedPublisherStarted = true
                             for (p in feedReports) {
                                 publishFeedReport(p)
                                 afterFeedReportHandled?.invoke()
@@ -543,11 +546,14 @@ class WraythClient(
                         val parseMark = if (session.first) TimeSource.Monotonic.markNow() else null
                         val events = protocolHandler.parseLine(line)
                         val parseDuration = parseMark?.elapsedNow() ?: Duration.ZERO
+                        // Stamped when the stage ends, so a later lock or logging delay cannot shift it.
+                        val parseEndedAt = if (session.first) Clock.System.now() else null
                         // Publish the parse stall before dispatch, which can block on it.
-                        if (session.first) feedStall("parse", parseDuration, line.length, events.size)
+                        if (session.first) feedStall("parse", parseDuration, line.length, events.size, parseEndedAt!!)
                         val dispatchMark = if (session.first) TimeSource.Monotonic.markNow() else null
                         events.forEach { handleEvent(it) }
                         val dispatchDuration = dispatchMark?.elapsedNow() ?: Duration.ZERO
+                        val dispatchEndedAt = if (session.first) Clock.System.now() else null
                         if (session.first && !feedTimerState.value.first && FeedProfiling.currentSession() == session) {
                             var reportKey: Pair<Long, FeedStats>? = null
                             var arm: Pair<Long, FeedStats>? = null
@@ -591,7 +597,7 @@ class WraythClient(
                                 stale?.second?.cancel()
                                 takeFeedReport(key)
                             }
-                            if (committed) feedStall("dispatch", dispatchDuration, line.length, events.size)
+                            if (committed) feedStall("dispatch", dispatchDuration, line.length, events.size, dispatchEndedAt!!)
                         }
                     } else {
                         // This is the strange mode to read books and create characters
@@ -1358,10 +1364,13 @@ class WraythClient(
 
     private suspend fun disconnected() {
         if (claimDisconnect()) {
-            getMainStream().appendLine(
-                StyledString(text = "Connection closed by server.", style = WarlockStyle.Echo),
-            )
+            // Close first: a blocked server-close notice must never hold the transport open.
             closeTransport()
+            scope.launch {
+                getMainStream().appendLine(
+                    StyledString(text = "Connection closed by server.", style = WarlockStyle.Echo),
+                )
+            }
         }
         // Signals that the read loop finished its disconnect path, claimed or not.
         afterDisconnectAttempt?.invoke()
