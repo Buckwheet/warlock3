@@ -830,6 +830,8 @@ class StreamProfilingTest {
             )
             val started = CompletableDeferred<Unit>()
             val gate = CompletableDeferred<Unit>()
+            val burstStarted = CompletableDeferred<Unit>()
+            val burstGate = CompletableDeferred<Unit>()
             val scopeJob = scope.coroutineContext[Job]!!
             try {
                 queue.submit("blocker") {
@@ -837,23 +839,18 @@ class StreamProfilingTest {
                     gate.await()
                 }
                 started.await()
-                // Each of these waits behind the held blocker past the stall threshold, so on their
-                // own they outnumber the handoff's capacity.
-                repeat(queuedOps) { i ->
-                    queue.submit("queued-$i") {
-                        // The first stalls, and the publisher parks on it before the rest queue up.
-                        if (i == 0) withTimeout(10_000) { publisherParked.await() }
-                    }
-                }
+                // The next op waits behind the held blocker past the stall threshold, and the
+                // publisher parks on its stall, so everything below queues undrained.
+                queue.submit("first-stall") {}
                 delay(60)
                 gate.complete(Unit)
                 withTimeout(10_000) { publisherParked.await() }
-                // Close the window while the handoff cannot drain: its summary is queued with its
-                // counters already reset, and the burst's stalls are already waiting behind it.
+                // Queue the two items that must survive *before* the burst: a single shared
+                // DROP_OLDEST buffer would have to drop them to make room for the traffic below.
                 delay(StreamProfiling.reportInterval.inWholeMilliseconds + 100)
                 queue.submit("closes-window") {}
-                // A slow flush fills the handoff beside the summary; the next one must not inherit
-                // that loss, so give it its own stream count: one stream, then two.
+                withTimeout(10_000) { queue.awaitFlushed() }
+                // One stream, then two: the second flush cannot be mistaken for the first by its time.
                 queue.submit("slow-flush-0") { queue.scheduleFlush { Thread.sleep(slowFlush) } }
                 withTimeout(10_000) { queue.awaitFlushed() }
                 queue.submit("slow-flush-1") {
@@ -864,6 +861,19 @@ class StreamProfilingTest {
                 assertFalse(summary.isCompleted, "the summary reached the sink while the publisher was parked")
                 assertFalse(flushStall.isCompleted, "the flush stall reached the sink while the publisher was parked")
                 assertFalse(twoStreamFlushStall.isCompleted, "the second flush stall reached the sink while parked")
+
+                // Now the burst: more op-wait stalls than the op-stall buffer holds, so some of them
+                // must be dropped for the protected items above to survive.
+                queue.submit("burst-blocker") {
+                    burstStarted.complete(Unit)
+                    burstGate.await()
+                }
+                burstStarted.await()
+                repeat(queuedOps) { i -> queue.submit("queued-$i") {} }
+                delay(60)
+                burstGate.complete(Unit)
+                // Its barrier lands behind every burst op, so this returns only once they all ran.
+                withTimeout(10_000) { queue.awaitFlushed() }
                 releasePublisher.complete(Unit)
 
                 val reported = withTimeout(5_000) { twoStreamFlushStall.await() }
@@ -874,21 +884,27 @@ class StreamProfilingTest {
                     "the long flush was not timed: ${reported.waitedMs}ms",
                 )
                 val window = withTimeout(5_000) { summary.await() }
-                assertTrue(window.ops >= queuedOps, "the summary did not cover the burst: ${window.ops} ops")
-                // The publisher drains the burst FIFO, so its final stall proves the burst was
-                // recorded. Then stop it before inspecting the lists it appends to.
+                assertTrue(window.ops >= 3, "the summary did not cover the protected window: ${window.ops} ops")
+                assertTrue(
+                    window.windowMs >= StreamProfiling.reportInterval.inWholeMilliseconds,
+                    "window was only ${window.windowMs}ms",
+                )
+                // The op-stall FIFO drains the burst, so its final stall proves the burst was
+                // recorded. Then stop the publisher before inspecting the lists it appends to.
                 withTimeout(5_000) { lastBurstStall.await() }
                 scope.cancel()
                 withTimeout(5_000) { scopeJob.join() }
                 val recordedStalls = synchronized(stalls) { stalls.toList() }
                 val recordedMessages = synchronized(messages) { messages.toList() }
-                // The burst really did exceed the handoff, or this proves nothing.
+                // The burst really did exceed the op-stall buffer, or this proves nothing.
+                val burstStallsSurvived = recordedStalls.count { it.label.startsWith("queued-") }
                 assertTrue(
-                    recordedStalls.count { it.label != "flushAll" } < queuedOps + 3,
-                    "the handoff never overfilled, so independent capacity was not needed: $recordedStalls",
+                    burstStallsSurvived < queuedOps,
+                    "the op-stall buffer never overfilled: $burstStallsSurvived of $queuedOps survived: $recordedStalls",
                 )
-                // Neither kind may crowd out the other: both the summary and the two-stream flush were
-                // logged, the latter matched to its own stream count rather than to either flush's time.
+                // Neither protected item may be dropped to make room for the burst: both reached their
+                // callbacks (awaited above) and their log lines, the latter matched to its own stream
+                // count rather than to either flush's time.
                 assertTrue(
                     recordedMessages.any { " ops in " in it },
                     "the window summary was never logged: $recordedMessages",
@@ -902,6 +918,7 @@ class StreamProfilingTest {
                     scope.cancel()
                     releasePublisher.complete(Unit)
                     gate.complete(Unit)
+                    burstGate.complete(Unit)
                     withTimeout(5_000) { scopeJob.join() }
                 } finally {
                     Logger.setLogWriters(savedWriters)
