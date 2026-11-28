@@ -180,6 +180,12 @@ class WraythClient(
 
     @Volatile internal var beforeFeedSampleCommit: (() -> Unit)? = null
 
+    @Volatile internal var afterFeedSampleAttempt: (() -> Unit)? = null
+
+    @Volatile internal var committedFeedSampleCount: Int = 0
+
+    @Volatile internal var afterFeedTimerInstallAttempt: (() -> Unit)? = null
+
     @Volatile internal var afterFeedReportHandled: (() -> Unit)? = null
 
     private val feedTimer: Pair<Any, Job>? get() = feedTimerState.value.second
@@ -403,14 +409,14 @@ class WraythClient(
         var feed = FeedStats()
         var session = FeedProfiling.currentSession()
         val feedStall: (String, Duration, Int, Int) -> Unit = stall@{ stage, time, chars, events ->
-            if (time < FeedProfiling.stallThreshold || FeedProfiling.currentSession() != session) return@stall
+            if (time < FeedProfiling.stallThreshold || feedTimerState.value.first || FeedProfiling.currentSession() != session) return@stall
             // Never label a stage with the login key: it is a credential.
             val tag = characterId.value ?: characterName.value ?: "unidentified"
             val endedAt = Clock.System.now()
             val detail = "chars=$chars events=$events"
             feedLogger.w { "[$tag] STALL $stage $time ($detail) ending $endedAt" }
-            // Stop or a restart may land while logging; only the run that emitted this may publish.
-            if (FeedProfiling.currentSession() != session) return@stall
+            // Retirement or a restart may land while logging; only the live run that emitted this may publish.
+            if (feedTimerState.value.first || FeedProfiling.currentSession() != session) return@stall
             val event = FeedStallEvent(tag, stage, time.toMillisDouble(), detail, endedAt.toString(), session.second)
             runCatching { FeedProfiling.onStall?.invoke(event) }
         }
@@ -496,6 +502,7 @@ class WraythClient(
                 val pending = state.second
                 if (state.first || (pending?.first == key && pending.second.isActive)) {
                     job.cancel()
+                    afterFeedTimerInstallAttempt?.invoke()
                     return
                 }
                 if (feedTimerState.compareAndSet(state, false to (key to job))) {
@@ -503,6 +510,7 @@ class WraythClient(
                     pending?.second?.takeIf { it !== job }?.cancel()
                     feedTimerScheduleCount++
                     job.start()
+                    afterFeedTimerInstallAttempt?.invoke()
                     return
                 }
             }
@@ -541,6 +549,7 @@ class WraythClient(
                         if (session.first && !feedTimerState.value.first && FeedProfiling.currentSession() == session) {
                             var reportKey: Pair<Long, FeedStats>? = null
                             var arm: Pair<Long, FeedStats>? = null
+                            var committed = false
                             feedLock.withLock {
                                 beforeFeedSampleCommit?.invoke()
                                 if (feedTimerState.value.first) return@withLock
@@ -551,6 +560,8 @@ class WraythClient(
                                     feed.window = parseMark!!
                                 }
                                 feed.lines++
+                                committed = true
+                                committedFeedSampleCount++
                                 feed.chars += line.length
                                 feed.events += events.size
                                 feed.parseSum += parseDuration
@@ -564,6 +575,7 @@ class WraythClient(
                                     arm = key
                                 }
                             }
+                            afterFeedSampleAttempt?.invoke()
                             // Arm before any sink can park: the timer keeps the window's own deadline.
                             arm?.let { key ->
                                 val installed = feedTimerState.value.second
@@ -577,7 +589,7 @@ class WraythClient(
                                 stale?.second?.cancel()
                                 takeFeedReport(key)
                             }
-                            feedStall("dispatch", dispatchDuration, line.length, events.size)
+                            if (committed) feedStall("dispatch", dispatchDuration, line.length, events.size)
                         }
                     } else {
                         // This is the strange mode to read books and create characters
@@ -1336,25 +1348,28 @@ class WraythClient(
     }
 
     override fun disconnect() {
-        doDisconnect()
+        if (claimDisconnect()) closeTransport()
         scope.launch {
             getMainStream().appendLine(StyledString("Closed connection to server."))
         }
     }
 
     private suspend fun disconnected() {
-        if (!disconnected.value) {
+        if (claimDisconnect()) {
             getMainStream().appendLine(
                 StyledString(text = "Connection closed by server.", style = WarlockStyle.Echo),
             )
+            closeTransport()
         }
-        doDisconnect()
     }
 
-    private fun doDisconnect() {
-        // Retire now: the read loop may still be held in dispatch, and a retired timer blocks new samples.
+    // Retire now: the read loop may still be held in dispatch, and a retired timer blocks new samples.
+    private fun claimDisconnect(): Boolean {
         retireFeedTimer()
-        if (!closeClaimed.compareAndSet(false, true)) return
+        return closeClaimed.compareAndSet(false, true)
+    }
+
+    private fun closeTransport() {
         try {
             socket.close()
         } catch (_: IOException) {
