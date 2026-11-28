@@ -551,7 +551,7 @@ class WraythClient(
                         feed.dispatchMax.toMillisDouble(),
                         current.second,
                     ),
-                    "[$tag] ${feed.lines} lines/${feed.chars} chars/${feed.events} events in $windowElapsed | parse avg=${feed.parseSum / feed.lines} max=${feed.parseMax} | dispatch avg=${feed.dispatchSum / feed.lines} max=${feed.dispatchMax}",
+                    "[WraythFeed] [$tag] ${feed.lines} lines/${feed.chars} chars/${feed.events} events in $windowElapsed | parse avg=${feed.parseSum / feed.lines} max=${feed.parseMax} | dispatch avg=${feed.dispatchSum / feed.lines} max=${feed.dispatchMax}",
                 )
             state.stats = FeedStats()
             // The next window opens at this window's cutoff, so a line still dispatching cannot backdate it.

@@ -328,6 +328,7 @@ class WraythFeedProfilingTest {
             val logging = CountDownLatch(1)
             val release = CountDownLatch(1)
             val freshReported = CountDownLatch(1)
+            val loggedMessages = Collections.synchronizedList(mutableListOf<String>())
             val savedWriters = Logger.config.logWriterList
             Logger.setLogWriters(
                 object : LogWriter() {
@@ -338,6 +339,7 @@ class WraythFeedProfilingTest {
                         throwable: Throwable?,
                     ) {
                         if (tag == "WraythFeed" && " lines/" in message) {
+                            loggedMessages += message
                             logging.countDown()
                             release.await()
                         }
@@ -350,6 +352,10 @@ class WraythFeedProfilingTest {
                 client.connect("key")
                 socket.send("<mode id=\"GAME\"/>")
                 assertTrue(logging.await(10, TimeUnit.SECONDS), "the report never reached the log writer")
+                assertTrue(
+                    loggedMessages.any { it.startsWith("[WraythFeed] ") },
+                    "the periodic line omits the required prefix: $loggedMessages",
+                )
                 // Stop and restart while the old run's payload is waiting to publish.
                 FeedProfiling.enabled = false
                 FeedProfiling.enabled = true

@@ -779,28 +779,46 @@ class StreamProfilingTest {
         }
 
     @Test
-    fun `a burst of op-wait stalls leaves the flush slot for a slow flush`() =
+    fun `a slow flush and the window summary survive a burst of op-wait stalls`() =
         runBlocking {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val queue = StreamWorkQueue(scope)
             val stalls = Collections.synchronizedList(mutableListOf<StreamStallEvent>())
+            val messages = Collections.synchronizedList(mutableListOf<String>())
             val flushStall = CompletableDeferred<StreamStallEvent>()
+            val longFlushStall = CompletableDeferred<StreamStallEvent>()
+            val summary = CompletableDeferred<StreamProfileSnapshot>()
             val publisherParked = CompletableDeferred<Unit>()
             val releasePublisher = CompletableDeferred<Unit>()
+            val slowFlush = 60L
+            StreamProfiling.onReport = { summary.complete(it) }
             StreamProfiling.onStall = {
                 stalls += it
                 if (it.label == "flushAll") {
                     flushStall.complete(it)
+                    if (it.waitedMs >= slowFlush * 1.5) longFlushStall.complete(it)
                 } else if (!publisherParked.isCompleted) {
-                    // Park on the first op-wait stall, so the rest queue behind it in the handoff.
+                    // Park on the first op-wait stall, so everything after it queues undrained.
                     publisherParked.complete(Unit)
                     runBlocking { releasePublisher.await() }
                 }
             }
+            val savedWriters = Logger.config.logWriterList
+            Logger.setLogWriters(
+                object : LogWriter() {
+                    override fun log(
+                        severity: Severity,
+                        message: String,
+                        tag: String,
+                        throwable: Throwable?,
+                    ) {
+                        if (tag == "StreamWorkQueue") messages += message
+                    }
+                },
+            )
             val started = CompletableDeferred<Unit>()
             val gate = CompletableDeferred<Unit>()
             val queuedOps = 12
-            val slowFlush = 60L
             try {
                 queue.submit("blocker") {
                     started.complete(Unit)
@@ -811,33 +829,55 @@ class StreamProfilingTest {
                 // own they outnumber the handoff's capacity.
                 repeat(queuedOps) { i ->
                     queue.submit("queued-$i") {
-                        if (i == queuedOps - 1) queue.scheduleFlush { Thread.sleep(slowFlush) }
+                        // The first stalls, and the publisher parks on it before the rest queue up.
+                        if (i == 0) withTimeout(10_000) { publisherParked.await() }
                     }
                 }
                 delay(60)
                 gate.complete(Unit)
-                // The post-drain flush runs while the parked publisher still holds the handoff.
-                withTimeout(5_000) { queue.awaitFlushed() }
-                withTimeout(5_000) { publisherParked.await() }
-                assertFalse(
-                    flushStall.isCompleted,
-                    "the flush stall reached the sink while op-wait stalls filled the handoff: $stalls",
-                )
+                withTimeout(10_000) { publisherParked.await() }
+                // Close the window while the handoff cannot drain: its summary is queued with its
+                // counters already reset, and the burst's stalls are already waiting behind it.
+                delay(StreamProfiling.reportInterval.inWholeMilliseconds + 100)
+                queue.submit("closes-window") {}
+                // A slow flush fills the handoff beside the summary; the next one must not inherit
+                // that loss, so give it a duration the first stall cannot be mistaken for.
+                repeat(2) { index ->
+                    val flushMs = if (index == 1) slowFlush * 2 else slowFlush
+                    queue.submit("slow-flush-$index") { queue.scheduleFlush { Thread.sleep(flushMs) } }
+                    withTimeout(10_000) { queue.awaitFlushed() }
+                }
+                assertFalse(summary.isCompleted, "the summary reached the sink while the publisher was parked")
+                assertFalse(flushStall.isCompleted, "the flush stall reached the sink while the publisher was parked")
+                assertFalse(longFlushStall.isCompleted, "the second flush stall reached the sink while parked")
                 releasePublisher.complete(Unit)
-                val reported = withTimeout(5_000) { flushStall.await() }
+
+                val reported = withTimeout(5_000) { longFlushStall.await() }
                 assertEquals("flushAll", reported.label)
                 assertTrue(
-                    reported.waitedMs >= slowFlush * 0.8,
-                    "the slow flush was not timed: ${reported.waitedMs}ms",
+                    reported.waitedMs >= slowFlush * 1.5,
+                    "the long flush was not timed: ${reported.waitedMs}ms",
                 )
+                val window = withTimeout(5_000) { summary.await() }
+                assertTrue(window.ops >= queuedOps, "the summary did not cover the burst: ${window.ops} ops")
                 // The burst really did exceed the handoff, or this proves nothing.
                 assertTrue(
-                    stalls.count { it.label != "flushAll" } < queuedOps,
-                    "the handoff never overfilled, so the flush slot was not needed: $stalls",
+                    stalls.count { it.label != "flushAll" } < queuedOps + 3,
+                    "the handoff never overfilled, so independent capacity was not needed: $stalls",
+                )
+                // Neither kind may crowd out the other: both the summary and the stall were logged.
+                assertTrue(
+                    messages.any { "STALL: flushAll" in it },
+                    "the slow flush was never logged: $messages",
+                )
+                assertTrue(
+                    messages.any { " ops in " in it },
+                    "the window summary was never logged: $messages",
                 )
             } finally {
                 releasePublisher.complete(Unit)
                 gate.complete(Unit)
+                Logger.setLogWriters(savedWriters)
                 scope.cancel()
             }
         }

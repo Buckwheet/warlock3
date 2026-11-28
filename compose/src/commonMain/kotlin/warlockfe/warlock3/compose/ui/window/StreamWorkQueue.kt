@@ -26,9 +26,6 @@ import kotlin.time.TimeSource
 // is well under one frame, while still collapsing a deep burst's hundreds of publishes into a few.
 private const val MAX_OPS_BETWEEN_FLUSHES = 256
 
-// One telemetry slot is reserved for a flush stall, so a burst of op-wait stalls cannot crowd it out.
-private const val TELEMETRY_CAPACITY = 8
-
 private fun Duration.toMillisDouble(): Double = inWholeMicroseconds / 1000.0
 
 @OptIn(ExperimentalAtomicApi::class, ExperimentalTime::class)
@@ -71,61 +68,59 @@ class StreamWorkQueue(
     private val stats = ProfileStats()
 
     // Created on first use, so a queue that never reports allocates no channel and no coroutine.
-    @Volatile private var telemetryChannel: Channel<StreamTelemetry>? = null
+    @Volatile private var telemetry: TelemetryHandoff? = null
     private var telemetryPublisher: Job? = null
 
     // Test seam: fires after each telemetry item is handled.
     @Volatile internal var afterTelemetryHandled: (() -> Unit)? = null
 
-    // Telemetry items queued or being published, so op-wait stalls can stop one slot short.
-    private val telemetryInHandoff = AtomicInt(0)
-
     // Completed telemetry is published off the consumer: a blocked writer or sink cannot stall it.
     private fun enqueueTelemetry(item: StreamTelemetry) {
-        val channel =
-            telemetryChannel ?: Channel<StreamTelemetry>(TELEMETRY_CAPACITY).also {
-                telemetryChannel = it
+        val handoff =
+            telemetry ?: TelemetryHandoff().also {
+                telemetry = it
                 if (scope.isActive) telemetryPublisher = publishTelemetry(it) else it.close()
             }
-        // Manual drop-oldest, except that only a summary or a flush stall may use the last slot: a
-        // burst of op-wait stalls leaves it free for the flush the window is summarized from.
-        val reserved = item.flushStall || item.report != null
-        val accepted = telemetryInHandoff.incrementAndFetch()
-        if (!reserved && accepted > TELEMETRY_CAPACITY - 1) {
-            telemetryInHandoff.decrementAndFetch()
-            return
-        }
-        if (channel.trySend(item).isSuccess) return
-        // A summary makes room by evicting one queued item, so a stall burst cannot lose the window
-        // the consumer just reset. A flush stall keeps its reserved slot or drops itself.
-        if (item.report != null) {
-            if (channel.tryReceive().isSuccess) telemetryInHandoff.decrementAndFetch()
-            if (channel.trySend(item).isSuccess) return
-        }
-        telemetryInHandoff.decrementAndFetch()
+        // Each kind has its own bounded buffer, so a burst of op-wait stalls can neither crowd out a
+        // flush stall nor evict the summary of the window those stalls filled. The signal only marks
+        // that something is waiting, so coalescing it loses no item.
+        val target =
+            when {
+                item.report != null -> handoff.reports
+                item.flushStall -> handoff.flushStalls
+                else -> handoff.opStalls
+            }
+        target.trySend(item)
+        handoff.signal.trySend(Unit)
     }
 
     // Runs on a blocking-aware dispatcher, tied to the queue's scope: a parked sink must not hold a
     // worker the stream consumers need, or a few stuck sinks would stop every queue from draining.
     // Each publisher gets its own one-slot view, so parked sinks cannot occupy the shared IO workers
     // that Wrayth uses for its socket reader and peer EOF observer.
-    private fun publishTelemetry(channel: Channel<StreamTelemetry>) =
+    private fun publishTelemetry(handoff: TelemetryHandoff) =
         scope.launch(Dispatchers.IO.limitedParallelism(1)) {
-            for (item in channel) {
+            for (wakeup in handoff.signal) {
                 if (!isActive) break
-                // Recheck before the write, then again before the sink: a Stop or restart between them must suppress the callback the first check allowed.
-                val live = StreamProfiling.currentSession()
-                if (live.enabled && live.runId == item.runId) {
-                    runCatching { if (item.stall != null) logger.w { item.message } else logger.i { item.message } }
-                    if (isActive && StreamProfiling.currentSession() == live) {
-                        runCatching {
-                            item.report?.let { StreamProfiling.onReport?.invoke(it) }
-                                ?: item.stall?.let { StreamProfiling.onStall?.invoke(it) }
+                while (true) {
+                    val item =
+                        handoff.reports.tryReceive().getOrNull()
+                            ?: handoff.flushStalls.tryReceive().getOrNull()
+                            ?: handoff.opStalls.tryReceive().getOrNull()
+                            ?: break
+                    // Recheck before the write, then again before the sink: a Stop or restart between them must suppress the callback the first check allowed.
+                    val live = StreamProfiling.currentSession()
+                    if (live.enabled && live.runId == item.runId) {
+                        runCatching { if (item.stall != null) logger.w { item.message } else logger.i { item.message } }
+                        if (isActive && StreamProfiling.currentSession() == live) {
+                            runCatching {
+                                item.report?.let { StreamProfiling.onReport?.invoke(it) }
+                                    ?: item.stall?.let { StreamProfiling.onStall?.invoke(it) }
+                            }
                         }
                     }
+                    afterTelemetryHandled?.invoke()
                 }
-                telemetryInHandoff.decrementAndFetch()
-                afterTelemetryHandled?.invoke()
             }
         }
 
@@ -153,7 +148,7 @@ class StreamWorkQueue(
         // If the consumer stops (its scope is cancelled) while barriers are still pending, fail their
         // awaiters instead of leaving awaitFlushed() suspended forever.
         consumer.invokeOnCompletion { cause ->
-            telemetryChannel?.close()
+            telemetry?.close()
             while (pendingBarriers.isNotEmpty()) {
                 pendingBarriers.removeFirst().completeExceptionally(
                     cause ?: CancellationException("StreamWorkQueue stopped"),
@@ -269,6 +264,22 @@ private class StreamTelemetry(
     val report: StreamProfileSnapshot? = null,
     val flushStall: Boolean = false,
 )
+
+// One bounded buffer per telemetry kind plus a conflated wakeup: a burst in one kind cannot evict
+// another kind's item, and a coalesced signal still wakes the publisher for whatever is waiting.
+private class TelemetryHandoff {
+    val reports = Channel<StreamTelemetry>(4, BufferOverflow.DROP_OLDEST)
+    val flushStalls = Channel<StreamTelemetry>(4, BufferOverflow.DROP_OLDEST)
+    val opStalls = Channel<StreamTelemetry>(8, BufferOverflow.DROP_OLDEST)
+    val signal = Channel<Unit>(Channel.CONFLATED)
+
+    fun close() {
+        signal.close()
+        reports.close()
+        flushStalls.close()
+        opStalls.close()
+    }
+}
 
 // Accumulates work-queue timings and periodically logs a summary. Single-consumer-thread only.
 private class ProfileStats {
