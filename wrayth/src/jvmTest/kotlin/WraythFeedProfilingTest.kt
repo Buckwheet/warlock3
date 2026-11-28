@@ -64,7 +64,10 @@ class WraythFeedProfilingTest {
             // Long enough that the production loop's own clock reads land above a microsecond.
             val lines = listOf("<mode id=\"GAME\"/>", "<pushBold/>bold text<popBold/>".repeat(200), "a goblin arrives")
 
-            runClient(lines)
+            // Publication is off the read loop, so a report can land just after the socket closes.
+            runClient(lines) {
+                withTimeout(5.seconds) { while (reports.size < lines.size) delay(10.milliseconds) }
+            }
 
             assertTrue(reports.isNotEmpty(), "the client emitted no feed report")
             assertEquals(lines.size, reports.sumOf { it.lines }, "every parsed line is counted")
@@ -121,7 +124,11 @@ class WraythFeedProfilingTest {
                         runClient(
                             listOf("<mode id=\"GAME\"/>", blockedLine, freshLine),
                             BlockingWindowRegistry(blockedLine, entered, release),
-                        )
+                        ) {
+                            withTimeout(10.seconds) {
+                                while (reports.none { it.chars == freshLine.length.toLong() }) delay(10.milliseconds)
+                            }
+                        }
                     }
                 }
             try {
@@ -224,6 +231,96 @@ class WraythFeedProfilingTest {
             } finally {
                 release.countDown()
                 Logger.setLogWriters(savedWriters)
+                close()
+            }
+        }
+
+    @Test
+    fun aRestartDropsSamplesLeftUnreportedAtStop() =
+        runBlocking {
+            val reports = Collections.synchronizedList(mutableListOf<FeedProfileSnapshot>())
+            FeedProfiling.enabled = true
+            // Long enough that the stopped run's completed line is still waiting to report.
+            FeedProfiling.reportInterval = 30.seconds
+            FeedProfiling.onReport = { reports += it }
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket)
+            try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                // The armed timer proves the line's sample is already in the stopped run's window.
+                withTimeout(5.seconds) { while (client.feedTimerScheduleCount == 0) delay(10.milliseconds) }
+                // Stop with that window still unreported, then Start a fresh run.
+                FeedProfiling.enabled = false
+                FeedProfiling.enabled = true
+                FeedProfiling.reportInterval = Duration.ZERO
+                socket.send("ok")
+                withTimeout(10.seconds) { while (reports.isEmpty()) delay(10.milliseconds) }
+                assertEquals(1, reports.single().lines, "the stopped run's line was carried into the fresh report")
+                assertEquals(2L, reports.single().chars, "the fresh report carried the stopped run's characters")
+            } finally {
+                close()
+            }
+        }
+
+    @Test
+    fun anIdleWindowReportsWhileItsDispatchStallSinkIsParked() =
+        runBlocking {
+            val reported = CountDownLatch(1)
+            FeedProfiling.enabled = true
+            // Long enough that only the window's own timer can publish it.
+            FeedProfiling.reportInterval = 300.milliseconds
+            FeedProfiling.stallThreshold = Duration.ZERO
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            FeedProfiling.onStall = {
+                // Park the dispatch sink only; parse stalls return immediately.
+                if (it.stage == "dispatch") {
+                    entered.countDown()
+                    release.await()
+                }
+            }
+            FeedProfiling.onReport = { reported.countDown() }
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket)
+            try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "the dispatch stall sink was never called")
+                // The sink is parked and the socket idle: the timer armed before the sink must still fire.
+                assertTrue(reported.await(10, TimeUnit.SECONDS), "a parked stall sink delayed the window's report")
+                assertEquals(1L, release.count, "the report waited for the sink to return")
+            } finally {
+                release.countDown()
+                close()
+            }
+        }
+
+    @Test
+    fun aParkedReportDoesNotHoldTheConnectionOpen() =
+        runBlocking {
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            FeedProfiling.enabled = true
+            // A zero window publishes the line's report before the socket can go quiet.
+            FeedProfiling.reportInterval = Duration.ZERO
+            FeedProfiling.onReport = {
+                entered.countDown()
+                release.await()
+            }
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket)
+            try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "the report sink was never called")
+                // Server-side EOF while the sink is parked: teardown must not wait for the callback.
+                socket.endInput()
+                withTimeout(5.seconds) { while (!socket.isClosed) delay(10.milliseconds) }
+                assertTrue(socket.isClosed, "the parked report held the socket open")
+                assertEquals(1L, release.count, "the socket closed only after the report returned")
+            } finally {
+                release.countDown()
                 close()
             }
         }
@@ -446,11 +543,14 @@ class WraythFeedProfilingTest {
     private suspend fun runClient(
         lines: List<String>,
         registry: WindowRegistry = RecordingWindowRegistry(),
+        afterDisconnect: suspend () -> Unit = {},
     ) {
         val (client, close) = startClient(ScriptedSocket(lines), registry)
         try {
             client.connect("key")
             withTimeout(10.seconds) { client.disconnected.first { it } }
+            // Publishing runs off the read loop; the caller can wait for it before this scope closes.
+            afterDisconnect()
         } finally {
             close()
         }
@@ -519,6 +619,11 @@ private class IdleSocket : WarlockSocket {
 
     fun send(line: String) {
         incoming.trySend(line)
+    }
+
+    /** Reports the server's end of stream without closing the socket itself. */
+    fun endInput() {
+        incoming.close()
     }
 
     override var isClosed: Boolean = false

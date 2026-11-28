@@ -10,6 +10,7 @@ import kotlinx.collections.immutable.toPersistentHashSet
 import kotlinx.collections.immutable.toPersistentList
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
@@ -165,15 +166,12 @@ class WraythClient(
     private val feedLogger = Logger.withTag("WraythFeed")
 
     // The idle-window timer and the (run, window) it serves, armed only while an enabled run has samples.
-    @Volatile
-    private var feedTimer: Pair<Any, Job>? = null
+    @Volatile private var feedTimer: Pair<Any, Job>? = null
 
     // How many idle timers have been armed; a test hook proving a disabled feed starts none.
-    @Volatile
-    internal var feedTimerScheduleCount: Int = 0
+    @Volatile internal var feedTimerScheduleCount: Int = 0
 
-    internal val hasPendingFeedTimer: Boolean
-        get() = feedTimer?.second?.isActive == true
+    internal val hasPendingFeedTimer: Boolean get() = feedTimer?.second?.isActive == true
 
     private val newLinePattern = Regex("\r?\n")
 
@@ -377,7 +375,6 @@ class WraythClient(
             var dispatchMax = Duration.ZERO
         }
 
-        // A completed window's immutable payload, handed to a publisher that runs off the read loop.
         class FeedReport(
             val snapshot: FeedProfileSnapshot,
             val logMessage: String,
@@ -404,11 +401,9 @@ class WraythClient(
             feedLock.withLock {
                 val current = FeedProfiling.currentSession()
                 val elapsed = feed.window.elapsedNow()
-                if (!current.first || feed.lines == 0 || elapsed < FeedProfiling.reportInterval || feed.runId != current.second ||
-                    (key != null && (key.first != feed.runId || key.second !== feed))
-                ) {
-                    return@withLock null
-                }
+                val stale = key != null && (key.first != feed.runId || key.second !== feed)
+                val ready = elapsed >= FeedProfiling.reportInterval
+                if (!current.first || feed.lines == 0 || !ready || feed.runId != current.second || stale) return@withLock null
                 val tag = characterId.value ?: characterName.value ?: "unidentified"
                 val payload =
                     FeedReport(
@@ -433,14 +428,16 @@ class WraythClient(
         // Logging and the callback run here, off the lock, so a slow sink never delays the read loop.
         fun publishFeedReport(payload: FeedReport) {
             feedLogger.i { payload.logMessage }
-            // Stop or a restart may land while logging; only the run that emitted this may publish.
             val current = FeedProfiling.currentSession()
             if (!current.first || current.second != payload.snapshot.runId) return
             runCatching { FeedProfiling.onReport?.invoke(payload.snapshot) }
         }
 
         val feedReports = Channel<FeedReport>(Channel.UNLIMITED)
-        val feedPublisher = scope.launch { for (payload in feedReports) publishFeedReport(payload) }
+        // Started by the first payload, so a run that never reports starts no coroutine at all.
+        val feedPublisher = scope.launch(start = CoroutineStart.LAZY) { for (p in feedReports) publishFeedReport(p) }
+
+        fun enqueueReport(payload: FeedReport) = feedReports.trySend(payload).also { feedPublisher.start() }
 
         // A single-shot timer for one window's own deadline, bound to the (run, window) that armed it.
         fun armFeedTimer(
@@ -452,7 +449,7 @@ class WraythClient(
             feedTimer = key to
                 scope.launch {
                     val changed = withTimeoutOrNull(remaining) { FeedProfiling.sessionFlow.first { it.second != key.first } }
-                    if (changed == null) takeFeedReport(key)?.let { feedReports.trySend(it) }
+                    if (changed == null) takeFeedReport(key)?.let(::enqueueReport)
                 }
         }
 
@@ -490,8 +487,9 @@ class WraythClient(
                             var reportKey: Pair<Long, FeedStats>? = null
                             var arm: Pair<Pair<Long, FeedStats>, Duration>? = null
                             feedLock.withLock {
-                                // A run's first line opens its window before parse, so the deadline starts with that work.
+                                // A fresh run replaces the whole accumulator; its first line opens the window before parse.
                                 if (feed.runId != session.second || feed.lines == 0) {
+                                    feed = FeedStats()
                                     feed.runId = session.second
                                     feed.window = parseMark!!
                                 }
@@ -506,13 +504,17 @@ class WraythClient(
                                 val remaining = FeedProfiling.reportInterval - feed.window.elapsedNow()
                                 if (remaining <= Duration.ZERO) reportKey = key else arm = key to remaining.coerceAtLeast(1.milliseconds)
                             }
-                            // Outside the lock: a slow stall sink must not hold up the next line.
-                            feedStall("dispatch", dispatchDuration, line.length, events.size)
-                            reportKey?.let { key -> takeFeedReport(key)?.let { feedReports.trySend(it) } }
+                            // Arm before any sink can park: the timer keeps the window's own deadline.
                             arm?.let { (key, remaining) ->
                                 val armed = feedTimer
                                 if (armed?.first != key || armed.second.isActive != true) armFeedTimer(key, remaining)
                             }
+                            // An overdue window is taken by the read loop, so its timer must not publish it twice.
+                            reportKey?.let { key ->
+                                feedTimer?.second?.cancel()
+                                takeFeedReport(key)?.let(::enqueueReport)
+                            }
+                            feedStall("dispatch", dispatchDuration, line.length, events.size)
                         }
                     } else {
                         // This is the strange mode to read books and create characters
@@ -557,8 +559,7 @@ class WraythClient(
                 feedTimer?.second?.cancel()
                 feedReports.close()
             }
-            // Measured windows publish before the closure is announced, never after it.
-            feedPublisher.join()
+            // Teardown never waits on the publisher: a parked report sink must not hold a socket open.
             disconnected()
         }
     }
