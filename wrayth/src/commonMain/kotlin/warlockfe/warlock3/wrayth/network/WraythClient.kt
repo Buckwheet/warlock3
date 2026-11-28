@@ -167,19 +167,19 @@ class WraythClient(
 
     private val feedLogger = Logger.withTag("WraythFeed")
 
-    // (retired, (key, job)): the idle-window timer and the (run, window) it serves. Registration and
-    // retirement share one atomic value, so a disconnect cannot cancel the old timer and miss a new one.
+    // (retired, (key, job)): the idle-window timer; retirement and registration share one atomic value.
     private val feedTimerState = MutableStateFlow<Pair<Boolean, Pair<Any, Job>?>>(false to null)
 
     // How many idle timers have been armed; a test hook proving a disabled feed starts none.
     @Volatile internal var feedTimerScheduleCount: Int = 0
 
-    // Test hooks: pause registration before the job is installed, and delay the timer's own startup.
+    // Test hooks: pause registration before the job is installed, delay the timer's start, gate a sample.
     @Volatile internal var beforeFeedTimerInstall: (() -> Unit)? = null
 
     @Volatile internal var beforeFeedTimerWait: (suspend () -> Unit)? = null
 
-    // Test hook: signalled after the publisher has handled a queued report, published or dropped.
+    @Volatile internal var beforeFeedSampleCommit: (() -> Unit)? = null
+
     @Volatile internal var afterFeedReportHandled: (() -> Unit)? = null
 
     private val feedTimer: Pair<Any, Job>? get() = feedTimerState.value.second
@@ -324,6 +324,7 @@ class WraythClient(
 
     private val _disconnected = MutableStateFlow(false)
     override val disconnected = _disconnected.asStateFlow()
+    private val closeClaimed = MutableStateFlow(false)
 
     private var delta: Duration = 0.seconds
 
@@ -437,6 +438,7 @@ class WraythClient(
                 val elapsed = feed.window.elapsedNow()
                 val stale = key != null && (key.first != feed.runId || key.second !== feed)
                 val ready = elapsed >= FeedProfiling.reportInterval
+                if (feedTimerState.value.first) return@withLock null
                 if (!current.first || feed.lines == 0 || !ready || feed.runId != current.second || stale) return@withLock null
                 val tag = characterId.value ?: characterName.value ?: "unidentified"
                 val payload =
@@ -540,6 +542,8 @@ class WraythClient(
                             var reportKey: Pair<Long, FeedStats>? = null
                             var arm: Pair<Long, FeedStats>? = null
                             feedLock.withLock {
+                                beforeFeedSampleCommit?.invoke()
+                                if (feedTimerState.value.first) return@withLock
                                 // A fresh run replaces the whole accumulator; its first line opens the window before parse.
                                 if (feed.runId != session.second || feed.lines == 0) {
                                     feed = FeedStats()
@@ -1348,9 +1352,9 @@ class WraythClient(
     }
 
     private fun doDisconnect() {
-        // Retire the feed timer as soon as disconnect starts: the read loop may still be held in
-        // dispatch, and a retired timer already blocks new samples and idle timers.
+        // Retire now: the read loop may still be held in dispatch, and a retired timer blocks new samples.
         retireFeedTimer()
+        if (!closeClaimed.compareAndSet(false, true)) return
         try {
             socket.close()
         } catch (_: IOException) {

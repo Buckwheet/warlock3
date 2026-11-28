@@ -546,9 +546,8 @@ class WraythFeedProfilingTest {
             val socket = IdleSocket()
             val (client, close) = startClient(socket)
             var publishedAtClose: Boolean? = null
-            // The read loop can close the socket again on its way out; only the first close matters.
-            val firstClose = AtomicBoolean(false)
-            socket.onClose = { if (firstClose.compareAndSet(false, true)) publishedAtClose = client.disconnected.value }
+            // The explicit disconnect owns the close; the read loop must not report its completion.
+            socket.onClose = { publishedAtClose = client.disconnected.value }
             try {
                 client.connect("key")
                 client.disconnect()
@@ -559,6 +558,43 @@ class WraythFeedProfilingTest {
                 assertTrue(socket.isClosed, "the socket was never closed")
             } finally {
                 socket.onClose = null
+                close()
+            }
+        }
+
+    @Test
+    fun theReadLoopDoesNotPublishWhileTheCloseOwnerIsClosing() =
+        runBlocking {
+            val registry = RecordingWindowRegistry()
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket, registry)
+            val closing = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            // The first close reports itself closed, then holds teardown open like a busy transport.
+            socket.closeGate = {
+                closing.countDown()
+                release.await()
+            }
+            var disconnecting: Thread? = null
+            try {
+                client.connect("key")
+                disconnecting = thread { client.disconnect() }
+                assertTrue(closing.await(10, TimeUnit.SECONDS), "the first close never started")
+                // The read loop wakes, announces the server's close, and finds the close already owned.
+                withTimeout(10.seconds) {
+                    while (registry.lines("main").none { "Connection closed by server." in it }) delay(10.milliseconds)
+                }
+                // It has now run its whole disconnect path while the owner still holds the transport.
+                delay(500.milliseconds)
+                assertFalse(client.disconnected.value, "a racing read loop published disconnected before close returned")
+                release.countDown()
+                disconnecting.join(10_000)
+                withTimeout(10.seconds) { client.disconnected.first { it } }
+                assertTrue(client.disconnected.value, "the close owner never published completion")
+            } finally {
+                release.countDown()
+                socket.closeGate = null
+                disconnecting?.join(5_000)
                 close()
             }
         }
@@ -663,6 +699,49 @@ class WraythFeedProfilingTest {
                 client.afterFeedReportHandled = null
                 release.countDown()
                 Logger.setLogWriters(savedWriters)
+                close()
+            }
+        }
+
+    @Test
+    fun aPendingSampleDoesNotCommitAfterRetirement() =
+        runBlocking {
+            val reports = AtomicInteger()
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val dispatched = CountDownLatch(1)
+            val retiredLine = "a goblin arrives in the retired line"
+            FeedProfiling.enabled = true
+            // A zero window would report the pending sample the moment it committed.
+            FeedProfiling.reportInterval = Duration.ZERO
+            FeedProfiling.stallThreshold = Duration.ZERO
+            FeedProfiling.onReport = { reports.incrementAndGet() }
+            FeedProfiling.onStall = {
+                if (it.stage == "dispatch" && it.detail.startsWith("chars=${retiredLine.length} ")) dispatched.countDown()
+            }
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket)
+            try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                // Let the mode line's own sample commit and report before gating the next one.
+                withTimeout(10.seconds) { while (reports.get() == 0) delay(10.milliseconds) }
+                client.beforeFeedSampleCommit = {
+                    entered.countDown()
+                    release.await()
+                }
+                socket.send(retiredLine)
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "the sample never reached its commit gate")
+                // Retire the read loop while its pending sample waits to commit.
+                client.disconnect()
+                release.countDown()
+                assertTrue(dispatched.await(10, TimeUnit.SECONDS), "the read loop never finished the sample")
+                // Any report the sample would have queued has had time to reach the publisher.
+                delay(500.milliseconds)
+                assertEquals(1, reports.get(), "a sample that committed after retirement was reported")
+            } finally {
+                release.countDown()
+                client.beforeFeedSampleCommit = null
                 close()
             }
         }
@@ -785,8 +864,13 @@ private class IdleSocket : WarlockSocket {
     override var isClosed: Boolean = false
         private set
 
-    /** Runs at the top of [close], so a test can observe state before the transport is released. */
+    /** Runs at the top of the first [close], so a test can observe state before the transport is released. */
     var onClose: (() -> Unit)? = null
+
+    /** Runs after the socket reports itself closed but before [close] returns, holding teardown open. */
+    var closeGate: (() -> Unit)? = null
+
+    private val closed = AtomicBoolean(false)
 
     override suspend fun connect(
         host: String,
@@ -802,9 +886,13 @@ private class IdleSocket : WarlockSocket {
     override suspend fun write(text: String) = Unit
 
     override fun close() {
+        // Like NetworkSocket: the first close reports itself closed and then tears down; a later one
+        // returns at once, so a read loop racing it cannot wait on teardown it does not own.
+        if (!closed.compareAndSet(false, true)) return
         onClose?.invoke()
         isClosed = true
         // Unblock a read loop waiting for the next line, as a real closed socket would.
         incoming.close()
+        closeGate?.invoke()
     }
 }
