@@ -520,54 +520,60 @@ class WraythClient(
             runCatching { FeedProfiling.onReport?.invoke(payload.snapshot) }
         }
 
+        // The lock body, so the read loop can close an expired window it is about to outlive.
+        fun takeFeedReportLocked(
+            state: FeedState,
+            key: Pair<Long, FeedStats>? = null,
+        ): FeedReport? {
+            val feed = state.stats
+            val current = FeedProfiling.currentSession()
+            val elapsed = (feed.window ?: return null).elapsedNow()
+            val stale = key != null && (key.first != feed.runId || key.second !== feed)
+            val ready = elapsed >= FeedProfiling.reportInterval
+            if (feedTimerState.value.first) return null
+            if (!current.first || feed.lines == 0 || !ready || feed.runId != current.second || stale) return null
+            val tag = characterId.value ?: characterName.value ?: "unidentified"
+            val payload =
+                FeedReport(
+                    FeedProfileSnapshot(
+                        tag,
+                        feed.lines,
+                        feed.chars,
+                        feed.events,
+                        elapsed.inWholeMilliseconds,
+                        feed.parseSum.inWholeMicroseconds.toDouble() / feed.lines,
+                        feed.parseMax.toMillisDouble(),
+                        feed.dispatchSum.inWholeMicroseconds.toDouble() / feed.lines,
+                        feed.dispatchMax.toMillisDouble(),
+                        current.second,
+                    ),
+                    "[$tag] ${feed.lines} lines/${feed.chars} chars/${feed.events} events in $elapsed | parse avg=${feed.parseSum / feed.lines} max=${feed.parseMax} | dispatch avg=${feed.dispatchSum / feed.lines} max=${feed.dispatchMax}",
+                )
+            state.stats = FeedStats()
+            // The next window opens at this window's cutoff, so a line still dispatching cannot backdate it.
+            state.stats.runId = current.second
+            state.stats.window = feed.window?.plus(FeedProfiling.reportInterval)
+            if (state.reports.trySend(payload).isSuccess && state.reportPublisher?.isActive != true) {
+                state.reportPublisher =
+                    scope.launch(feedPublisherDispatcher.limitedParallelism(1)) {
+                        coroutineContext.job.invokeOnCompletion { afterFeedPublisherFinished?.invoke() }
+                        feedPublisherStarted = true
+                        for (p in state.reports) {
+                            // Our own close stops buffered telemetry; a peer EOF lets it drain.
+                            if (!isActive || locallyClosed) break
+                            publishFeedReport(p) { isActive }
+                            afterFeedReportHandled?.invoke()
+                        }
+                    }
+            }
+            if (locallyClosed) retireFeedPublishers?.invoke()
+            return payload
+        }
+
         // Takes a completed window under the feed lock; [key] pins the (run, window) a timer was armed for.
         suspend fun takeFeedReport(key: Pair<Long, FeedStats>? = null): FeedReport? {
             val state = feedState ?: return null
-            return state.lock.withLock {
-                val feed = state.stats
-                val current = FeedProfiling.currentSession()
-                val elapsed = (feed.window ?: return@withLock null).elapsedNow()
-                val stale = key != null && (key.first != feed.runId || key.second !== feed)
-                val ready = elapsed >= FeedProfiling.reportInterval
-                if (feedTimerState.value.first) return@withLock null
-                if (!current.first || feed.lines == 0 || !ready || feed.runId != current.second || stale) return@withLock null
-                val tag = characterId.value ?: characterName.value ?: "unidentified"
-                val payload =
-                    FeedReport(
-                        FeedProfileSnapshot(
-                            tag,
-                            feed.lines,
-                            feed.chars,
-                            feed.events,
-                            elapsed.inWholeMilliseconds,
-                            feed.parseSum.inWholeMicroseconds.toDouble() / feed.lines,
-                            feed.parseMax.toMillisDouble(),
-                            feed.dispatchSum.inWholeMicroseconds.toDouble() / feed.lines,
-                            feed.dispatchMax.toMillisDouble(),
-                            current.second,
-                        ),
-                        "[$tag] ${feed.lines} lines/${feed.chars} chars/${feed.events} events in $elapsed | parse avg=${feed.parseSum / feed.lines} max=${feed.parseMax} | dispatch avg=${feed.dispatchSum / feed.lines} max=${feed.dispatchMax}",
-                    )
-                state.stats = FeedStats()
-                // The next window opens at this window's cutoff, so a line still dispatching cannot backdate it.
-                state.stats.runId = current.second
-                state.stats.window = feed.window?.plus(FeedProfiling.reportInterval)
-                if (state.reports.trySend(payload).isSuccess && state.reportPublisher?.isActive != true) {
-                    state.reportPublisher =
-                        scope.launch(feedPublisherDispatcher.limitedParallelism(1)) {
-                            coroutineContext.job.invokeOnCompletion { afterFeedPublisherFinished?.invoke() }
-                            feedPublisherStarted = true
-                            for (p in state.reports) {
-                                // Our own close stops buffered telemetry; a peer EOF lets it drain.
-                                if (!isActive || locallyClosed) break
-                                publishFeedReport(p) { isActive }
-                                afterFeedReportHandled?.invoke()
-                            }
-                        }
-                }
-                if (locallyClosed) retireFeedPublishers?.invoke()
-                payload
-            }
+            return state.lock.withLock { takeFeedReportLocked(state, key) }
         }
 
         // A single-shot timer for one window's own deadline, bound to the (run, window) that armed it.
@@ -655,6 +661,13 @@ class WraythClient(
                             state.lock.withLock {
                                 beforeFeedSampleCommit?.invoke()
                                 if (feedTimerState.value.first) return@withLock
+                                // Close a window this line outlived before recording it, so a late
+                                // sample cannot join an expired window the read loop beat the timer to.
+                                if (state.stats.runId == session.second && state.stats.lines > 0 &&
+                                    (state.stats.window?.elapsedNow() ?: Duration.ZERO) >= FeedProfiling.reportInterval
+                                ) {
+                                    takeFeedReportLocked(state)
+                                }
                                 // A fresh run replaces the whole accumulator; its first line opens the window before parse, or at a cutoff it crossed.
                                 if (state.stats.runId != session.second || state.stats.lines == 0) {
                                     val carry = state.stats.window.takeIf { state.stats.runId == session.second }

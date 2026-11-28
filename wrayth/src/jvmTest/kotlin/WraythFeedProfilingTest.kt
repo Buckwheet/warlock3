@@ -1482,36 +1482,49 @@ class WraythFeedProfilingTest {
     @Test
     fun aRejectedOverdueTakeReArmsItsWindow() =
         runBlocking {
-            val reported = CompletableDeferred<FeedProfileSnapshot>()
+            val reports = Collections.synchronizedList(mutableListOf<FeedProfileSnapshot>())
+            val rearmed = CompletableDeferred<FeedProfileSnapshot>()
+            val dispatchEntered = CountDownLatch(1)
+            val releaseDispatch = CountDownLatch(1)
             val timerGate = CompletableDeferred<Unit>()
+            val blockedLine = "a goblin blocks the dispatch"
             FeedProfiling.enabled = true
             FeedProfiling.reportInterval = 300.milliseconds
-            FeedProfiling.onReport = { reported.complete(it) }
+            FeedProfiling.onReport = {
+                reports += it
+                if (reports.size == 2) rearmed.complete(it)
+            }
             val socket = IdleSocket()
-            val (client, close) = startClient(socket)
+            val (client, close) =
+                startClient(socket, BlockingWindowRegistry(blockedLine, dispatchEntered, releaseDispatch))
             try {
-                // Park the window's own timer, so only the read loop can decide the window is overdue.
+                // Park the window's own timer, so only the read loop can decide a window is overdue.
                 client.beforeFeedTimerWait = { timerGate.await() }
                 client.connect("key")
                 socket.send("<mode id=\"GAME\"/>")
                 withTimeout(5.seconds) { while (client.feedTimerScheduleCount == 0) delay(10.milliseconds) }
-                // Let the window pass its 300ms deadline while its timer stays parked.
-                delay(350.milliseconds)
+                // This line parses early in the window, then its dispatch is held past that window's
+                // deadline and another interval after it.
+                socket.send(blockedLine)
+                assertTrue(dispatchEntered.await(10, TimeUnit.SECONDS), "the read loop never reached the blocked dispatch")
+                delay(650.milliseconds)
                 // Extend the interval between the read loop's overdue decision and its take, so the
-                // take rejects the window on the longer deadline and must re-arm it.
+                // take rejects the new window on the longer deadline and must re-arm it.
                 client.afterFeedSampleAttempt = { FeedProfiling.reportInterval = 700.milliseconds }
-                socket.send("a goblin arrives")
+                releaseDispatch.countDown()
                 withTimeout(5.seconds) { while (client.feedTimerScheduleCount < 2) delay(10.milliseconds) }
                 timerGate.complete(Unit)
                 // No further input: the re-armed timer itself must wait out the extended deadline.
-                val snapshot = withTimeout(10.seconds) { reported.await() }
-                assertEquals(2, snapshot.lines)
+                val snapshot = withTimeout(10.seconds) { rearmed.await() }
+                assertEquals(1, reports[0].lines, "the expired window absorbed the late sample")
+                assertEquals(1, snapshot.lines)
                 assertTrue(
                     snapshot.windowMs >= 700,
                     "the report published before the extended deadline: ${snapshot.windowMs}ms",
                 )
                 assertFalse(socket.isClosed, "the report only arrived because the connection closed")
             } finally {
+                releaseDispatch.countDown()
                 client.beforeFeedTimerWait = null
                 client.afterFeedSampleAttempt = null
                 timerGate.complete(Unit)
@@ -1582,6 +1595,7 @@ class WraythFeedProfilingTest {
             val secondReport = CompletableDeferred<FeedProfileSnapshot>()
             val dispatchEntered = CountDownLatch(1)
             val releaseDispatch = CountDownLatch(1)
+            val timerArms = AtomicInteger()
             val blockedLine = "a goblin blocks the dispatch"
             FeedProfiling.enabled = true
             FeedProfiling.reportInterval = 1.seconds
@@ -1600,15 +1614,20 @@ class WraythFeedProfilingTest {
                     feedTimerDispatcher = timerDispatcher,
                 )
             try {
+                // A lazy job is active before its first dispatch is queued, so count installs,
+                // which run after job.start() has handed the timer body to the scheduler.
+                client.afterFeedTimerInstallAttempt = { timerArms.incrementAndGet() }
                 client.connect("key")
                 // The first line opens the window at the scheduler's origin and arms its timer.
                 socket.send("<mode id=\"GAME\"/>")
                 withTimeout(5.seconds) {
-                    while (!client.hasPendingFeedTimer) {
+                    while (timerArms.get() < 1) {
                         scheduler.runCurrent()
                         delay(5.milliseconds)
                     }
                 }
+                // Let the armed timer reach its wait and register the virtual deadline.
+                scheduler.runCurrent()
                 // This line parses early in the window, then its dispatch spans the cutoff.
                 socket.send(blockedLine)
                 assertTrue(dispatchEntered.await(10, TimeUnit.SECONDS), "the read loop never reached the blocked dispatch")
@@ -1623,11 +1642,13 @@ class WraythFeedProfilingTest {
                 // deadline and fail the assertion below.
                 releaseDispatch.countDown()
                 withTimeout(5.seconds) {
-                    while (client.committedFeedSampleCount < 2 || client.feedTimerScheduleCount < 2 || !client.hasPendingFeedTimer) {
+                    while (client.committedFeedSampleCount < 2 || timerArms.get() < 2) {
                         scheduler.runCurrent()
                         delay(5.milliseconds)
                     }
                 }
+                // Let the second timer register its deadline before virtual time moves again.
+                scheduler.runCurrent()
                 // The next window opened at the first cutoff, 100ms before the in-flight line
                 // completed, so its deadline is one interval after that cutoff.
                 val secondCutoff = FeedProfiling.reportInterval.inWholeMilliseconds * 2
@@ -1646,6 +1667,110 @@ class WraythFeedProfilingTest {
                 assertFalse(socket.isClosed, "the report only arrived because the connection closed")
             } finally {
                 releaseDispatch.countDown()
+                client.afterFeedTimerInstallAttempt = null
+                close()
+            }
+        }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun aLateLineClosesTheExpiredWindowBeforeItCommits() =
+        runBlocking {
+            val scheduler = TestCoroutineScheduler()
+            val timerDispatcher = StandardTestDispatcher(scheduler)
+            val reports = Collections.synchronizedList(mutableListOf<FeedProfileSnapshot>())
+            val dispatchEntered = CountDownLatch(1)
+            val releaseDispatch = CountDownLatch(1)
+            val timerStarted = CountDownLatch(1)
+            val timerGate = CompletableDeferred<Unit>()
+            val timerArms = AtomicInteger()
+            val blockedLine = "a goblin blocks the dispatch"
+            FeedProfiling.enabled = true
+            FeedProfiling.reportInterval = 1.seconds
+            FeedProfiling.onReport = { reports += it }
+            val socket = IdleSocket()
+            val (client, close) =
+                startClient(
+                    socket,
+                    BlockingWindowRegistry(blockedLine, dispatchEntered, releaseDispatch),
+                    // The publisher runs on the same virtual scheduler, so a report is delivered
+                    // as soon as the test drains it.
+                    feedPublisherDispatcher = timerDispatcher,
+                    feedTimeSource = scheduler.timeSource,
+                    feedTimerDispatcher = timerDispatcher,
+                )
+            try {
+                // Hold the window's own timer, so only the read loop can close an expired window.
+                client.beforeFeedTimerWait = {
+                    timerStarted.countDown()
+                    timerGate.await()
+                }
+                client.afterFeedTimerInstallAttempt = { timerArms.incrementAndGet() }
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                withTimeout(5.seconds) {
+                    while (timerArms.get() < 1) {
+                        scheduler.runCurrent()
+                        delay(5.milliseconds)
+                    }
+                }
+                scheduler.runCurrent()
+                assertTrue(timerStarted.await(10, TimeUnit.SECONDS), "the window timer never reached its wait")
+                // This line parses early in the window, then its dispatch spans the cutoff.
+                socket.send(blockedLine)
+                assertTrue(dispatchEntered.await(10, TimeUnit.SECONDS), "the read loop never reached the blocked dispatch")
+                // Cross the cutoff while the timer stays parked and the line stays in dispatch.
+                scheduler.advanceTimeBy(FeedProfiling.reportInterval.inWholeMilliseconds + 100)
+                scheduler.runCurrent()
+                assertTrue(reports.isEmpty(), "a parked timer or the held dispatch published early: $reports")
+                // Let the late line commit. The read loop must close window 1 before recording it,
+                // or the late sample would be charged to the expired window.
+                releaseDispatch.countDown()
+                withTimeout(5.seconds) {
+                    while (reports.isEmpty()) {
+                        scheduler.runCurrent()
+                        delay(5.milliseconds)
+                    }
+                }
+                val first = reports.single()
+                assertEquals(1, first.lines, "the late line was counted in the expired window")
+                withTimeout(5.seconds) {
+                    while (timerArms.get() < 2) {
+                        scheduler.runCurrent()
+                        delay(5.milliseconds)
+                    }
+                }
+                scheduler.runCurrent()
+                // The read loop retired the held timer when it armed window 2; releasing it must
+                // not publish the expired window a second time.
+                timerGate.complete(Unit)
+                scheduler.runCurrent()
+                assertEquals(1, reports.size, "the retired timer published: $reports")
+                // Window 2 opened at window 1's cutoff, so it is due one interval after that.
+                val secondCutoff = FeedProfiling.reportInterval.inWholeMilliseconds * 2
+                scheduler.advanceTimeBy(secondCutoff - 1 - scheduler.currentTime)
+                scheduler.runCurrent()
+                assertEquals(1, reports.size, "window 2 published before its deadline")
+                scheduler.advanceTimeBy(1)
+                scheduler.runCurrent()
+                withTimeout(5.seconds) {
+                    while (reports.size < 2) {
+                        scheduler.runCurrent()
+                        delay(5.milliseconds)
+                    }
+                }
+                val second = reports[1]
+                assertEquals(1, second.lines, "the late line must open the next window")
+                assertTrue(
+                    second.windowMs >= FeedProfiling.reportInterval.inWholeMilliseconds,
+                    "window 2 did not open at the first cutoff: ${second.windowMs}ms",
+                )
+                assertFalse(socket.isClosed, "the report only arrived because the connection closed")
+            } finally {
+                releaseDispatch.countDown()
+                timerGate.complete(Unit)
+                client.beforeFeedTimerWait = null
+                client.afterFeedTimerInstallAttempt = null
                 close()
             }
         }

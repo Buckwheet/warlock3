@@ -604,15 +604,17 @@ class StreamProfilingTest {
                 assertTrue(window.topOps.contains("first-op"), "the first op was not summarized: ${window.topOps}")
                 assertTrue(window.topOps.contains("slow-op"), "the slow op was not summarized: ${window.topOps}")
                 assertEquals(2, window.flushCount)
-                // Two unequal flush samples: the average sits between them, the maximum is the larger.
-                val expectedAvgFlushMs = (firstFlushMs + secondFlushMs) / 2.0
+                // Derive the expected aggregates from the samples the flush stalls reported, so a
+                // regression that publishes the shorter duration as the average fails here.
+                val expectedAvgFlushMs = flushStalls.map { it.waitedMs }.average()
+                val expectedMaxFlushMs = flushStalls.maxOf { it.waitedMs }
                 assertTrue(
-                    window.avgFlushMs in (firstFlushMs * 0.8)..(secondFlushMs * 2.0),
-                    "average flush was ${window.avgFlushMs}ms, not the mean of $firstFlushMs and $secondFlushMs",
+                    kotlin.math.abs(window.avgFlushMs - expectedAvgFlushMs) <= 1.0,
+                    "average flush was ${window.avgFlushMs}ms, not the mean of the samples $flushStalls",
                 )
                 assertTrue(
-                    window.maxFlushMs >= secondFlushMs * 0.8,
-                    "maximum flush was ${window.maxFlushMs}ms, not the longer $secondFlushMs",
+                    kotlin.math.abs(window.maxFlushMs - expectedMaxFlushMs) <= 1.0,
+                    "maximum flush was ${window.maxFlushMs}ms, not the longer sample $expectedMaxFlushMs",
                 )
                 assertTrue(
                     window.maxFlushMs > window.avgFlushMs,
