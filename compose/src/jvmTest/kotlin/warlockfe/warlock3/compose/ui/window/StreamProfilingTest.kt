@@ -520,7 +520,6 @@ class StreamProfilingTest {
                 queue.submit("first") { queue.scheduleFlush { Thread.sleep(slowFlush) } }
                 assertTrue(flushLogging.await(5, TimeUnit.SECONDS), "the flush stall never reached the log writer")
                 // Stop and restart while the stale stall is still being written to the log.
-                val stoppedRunId = StreamProfiling.currentSession().runId
                 StreamProfiling.enabled = false
                 StreamProfiling.enabled = true
                 releaseFlush.countDown()
@@ -544,7 +543,9 @@ class StreamProfilingTest {
                 )
                 val recorded = synchronized(stalls) { stalls.toList() }
                 assertTrue(
-                    recorded.none { it.label == "flushAll" && it.runId == stoppedRunId && it.queueDepth == 1 },
+                    // Reject by stream count regardless of run: the stale flush could wrongly carry the new
+                    // run ID, and that must fail here rather than slip past a run-ID-specific check.
+                    recorded.none { it.label == "flushAll" && it.queueDepth == 1 },
                     "the replaced run's one-stream flush stall was published: $recorded",
                 )
                 assertEquals(
