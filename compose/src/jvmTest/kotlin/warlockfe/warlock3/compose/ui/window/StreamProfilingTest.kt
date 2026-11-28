@@ -68,18 +68,12 @@ class StreamProfilingTest {
         runBlocking {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val queue = StreamWorkQueue(scope)
-            val stalls = Collections.synchronizedList(mutableListOf<StreamStallEvent>())
-            val reports = Collections.synchronizedList(mutableListOf<StreamProfileSnapshot>())
+            val queuedStall = CompletableDeferred<StreamStallEvent>()
             val firstReport = CompletableDeferred<StreamProfileSnapshot>()
-            StreamProfiling.onStall = { stalls += it }
-            StreamProfiling.onReport = {
-                reports += it
-                firstReport.complete(it)
-            }
+            StreamProfiling.onStall = { if (it.label == "queued") queuedStall.complete(it) }
+            StreamProfiling.onReport = { firstReport.complete(it) }
             val started = CompletableDeferred<Unit>()
             val gate = CompletableDeferred<Unit>()
-            val drain = TelemetryDrain()
-            queue.afterTelemetryHandled = drain.hook()
             try {
                 queue.submit("blocker") {
                     started.complete(Unit)
@@ -91,11 +85,9 @@ class StreamProfilingTest {
                 delay(60)
                 gate.complete(Unit)
                 queue.awaitFlushed()
-                // Telemetry is published off the consumer, so wait for its drain before asserting.
-                drain.await(1)
-
-                val stall = stalls.firstOrNull { it.label == "queued" }
-                assertNotNull(stall)
+                // Telemetry is published off the consumer. Await this exact payload: a stall from
+                // the blocker would otherwise satisfy a generic drain wait before it arrives.
+                val stall = withTimeout(5_000) { queuedStall.await() }
                 assertTrue(
                     stall.waitedMs >= StreamProfiling.stallThreshold.inWholeMilliseconds,
                     "waited ${stall.waitedMs}ms should reach the 15ms threshold",
@@ -352,10 +344,20 @@ class StreamProfilingTest {
         runBlocking {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val queue = StreamWorkQueue(scope)
-            val stallCalls = AtomicInteger()
-            val reportCalls = AtomicInteger()
-            StreamProfiling.onStall = { stallCalls.incrementAndGet() }
-            StreamProfiling.onReport = { reportCalls.incrementAndGet() }
+            val stallRunIds = Collections.synchronizedList(mutableListOf<Long>())
+            val reportRunIds = Collections.synchronizedList(mutableListOf<Long>())
+            val freshStall = CompletableDeferred<StreamStallEvent>()
+            val freshReport = CompletableDeferred<StreamProfileSnapshot>()
+            StreamProfiling.onStall = {
+                stallRunIds += it.runId
+                if (it.label == "fresh-stall") freshStall.complete(it)
+            }
+            StreamProfiling.onReport = {
+                reportRunIds += it.runId
+                if (it.topOps.contains("fresh-report")) freshReport.complete(it)
+            }
+            val holdStallLine = AtomicBoolean(true)
+            val holdReportLine = AtomicBoolean(true)
             val stallLogging = CountDownLatch(1)
             val releaseStall = CountDownLatch(1)
             val reportLogging = CountDownLatch(1)
@@ -371,12 +373,13 @@ class StreamProfilingTest {
                     ) {
                         if (tag != "StreamWorkQueue") return
                         when {
-                            message.contains("STALL") -> {
+                            // Hold only the first line of each kind: later fresh lines must not park too.
+                            message.contains("STALL") && holdStallLine.compareAndSet(true, false) -> {
                                 stallLogging.countDown()
                                 releaseStall.await()
                             }
 
-                            " ops in " in message -> {
+                            " ops in " in message && holdReportLine.compareAndSet(true, false) -> {
                                 reportLogging.countDown()
                                 releaseReport.await()
                             }
@@ -386,8 +389,6 @@ class StreamProfilingTest {
             )
             val started = CompletableDeferred<Unit>()
             val gate = CompletableDeferred<Unit>()
-            val drain = TelemetryDrain()
-            queue.afterTelemetryHandled = drain.hook()
             try {
                 queue.submit("blocker") {
                     started.complete(Unit)
@@ -400,23 +401,58 @@ class StreamProfilingTest {
                 assertTrue(stallLogging.await(5, TimeUnit.SECONDS), "the stall never reached the log writer")
                 // Stop and immediately restart while the line is being written. The op belongs to
                 // the old run, so neither its stall nor its window may reach the callbacks.
+                val stoppedStallRunId = StreamProfiling.currentSession().runId
                 StreamProfiling.enabled = false
                 StreamProfiling.enabled = true
                 releaseStall.countDown()
                 queue.awaitFlushed()
-                drain.await(1)
-                assertEquals(0, stallCalls.get(), "a stall from the stopped run was published")
+
+                // Queue a fresh, identifiable stall in the restarted run. Op stalls drain FIFO, so
+                // awaiting its callback proves anything the stopped run emitted first was handled.
+                val freshBlockerStarted = CompletableDeferred<Unit>()
+                val freshBlockerGate = CompletableDeferred<Unit>()
+                queue.submit("fresh-blocker") {
+                    freshBlockerStarted.complete(Unit)
+                    freshBlockerGate.await()
+                }
+                freshBlockerStarted.await()
+                queue.submit("fresh-stall") {}
+                delay(60)
+                freshBlockerGate.complete(Unit)
+                queue.awaitFlushed()
+                val stall = withTimeout(5_000) { freshStall.await() }
+                assertEquals("fresh-stall", stall.label)
+                assertEquals(StreamProfiling.currentSession().runId, stall.runId)
+                assertEquals(
+                    0,
+                    stallRunIds.count { it == stoppedStallRunId },
+                    "a stall from the stopped run was published",
+                )
 
                 // Give the new run a window of its own, then stop while its report line is written.
                 queue.submit("warmup") {}
                 delay(StreamProfiling.reportInterval.inWholeMilliseconds + 100)
                 queue.submit("report") {}
                 assertTrue(reportLogging.await(5, TimeUnit.SECONDS), "the report never reached the log writer")
+                val stoppedReportRunId = StreamProfiling.currentSession().runId
                 StreamProfiling.enabled = false
                 releaseReport.countDown()
                 queue.awaitFlushed()
-                drain.await(1)
-                assertEquals(0, reportCalls.get(), "a report from the stopped run was published")
+
+                // Re-enable and produce a fresh, identifiable report. Reports drain FIFO, so awaiting
+                // its callback proves the stopped run's report was already handled (and suppressed).
+                StreamProfiling.enabled = true
+                queue.submit("fresh-warmup") {}
+                queue.awaitFlushed()
+                delay(StreamProfiling.reportInterval.inWholeMilliseconds + 100)
+                queue.submit("fresh-report") {}
+                val report = withTimeout(5_000) { freshReport.await() }
+                assertEquals(StreamProfiling.currentSession().runId, report.runId)
+                assertEquals(
+                    0,
+                    reportRunIds.count { it == stoppedReportRunId },
+                    "a report from the stopped run was published",
+                )
             } finally {
                 releaseStall.countDown()
                 releaseReport.countDown()
@@ -461,22 +497,19 @@ class StreamProfilingTest {
                 },
             )
             val slowFlush = 60L
-            val drain = TelemetryDrain()
-            queue.afterTelemetryHandled = drain.hook()
             try {
                 queue.submit("first") { queue.scheduleFlush { Thread.sleep(slowFlush) } }
                 assertTrue(flushLogging.await(5, TimeUnit.SECONDS), "the flush stall never reached the log writer")
                 // Stop and restart while the stale stall is still being written to the log.
+                val stoppedRunId = StreamProfiling.currentSession().runId
                 StreamProfiling.enabled = false
                 StreamProfiling.enabled = true
                 releaseFlush.countDown()
                 queue.awaitFlushed()
-                drain.await(1)
-                assertTrue(stalls.none { it.label == "flushAll" }, "the replaced run's flush stall was published: $stalls")
 
                 // The restarted run's own slow flush must still reach the callback. Await that exact
-                // payload: an unrelated op-wait stall handled first would otherwise satisfy a drain
-                // count before the flush stall arrives.
+                // payload: flush stalls drain FIFO, so its callback proves the replaced run's stall
+                // was already handled (and suppressed) before the check below runs.
                 queue.submit("second") { queue.scheduleFlush { Thread.sleep(slowFlush) } }
                 queue.awaitFlushed()
                 val fresh = withTimeout(5_000) { freshFlush.await() }
@@ -489,6 +522,10 @@ class StreamProfilingTest {
                 assertTrue(
                     fresh.waitedMs >= StreamProfiling.stallThreshold.inWholeMilliseconds,
                     "the fresh flush was not a stall: ${fresh.waitedMs}ms",
+                )
+                assertTrue(
+                    stalls.none { it.label == "flushAll" && it.runId == stoppedRunId },
+                    "the replaced run's flush stall was published: $stalls",
                 )
                 assertEquals(1, stalls.count { it.label == "flushAll" }, "the fresh flush stall never published: $stalls")
             } finally {
@@ -658,18 +695,22 @@ class StreamProfilingTest {
                 }
                 // The flush that follows the op must close the window the op opened, instead of the
                 // op reporting alone and stranding its flush.
-                val (window, flushStalls) =
+                val (window, firstFlush, secondFlush) =
                     withTimeout(4 * windowMs) {
                         val window = flushWindow.await()
-                        window to listOf(firstFlushStall.await(), secondFlushStall.await())
+                        Triple(window, firstFlushStall.await(), secondFlushStall.await())
                     }
 
+                val flushStalls = listOf(firstFlush, secondFlush)
                 assertEquals(listOf("flushAll", "flushAll"), flushStalls.map { it.label })
                 assertTrue(flushStalls.all { it.waitedMs >= StreamProfiling.stallThreshold.inWholeMilliseconds })
-                assertTrue(flushStalls.any { it.waitedMs >= firstFlushMs * 0.8 }, "the first flush was not timed")
                 assertTrue(
-                    flushStalls.any { it.waitedMs >= secondFlushMs * 0.8 },
-                    "the second flush was not timed: $flushStalls",
+                    firstFlush.waitedMs >= firstFlushMs * 0.8,
+                    "the first flush was not timed: ${firstFlush.waitedMs}ms",
+                )
+                assertTrue(
+                    secondFlush.waitedMs >= secondFlushMs * 0.8,
+                    "the second flush was not timed: ${secondFlush.waitedMs}ms",
                 )
                 assertTrue(window.ops >= 2, "the ops that scheduled the flushes were left out of the window")
                 assertTrue(window.topOps.contains("first-op"), "the first op was not summarized: ${window.topOps}")
@@ -697,8 +738,8 @@ class StreamProfilingTest {
                     "flush average was ${window.avgFlushMs}ms against op average ${window.avgExecMs}ms",
                 )
                 assertTrue(
-                    window.maxFlushMs < window.maxExecMs / 4,
-                    "flush maximum was ${window.maxFlushMs}ms against op maximum ${window.maxExecMs}ms",
+                    window.maxFlushMs < window.avgExecMs / 4,
+                    "flush maximum was ${window.maxFlushMs}ms against op average ${window.avgExecMs}ms",
                 )
                 assertTrue(window.avgWaitMs > 0.0)
                 assertTrue(window.avgExecMs > 0.0)
