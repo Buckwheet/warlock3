@@ -262,6 +262,7 @@ class StreamProfilingTest {
             }
             val stallLogs = Collections.synchronizedList(mutableListOf<String>())
             val savedWriters = Logger.config.logWriterList
+            val scopeJob = scope.coroutineContext[Job]!!
             Logger.setLogWriters(
                 object : LogWriter() {
                     override fun log(
@@ -329,12 +330,20 @@ class StreamProfilingTest {
                 assertEquals("refresher", refreshed.label)
                 assertEquals(StreamProfiling.currentSession().runId, refreshed.runId)
                 assertEquals(0, staleStalls.get(), "a stall from the stopped run was published")
-                assertTrue(stallLogs.none { it.contains("stale-op") }, "a stale op logged a STALL: $stallLogs")
+                val recordedStallLogs = synchronized(stallLogs) { stallLogs.toList() }
+                assertTrue(
+                    recordedStallLogs.none { it.contains("stale-op") },
+                    "a stale op logged a STALL: $recordedStallLogs",
+                )
             } finally {
                 release.countDown()
                 gate.complete(Unit)
-                Logger.setLogWriters(savedWriters)
-                scope.cancel()
+                try {
+                    scope.cancel()
+                    withTimeout(5_000) { scopeJob.join() }
+                } finally {
+                    Logger.setLogWriters(savedWriters)
+                }
             }
         }
 
@@ -422,10 +431,11 @@ class StreamProfilingTest {
                 val stall = withTimeout(5_000) { freshStall.await() }
                 assertEquals("fresh-stall", stall.label)
                 assertEquals(StreamProfiling.currentSession().runId, stall.runId)
+                val recordedStallRunIds = synchronized(stallRunIds) { stallRunIds.toList() }
                 assertEquals(
                     0,
-                    stallRunIds.count { it == stoppedStallRunId },
-                    "a stall from the stopped run was published",
+                    recordedStallRunIds.count { it == stoppedStallRunId },
+                    "a stall from the stopped run was published: $recordedStallRunIds",
                 )
 
                 // Give the new run a window of its own, then stop while its report line is written.
@@ -447,10 +457,11 @@ class StreamProfilingTest {
                 queue.submit("fresh-report") {}
                 val report = withTimeout(5_000) { freshReport.await() }
                 assertEquals(StreamProfiling.currentSession().runId, report.runId)
+                val recordedReportRunIds = synchronized(reportRunIds) { reportRunIds.toList() }
                 assertEquals(
                     0,
-                    reportRunIds.count { it == stoppedReportRunId },
-                    "a report from the stopped run was published",
+                    recordedReportRunIds.count { it == stoppedReportRunId },
+                    "a report from the stopped run was published: $recordedReportRunIds",
                 )
             } finally {
                 // Release both parked log lines, then stop the scope and wait for it before restoring
@@ -475,7 +486,9 @@ class StreamProfilingTest {
             val freshFlush = CompletableDeferred<StreamStallEvent>()
             StreamProfiling.onStall = {
                 stalls += it
-                if (it.label == "flushAll" && it.runId == StreamProfiling.currentSession().runId) {
+                // Identify the fresh flush by what it flushed, not by its run: a stale flush that was
+                // wrongly tagged with the current run must not be able to satisfy this wait.
+                if (it.label == "flushAll" && it.queueDepth == 2) {
                     freshFlush.complete(it)
                 }
             }
@@ -483,6 +496,7 @@ class StreamProfilingTest {
             val flushLogging = CountDownLatch(1)
             val releaseFlush = CountDownLatch(1)
             val savedWriters = Logger.config.logWriterList
+            val scopeJob = scope.coroutineContext[Job]!!
             Logger.setLogWriters(
                 object : LogWriter() {
                     override fun log(
@@ -512,10 +526,10 @@ class StreamProfilingTest {
                 releaseFlush.countDown()
                 queue.awaitFlushed()
 
-                // The restarted run's own slow flush must still reach the callback. Await that exact
-                // payload: flush stalls drain FIFO, so its callback proves the replaced run's stall
-                // was already handled (and suppressed) before the check below runs.
-                queue.submit("second") { queue.scheduleFlush { Thread.sleep(slowFlush) } }
+                // The restarted run flushes two distinct streams, so its stall carries a stream count
+                // the replaced run's single-stream flush cannot. Awaiting that exact payload proves
+                // the stale stall was already handled (and suppressed) before the checks below run.
+                queue.submit("second") { repeat(2) { queue.scheduleFlush { Thread.sleep(slowFlush) } } }
                 queue.awaitFlushed()
                 val fresh = withTimeout(5_000) { freshFlush.await() }
                 assertEquals("flushAll", fresh.label)
@@ -528,15 +542,26 @@ class StreamProfilingTest {
                     fresh.waitedMs >= StreamProfiling.stallThreshold.inWholeMilliseconds,
                     "the fresh flush was not a stall: ${fresh.waitedMs}ms",
                 )
+                val recorded = synchronized(stalls) { stalls.toList() }
                 assertTrue(
-                    stalls.none { it.label == "flushAll" && it.runId == stoppedRunId },
-                    "the replaced run's flush stall was published: $stalls",
+                    recorded.none { it.label == "flushAll" && it.runId == stoppedRunId && it.queueDepth == 1 },
+                    "the replaced run's one-stream flush stall was published: $recorded",
                 )
-                assertEquals(1, stalls.count { it.label == "flushAll" }, "the fresh flush stall never published: $stalls")
+                assertEquals(
+                    1,
+                    recorded.count { it.label == "flushAll" && it.queueDepth == 2 },
+                    "the fresh flush stall never published: $recorded",
+                )
             } finally {
+                // Release the parked log line, then stop the scope and wait for it before restoring
+                // the global writers, so no in-flight write can reach the restored writers.
                 releaseFlush.countDown()
-                Logger.setLogWriters(savedWriters)
-                scope.cancel()
+                try {
+                    scope.cancel()
+                    withTimeout(5_000) { scopeJob.join() }
+                } finally {
+                    Logger.setLogWriters(savedWriters)
+                }
             }
         }
 
@@ -554,6 +579,7 @@ class StreamProfilingTest {
             val reportLogging = CountDownLatch(1)
             val releaseReport = CountDownLatch(1)
             val savedWriters = Logger.config.logWriterList
+            val scopeJob = scope.coroutineContext[Job]!!
             Logger.setLogWriters(
                 object : LogWriter() {
                     override fun log(
@@ -603,10 +629,11 @@ class StreamProfilingTest {
                 delay(StreamProfiling.reportInterval.inWholeMilliseconds + 100)
                 queue.submit("later-summary") {}
                 val later = withTimeout(5_000) { laterReport.await() }
+                val recordedReports = synchronized(reports) { reports.toList() }
                 assertEquals(
                     1,
-                    reports.size,
-                    "an idle gap was folded into the restarted run's first report: $reports",
+                    recordedReports.size,
+                    "an idle gap was folded into the restarted run's first report: $recordedReports",
                 )
                 assertTrue(
                     later.topOps.contains("fresh-first"),
@@ -614,9 +641,15 @@ class StreamProfilingTest {
                 )
                 assertTrue(later.topOps.contains("later-summary"), "unexpected breakdown: ${later.topOps}")
             } finally {
+                // Release the parked report line, then stop the scope and wait for it before restoring
+                // the global writers, so no in-flight write can reach the restored writers.
                 releaseReport.countDown()
-                Logger.setLogWriters(savedWriters)
-                scope.cancel()
+                try {
+                    scope.cancel()
+                    withTimeout(5_000) { scopeJob.join() }
+                } finally {
+                    Logger.setLogWriters(savedWriters)
+                }
             }
         }
 
@@ -827,6 +860,7 @@ class StreamProfilingTest {
             val flushStalls = AtomicInteger()
             val summaries = AtomicInteger()
             val savedWriters = Logger.config.logWriterList
+            val scopeJob = scope.coroutineContext[Job]!!
             Logger.setLogWriters(
                 object : LogWriter() {
                     override fun log(
@@ -888,8 +922,12 @@ class StreamProfilingTest {
                 assertEquals(2, ran.get(), "the queue stopped running ops after a throwing log writer")
             } finally {
                 gate.complete(Unit)
-                Logger.setLogWriters(savedWriters)
-                scope.cancel()
+                try {
+                    scope.cancel()
+                    withTimeout(5_000) { scopeJob.join() }
+                } finally {
+                    Logger.setLogWriters(savedWriters)
+                }
             }
         }
 
