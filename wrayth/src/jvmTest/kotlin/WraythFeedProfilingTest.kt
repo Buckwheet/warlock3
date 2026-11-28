@@ -540,6 +540,127 @@ class WraythFeedProfilingTest {
             }
         }
 
+    @Test
+    fun disconnectDuringTimerInstallLeavesNoTimer() =
+        runBlocking {
+            val reports = AtomicInteger()
+            val installing = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            FeedProfiling.enabled = true
+            // Long enough that only the armed timer could report.
+            FeedProfiling.reportInterval = 30.seconds
+            FeedProfiling.onReport = { reports.incrementAndGet() }
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket)
+            client.beforeFeedTimerInstall = {
+                installing.countDown()
+                release.await()
+            }
+            try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                assertTrue(installing.await(10, TimeUnit.SECONDS), "the timer was never armed")
+                // Disconnect while registration is paused before the job is installed.
+                client.disconnect()
+                release.countDown()
+                // The read loop now resumes and must find the timer retired, not install it.
+                delay(200.milliseconds)
+                assertFalse(client.hasPendingFeedTimer, "disconnect left a timer registered")
+                assertEquals(0, client.feedTimerScheduleCount, "a retired client scheduled a timer")
+                assertEquals(0, reports.get(), "a report escaped after disconnect")
+            } finally {
+                release.countDown()
+                client.beforeFeedTimerInstall = null
+                close()
+            }
+        }
+
+    @Test
+    fun aReportQueuedBeforeStopDoesNotLogOrPublish() =
+        runBlocking {
+            val calls = AtomicInteger()
+            val logged = AtomicInteger()
+            val secondQueued = CountDownLatch(1)
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val secondLine = "a second line"
+            FeedProfiling.enabled = true
+            // A zero window puts both lines' reports in flight before the sink returns.
+            FeedProfiling.reportInterval = Duration.ZERO
+            FeedProfiling.stallThreshold = Duration.ZERO
+            FeedProfiling.onReport = {
+                if (calls.incrementAndGet() == 1) {
+                    entered.countDown()
+                    release.await()
+                }
+            }
+            FeedProfiling.onStall = {
+                // The overdue path queues the line's report before it publishes its dispatch stall.
+                if (it.stage == "dispatch" && it.detail.startsWith("chars=${secondLine.length} ")) secondQueued.countDown()
+            }
+            val savedWriters = Logger.config.logWriterList
+            Logger.setLogWriters(
+                object : LogWriter() {
+                    override fun log(
+                        severity: Severity,
+                        message: String,
+                        tag: String,
+                        throwable: Throwable?,
+                    ) {
+                        if (tag == "WraythFeed" && " lines/" in message) logged.incrementAndGet()
+                    }
+                },
+            )
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket)
+            try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "the report sink was never called")
+                socket.send(secondLine)
+                assertTrue(secondQueued.await(10, TimeUnit.SECONDS), "the second report was never queued")
+                // Stop while the second payload waits behind the parked first.
+                FeedProfiling.enabled = false
+                release.countDown()
+                delay(300.milliseconds)
+                assertEquals(1, calls.get(), "a report queued before Stop reached the sink")
+                assertEquals(1, logged.get(), "a report queued before Stop was logged after it")
+            } finally {
+                release.countDown()
+                Logger.setLogWriters(savedWriters)
+                close()
+            }
+        }
+
+    @Test
+    fun aDelayedTimerStartKeepsTheWindowDeadline() =
+        runBlocking {
+            val reported = CountDownLatch(1)
+            FeedProfiling.enabled = true
+            // Long enough that the deadline is far from the arming line.
+            FeedProfiling.reportInterval = 2.seconds
+            FeedProfiling.onReport = { reported.countDown() }
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket)
+            // The timer itself starts late, as it would under a busy dispatcher.
+            client.beforeFeedTimerWait = { delay(FeedProfiling.reportInterval * 0.6) }
+            try {
+                client.connect("key")
+                val startedAt = TimeSource.Monotonic.markNow()
+                socket.send("<mode id=\"GAME\"/>")
+                assertTrue(reported.await(10, TimeUnit.SECONDS), "the idle window never reported")
+                // The late start may eat into the wait, but it must not push the deadline out.
+                assertTrue(
+                    startedAt.elapsedNow() < FeedProfiling.reportInterval * 1.5,
+                    "the timer's startup delay shifted the window's deadline",
+                )
+                assertFalse(socket.isClosed, "the report only arrived because the connection closed")
+            } finally {
+                client.beforeFeedTimerWait = null
+                close()
+            }
+        }
+
     private suspend fun runClient(
         lines: List<String>,
         registry: WindowRegistry = RecordingWindowRegistry(),

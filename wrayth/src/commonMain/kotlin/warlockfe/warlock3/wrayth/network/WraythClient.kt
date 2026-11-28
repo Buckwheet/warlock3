@@ -14,6 +14,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.consumeEach
 import kotlinx.coroutines.flow.Flow
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
@@ -141,9 +143,9 @@ import kotlin.concurrent.Volatile
 import kotlin.math.max
 import kotlin.time.Clock
 import kotlin.time.Duration
-import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
+import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
 private val baseUri = Uri.parse("https://www.play.net/")
@@ -165,13 +167,26 @@ class WraythClient(
 
     private val feedLogger = Logger.withTag("WraythFeed")
 
-    // The idle-window timer and the (run, window) it serves, armed only while an enabled run has samples.
-    @Volatile private var feedTimer: Pair<Any, Job>? = null
+    // (retired, (key, job)): the idle-window timer and the (run, window) it serves. Registration and
+    // retirement share one atomic value, so a disconnect cannot cancel the old timer and miss a new one.
+    private val feedTimerState = MutableStateFlow<Pair<Boolean, Pair<Any, Job>?>>(false to null)
 
     // How many idle timers have been armed; a test hook proving a disabled feed starts none.
     @Volatile internal var feedTimerScheduleCount: Int = 0
 
+    // Test hooks: pause registration before the job is installed, and delay the timer's own startup.
+    @Volatile internal var beforeFeedTimerInstall: (() -> Unit)? = null
+
+    @Volatile internal var beforeFeedTimerWait: (suspend () -> Unit)? = null
+
+    private val feedTimer: Pair<Any, Job>? get() = feedTimerState.value.second
+
     internal val hasPendingFeedTimer: Boolean get() = feedTimer?.second?.isActive == true
+
+    private fun retireFeedTimer() {
+        val stale = feedTimerState.getAndUpdate { true to null }.second ?: return
+        stale.second.cancel()
+    }
 
     private val newLinePattern = Regex("\r?\n")
 
@@ -427,13 +442,18 @@ class WraythClient(
 
         // Logging and the callback run here, off the lock, so a slow sink never delays the read loop.
         fun publishFeedReport(payload: FeedReport) {
+            // Check the run before logging: a payload queued before Stop must not log after it.
+            val before = FeedProfiling.currentSession()
+            if (!before.first || before.second != payload.snapshot.runId) return
             feedLogger.i { payload.logMessage }
             val current = FeedProfiling.currentSession()
             if (!current.first || current.second != payload.snapshot.runId) return
             runCatching { FeedProfiling.onReport?.invoke(payload.snapshot) }
         }
 
-        val feedReports = Channel<FeedReport>(Channel.UNLIMITED)
+        // Bounded: a parked sink must not accumulate completed windows, and a full queue must never
+        // block the read loop, so the oldest pending window is the one dropped.
+        val feedReports = Channel<FeedReport>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         // Started by the first payload, so a run that never reports starts no coroutine at all.
         val feedPublisher = scope.launch(start = CoroutineStart.LAZY) { for (p in feedReports) publishFeedReport(p) }
 
@@ -442,15 +462,39 @@ class WraythClient(
         // A single-shot timer for one window's own deadline, bound to the (run, window) that armed it.
         fun armFeedTimer(
             key: Pair<Long, FeedStats>,
-            remaining: Duration,
+            windowStart: TimeMark,
+            interval: Duration,
         ) {
-            if (_disconnected.value) return
-            feedTimerScheduleCount++
-            feedTimer = key to
-                scope.launch {
-                    val changed = withTimeoutOrNull(remaining) { FeedProfiling.sessionFlow.first { it.second != key.first } }
+            val job =
+                scope.launch(start = CoroutineStart.LAZY) {
+                    beforeFeedTimerWait?.invoke()
+                    // The deadline is the window's, not the moment the timer got scheduled.
+                    val remaining = interval - windowStart.elapsedNow()
+                    val changed =
+                        if (remaining > Duration.ZERO) {
+                            withTimeoutOrNull(remaining) { FeedProfiling.sessionFlow.first { it.second != key.first } }
+                        } else {
+                            FeedProfiling.currentSession().takeIf { !it.first || it.second != key.first }
+                        }
                     if (changed == null) takeFeedReport(key)?.let(::enqueueReport)
                 }
+            beforeFeedTimerInstall?.invoke()
+            // Registration and retirement race on the same value: a retired client installs nothing.
+            while (true) {
+                val state = feedTimerState.value
+                val pending = state.second
+                if (state.first || (pending?.first == key && pending.second.isActive)) {
+                    job.cancel()
+                    return
+                }
+                if (feedTimerState.compareAndSet(state, false to (key to job))) {
+                    // A displaced timer for an older window must not publish it after us.
+                    pending?.second?.takeIf { it !== job }?.cancel()
+                    feedTimerScheduleCount++
+                    job.start()
+                    return
+                }
+            }
         }
 
         suspend fun feedLoop() {
@@ -485,7 +529,7 @@ class WraythClient(
                         val dispatchDuration = dispatchMark?.elapsedNow() ?: Duration.ZERO
                         if (session.first && !_disconnected.value && FeedProfiling.currentSession() == session) {
                             var reportKey: Pair<Long, FeedStats>? = null
-                            var arm: Pair<Pair<Long, FeedStats>, Duration>? = null
+                            var arm: Pair<Long, FeedStats>? = null
                             feedLock.withLock {
                                 // A fresh run replaces the whole accumulator; its first line opens the window before parse.
                                 if (feed.runId != session.second || feed.lines == 0) {
@@ -501,17 +545,23 @@ class WraythClient(
                                 feed.dispatchSum += dispatchDuration
                                 if (dispatchDuration > feed.dispatchMax) feed.dispatchMax = dispatchDuration
                                 val key = feed.runId to feed
-                                val remaining = FeedProfiling.reportInterval - feed.window.elapsedNow()
-                                if (remaining <= Duration.ZERO) reportKey = key else arm = key to remaining.coerceAtLeast(1.milliseconds)
+                                if (feed.window.elapsedNow() >= FeedProfiling.reportInterval) {
+                                    reportKey = key
+                                } else {
+                                    arm = key
+                                }
                             }
                             // Arm before any sink can park: the timer keeps the window's own deadline.
-                            arm?.let { (key, remaining) ->
-                                val armed = feedTimer
-                                if (armed?.first != key || armed.second.isActive != true) armFeedTimer(key, remaining)
+                            arm?.let { key ->
+                                val installed = feedTimerState.value.second
+                                if (installed == null || installed.first != key || !installed.second.isActive) {
+                                    armFeedTimer(key, key.second.window, FeedProfiling.reportInterval)
+                                }
                             }
                             // An overdue window is taken by the read loop, so its timer must not publish it twice.
                             reportKey?.let { key ->
-                                feedTimer?.second?.cancel()
+                                val stale = feedTimerState.getAndUpdate { it.first to null }.second
+                                stale?.second?.cancel()
                                 takeFeedReport(key)?.let(::enqueueReport)
                             }
                             feedStall("dispatch", dispatchDuration, line.length, events.size)
@@ -556,7 +606,7 @@ class WraythClient(
                 feedLoop()
             } finally {
                 // Stopping or losing the connection retires any timer armed for this read loop.
-                feedTimer?.second?.cancel()
+                retireFeedTimer()
                 feedReports.close()
             }
             // Teardown never waits on the publisher: a parked report sink must not hold a socket open.
@@ -1291,7 +1341,7 @@ class WraythClient(
     private fun doDisconnect() {
         // Retire the feed timer as soon as disconnect starts: the read loop may still be held in dispatch.
         _disconnected.value = true
-        feedTimer?.second?.cancel()
+        retireFeedTimer()
         try {
             socket.close()
         } catch (_: IOException) {
