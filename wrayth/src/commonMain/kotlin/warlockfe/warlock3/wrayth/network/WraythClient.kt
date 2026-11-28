@@ -422,7 +422,8 @@ class WraythClient(
             // Never label a stage with the login key: it is a credential.
             val tag = characterId.value ?: characterName.value ?: "unidentified"
             val detail = "chars=$chars events=$events"
-            feedLogger.w { "[$tag] STALL $stage $time ($detail) ending $endedAt" }
+            // A throwing log writer must never fail the read loop and strand the socket open.
+            runCatching { feedLogger.w { "[$tag] STALL $stage $time ($detail) ending $endedAt" } }
             // Retirement or a restart may land while logging; only the live run that emitted this may publish.
             if (feedTimerState.value.first || FeedProfiling.currentSession() != session) return@stall
             val event = FeedStallEvent(tag, stage, time.toMillisDouble(), detail, endedAt.toString(), session.second)
@@ -444,7 +445,8 @@ class WraythClient(
             if (!before.first || before.second != payload.snapshot.runId) return
             // A parked sink can return after close() cancelled the publisher, so check it here too.
             if (!isPublisherActive()) return
-            feedLogger.i { payload.logMessage }
+            // A throwing writer in the publisher must not cancel the shared scope and its read loop.
+            runCatching { feedLogger.i { payload.logMessage } }
             val current = FeedProfiling.currentSession()
             if (!current.first || current.second != payload.snapshot.runId) return
             if (!isPublisherActive()) return

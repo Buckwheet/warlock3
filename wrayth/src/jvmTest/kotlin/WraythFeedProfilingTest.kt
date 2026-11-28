@@ -115,14 +115,18 @@ class WraythFeedProfilingTest {
         runBlocking {
             val reports = Collections.synchronizedList(mutableListOf<FeedProfileSnapshot>())
             val stalls = Collections.synchronizedList(mutableListOf<FeedStallEvent>())
+            val blockedLine = "a goblin arrives in the blocked line"
+            val freshLine = "ok"
+            val freshReport = CompletableDeferred<FeedProfileSnapshot>()
             FeedProfiling.enabled = true
             FeedProfiling.reportInterval = Duration.ZERO
             // Everything is a stall, so a dispatch finishing after the restart would be visible.
             FeedProfiling.stallThreshold = Duration.ZERO
-            FeedProfiling.onReport = { reports += it }
+            FeedProfiling.onReport = {
+                reports += it
+                if (it.chars == freshLine.length.toLong()) freshReport.complete(it)
+            }
             FeedProfiling.onStall = { stalls += it }
-            val blockedLine = "a goblin arrives in the blocked line"
-            val freshLine = "ok"
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
             val run =
@@ -132,9 +136,7 @@ class WraythFeedProfilingTest {
                             listOf("<mode id=\"GAME\"/>", blockedLine, freshLine),
                             BlockingWindowRegistry(blockedLine, entered, release),
                         ) {
-                            withTimeout(10.seconds) {
-                                while (reports.none { it.chars == freshLine.length.toLong() }) delay(10.milliseconds)
-                            }
+                            withTimeout(10.seconds) { freshReport.await() }
                         }
                     }
                 }
@@ -150,12 +152,15 @@ class WraythFeedProfilingTest {
                 run.join(5_000)
             }
 
+            // Snapshot both lists under their lock: the publisher may still be appending.
+            val reportSnapshot = synchronized(reports) { reports.toList() }
+            val stallSnapshot = synchronized(stalls) { stalls.toList() }
             // Only the fresh line's window may report; the blocked line finished under no window.
-            assertFalse(reports.any { it.chars == blockedLine.length.toLong() }, "a stale line fed a report: $reports")
-            assertTrue(reports.any { it.chars == freshLine.length.toLong() }, "the fresh line never reported: $reports")
+            assertFalse(reportSnapshot.any { it.chars == blockedLine.length.toLong() }, "a stale line fed a report: $reportSnapshot")
+            assertTrue(reportSnapshot.any { it.chars == freshLine.length.toLong() }, "the fresh line never reported: $reportSnapshot")
             assertFalse(
-                stalls.any { it.stage == "dispatch" && it.detail.startsWith("chars=${blockedLine.length} ") },
-                "a dispatch finishing after Stop published a stall: $stalls",
+                stallSnapshot.any { it.stage == "dispatch" && it.detail.startsWith("chars=${blockedLine.length} ") },
+                "a dispatch finishing after Stop published a stall: $stallSnapshot",
             )
         }
 
@@ -239,6 +244,43 @@ class WraythFeedProfilingTest {
                 release.countDown()
                 Logger.setLogWriters(savedWriters)
                 close()
+            }
+        }
+
+    @Test
+    fun aThrowingFeedLogWriterDoesNotStopTheReadLoop() =
+        runBlocking {
+            val registry = RecordingWindowRegistry()
+            val reports = AtomicInteger()
+            FeedProfiling.enabled = true
+            // Both feed log paths run: a stall warning from the read loop, a report from the publisher.
+            FeedProfiling.reportInterval = Duration.ZERO
+            FeedProfiling.stallThreshold = Duration.ZERO
+            FeedProfiling.onReport = { reports.incrementAndGet() }
+            val savedWriters = Logger.config.logWriterList
+            Logger.setLogWriters(
+                object : LogWriter() {
+                    override fun log(
+                        severity: Severity,
+                        message: String,
+                        tag: String,
+                        throwable: Throwable?,
+                    ) {
+                        // Neither the read loop's stall log nor the publisher's report log may escape.
+                        if (tag == "WraythFeed") error("feed log writer failed")
+                    }
+                },
+            )
+            try {
+                runClient(listOf("<mode id=\"GAME\"/>", "first line", "second line"), registry) {
+                    withTimeout(10.seconds) { while (reports.get() == 0) delay(10.milliseconds) }
+                }
+                val main = registry.lines("main")
+                assertTrue(main.any { "first line" in it }, "a throwing stall log stopped the read loop: $main")
+                assertTrue(main.any { "second line" in it }, "the read loop never reached the next line: $main")
+                assertTrue(reports.get() > 0, "a throwing report log stopped the publisher")
+            } finally {
+                Logger.setLogWriters(savedWriters)
             }
         }
 
@@ -733,9 +775,8 @@ class WraythFeedProfilingTest {
                 client.connect("key")
                 socket.endInput()
                 assertTrue(entered.await(10, TimeUnit.SECONDS), "the server-close notice was never blocked")
-                // The read loop claimed the disconnect, but its notice is still parked. A local
-                // disconnect must still release the transport and publish that release.
-                client.disconnect()
+                // The read loop already claimed the disconnect and released the transport before its
+                // notice parked. Assert that now, before any explicit disconnect could close it for us.
                 assertTrue(socket.isClosed, "a blocked server-close notice held the transport open")
                 assertTrue(client.disconnected.value, "a blocked server-close notice left the close unpublished")
             } finally {
