@@ -411,6 +411,22 @@ class WraythClient(
             runCatching { FeedProfiling.onStall?.invoke(event) }
         }
 
+        // Bounded: a parked sink must never accumulate windows or block the read loop; oldest drops.
+        val feedReports = Channel<FeedReport>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        // Started by the first accepted payload, so a run that never reports starts no coroutine at all.
+        var feedPublisher: Job? = null
+
+        // Logging and the callback run here, off the lock, so a slow sink never delays the read loop.
+        fun publishFeedReport(payload: FeedReport) {
+            // Check the run before logging: a payload queued before Stop must not log after it.
+            val before = FeedProfiling.currentSession()
+            if (!before.first || before.second != payload.snapshot.runId) return
+            feedLogger.i { payload.logMessage }
+            val current = FeedProfiling.currentSession()
+            if (!current.first || current.second != payload.snapshot.runId) return
+            runCatching { FeedProfiling.onReport?.invoke(payload.snapshot) }
+        }
+
         // Takes a completed window under [feedLock]; [key] pins the (run, window) a timer was armed for.
         suspend fun takeFeedReport(key: Pair<Long, FeedStats>? = null): FeedReport? =
             feedLock.withLock {
@@ -437,27 +453,11 @@ class WraythClient(
                         "[$tag] ${feed.lines} lines/${feed.chars} chars/${feed.events} events in $elapsed | parse avg=${feed.parseSum / feed.lines} max=${feed.parseMax} | dispatch avg=${feed.dispatchSum / feed.lines} max=${feed.dispatchMax}",
                     )
                 feed = FeedStats()
+                if (feedReports.trySend(payload).isSuccess && feedPublisher?.isActive != true) {
+                    feedPublisher = scope.launch { for (p in feedReports) publishFeedReport(p) }
+                }
                 payload
             }
-
-        // Logging and the callback run here, off the lock, so a slow sink never delays the read loop.
-        fun publishFeedReport(payload: FeedReport) {
-            // Check the run before logging: a payload queued before Stop must not log after it.
-            val before = FeedProfiling.currentSession()
-            if (!before.first || before.second != payload.snapshot.runId) return
-            feedLogger.i { payload.logMessage }
-            val current = FeedProfiling.currentSession()
-            if (!current.first || current.second != payload.snapshot.runId) return
-            runCatching { FeedProfiling.onReport?.invoke(payload.snapshot) }
-        }
-
-        // Bounded: a parked sink must not accumulate completed windows, and a full queue must never
-        // block the read loop, so the oldest pending window is the one dropped.
-        val feedReports = Channel<FeedReport>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-        // Started by the first payload, so a run that never reports starts no coroutine at all.
-        val feedPublisher = scope.launch(start = CoroutineStart.LAZY) { for (p in feedReports) publishFeedReport(p) }
-
-        fun enqueueReport(payload: FeedReport) = feedReports.trySend(payload).also { feedPublisher.start() }
 
         // A single-shot timer for one window's own deadline, bound to the (run, window) that armed it.
         fun armFeedTimer(
@@ -476,7 +476,7 @@ class WraythClient(
                         } else {
                             FeedProfiling.currentSession().takeIf { !it.first || it.second != key.first }
                         }
-                    if (changed == null) takeFeedReport(key)?.let(::enqueueReport)
+                    if (changed == null) takeFeedReport(key)
                 }
             beforeFeedTimerInstall?.invoke()
             // Registration and retirement race on the same value: a retired client installs nothing.
@@ -562,7 +562,7 @@ class WraythClient(
                             reportKey?.let { key ->
                                 val stale = feedTimerState.getAndUpdate { it.first to null }.second
                                 stale?.second?.cancel()
-                                takeFeedReport(key)?.let(::enqueueReport)
+                                takeFeedReport(key)
                             }
                             feedStall("dispatch", dispatchDuration, line.length, events.size)
                         }

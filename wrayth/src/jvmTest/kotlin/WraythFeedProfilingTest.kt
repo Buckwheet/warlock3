@@ -546,10 +546,14 @@ class WraythFeedProfilingTest {
             val reports = AtomicInteger()
             val installing = CountDownLatch(1)
             val release = CountDownLatch(1)
+            val resumed = CountDownLatch(1)
             FeedProfiling.enabled = true
             // Long enough that only the armed timer could report.
             FeedProfiling.reportInterval = 30.seconds
+            // Every stage stalls, so the resumed line's dispatch proves the install attempt finished.
+            FeedProfiling.stallThreshold = Duration.ZERO
             FeedProfiling.onReport = { reports.incrementAndGet() }
+            FeedProfiling.onStall = { if (it.stage == "dispatch") resumed.countDown() }
             val socket = IdleSocket()
             val (client, close) = startClient(socket)
             client.beforeFeedTimerInstall = {
@@ -563,8 +567,8 @@ class WraythFeedProfilingTest {
                 // Disconnect while registration is paused before the job is installed.
                 client.disconnect()
                 release.countDown()
-                // The read loop now resumes and must find the timer retired, not install it.
-                delay(200.milliseconds)
+                // The read loop now resumes, attempts the install, and only then publishes its stall.
+                assertTrue(resumed.await(10, TimeUnit.SECONDS), "the read loop never resumed past registration")
                 assertFalse(client.hasPendingFeedTimer, "disconnect left a timer registered")
                 assertEquals(0, client.feedTimerScheduleCount, "a retired client scheduled a timer")
                 assertEquals(0, reports.get(), "a report escaped after disconnect")
@@ -581,18 +585,25 @@ class WraythFeedProfilingTest {
             val calls = AtomicInteger()
             val logged = AtomicInteger()
             val secondQueued = CountDownLatch(1)
+            val thirdReported = CountDownLatch(1)
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
+            val published = Collections.synchronizedList(mutableListOf<FeedProfileSnapshot>())
             val secondLine = "a second line"
+            val thirdLine = "a third line"
+            var freshRun = 0L
             FeedProfiling.enabled = true
             // A zero window puts both lines' reports in flight before the sink returns.
             FeedProfiling.reportInterval = Duration.ZERO
             FeedProfiling.stallThreshold = Duration.ZERO
-            FeedProfiling.onReport = {
+            FeedProfiling.onReport = { snapshot ->
+                published += snapshot
                 if (calls.incrementAndGet() == 1) {
                     entered.countDown()
                     release.await()
                 }
+                // FIFO: the fresh run's report can only arrive after the stale payload was handled.
+                if (freshRun != 0L && snapshot.runId == freshRun) thirdReported.countDown()
             }
             FeedProfiling.onStall = {
                 // The overdue path queues the line's report before it publishes its dispatch stall.
@@ -622,9 +633,14 @@ class WraythFeedProfilingTest {
                 // Stop while the second payload waits behind the parked first.
                 FeedProfiling.enabled = false
                 release.countDown()
-                delay(300.milliseconds)
-                assertEquals(1, calls.get(), "a report queued before Stop reached the sink")
-                assertEquals(1, logged.get(), "a report queued before Stop was logged after it")
+                // A fresh run's report proves the publisher drained past the stale payload.
+                FeedProfiling.enabled = true
+                freshRun = FeedProfiling.currentRunId()
+                socket.send(thirdLine)
+                assertTrue(thirdReported.await(10, TimeUnit.SECONDS), "the publisher never drained after Stop")
+                assertEquals(2, calls.get(), "a report queued before Stop reached the sink")
+                assertFalse(published.any { it.chars == secondLine.length.toLong() }, "a report queued before Stop was published")
+                assertEquals(2, logged.get(), "a report queued before Stop was logged after it")
             } finally {
                 release.countDown()
                 Logger.setLogWriters(savedWriters)
