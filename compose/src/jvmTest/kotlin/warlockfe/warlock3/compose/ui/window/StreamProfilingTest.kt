@@ -11,7 +11,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -454,10 +453,16 @@ class StreamProfilingTest {
                     "a report from the stopped run was published",
                 )
             } finally {
+                // Release both parked log lines, then stop the scope and wait for it before restoring
+                // the global writers, so no in-flight write can reach the restored writers.
                 releaseStall.countDown()
                 releaseReport.countDown()
-                Logger.setLogWriters(savedWriters)
-                scope.cancel()
+                try {
+                    scope.cancel()
+                    withTimeout(5_000) { scope.coroutineContext[Job]!!.join() }
+                } finally {
+                    Logger.setLogWriters(savedWriters)
+                }
             }
         }
 
@@ -624,12 +629,23 @@ class StreamProfilingTest {
             val gate = CompletableDeferred<Unit>()
             val ran = CompletableDeferred<Unit>()
             val calls = AtomicInteger()
-            val drain = TelemetryDrain()
-            queue.afterTelemetryHandled = drain.hook()
+            val queuedStall = CompletableDeferred<StreamStallEvent>()
+            val laterStall = CompletableDeferred<StreamStallEvent>()
             // Telemetry must never interrupt the work it observes.
             StreamProfiling.onStall = {
                 calls.incrementAndGet()
-                error("telemetry callback failed")
+                when (it.label) {
+                    // Signal this exact payload first: awaiting it proves this callback, and not the
+                    // blocker's, is the one the publisher reached.
+                    "queued" -> {
+                        queuedStall.complete(it)
+                        error("telemetry callback failed")
+                    }
+
+                    "later-stall" -> {
+                        laterStall.complete(it)
+                    }
+                }
             }
             try {
                 queue.submit("blocker") {
@@ -642,10 +658,24 @@ class StreamProfilingTest {
                 delay(60)
                 gate.complete(Unit)
                 queue.awaitFlushed()
-                drain.await(1)
+                val stall = withTimeout(5_000) { queuedStall.await() }
+                assertEquals("queued", stall.label)
                 assertTrue(calls.get() >= 1, "the throwing callback was never reached")
-
+                // The stalled op still ran, and a stall published after the throwing callback still
+                // reached the sink: the failure did not stop the publisher.
                 withTimeout(5_000) { ran.await() }
+                val laterStarted = CompletableDeferred<Unit>()
+                val laterGate = CompletableDeferred<Unit>()
+                queue.submit("later-blocker") {
+                    laterStarted.complete(Unit)
+                    laterGate.await()
+                }
+                laterStarted.await()
+                queue.submit("later-stall") {}
+                delay(60)
+                laterGate.complete(Unit)
+                queue.awaitFlushed()
+                assertEquals("later-stall", withTimeout(5_000) { laterStall.await() }.label)
             } finally {
                 scope.cancel()
             }
@@ -823,8 +853,12 @@ class StreamProfilingTest {
             val ran = AtomicInteger()
             val started = CompletableDeferred<Unit>()
             val gate = CompletableDeferred<Unit>()
-            val drain = TelemetryDrain()
-            queue.afterTelemetryHandled = drain.hook()
+            // Await the two payloads this test is about: the drain barrier can itself stall, so a
+            // generic telemetry wait could count that stall instead of the slow flush's.
+            val flushStall = CompletableDeferred<StreamStallEvent>()
+            val flushReport = CompletableDeferred<StreamProfileSnapshot>()
+            StreamProfiling.onStall = { if (it.label == "flushAll") flushStall.complete(it) }
+            StreamProfiling.onReport = { if (it.flushCount >= 1) flushReport.complete(it) }
             try {
                 queue.submit("flush") {
                     ran.incrementAndGet()
@@ -840,8 +874,10 @@ class StreamProfilingTest {
                 // The slow flush's stall and summary lines are both handed to the publisher; the
                 // consumer must survive them and still release this barrier.
                 withTimeout(10_000) { queue.awaitFlushed() }
-                // Both lines are written off the consumer, so wait for them before asserting.
-                drain.await(2)
+                // Both lines are written off the consumer, so wait for each payload's callback before
+                // asserting; the barrier's own op-wait stall cannot satisfy either wait.
+                withTimeout(5_000) { flushStall.await() }
+                withTimeout(5_000) { flushReport.await() }
 
                 assertTrue(flushStalls.get() >= 1, "the flush stall line was never written")
                 assertTrue(summaries.get() >= 1, "the summary line was never written")
@@ -1239,18 +1275,4 @@ class StreamProfilingTest {
                 scope.cancel()
             }
         }
-}
-
-/**
- * Counts telemetry items the queue's publisher has handled. Telemetry runs off the consumer, so a
- * test that asserts a callback or a log line must wait for this instead of awaiting the flush barrier.
- */
-private class TelemetryDrain {
-    private val handled = Channel<Unit>(Channel.UNLIMITED)
-
-    fun hook(): () -> Unit = { handled.trySend(Unit) }
-
-    suspend fun await(count: Int) {
-        withTimeout(5_000) { repeat(count) { handled.receive() } }
-    }
 }
