@@ -5,8 +5,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.concurrent.Volatile
 import kotlin.concurrent.atomics.AtomicInt
@@ -27,7 +29,7 @@ private fun Duration.toMillisDouble(): Double = inWholeMicroseconds / 1000.0
 
 @OptIn(ExperimentalAtomicApi::class, ExperimentalTime::class)
 class StreamWorkQueue(
-    scope: CoroutineScope,
+    private val scope: CoroutineScope,
     capacity: Int = 1000,
     // Test seam: holds a producer between capturing its run and enqueueing the op.
     private val beforeSend: (() -> Unit)? = null,
@@ -64,6 +66,42 @@ class StreamWorkQueue(
     // Only touched by the single consumer coroutine below, so no synchronization is needed.
     private val stats = ProfileStats()
 
+    // Created on first use, so a queue that never reports allocates no channel and no coroutine.
+    @Volatile private var telemetryChannel: Channel<StreamTelemetry>? = null
+    private var telemetryPublisher: Job? = null
+
+    // Test seam: fires after each telemetry item is handled.
+    @Volatile internal var afterTelemetryHandled: (() -> Unit)? = null
+
+    // Completed telemetry is published off the consumer: a blocked writer or sink cannot stall it.
+    private fun enqueueTelemetry(item: StreamTelemetry) {
+        val channel =
+            telemetryChannel ?: Channel<StreamTelemetry>(8, BufferOverflow.DROP_OLDEST).also {
+                telemetryChannel = it
+                if (scope.isActive) telemetryPublisher = publishTelemetry(it) else it.close()
+            }
+        channel.trySend(item)
+    }
+
+    private fun publishTelemetry(channel: Channel<StreamTelemetry>) =
+        scope.launch(Dispatchers.Default) {
+            for (item in channel) {
+                if (!isActive) break
+                // Recheck before the write, then again before the sink: a Stop or restart between them must suppress the callback the first check allowed.
+                val live = StreamProfiling.currentSession()
+                if (live.enabled && live.runId == item.runId) {
+                    runCatching { if (item.stall != null) logger.w { item.message } else logger.i { item.message } }
+                    if (isActive && StreamProfiling.currentSession() == live) {
+                        runCatching {
+                            item.report?.let { StreamProfiling.onReport?.invoke(it) }
+                                ?: item.stall?.let { StreamProfiling.onStall?.invoke(it) }
+                        }
+                    }
+                }
+                afterTelemetryHandled?.invoke()
+            }
+        }
+
     init {
         val consumer =
             scope.launch(Dispatchers.Default) {
@@ -88,6 +126,7 @@ class StreamWorkQueue(
         // If the consumer stops (its scope is cancelled) while barriers are still pending, fail their
         // awaiters instead of leaving awaitFlushed() suspended forever.
         consumer.invokeOnCompletion { cause ->
+            telemetryChannel?.close()
             while (pendingBarriers.isNotEmpty()) {
                 pendingBarriers.removeFirst().completeExceptionally(
                     cause ?: CancellationException("StreamWorkQueue stopped"),
@@ -130,12 +169,12 @@ class StreamWorkQueue(
         stats.recordFlush(flushDuration)
         if (flushDuration >= StreamProfiling.stallThreshold) {
             val endedAt = Clock.System.now()
-            // A throwing log writer must not terminate the consumer before its barriers complete.
-            runCatching { logger.w { "[$tag] STALL: flushAll $flushDuration for $flushed streams ending $endedAt" } }
-            val event = StreamStallEvent(tag, "flushAll", flushDuration.toMillisDouble(), flushed, endedAt.toString(), session.runId)
-            runCatching { StreamProfiling.onStall?.takeIf { StreamProfiling.currentSession() == session }?.invoke(event) }
+            val stall = StreamStallEvent(tag, "flushAll", flushDuration.toMillisDouble(), flushed, endedAt.toString(), session.runId)
+            enqueueTelemetry(
+                StreamTelemetry(session.runId, "[$tag] STALL: flushAll $flushDuration for $flushed streams ending $endedAt", stall),
+            )
         }
-        stats.maybeReport(logger, tag)
+        stats.maybeReport(tag, ::enqueueTelemetry)
     }
 
     private fun completeBarriers() {
@@ -169,18 +208,10 @@ class StreamWorkQueue(
                 // The stall happened in roughly [now - waited, now]; match that window against a
                 // GC/safepoint pause in the JVM log.
                 val endedAt = Clock.System.now()
-                logger.w {
-                    "[$tag] STALL: '$label' waited $waited (queueDepth=$depth) ending $endedAt"
-                }
-                // Stop (or a restart) may land while logging; only the admitting run may publish.
-                if (StreamProfiling.currentSession() == session) {
-                    // Telemetry is optional: a throwing callback must never drop the queued op.
-                    runCatching {
-                        StreamProfiling.onStall?.invoke(
-                            StreamStallEvent(tag, label, waited.toMillisDouble(), depth, endedAt.toString(), session.runId),
-                        )
-                    }
-                }
+                val stall = StreamStallEvent(tag, label, waited.toMillisDouble(), depth, endedAt.toString(), session.runId)
+                enqueueTelemetry(
+                    StreamTelemetry(session.runId, "[$tag] STALL: '$label' waited $waited (queueDepth=$depth) ending $endedAt", stall),
+                )
             }
             // Start the window before the op, so a first op longer than the interval still reports.
             if (StreamProfiling.currentSession() == session) stats.startRunIfNeeded(session.runId)
@@ -189,9 +220,8 @@ class StreamWorkQueue(
             // The op always runs, but a run that was replaced must not reset a newer run's window.
             if (StreamProfiling.currentSession() != session) return@send
             stats.record(label = label, waited = waited, exec = execMark.elapsedNow(), depth = depth, runId = session.runId)
-            // An op that leaves output to flush must not close the window before that flush runs: the
-            // post-drain flushAll() records the flush into this same window and publishes it then.
-            if (pendingFlushes.isEmpty()) stats.maybeReport(logger, tag)
+            // An op that leaves output to flush must not close the window before that flush runs: the post-drain flushAll() records it then.
+            if (pendingFlushes.isEmpty()) stats.maybeReport(tag, ::enqueueTelemetry)
         }
     }
 
@@ -204,6 +234,14 @@ class StreamWorkQueue(
         done.await()
     }
 }
+
+// A completed stall or report, carrying the run that produced it: the publisher revalidates the run before the write and again before the sink.
+private class StreamTelemetry(
+    val runId: Long,
+    val message: String,
+    val stall: StreamStallEvent? = null,
+    val report: StreamProfileSnapshot? = null,
+)
 
 // Accumulates work-queue timings and periodically logs a summary. Single-consumer-thread only.
 private class ProfileStats {
@@ -249,8 +287,8 @@ private class ProfileStats {
     }
 
     fun maybeReport(
-        logger: Logger,
         tag: String,
+        emit: (StreamTelemetry) -> Unit,
     ) {
         val elapsed = windowStart.elapsedNow()
         if (elapsed < StreamProfiling.reportInterval) return
@@ -261,19 +299,13 @@ private class ProfileStats {
                 execByLabel.entries
                     .sortedByDescending { it.value }
                     .joinToString(", ") { (label, total) -> "$label x${countByLabel[label]}=$total" }
-            // A throwing log writer must not terminate the consumer before its barriers complete.
-            runCatching {
-                logger.i {
+            emit(
+                StreamTelemetry(
+                    runId,
                     "[$tag] $count ops in $elapsed | queue-wait avg=${sumWait / count.coerceAtLeast(1)} max=$maxWait" +
                         " | exec avg=${sumExec / count.coerceAtLeast(1)} max=$maxExec | peakDepth=$maxDepth" +
-                        " | flush $flushCount avg=${sumFlush / flushCount.coerceAtLeast(1)} max=$maxFlush | $breakdown"
-                }
-            }
-            // Stop (or a restart) may land while logging; only the run that took these samples publishes.
-            if (StreamProfiling.currentSession().runId == runId) {
-                // Telemetry is optional: a throwing callback must not abort the op that emitted it.
-                runCatching {
-                    StreamProfiling.onReport?.invoke(
+                        " | flush $flushCount avg=${sumFlush / flushCount.coerceAtLeast(1)} max=$maxFlush | $breakdown",
+                    report =
                         StreamProfileSnapshot(
                             tag = tag,
                             ops = count,
@@ -289,14 +321,11 @@ private class ProfileStats {
                             avgFlushMs = (sumFlush / flushCount.coerceAtLeast(1)).toMillisDouble(),
                             maxFlushMs = maxFlush.toMillisDouble(),
                         ),
-                    )
-                }
-            }
+                ),
+            )
         }
-        // Re-baseline to the run whose window just closed, not whatever run is current now. If Stop
-        // and a restart landed while the report was logging, `currentSession()` is the new run and
-        // resetting to it would open the new window early, folding an idle gap into its first report.
-        // Leaving the old run id in place lets `startRunIfNeeded` open the new window on its first op.
+        // Re-baseline to the run whose window just closed, not whatever run is current now. Resetting
+        // to a newer run here would open its window early, folding an idle gap into its first report.
         reset(runId)
     }
 

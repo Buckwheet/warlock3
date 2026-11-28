@@ -175,7 +175,6 @@ class WraythClient(
     // How many idle timers have been armed; a test hook proving a disabled feed starts none.
     @Volatile internal var feedTimerScheduleCount: Int = 0
 
-    // Test hooks: pause registration before the job is installed, delay the timer's start, gate a sample.
     @Volatile internal var beforeFeedTimerInstall: (() -> Unit)? = null
 
     @Volatile internal var beforeFeedTimerWait: (suspend () -> Unit)? = null
@@ -186,7 +185,6 @@ class WraythClient(
 
     @Volatile internal var committedFeedSampleCount: Int = 0
 
-    // Proves a report publisher actually started; a feed that never reports starts none.
     @Volatile internal var feedPublisherStarted: Boolean = false
 
     // Set by the first line read with profiling on, when the feed allocates its resources.
@@ -198,16 +196,16 @@ class WraythClient(
 
     @Volatile internal var afterFeedPublisherFinished: (() -> Unit)? = null
 
-    // Proves a stall publisher started, and when it drained the stall handoff.
     @Volatile internal var feedStallPublisherStarted: Boolean = false
 
     @Volatile internal var afterFeedStallPublisherFinished: (() -> Unit)? = null
 
     @Volatile internal var afterDisconnectAttempt: (() -> Unit)? = null
 
-    private val feedTimer: Pair<Any, Job>? get() = feedTimerState.value.second
-
-    internal val hasPendingFeedTimer: Boolean get() = feedTimer?.second?.isActive == true
+    internal val hasPendingFeedTimer: Boolean get() =
+        feedTimerState.value.second
+            ?.second
+            ?.isActive == true
 
     private fun retireFeedTimer() {
         val stale = feedTimerState.getAndUpdate { true to null }.second ?: return
@@ -352,6 +350,9 @@ class WraythClient(
     // Set by our own teardown, never by a peer EOF: already-queued stalls still drain on EOF.
     @Volatile private var locallyClosed: Boolean = false
 
+    // Registered once the feed allocates its publishers, so explicit teardown retires them without waiting for a read loop still held in dispatch.
+    @Volatile private var retireFeedPublishers: (() -> Unit)? = null
+
     private var delta: Duration = 0.seconds
 
     override fun getCurrentTime() = Clock.System.now() + delta
@@ -439,8 +440,10 @@ class WraythClient(
             var stats = FeedStats()
             val reports = Channel<FeedReport>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
             val stalls = Channel<FeedStall>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-            var reportPublisher: Job? = null
-            var stallPublisher: Job? = null
+
+            @Volatile var reportPublisher: Job? = null
+
+            @Volatile var stallPublisher: Job? = null
         }
 
         var feedState: FeedState? = null
@@ -449,6 +452,13 @@ class WraythClient(
         fun ensureFeedState(): FeedState =
             feedState ?: FeedState().also { created ->
                 feedState = created
+                // Retires both publishers and their handoffs together, on whichever teardown path runs.
+                retireFeedPublishers = {
+                    listOf(created.reports, created.stalls).forEach { it.close() }
+                    listOf(created.reportPublisher, created.stallPublisher).forEach { it?.cancel() }
+                }
+                // Teardown may have won the race to run before the feed allocated its state.
+                if (locallyClosed) retireFeedPublishers?.invoke()
                 feedResourcesAllocated = true
             }
 
@@ -462,12 +472,10 @@ class WraythClient(
             val item = FeedStall(event, "[$tag] STALL $stage $time ($detail) ending $endedAt", session.second)
             // A dedicated bounded handoff: a parked stall sink must never delay the read loop's EOF.
             if (state.stalls.trySend(item).isSuccess && state.stallPublisher?.isActive != true) {
-                // Published at schedule time so a test can await the drain before teardown, even
-                // when the EOF that follows lands before this publisher's body has started.
+                // Published at schedule time so a test can await the drain before teardown, even when the EOF lands before this body starts.
                 feedStallPublisherStarted = true
                 state.stallPublisher =
                     scope.launch {
-                        feedPublisherStarted = true
                         for (queued in state.stalls) {
                             // Our own close stops buffered telemetry; a peer EOF lets it drain.
                             if (!isActive || locallyClosed) break
@@ -482,6 +490,7 @@ class WraythClient(
                     }
                 // Registered at launch, so a job cancelled before its body runs still reports completion.
                 state.stallPublisher?.invokeOnCompletion { afterFeedStallPublisherFinished?.invoke() }
+                if (locallyClosed) retireFeedPublishers?.invoke()
             }
         }
 
@@ -493,13 +502,13 @@ class WraythClient(
             // Check the run before logging: a payload queued before Stop must not log after it.
             val before = FeedProfiling.currentSession()
             if (!before.first || before.second != payload.snapshot.runId) return
-            // A parked sink can return after close() cancelled the publisher, so check it here too.
-            if (!isPublisherActive()) return
+            // Our own teardown retires buffered reports at once; a parked sink can return after it.
+            if (locallyClosed || !isPublisherActive()) return
             // A throwing writer in the publisher must not cancel the shared scope and its read loop.
             runCatching { feedLogger.i { payload.logMessage } }
             val current = FeedProfiling.currentSession()
             if (!current.first || current.second != payload.snapshot.runId) return
-            if (!isPublisherActive()) return
+            if (locallyClosed || !isPublisherActive()) return
             runCatching { FeedProfiling.onReport?.invoke(payload.snapshot) }
         }
 
@@ -535,16 +544,17 @@ class WraythClient(
                 if (state.reports.trySend(payload).isSuccess && state.reportPublisher?.isActive != true) {
                     state.reportPublisher =
                         scope.launch {
-                            // Lets a test await the publisher's end, where close() stops buffered telemetry.
                             coroutineContext.job.invokeOnCompletion { afterFeedPublisherFinished?.invoke() }
                             feedPublisherStarted = true
                             for (p in state.reports) {
-                                if (!isActive) break
+                                // Our own close stops buffered telemetry; a peer EOF lets it drain.
+                                if (!isActive || locallyClosed) break
                                 publishFeedReport(p) { isActive }
                                 afterFeedReportHandled?.invoke()
                             }
                         }
                 }
+                if (locallyClosed) retireFeedPublishers?.invoke()
                 payload
             }
         }
@@ -560,8 +570,7 @@ class WraythClient(
                     while (true) {
                         val current = FeedProfiling.currentSession()
                         if (!current.first || current.second != key.first || feedTimerState.value.first) return@launch
-                        // Read the live interval: a longer one moves this window's deadline, so wait for
-                        // it rather than exiting at the captured deadline and stranding the report.
+                        // Read the live interval: a longer one moves this window's deadline, so wait for it rather than stranding the report.
                         val remaining = FeedProfiling.reportInterval - windowStart.elapsedNow()
                         if (remaining > Duration.ZERO) {
                             val changed = withTimeoutOrNull(remaining) { FeedProfiling.sessionFlow.first { it.second != key.first } }
@@ -1435,6 +1444,7 @@ class WraythClient(
 
     override fun disconnect() {
         locallyClosed = true
+        retireFeedPublishers?.invoke()
         if (claimDisconnect()) closeTransport()
         scope.launch {
             getMainStream().appendLine(StyledString("Closed connection to server."))
@@ -1597,9 +1607,9 @@ class WraythClient(
     override fun getComponent(name: String): StyledString? = components.getIgnoringCase(name)
 
     override fun close() {
-        // Retire feed admission before cancelling: a read loop parked in its commit gate is not
-        // cancellable there and could otherwise commit a sample and publish a stall after close.
+        // Retire feed admission before cancelling: a read loop parked in its commit gate is not cancellable there and could otherwise commit a sample and publish a stall after close.
         locallyClosed = true
+        retireFeedPublishers?.invoke()
         val claimed = claimDisconnect()
         scope.cancel()
         // Off [scope], which was just cancelled: the logger is retired even after the session ends.

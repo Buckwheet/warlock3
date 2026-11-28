@@ -1186,6 +1186,77 @@ class WraythFeedProfilingTest {
         }
 
     @Test
+    fun disconnectRetiresAReportQueuedBehindABlockedPublisher() =
+        runBlocking {
+            val calls = AtomicInteger()
+            val logged = AtomicInteger()
+            val secondQueued = CountDownLatch(1)
+            val finished = CountDownLatch(1)
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val dispatchEntered = CountDownLatch(1)
+            val releaseDispatch = CountDownLatch(1)
+            val secondLine = "a second line"
+            val blockedLine = "a goblin blocks the dispatch"
+            FeedProfiling.enabled = true
+            // A zero window puts both reports in flight before the parked sink returns.
+            FeedProfiling.reportInterval = Duration.ZERO
+            FeedProfiling.stallThreshold = Duration.ZERO
+            FeedProfiling.onReport = {
+                if (calls.incrementAndGet() == 1) {
+                    entered.countDown()
+                    release.await()
+                }
+            }
+            FeedProfiling.onStall = {
+                // The overdue path queues the line's report before it publishes its dispatch stall.
+                if (it.stage == "dispatch" && it.detail.startsWith("chars=${secondLine.length} ")) secondQueued.countDown()
+            }
+            val savedWriters = Logger.config.logWriterList
+            Logger.setLogWriters(
+                object : LogWriter() {
+                    override fun log(
+                        severity: Severity,
+                        message: String,
+                        tag: String,
+                        throwable: Throwable?,
+                    ) {
+                        if (tag == "WraythFeed" && " lines/" in message) logged.incrementAndGet()
+                    }
+                },
+            )
+            val socket = IdleSocket()
+            val (client, close) =
+                startClient(socket, BlockingWindowRegistry(blockedLine, dispatchEntered, releaseDispatch))
+            client.afterFeedPublisherFinished = { finished.countDown() }
+            try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "the report sink was never called")
+                socket.send(secondLine)
+                assertTrue(secondQueued.await(10, TimeUnit.SECONDS), "the second report was never queued")
+                // Hold the read loop inside dispatch, so it cannot exit or close the publishers itself.
+                socket.send(blockedLine)
+                assertTrue(dispatchEntered.await(10, TimeUnit.SECONDS), "the read loop never reached dispatch")
+
+                // Explicit disconnect retires both publishers immediately; profiling stays on, so only
+                // the client's own locallyClosed guard can stop the queued report.
+                client.disconnect()
+                assertTrue(FeedProfiling.enabled, "the test only proves the client's own retirement when profiling stays on")
+                release.countDown()
+                assertTrue(finished.await(10, TimeUnit.SECONDS), "the report publisher outlived disconnect()")
+                assertEquals(1, calls.get(), "a report queued when disconnect() ran still reached the sink")
+                assertEquals(1, logged.get(), "a report queued when disconnect() ran was logged after it")
+            } finally {
+                client.afterFeedPublisherFinished = null
+                release.countDown()
+                releaseDispatch.countDown()
+                Logger.setLogWriters(savedWriters)
+                close()
+            }
+        }
+
+    @Test
     fun aPendingSampleDoesNotCommitAfterRetirement() =
         runBlocking {
             val reports = AtomicInteger()
