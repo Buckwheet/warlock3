@@ -189,7 +189,9 @@ class StreamWorkQueue(
             // The op always runs, but a run that was replaced must not reset a newer run's window.
             if (StreamProfiling.currentSession() != session) return@send
             stats.record(label = label, waited = waited, exec = execMark.elapsedNow(), depth = depth, runId = session.runId)
-            stats.maybeReport(logger, tag)
+            // An op that leaves output to flush must not close the window before that flush runs: the
+            // post-drain flushAll() records the flush into this same window and publishes it then.
+            if (pendingFlushes.isEmpty()) stats.maybeReport(logger, tag)
         }
     }
 

@@ -189,6 +189,9 @@ class WraythClient(
     // Proves a report publisher actually started; a feed that never reports starts none.
     @Volatile internal var feedPublisherStarted: Boolean = false
 
+    // Set by the first line read with profiling on, when the feed allocates its resources.
+    @Volatile internal var feedResourcesAllocated: Boolean = false
+
     @Volatile internal var afterFeedTimerInstallAttempt: (() -> Unit)? = null
 
     @Volatile internal var afterFeedReportHandled: (() -> Unit)? = null
@@ -407,7 +410,9 @@ class WraythClient(
 
         class FeedStats {
             var runId = -1L
-            var window = TimeSource.Monotonic.markNow()
+
+            // Opened by the first line of a run, from that line's parse mark.
+            var window: TimeMark? = null
             var lines = 0
             var chars = 0L
             var events = 0
@@ -428,16 +433,27 @@ class WraythClient(
             val runId: Long,
         )
 
-        val feedLock = Mutex()
-        var feed = FeedStats()
+        // Allocated on the first line read with profiling on, so an unprofiled connection owns no lock, accumulator, or channel and reads no clock.
+        class FeedState {
+            val lock = Mutex()
+            var stats = FeedStats()
+            val reports = Channel<FeedReport>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+            val stalls = Channel<FeedStall>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+            var reportPublisher: Job? = null
+            var stallPublisher: Job? = null
+        }
+
+        var feedState: FeedState? = null
         var session = FeedProfiling.currentSession()
-        // Bounded: a parked sink must never accumulate windows or block the read loop; oldest drops.
-        val feedReports = Channel<FeedReport>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-        val feedStalls = Channel<FeedStall>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-        // Started by the first accepted payload, so a run that never reports starts no coroutine at all.
-        var feedPublisher: Job? = null
-        var feedStallPublisher: Job? = null
+
+        fun ensureFeedState(): FeedState =
+            feedState ?: FeedState().also { created ->
+                feedState = created
+                feedResourcesAllocated = true
+            }
+
         val feedStall: (String, Duration, Int, Int, Instant) -> Unit = stall@{ stage, time, chars, events, endedAt ->
+            val state = feedState ?: return@stall
             if (time < FeedProfiling.stallThreshold || feedTimerState.value.first || FeedProfiling.currentSession() != session) return@stall
             // Never label a stage with the login key: it is a credential.
             val tag = characterId.value ?: characterName.value ?: "unidentified"
@@ -445,14 +461,14 @@ class WraythClient(
             val event = FeedStallEvent(tag, stage, time.toMillisDouble(), detail, endedAt.toString(), session.second)
             val item = FeedStall(event, "[$tag] STALL $stage $time ($detail) ending $endedAt", session.second)
             // A dedicated bounded handoff: a parked stall sink must never delay the read loop's EOF.
-            if (feedStalls.trySend(item).isSuccess && feedStallPublisher?.isActive != true) {
+            if (state.stalls.trySend(item).isSuccess && state.stallPublisher?.isActive != true) {
                 // Published at schedule time so a test can await the drain before teardown, even
                 // when the EOF that follows lands before this publisher's body has started.
                 feedStallPublisherStarted = true
-                feedStallPublisher =
+                state.stallPublisher =
                     scope.launch {
                         feedPublisherStarted = true
-                        for (queued in feedStalls) {
+                        for (queued in state.stalls) {
                             // Our own close stops buffered telemetry; a peer EOF lets it drain.
                             if (!isActive || locallyClosed) break
                             val before = FeedProfiling.currentSession()
@@ -465,7 +481,7 @@ class WraythClient(
                         }
                     }
                 // Registered at launch, so a job cancelled before its body runs still reports completion.
-                feedStallPublisher?.invokeOnCompletion { afterFeedStallPublisherFinished?.invoke() }
+                state.stallPublisher?.invokeOnCompletion { afterFeedStallPublisherFinished?.invoke() }
             }
         }
 
@@ -487,11 +503,13 @@ class WraythClient(
             runCatching { FeedProfiling.onReport?.invoke(payload.snapshot) }
         }
 
-        // Takes a completed window under [feedLock]; [key] pins the (run, window) a timer was armed for.
-        suspend fun takeFeedReport(key: Pair<Long, FeedStats>? = null): FeedReport? =
-            feedLock.withLock {
+        // Takes a completed window under the feed lock; [key] pins the (run, window) a timer was armed for.
+        suspend fun takeFeedReport(key: Pair<Long, FeedStats>? = null): FeedReport? {
+            val state = feedState ?: return null
+            return state.lock.withLock {
+                val feed = state.stats
                 val current = FeedProfiling.currentSession()
-                val elapsed = feed.window.elapsedNow()
+                val elapsed = (feed.window ?: return@withLock null).elapsedNow()
                 val stale = key != null && (key.first != feed.runId || key.second !== feed)
                 val ready = elapsed >= FeedProfiling.reportInterval
                 if (feedTimerState.value.first) return@withLock null
@@ -513,14 +531,14 @@ class WraythClient(
                         ),
                         "[$tag] ${feed.lines} lines/${feed.chars} chars/${feed.events} events in $elapsed | parse avg=${feed.parseSum / feed.lines} max=${feed.parseMax} | dispatch avg=${feed.dispatchSum / feed.lines} max=${feed.dispatchMax}",
                     )
-                feed = FeedStats()
-                if (feedReports.trySend(payload).isSuccess && feedPublisher?.isActive != true) {
-                    feedPublisher =
+                state.stats = FeedStats()
+                if (state.reports.trySend(payload).isSuccess && state.reportPublisher?.isActive != true) {
+                    state.reportPublisher =
                         scope.launch {
                             // Lets a test await the publisher's end, where close() stops buffered telemetry.
                             coroutineContext.job.invokeOnCompletion { afterFeedPublisherFinished?.invoke() }
                             feedPublisherStarted = true
-                            for (p in feedReports) {
+                            for (p in state.reports) {
                                 if (!isActive) break
                                 publishFeedReport(p) { isActive }
                                 afterFeedReportHandled?.invoke()
@@ -529,6 +547,7 @@ class WraythClient(
                 }
                 payload
             }
+        }
 
         // A single-shot timer for one window's own deadline, bound to the (run, window) that armed it.
         fun armFeedTimer(
@@ -597,6 +616,7 @@ class WraythClient(
                         logComplete { line }
                         debug(line)
                         session = FeedProfiling.currentSession()
+                        val state = if (session.first) ensureFeedState() else null
                         val parseMark = if (session.first) TimeSource.Monotonic.markNow() else null
                         val events = protocolHandler.parseLine(line)
                         val parseDuration = parseMark?.elapsedNow() ?: Duration.ZERO
@@ -608,19 +628,21 @@ class WraythClient(
                         events.forEach { handleEvent(it) }
                         val dispatchDuration = dispatchMark?.elapsedNow() ?: Duration.ZERO
                         val dispatchEndedAt = if (session.first) Clock.System.now() else null
-                        if (session.first && !feedTimerState.value.first && FeedProfiling.currentSession() == session) {
+                        if (state != null && !feedTimerState.value.first && FeedProfiling.currentSession() == session) {
                             var reportKey: Pair<Long, FeedStats>? = null
                             var arm: Pair<Long, FeedStats>? = null
                             var committed = false
-                            feedLock.withLock {
+                            state.lock.withLock {
                                 beforeFeedSampleCommit?.invoke()
                                 if (feedTimerState.value.first) return@withLock
                                 // A fresh run replaces the whole accumulator; its first line opens the window before parse.
-                                if (feed.runId != session.second || feed.lines == 0) {
-                                    feed = FeedStats()
-                                    feed.runId = session.second
-                                    feed.window = parseMark!!
+                                if (state.stats.runId != session.second || state.stats.lines == 0) {
+                                    state.stats = FeedStats()
+                                    state.stats.runId = session.second
+                                    state.stats.window = parseMark
                                 }
+                                val feed = state.stats
+                                val windowStart = feed.window ?: return@withLock
                                 feed.lines++
                                 committed = true
                                 committedFeedSampleCount++
@@ -631,7 +653,7 @@ class WraythClient(
                                 feed.dispatchSum += dispatchDuration
                                 if (dispatchDuration > feed.dispatchMax) feed.dispatchMax = dispatchDuration
                                 val key = feed.runId to feed
-                                if (feed.window.elapsedNow() >= FeedProfiling.reportInterval) {
+                                if (windowStart.elapsedNow() >= FeedProfiling.reportInterval) {
                                     reportKey = key
                                 } else {
                                     arm = key
@@ -642,14 +664,15 @@ class WraythClient(
                             arm?.let { key ->
                                 val installed = feedTimerState.value.second
                                 if (installed == null || installed.first != key || !installed.second.isActive) {
-                                    armFeedTimer(key, key.second.window)
+                                    // A key is only made from a committed sample, so its window is open.
+                                    armFeedTimer(key, key.second.window!!)
                                 }
                             }
                             // An overdue window is taken here; a longer interval can reject the take, so re-arm it.
                             reportKey?.let { key ->
                                 val stale = feedTimerState.getAndUpdate { it.first to null }.second
                                 stale?.second?.cancel()
-                                if (takeFeedReport(key) == null) armFeedTimer(key, key.second.window)
+                                if (takeFeedReport(key) == null) armFeedTimer(key, key.second.window!!)
                             }
                             if (committed) feedStall("dispatch", dispatchDuration, line.length, events.size, dispatchEndedAt!!)
                         }
@@ -694,8 +717,8 @@ class WraythClient(
             } finally {
                 // Stopping or losing the connection retires any timer armed for this read loop.
                 retireFeedTimer()
-                feedReports.close()
-                feedStalls.close()
+                feedState?.reports?.close()
+                feedState?.stalls?.close()
             }
             // Teardown never waits on the publisher: a parked report sink must not hold a socket open.
             disconnected()

@@ -524,9 +524,47 @@ class WraythFeedProfilingTest {
                 // The read loop committed no samples and started no publisher to drain them.
                 assertEquals(0, client.committedFeedSampleCount, "a disabled feed committed a sample")
                 assertFalse(client.feedPublisherStarted, "a disabled feed started a report publisher")
+                // Not even the profiling resources may exist: no mutex, accumulator, or channels.
+                assertFalse(client.feedResourcesAllocated, "a disabled feed allocated profiling resources")
             } finally {
                 close()
                 dispatcher.shutdown()
+            }
+        }
+
+    @Test
+    fun enablingProfilingOnALiveConnectionAllocatesOnItsFirstLine() =
+        runBlocking {
+            val reports = Collections.synchronizedList(mutableListOf<FeedProfileSnapshot>())
+            FeedProfiling.enabled = false
+            // Report on the first enabled line, so the test does not wait out a real window.
+            FeedProfiling.reportInterval = Duration.ZERO
+            FeedProfiling.onReport = { reports += it }
+            val registry = RecordingWindowRegistry()
+            val socket = IdleSocket()
+            val (client, close) = startClient(socket, registry)
+            try {
+                client.connect("key")
+                // The client starts in raw mode; this switches it to the protocol parser.
+                socket.send("<mode id=\"GAME\"/>")
+                // Read while profiling is off: it must create neither the resources nor a window.
+                socket.send("a goblin arrives")
+                withTimeout(10.seconds) {
+                    while (registry.lines("main").none { "a goblin arrives" in it }) delay(10.milliseconds)
+                }
+                assertFalse(client.feedResourcesAllocated, "a disabled line allocated profiling resources")
+
+                // Toggled on for a connection that is already reading: the next line allocates lazily.
+                // Long enough that the production loop's own clock reads land above a microsecond.
+                FeedProfiling.enabled = true
+                socket.send("<pushBold/>bold text<popBold/>".repeat(200))
+                withTimeout(10.seconds) { while (reports.isEmpty()) delay(10.milliseconds) }
+
+                assertTrue(client.feedResourcesAllocated, "the first enabled line allocated nothing")
+                assertEquals(1, reports.sumOf { it.lines }, "the enabled line was not measured")
+                assertTrue(reports.any { it.avgParseUs > 0.0 }, "the enabled line carried no parse sample")
+            } finally {
+                close()
             }
         }
 

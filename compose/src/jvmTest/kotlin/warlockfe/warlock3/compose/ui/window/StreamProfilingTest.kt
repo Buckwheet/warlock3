@@ -120,6 +120,29 @@ class StreamProfilingTest {
         }
 
     @Test
+    fun `a window expiring with output to flush publishes the flush it waits for`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val queue = StreamWorkQueue(scope)
+            val report = CompletableDeferred<StreamProfileSnapshot>()
+            StreamProfiling.onReport = { if (it.flushCount > 0) report.complete(it) }
+            try {
+                // Nothing is submitted after this op: the window may only close from the flush that
+                // follows it, and that flush must land in the same window as the op that scheduled it.
+                queue.submit("slow-with-flush") {
+                    queue.scheduleFlush { }
+                    delay(StreamProfiling.reportInterval + 100.milliseconds)
+                }
+                val snapshot = withTimeout(10_000) { report.await() }
+                assertEquals(1, snapshot.flushCount, "the final flush was left out of its window")
+                assertTrue(snapshot.ops >= 1, "the op that scheduled the flush was not counted: ${snapshot.ops}")
+                assertTrue(snapshot.topOps.contains("slow-with-flush"), "unexpected breakdown: ${snapshot.topOps}")
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
     fun `disabled profiling invokes neither callback`() =
         runBlocking {
             StreamProfiling.enabled = false
@@ -486,7 +509,7 @@ class StreamProfilingTest {
         }
 
     @Test
-    fun `a flush-only window still reports its flushes with zero-op averages`() =
+    fun `a window closing with a pending slow flush reports it with the op that scheduled it`() =
         runBlocking {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val queue = StreamWorkQueue(scope)
@@ -495,7 +518,7 @@ class StreamProfilingTest {
             val flushWindow = CompletableDeferred<StreamProfileSnapshot>()
             StreamProfiling.onReport = {
                 reports += it
-                if (it.ops == 0 && it.flushCount == 1) flushWindow.complete(it)
+                if (it.ops == 1 && it.flushCount == 1) flushWindow.complete(it)
             }
             StreamProfiling.onStall = { stalls += it }
             val windowMs = StreamProfiling.reportInterval.inWholeMilliseconds + 100
@@ -503,11 +526,11 @@ class StreamProfilingTest {
                 queue.submit("slow-op") {
                     // A flush long enough to stall; it is scheduled here but runs after the op.
                     queue.scheduleFlush { Thread.sleep(windowMs) }
-                    // Finish after the interval, so this op's own report closes the window before
-                    // the flush is recorded; the flush then lands in a window with no ops.
+                    // Finish after the interval, so the window is already overdue when the flush runs.
                     Thread.sleep(windowMs)
                 }
-                // Nothing else is submitted, so only the flush lands in the window the op closed.
+                // Nothing else is submitted: the flush that follows the op must close the window the
+                // op opened, instead of the op reporting alone and stranding its flush.
                 val window = withTimeout(4 * windowMs) { flushWindow.await() }
 
                 val flush = stalls.firstOrNull { it.label == "flushAll" }
@@ -515,8 +538,8 @@ class StreamProfilingTest {
                 assertTrue(flush.waitedMs >= StreamProfiling.stallThreshold.inWholeMilliseconds)
                 assertTrue(window.avgFlushMs >= StreamProfiling.stallThreshold.inWholeMilliseconds)
                 assertTrue(window.maxFlushMs >= window.avgFlushMs)
-                assertEquals(0.0, window.avgWaitMs, "an op-less window must not average zero ops")
-                assertEquals(0.0, window.avgExecMs, "an op-less window must not average zero ops")
+                assertTrue(window.avgWaitMs > 0.0, "the op that scheduled the flush was left out of its window")
+                assertTrue(window.avgExecMs > 0.0, "the op that scheduled the flush was left out of its window")
             } finally {
                 scope.cancel()
             }
