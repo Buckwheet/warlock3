@@ -793,6 +793,10 @@ class StreamProfilingTest {
             val publisherParked = CompletableDeferred<Unit>()
             val releasePublisher = CompletableDeferred<Unit>()
             val slowFlush = 60L
+            val queuedOps = 12
+            // The publisher drains the burst FIFO, so the burst's final op-wait stall is the last item
+            // it emits for the burst: wait on it before judging what the burst recorded.
+            val lastBurstStall = CompletableDeferred<Unit>()
             StreamProfiling.onReport = { summary.complete(it) }
             StreamProfiling.onStall = {
                 stalls += it
@@ -802,10 +806,13 @@ class StreamProfilingTest {
                     } else if (it.queueDepth == 2) {
                         twoStreamFlushStall.complete(it)
                     }
-                } else if (!publisherParked.isCompleted) {
-                    // Park on the first op-wait stall, so everything after it queues undrained.
-                    publisherParked.complete(Unit)
-                    runBlocking { releasePublisher.await() }
+                } else {
+                    if (it.label == "queued-${queuedOps - 1}") lastBurstStall.complete(Unit)
+                    if (!publisherParked.isCompleted) {
+                        // Park on the first op-wait stall, so everything after it queues undrained.
+                        publisherParked.complete(Unit)
+                        runBlocking { releasePublisher.await() }
+                    }
                 }
             }
             val savedWriters = Logger.config.logWriterList
@@ -823,7 +830,7 @@ class StreamProfilingTest {
             )
             val started = CompletableDeferred<Unit>()
             val gate = CompletableDeferred<Unit>()
-            val queuedOps = 12
+            val scopeJob = scope.coroutineContext[Job]!!
             try {
                 queue.submit("blocker") {
                     started.complete(Unit)
@@ -868,26 +875,37 @@ class StreamProfilingTest {
                 )
                 val window = withTimeout(5_000) { summary.await() }
                 assertTrue(window.ops >= queuedOps, "the summary did not cover the burst: ${window.ops} ops")
+                // The publisher drains the burst FIFO, so its final stall proves the burst was
+                // recorded. Then stop it before inspecting the lists it appends to.
+                withTimeout(5_000) { lastBurstStall.await() }
+                scope.cancel()
+                withTimeout(5_000) { scopeJob.join() }
+                val recordedStalls = synchronized(stalls) { stalls.toList() }
+                val recordedMessages = synchronized(messages) { messages.toList() }
                 // The burst really did exceed the handoff, or this proves nothing.
                 assertTrue(
-                    stalls.count { it.label != "flushAll" } < queuedOps + 3,
-                    "the handoff never overfilled, so independent capacity was not needed: $stalls",
+                    recordedStalls.count { it.label != "flushAll" } < queuedOps + 3,
+                    "the handoff never overfilled, so independent capacity was not needed: $recordedStalls",
                 )
                 // Neither kind may crowd out the other: both the summary and the two-stream flush were
                 // logged, the latter matched to its own stream count rather than to either flush's time.
                 assertTrue(
-                    messages.any { " ops in " in it },
-                    "the window summary was never logged: $messages",
+                    recordedMessages.any { " ops in " in it },
+                    "the window summary was never logged: $recordedMessages",
                 )
                 assertTrue(
-                    messages.any { "STALL: flushAll" in it && "for 2 streams" in it },
-                    "the second flush was never logged with its stream count: $messages",
+                    recordedMessages.any { "STALL: flushAll" in it && "for 2 streams" in it },
+                    "the second flush was never logged with its stream count: $recordedMessages",
                 )
             } finally {
-                releasePublisher.complete(Unit)
-                gate.complete(Unit)
-                Logger.setLogWriters(savedWriters)
-                scope.cancel()
+                try {
+                    scope.cancel()
+                    releasePublisher.complete(Unit)
+                    gate.complete(Unit)
+                    withTimeout(5_000) { scopeJob.join() }
+                } finally {
+                    Logger.setLogWriters(savedWriters)
+                }
             }
         }
 
@@ -941,17 +959,29 @@ class StreamProfilingTest {
                 withTimeout(10_000) { queue.awaitFlushed() }
                 scope.cancel()
             } finally {
-                releaseSink.complete(Unit)
-                // Let the parked publisher return and settle before judging what it wrote.
-                withTimeout(5_000) { scopeJob.join() }
-                Logger.setLogWriters(savedWriters)
+                // Cancel before releasing the sink: if anything above timed out, joining an active
+                // SupervisorJob would block, and the parked publisher must still be unblocked.
+                try {
+                    scope.cancel()
+                    releaseSink.complete(Unit)
+                    gate.complete(Unit)
+                    // Let the parked publisher return and settle before judging what it wrote.
+                    withTimeout(5_000) { scopeJob.join() }
+                } finally {
+                    // Restore the process-wide log writers even if the join above timed out.
+                    Logger.setLogWriters(savedWriters)
+                }
             }
 
             val parkedItem = parkedLabel
             assertNotNull(parkedItem)
-            assertTrue(messages.any { "'$parkedItem'" in it }, "the parked item should have been logged: $messages")
+            val recordedMessages = synchronized(messages) { messages.toList() }
+            assertTrue(
+                recordedMessages.any { "'$parkedItem'" in it },
+                "the parked item should have been logged: $recordedMessages",
+            )
             val leaked =
-                messages.filter { message ->
+                recordedMessages.filter { message ->
                     (0 until queuedOps).any { index ->
                         val label = "queued-$index"
                         label != parkedItem && "'$label'" in message
