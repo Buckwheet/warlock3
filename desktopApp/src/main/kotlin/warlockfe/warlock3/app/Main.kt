@@ -107,6 +107,7 @@ import warlockfe.warlock3.compose.desktop.shim.WarlockOutlinedButton
 import warlockfe.warlock3.compose.desktop.theme.WarlockDesktopTheme
 import warlockfe.warlock3.compose.desktop.theme.WarlockTitleBar
 import warlockfe.warlock3.compose.desktop.ui.game.DetachedGameWindows
+import warlockfe.warlock3.compose.desktop.ui.game.LeaderItem
 import warlockfe.warlock3.compose.desktop.ui.settings.DesktopCrashReportingNotice
 import warlockfe.warlock3.compose.generated.resources.Res
 import warlockfe.warlock3.compose.generated.resources.app_icon
@@ -690,6 +691,11 @@ private class WarlockCommand : CliktCommand() {
                                             showUpdateDialog = { showUpdateDialog = true },
                                             sgeSettings = tab.sgeSettings ?: standardSgeDefaults,
                                             viewModelStoreProvider = group.navigationProvider(tab),
+                                            leaderItem =
+                                                LeaderItem(
+                                                    checked = group.isLeaderChecked(tab),
+                                                    onToggle = { group.toggleLeader(tab) },
+                                                ),
                                             performanceMonitor = performanceMonitor,
                                             performanceLogPath = perfLogFile.absolutePath,
                                             windowCount = windowGroups.size,

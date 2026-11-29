@@ -11,12 +11,18 @@ import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.viewmodel.ViewModelStoreProvider
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -27,7 +33,10 @@ import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.WindowBounds
 import warlockfe.warlock3.compose.storeKeys
+import warlockfe.warlock3.compose.ui.game.GROUP_MIRROR_PREFIX
+import warlockfe.warlock3.compose.ui.game.OpenGameWindow
 import warlockfe.warlock3.compose.ui.game.PanelSource
+import warlockfe.warlock3.compose.ui.window.PanelWindowData
 import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
 
 /** One game window's view-model store, held outside the window, which has no host of its own. */
@@ -56,6 +65,18 @@ internal class GameWindowGroup(
         private set
     var closing by mutableStateOf(false)
         private set
+
+    // The live mirrors of every live sibling, published to the leader's dock host. Collected by
+    // [mirrorsCollector], which must stop when the group empties (it captures the group).
+    internal val mirrors = MutableStateFlow<List<OpenGameWindow>>(emptyList())
+    private var mirrorsCollector: Job? = null
+    private val mirrorScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private fun clearMirrorsCollector() {
+        mirrorsCollector?.cancel()
+        mirrorsCollector = null
+    }
+
     val launchBounds = initialTab.initialBounds
     private val stores = mutableMapOf<GameState, GameWindowViewModelStoreOwner>()
     private val navigationStores = mutableMapOf<GameState, ViewModelStoreProvider>()
@@ -159,6 +180,7 @@ internal class GameWindowGroup(
         } else if (game in tabs && !game.closing) {
             chosenLeader = game
         }
+        publishMirrors()
     }
 
     /** Every live tab but the leader, in tab order. Empty without a valid leader. */
@@ -168,6 +190,51 @@ internal class GameWindowGroup(
             val source = panelSourceOf(tab) ?: return@mapNotNull null
             SiblingPanels(tab, source.characterName, panelIds.associateWith { source.panelObjects(it) })
         }
+    }
+
+    /** Each live sibling's own UberBar window, copied under a mirror name keyed by its position in [tabs], in tab order. Empty without a leader. */
+    internal fun siblingUberBars(): List<OpenGameWindow> {
+        val leader = leaderTab ?: return emptyList()
+        return tabs.filter { it !== leader && !it.closing }.mapNotNull { tab ->
+            val source = panelSourceOf(tab) ?: return@mapNotNull null
+            val bar =
+                source.windowUiStates.value
+                    .firstOrNull { it.name == "UberBar" && it.data is PanelWindowData }
+                    ?: return@mapNotNull null
+            OpenGameWindow(bar.copy(name = GROUP_MIRROR_PREFIX + tabs.indexOf(tab)), source)
+        }
+    }
+
+    /** Live mirrors of every live sibling, in tab order; a disconnect or a close re-emits. */
+    internal fun mirrorsFlow(): Flow<List<OpenGameWindow>> =
+        snapshotFlow {
+            leaderTab to tabs.toList().map { Triple(it, it.closing, panelSourceOf(it)) }
+        }.flatMapLatest { (leader, rows) ->
+            val sources =
+                rows
+                    .filter { (tab, closing, source) -> leader != null && tab !== leader && !closing && source != null }
+                    .map { it.third!! }
+            if (sources.isEmpty()) {
+                flowOf<List<OpenGameWindow>>(emptyList())
+            } else {
+                combine(sources.map { it.windowUiStates }) { siblingUberBars() }
+            }
+        }
+
+    /** Clears every host's mirrors; with a leader, starts the collector and publishes the live mirrors to its host. */
+    internal fun publishMirrors() {
+        dockHosts.values.forEach { it.clearMirrors() }
+        clearMirrorsCollector()
+        val leader = leaderTab
+        if (leader == null) {
+            mirrors.value = emptyList()
+            return
+        }
+        mirrorsCollector =
+            mirrorScope.launch {
+                mirrorsFlow().collect { mirrors.value = it }
+            }
+        dockHost(leader).publishMirrors(mirrors)
     }
 
     /** Selects the neighbour a close of [game] leaves active, before [game] leaves composition. */
@@ -185,6 +252,7 @@ internal class GameWindowGroup(
         val index = tabs.indexOf(game)
         if (index < 0) return tabs.isEmpty()
         tabs.removeAt(index)
+        if (tabs.isEmpty()) clearMirrorsCollector()
         if (chosenLeader === game) chosenLeader = null
         clearStore(game)
         dockHosts.remove(game)
@@ -194,12 +262,14 @@ internal class GameWindowGroup(
                     ?: tabs.take(index).lastOrNull { !it.closing }
                     ?: game
         }
+        publishMirrors()
         return tabs.isEmpty()
     }
 
     suspend fun closeTabs(close: suspend (GameState) -> Unit) {
         closing = true
         chosenLeader = null
+        publishMirrors()
         val toClose = tabs.toList()
         val released = toClose.flatMap { clearStore(it) }
         toClose.forEach { close(it) }
@@ -212,6 +282,12 @@ internal class GameWindowGroup(
         tabs.toList().forEach { closeTab(it) }
     }
 }
+
+/** The toggle's state for [tab]: checked exactly when it is the leader. */
+internal fun GameWindowGroup.isLeaderChecked(tab: GameState): Boolean = leaderTab === tab
+
+/** Choosing the item: makes [tab] the leader, or clears the leader when it already is. */
+internal fun GameWindowGroup.toggleLeader(tab: GameState) = setLeader(if (isLeaderChecked(tab)) null else tab)
 
 internal class WindowGroupCloser(
     private val groups: MutableList<GameWindowGroup>,

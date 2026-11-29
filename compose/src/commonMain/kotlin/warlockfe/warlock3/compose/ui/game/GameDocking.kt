@@ -37,6 +37,7 @@ import com.seanproctor.docking.model.WindowBounds
 import com.seanproctor.docking.model.WindowId
 import com.seanproctor.docking.persistence.DockingPersistence
 import com.seanproctor.docking.persistence.PersistedApplicationLayout
+import com.seanproctor.docking.persistence.PersistedNode
 import com.seanproctor.docking.persistence.PersistedWindow
 import com.seanproctor.docking.persistence.captureLayout
 import com.seanproctor.docking.persistence.restoreLayout
@@ -57,6 +58,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -89,6 +91,11 @@ import kotlin.concurrent.Volatile
 import kotlin.time.Duration.Companion.seconds
 
 const val MAIN_WINDOW_NAME = "main"
+
+/** Main is fixed; a group mirror belongs to its sibling's UberBar, so it is not the user's to close. */
+internal fun dockableIsClosable(name: String): Boolean = name != MAIN_WINDOW_NAME && !name.startsWith(GROUP_MIRROR_PREFIX)
+
+private val NO_MIRRORS = MutableStateFlow<List<OpenGameWindow>>(emptyList())
 
 // How the docking library spells a floating window in the persisted layout.
 private const val FLOATING_WINDOW_KIND = "floating"
@@ -172,6 +179,7 @@ internal fun gameDockLayout(): DockLayout =
 internal fun openGameWindows(
     main: WindowUiState,
     windows: List<WindowUiState>,
+    mirrors: List<OpenGameWindow> = emptyList(),
 ): Map<String, OpenGameWindow> =
     buildMap {
         put(main.name, OpenGameWindow(main))
@@ -179,6 +187,7 @@ internal fun openGameWindows(
             .map { OpenGameWindow(it) }
             .filterNot { it.location.isChrome }
             .forEach { put(it.name, it) }
+        mirrors.forEach { put(it.name, it) }
     }
 
 /**
@@ -193,6 +202,7 @@ internal fun openGameWindows(
  */
 data class OpenGameWindow(
     val uiState: WindowUiState,
+    val source: PanelSource? = null,
 ) {
     val name: String get() = uiState.name
 
@@ -719,7 +729,7 @@ internal class GameDockSession {
                 val captured = state.captureLayout()
                 if (hasUserEditSinceBaseline(captured)) latchUserEdit(captured)
                 PendingArrangement(
-                    DockingPersistence.encode(captured),
+                    DockingPersistence.encode(captured.withoutMirrors()),
                     capturedSpots(),
                     ++observedChanges,
                     // The edit decision now, not what an observer latched: a move replaces, an automatic change stays conditional.
@@ -826,6 +836,48 @@ internal class GameDockSession {
     private fun PersistedApplicationLayout.withPlacedBounds(placedById: Map<String, WindowBounds?>) =
         copy(windows = windows.map { it.placedAt(placedById[it.id]) })
 
+    /** Mirror windows never reach the saved layout: a closed mirror must not come back as a placeholder after restart. */
+    private fun PersistedApplicationLayout.withoutMirrors() = copy(windows = windows.mapNotNull { it.withoutMirrors() })
+
+    private fun PersistedWindow.withoutMirrors(): PersistedWindow? {
+        val newRoot = root?.withoutMirrors()
+        if (root != null && newRoot == null) return null
+        val newMaximizedRoot = maximizedSavedRoot?.withoutMirrors()
+        val newMaximizedDockable = maximizedDockable?.takeIf { !it.startsWith(GROUP_MIRROR_PREFIX) }
+        return copy(root = newRoot, maximizedSavedRoot = newMaximizedRoot, maximizedDockable = newMaximizedDockable)
+    }
+
+    private fun PersistedNode.withoutMirrors(): PersistedNode? =
+        when (this) {
+            is PersistedNode.Leaf -> {
+                if (dockableId.startsWith(GROUP_MIRROR_PREFIX)) null else this
+            }
+
+            is PersistedNode.Anchor -> {
+                this
+            }
+
+            is PersistedNode.Tabs -> {
+                val kept = tabs.filterNot { it.dockableId.startsWith(GROUP_MIRROR_PREFIX) }
+                if (kept.isEmpty()) {
+                    null
+                } else {
+                    copy(tabs = kept, selectedIndex = selectedIndex.coerceIn(0, kept.size - 1))
+                }
+            }
+
+            is PersistedNode.Split -> {
+                val newFirst = first.withoutMirrors()
+                val newSecond = second.withoutMirrors()
+                when {
+                    newFirst == null && newSecond == null -> null
+                    newFirst == null -> newSecond
+                    newSecond == null -> newFirst
+                    else -> copy(first = newFirst, second = newSecond)
+                }
+            }
+        }
+
     private fun PersistedWindow.placedAt(bounds: WindowBounds?) =
         if (this.bounds == null && kind == FLOATING_WINDOW_KIND) copy(bounds = bounds) else this
 
@@ -906,7 +958,7 @@ internal class GameDockSession {
             val spotsReadable = !spotsDue || mergeSavedSpotsBeforeFlush(loadSpots)
             if (dock != null && live != null && (!restorePending || edited)) {
                 // Inside the lock, so a started write cannot land after this one; a later change waits for the debounced writer.
-                val layout = DockingPersistence.encode(live)
+                val layout = DockingPersistence.encode(live.withoutMirrors())
                 val spotsToSave = if (spotsReadable) capturedSpotsAfterMerge(unreadSpots) else null
                 val policy = policyFor(edited)
                 val edit = LayoutEdit(editVersion, baselineSeq, live)
@@ -983,16 +1035,19 @@ internal fun rememberGameDockState(
     trailingActions: @Composable (state: DockState, window: OpenGameWindow) -> Unit,
     windowContent: @Composable (window: OpenGameWindow) -> Unit,
     tabActions: @Composable (window: OpenGameWindow, hasUnreadText: Boolean) -> Unit = { _, _ -> },
+    mirrors: StateFlow<List<OpenGameWindow>> = NO_MIRRORS,
 ): DockState {
     val dock = viewModel.dockSession
     val main by viewModel.mainWindowUiState.collectAsState()
     val windows by viewModel.windowUiStates.collectAsState()
+    val mirrorNow by mirrors.collectAsState()
 
-    val openWindows: Map<String, OpenGameWindow> = openGameWindows(main, windows)
+    val openWindows: Map<String, OpenGameWindow> = openGameWindows(main, windows, mirrorNow)
     val currentOpenWindows: State<Map<String, OpenGameWindow>> = rememberUpdatedState(openWindows)
 
     // The open set now, not as last composed: reconciles can outpace recomposition, and a stale set undocks the restored arrangement.
-    fun liveOpenWindows(): Map<String, OpenGameWindow> = openGameWindows(viewModel.mainWindowUiState.value, viewModel.windowUiStates.value)
+    fun liveOpenWindows(): Map<String, OpenGameWindow> =
+        openGameWindows(viewModel.mainWindowUiState.value, viewModel.windowUiStates.value, mirrors.value)
 
     // Snapshot-state mirror read by the dockable specs' lambdas (title, actions, content), so a
     // registered dockable keeps rendering the live ui state without re-registration.
@@ -1060,7 +1115,7 @@ internal fun rememberGameDockState(
                 id = id,
                 options =
                     DockableOptions(
-                        closable = name != MAIN_WINDOW_NAME,
+                        closable = dockableIsClosable(name),
                         // Any window but main can be torn off into its own OS window, on a platform
                         // that has OS windows to tear it into - mobile does not, and the library
                         // gates its own drag-out gesture on the same capability flag.
@@ -1223,6 +1278,32 @@ internal fun rememberGameDockState(
     return state
 }
 
+@Composable
+internal fun MirroredWindowContent(
+    source: PanelSource,
+    window: OpenGameWindow,
+) {
+    val defaultStyle = LocalBaseStyle.current.toStyleDefinition()
+    val menuData by source.menuData.collectAsState()
+    WindowView(
+        modifier = Modifier.fillMaxSize(),
+        uiState = window.uiState,
+        canHide = false,
+        defaultStyle = defaultStyle,
+        isSelected = false,
+        openWindows = emptyList(),
+        menuData = menuData,
+        onActionClick = source::onWindowAction,
+        onCloseClick = {},
+        onOpenWindowSettings = {},
+        onSelect = {},
+        scrollEvents = emptyList(),
+        handledScrollEvent = {},
+        showHeader = false,
+        clearStream = {},
+    )
+}
+
 /**
  * A game window's body inside the dock area. Headerless: the dock header carries the title, the
  * drag handle, and the platform's window actions. Reads its inputs from the view model here (rather
@@ -1235,6 +1316,10 @@ internal fun DockedWindow(
     viewModel: GameViewModel,
     window: OpenGameWindow,
 ) {
+    if (window.source != null) {
+        MirroredWindowContent(window.source, window)
+        return
+    }
     val defaultStyle = LocalBaseStyle.current.toStyleDefinition()
     val menuData by viewModel.menuData.collectAsState()
     val openWindows by viewModel.openWindows.collectAsState(emptyList())

@@ -95,6 +95,7 @@ import warlockfe.warlock3.core.client.ScriptableClient
 import warlockfe.warlock3.core.client.SendCommandType
 import warlockfe.warlock3.core.client.WarlockAction
 import warlockfe.warlock3.core.client.WarlockClient
+import warlockfe.warlock3.core.client.WarlockMenuData
 import warlockfe.warlock3.core.compass.Direction
 import warlockfe.warlock3.core.macro.MacroCommands
 import warlockfe.warlock3.core.macro.MacroHandler
@@ -484,7 +485,7 @@ class GameViewModel(
     // tree from this; where each window docks is the layout JSON's business (with the
     // game-announced location as the seed for windows the JSON does not know).
     private val _windowUiStates = MutableStateFlow<List<WindowUiState>>(emptyList())
-    val windowUiStates: StateFlow<List<WindowUiState>> = _windowUiStates.asStateFlow()
+    override val windowUiStates: StateFlow<List<WindowUiState>> = _windowUiStates.asStateFlow()
 
     // Completed once the saved window layout has been restored into the dock lists (also on a
     // failed restore - see restoreWindowLayoutOnConnect). A Deferred rather than a resettable
@@ -588,7 +589,8 @@ class GameViewModel(
         retirementAction.getAndUpdate { null }?.invoke()
     }
 
-    val menuData = client.menuData
+    override val menuData: StateFlow<WarlockMenuData?> =
+        client.menuData.map<WarlockMenuData, WarlockMenuData?> { it }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /**
      * Observe a per-character flow, switching whenever the connected character changes and emitting
@@ -1770,7 +1772,7 @@ class GameViewModel(
     }
 
     /** Shared handling for a clickable game-text action (command link or menu). */
-    fun onWindowAction(action: WarlockAction): Int? =
+    override fun onWindowAction(action: WarlockAction): Int? =
         when (action) {
             is WarlockAction.SendCommand -> {
                 sendCommand(action.command)

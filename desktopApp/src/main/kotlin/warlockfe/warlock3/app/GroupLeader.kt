@@ -11,7 +11,7 @@ internal fun defaultPanelSource(game: GameState): PanelSource? =
     (game.screen as? GameScreen.ConnectedGameState)?.viewModel?.takeUnless { it.connectionLost }
 
 /** The panel ids a group reads from each sibling by default. */
-internal val GROUP_PANEL_IDS: List<String> = listOf("minivitals")
+internal val GROUP_PANEL_IDS: List<String> = listOf("UberBar")
 
 /** One sibling's live projection: its name and panel flows, never copies of their contents. */
 internal data class SiblingPanels(

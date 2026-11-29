@@ -56,6 +56,10 @@ import warlockfe.warlock3.compose.desktop.ui.game.DetachedWindowsForTab
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.openPrefsDatabase
+import warlockfe.warlock3.compose.ui.window.ComposePanelState
+import warlockfe.warlock3.compose.ui.window.PanelWindowData
+import warlockfe.warlock3.compose.ui.window.WindowUiState
+import warlockfe.warlock3.compose.util.SAFE_DEFAULT_STYLE
 import warlockfe.warlock3.core.client.ClientEvent
 import warlockfe.warlock3.core.client.WarlockClient
 import warlockfe.warlock3.core.prefs.PrefsDatabase
@@ -1473,6 +1477,42 @@ class GameDockingBridgeTest {
         }
 
     @AfterTest
+    @Test
+    fun `a mirror passed to rememberGameDockState is docked, and undocked when the flow drops it`() =
+        runComposeUiTest {
+            dockTest("warlock-dock-mirror") {
+                val tab = connectTab()
+                val mirrorState =
+                    WindowUiState(
+                        name = "group-uberbar-1",
+                        windowInfo =
+                            mutableStateOf(
+                                WindowInfo(
+                                    name = "group-uberbar-1",
+                                    title = "group-uberbar-1",
+                                    subtitle = null,
+                                    windowType = WindowType.PANEL,
+                                    showTimestamps = false,
+                                    backgroundImage = null,
+                                    location = WindowLocation.CENTER,
+                                ),
+                            ),
+                        style = SAFE_DEFAULT_STYLE,
+                        data = PanelWindowData(ComposePanelState("UberBar")),
+                    )
+                val mirrors = MutableStateFlow<List<OpenGameWindow>>(listOf(OpenGameWindow(mirrorState)))
+                var dock: DockState? = null
+                setContent {
+                    val state = rememberGameDockState(tab, trailingActions = { _, _ -> }, windowContent = { }, mirrors = mirrors)
+                    SideEffect { dock = state }
+                }
+                waitForIdle()
+                waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("group-uberbar-1")) == true }
+                mirrors.value = emptyList()
+                waitUntil(timeoutMillis = 5_000) { dock?.isOpen(DockableId("group-uberbar-1")) == false }
+            }
+        }
+
     fun tearDown() = Dispatchers.resetMain()
 
     private fun dockStateWithFloating(bounds: WindowBounds): DockState {

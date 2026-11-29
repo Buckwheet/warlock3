@@ -9,6 +9,7 @@ import com.seanproctor.docking.model.DockableId
 import com.seanproctor.docking.model.DockableOptions
 import com.seanproctor.docking.model.WindowBounds
 import com.seanproctor.docking.persistence.DockingPersistence
+import com.seanproctor.docking.persistence.PersistedNode
 import com.seanproctor.docking.persistence.captureLayout
 import com.seanproctor.docking.persistence.restoreLayout
 import com.seanproctor.docking.state.DockState
@@ -21,6 +22,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
+import warlockfe.warlock3.compose.ui.window.ComposePanelState
+import warlockfe.warlock3.compose.ui.window.PanelWindowData
 import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.core.prefs.repositories.ConditionalWriteResult
 import warlockfe.warlock3.core.window.WindowInfo
@@ -141,7 +144,7 @@ class GameDockingTest {
                         id = id,
                         options =
                             DockableOptions(
-                                closable = name != MAIN_WINDOW_NAME,
+                                closable = dockableIsClosable(name),
                                 // Mirrors production: detaching is gated on this, so a registrar
                                 // that left it at the default would let main float and would test
                                 // a rule the app does not have.
@@ -154,6 +157,80 @@ class GameDockingTest {
                 )
             }
         }
+
+    // A panel window as a sibling's registry would hand it over: its own ComposePanelState, not one the leader made.
+    private fun siblingPanelWindow(name: String): OpenGameWindow =
+        OpenGameWindow(
+            WindowUiState(
+                name = name,
+                windowInfo =
+                    mutableStateOf(
+                        WindowInfo(
+                            name = name,
+                            title = name,
+                            subtitle = null,
+                            windowType = WindowType.PANEL,
+                            showTimestamps = false,
+                            backgroundImage = null,
+                            location = WindowLocation.CENTER,
+                        ),
+                    ),
+                style = warlockfe.warlock3.compose.util.SAFE_DEFAULT_STYLE,
+                data = PanelWindowData(ComposePanelState("UberBar")),
+            ),
+        )
+
+    @Test
+    fun `an open window carrying another registry's panel is docked, and undocked when it leaves`() {
+        val mirror = siblingPanelWindow("group-uberbar-1")
+        val state = newState()
+        val base = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER)
+        reconcile(state, base + ("group-uberbar-1" to mirror), register(state), DockSpotMemory())
+        assertTrue(state.isOpen(DockableId("group-uberbar-1")), "the sibling's window should be docked")
+        reconcile(state, base, register(state), DockSpotMemory())
+        assertFalse(state.isOpen(DockableId("group-uberbar-1")), "the window left the open map and should be undocked")
+    }
+
+    @Test
+    fun `openGameWindows adds mirrors after the open windows`() {
+        val main = uiState(MAIN_WINDOW_NAME, WindowLocation.CENTER)
+        val windows = listOf(uiState("thoughts", WindowLocation.LEFT))
+        val mirror = siblingPanelWindow("group-uberbar-1")
+        val withMirror = openGameWindows(main, windows, listOf(mirror))
+        assertTrue("group-uberbar-1" in withMirror.keys, "the mirror should be docked")
+        val without = openGameWindows(main, windows)
+        val explicitEmpty = openGameWindows(main, windows, emptyList())
+        assertEquals(without.keys, explicitEmpty.keys)
+        assertFalse("group-uberbar-1" in without.keys)
+        assertFalse("group-uberbar-1" in explicitEmpty.keys)
+    }
+
+    @Test
+    fun `a mirror is docked by reconcile and is not closable`() {
+        val mirror = siblingPanelWindow("group-uberbar-1")
+        val state = newState()
+        val base = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER)
+        reconcile(state, base + ("group-uberbar-1" to mirror), register(state), DockSpotMemory())
+        assertTrue(state.isOpen(DockableId("group-uberbar-1")), "the mirror should be docked")
+        assertEquals(false, state.registry[DockableId("group-uberbar-1")]?.options?.closable)
+    }
+
+    @Test
+    fun `a main or real window is still closable`() {
+        val state = newState()
+        val logons = OpenGameWindow(uiState("logons", WindowLocation.LEFT))
+        val base = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER)
+        reconcile(state, base + ("logons" to logons), register(state), DockSpotMemory())
+        assertEquals(true, state.registry[DockableId("logons")]?.options?.closable)
+    }
+
+    @Test
+    fun `a window that is not in the open map is never docked`() {
+        val state = newState()
+        val base = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER)
+        reconcile(state, base, register(state), DockSpotMemory())
+        assertFalse(state.isOpen(DockableId("group-uberbar-1")))
+    }
 
     @Test
     fun reconcileDocksEveryOpenWindowAndKeepsMain() {
@@ -2410,5 +2487,100 @@ class GameDockingTest {
             assertEquals(2, spotWrites.size, "the retry must write the spots the close dropped")
             assertNotNull(DockSpotMemory().apply { restore(spotWrites.last()) }.peek("room"))
             assertFalse(session.hasPendingSave, "the retry must clear the spots it stored")
+        }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun aSavedLayoutNeverCarriesAMirrorName() =
+        runTest {
+            val state = newState()
+            val session = GameDockSession().apply { this.state = state }
+            session.restoreFinished.complete(Unit)
+            val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "logons" to WindowLocation.LEFT)
+            reconcile(state, open, register(state), session.spots)
+            session.markProgrammaticLayout()
+            session.recordStoredLayout(DockingPersistence.encode(state.captureLayout()))
+            var stored: String? = null
+            backgroundScope.launch {
+                session.saveArrangement(
+                    {
+                        stored = it
+                        true
+                    },
+                    { true },
+                    acceptConditional,
+                )
+            }
+            testScheduler.runCurrent()
+            reconcile(
+                state,
+                open + ("group-uberbar-1" to siblingPanelWindow("group-uberbar-1")),
+                register(state),
+                session.spots,
+            )
+            Snapshot.sendApplyNotifications()
+            testScheduler.runCurrent()
+            testScheduler.advanceTimeBy(1_000)
+            testScheduler.runCurrent()
+            val layout = DockingPersistence.decode(stored!!)
+            assertTrue(
+                layout.windows.none { it.id.startsWith(GROUP_MIRROR_PREFIX) },
+                "a mirror window must never reach the saved layout",
+            )
+            assertTrue(
+                layout.windows.flatMap { it.root?.let { root -> dockableIds(root) }.orEmpty() }.any { it == "logons" },
+                "the other docked window must reach the saved layout",
+            )
+            assertTrue(
+                layout.windows.flatMap { it.root?.let { root -> dockableIds(root) }.orEmpty() }.none { it.startsWith(GROUP_MIRROR_PREFIX) },
+                "no mirror leaf must reach the saved layout",
+            )
+        }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun aFlushedLayoutNeverCarriesAMirrorName() =
+        runTest {
+            val state = newState()
+            val session = GameDockSession().apply { this.state = state }
+            session.restoreFinished.complete(Unit)
+            val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "logons" to WindowLocation.LEFT)
+            reconcile(state, open, register(state), session.spots)
+            reconcile(
+                state,
+                open + ("group-uberbar-1" to siblingPanelWindow("group-uberbar-1")),
+                register(state),
+                session.spots,
+            )
+            var stored: String? = null
+            session.flushPendingArrangement(
+                { true },
+                { true },
+                { _, value ->
+                    stored = value
+                    ConditionalWriteResult.Applied
+                },
+            )
+            val layout = DockingPersistence.decode(stored!!)
+            assertTrue(
+                layout.windows.none { it.id.startsWith(GROUP_MIRROR_PREFIX) },
+                "a mirror window must never reach the flushed layout",
+            )
+            assertTrue(
+                layout.windows.flatMap { it.root?.let { root -> dockableIds(root) }.orEmpty() }.any { it == "logons" },
+                "the other docked window must reach the flushed layout",
+            )
+            assertTrue(
+                layout.windows.flatMap { it.root?.let { root -> dockableIds(root) }.orEmpty() }.none { it.startsWith(GROUP_MIRROR_PREFIX) },
+                "no mirror leaf must reach the flushed layout",
+            )
+        }
+
+    private fun dockableIds(node: PersistedNode): List<String> =
+        when (node) {
+            is PersistedNode.Leaf -> listOf(node.dockableId)
+            is PersistedNode.Anchor -> emptyList()
+            is PersistedNode.Tabs -> node.tabs.flatMap { dockableIds(it) }
+            is PersistedNode.Split -> dockableIds(node.first) + dockableIds(node.second)
         }
 }

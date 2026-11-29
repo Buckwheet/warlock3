@@ -20,6 +20,7 @@ import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.jewel.ui.component.Text
 import warlockfe.warlock3.compose.generated.resources.Res
 import warlockfe.warlock3.compose.generated.resources.close
+import warlockfe.warlock3.compose.ui.game.GROUP_MIRROR_PREFIX
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.compose.ui.game.OpenGameWindow
 import warlockfe.warlock3.compose.ui.game.detachWindow
@@ -27,6 +28,21 @@ import warlockfe.warlock3.compose.ui.game.isDetached
 import warlockfe.warlock3.compose.ui.game.openGameWindows
 import warlockfe.warlock3.compose.ui.game.redockIntoMainWindow
 import warlockfe.warlock3.core.window.WindowType
+
+/** The "Group leader" menu item's wiring, built by the caller where the group is in scope. */
+data class LeaderItem(
+    val checked: Boolean,
+    val onToggle: () -> Unit,
+)
+
+/** Whether [window] has its own settings to edit: mirror windows are siblings' copies, so they offer none. */
+fun showsWindowSettings(window: OpenGameWindow): Boolean = !window.name.startsWith(GROUP_MIRROR_PREFIX)
+
+/** Whether the menu offers the "Group leader" item: the main window only, and not in a title bar. */
+fun showsGroupLeaderItem(
+    window: OpenGameWindow,
+    inTitleBar: Boolean,
+): Boolean = window.isMain && !inTitleBar
 
 /**
  * The dock-header buttons for a game window: the "..." menu (settings, clear, maximize) and a close
@@ -44,6 +60,7 @@ internal fun DesktopDockWindowActions(
     viewModel: GameViewModel,
     window: OpenGameWindow,
     inTitleBar: Boolean = false,
+    leaderItem: LeaderItem? = null,
 ) {
     val scope = rememberCoroutineScope()
     val id = DockableId(window.name)
@@ -52,14 +69,27 @@ internal fun DesktopDockWindowActions(
             tint = gameChrome.textMuted,
             horizontalAlignment = Alignment.End,
         ) { dismiss ->
-            selectableItem(
-                selected = false,
-                onClick = {
-                    dismiss()
-                    viewModel.requestEditWindowSettings(window.name)
-                },
-            ) {
-                Text("Window settings ...")
+            if (showsGroupLeaderItem(window, inTitleBar) && leaderItem != null) {
+                selectableItem(
+                    selected = leaderItem.checked,
+                    onClick = {
+                        dismiss()
+                        leaderItem.onToggle()
+                    },
+                ) {
+                    Text("Group leader")
+                }
+            }
+            if (showsWindowSettings(window)) {
+                selectableItem(
+                    selected = false,
+                    onClick = {
+                        dismiss()
+                        viewModel.requestEditWindowSettings(window.name)
+                    },
+                ) {
+                    Text("Window settings ...")
+                }
             }
             // A panel is a fixed layout of widgets with no text stream behind it, so there is
             // nothing for "Clear window" to clear.

@@ -1,15 +1,29 @@
 package warlockfe.warlock3.app
 
+import androidx.compose.runtime.mutableStateOf
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
 import warlockfe.warlock3.compose.model.GameState
+import warlockfe.warlock3.compose.ui.game.GROUP_MIRROR_PREFIX
+import warlockfe.warlock3.compose.ui.game.OpenGameWindow
 import warlockfe.warlock3.compose.ui.game.PanelSource
+import warlockfe.warlock3.compose.ui.window.ComposePanelState
+import warlockfe.warlock3.compose.ui.window.PanelWindowData
+import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.core.client.PanelObject
+import warlockfe.warlock3.core.client.WarlockAction
+import warlockfe.warlock3.core.client.WarlockMenuData
+import warlockfe.warlock3.core.text.StyleDefinition
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
+import kotlin.test.assertTrue
+
+private val OpenGameWindow.data get() = uiState.data
 
 /** A panel source the test drives: its character name and each panel's objects are flows it holds. */
 internal class FakePanelSource(
@@ -21,6 +35,13 @@ internal class FakePanelSource(
     fun panel(id: String): MutableStateFlow<List<PanelObject>> = panels.getOrPut(id) { MutableStateFlow(emptyList()) }
 
     override fun panelObjects(id: String): StateFlow<List<PanelObject>> = panel(id)
+
+    val windows = MutableStateFlow<List<WindowUiState>>(emptyList())
+    override val windowUiStates: StateFlow<List<WindowUiState>> get() = windows
+
+    override val menuData: StateFlow<WarlockMenuData?> = MutableStateFlow(null)
+
+    override fun onWindowAction(action: WarlockAction): Int? = null
 }
 
 /** A group whose tabs' sources come only from [sources]: a tab with no entry offers none. */
@@ -211,13 +232,13 @@ class GroupLeaderTest {
             val sources = mutableMapOf<GameState, FakePanelSource>()
             sources[a] = FakePanelSource("A")
             val sourceB = FakePanelSource("B")
-            sourceB.panel("minivitals")
+            sourceB.panel("UberBar")
             sources[b] = sourceB
             val group = groupOf(a, b, sources = sources)
             group.setLeader(a)
             val p = group.siblingPanels().single { it.tab === b }
             assertSame(sourceB.characterName, p.characterName)
-            assertSame(sourceB.panel("minivitals"), p.panels.getValue("minivitals"))
+            assertSame(sourceB.panel("UberBar"), p.panels.getValue("UberBar"))
         }
 
     @Test
@@ -281,4 +302,367 @@ class GroupLeaderTest {
         group.closeTab(b)
         assertEquals(listOf(c), group.siblingPanels().map { it.tab })
     }
+
+    @Test
+    fun `the default group panel is UberBar and not minivitals`() {
+        assertTrue("UberBar" in GROUP_PANEL_IDS)
+        assertFalse("minivitals" in GROUP_PANEL_IDS)
+    }
+
+    @Test
+    fun `a live sibling with an UberBar panel is mirrored under a mirror name`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] =
+                FakePanelSource("A").apply {
+                    windows.value =
+                        listOf(
+                            WindowUiState(
+                                "UberBar",
+                                mutableStateOf(null),
+                                StyleDefinition(),
+                                data = PanelWindowData(ComposePanelState("UberBar")),
+                            ),
+                        )
+                }
+            sources[b] =
+                FakePanelSource("B").apply {
+                    windows.value =
+                        listOf(
+                            WindowUiState(
+                                "UberBar",
+                                mutableStateOf(null),
+                                StyleDefinition(),
+                                data = PanelWindowData(ComposePanelState("UberBar")),
+                            ),
+                        )
+                }
+            val group = groupOf(a, b, sources = sources)
+            group.setLeader(a)
+            val mirrors = group.siblingUberBars()
+            assertEquals(1, mirrors.size)
+            val m = mirrors.single()
+            assertTrue(m.name.startsWith(GROUP_MIRROR_PREFIX))
+            assertFalse(m.name == "UberBar")
+            assertTrue(m.data is PanelWindowData)
+        }
+
+    @Test
+    fun `mirror names use the tab's position in the group`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] =
+                FakePanelSource("A").apply {
+                    windows.value =
+                        listOf(
+                            WindowUiState(
+                                "UberBar",
+                                mutableStateOf(null),
+                                StyleDefinition(),
+                                data = PanelWindowData(ComposePanelState("UberBar")),
+                            ),
+                        )
+                }
+            sources[b] =
+                FakePanelSource("B").apply {
+                    windows.value =
+                        listOf(
+                            WindowUiState(
+                                "UberBar",
+                                mutableStateOf(null),
+                                StyleDefinition(),
+                                data = PanelWindowData(ComposePanelState("UberBar")),
+                            ),
+                        )
+                }
+            sources[c] =
+                FakePanelSource("C").apply {
+                    windows.value =
+                        listOf(
+                            WindowUiState(
+                                "UberBar",
+                                mutableStateOf(null),
+                                StyleDefinition(),
+                                data = PanelWindowData(ComposePanelState("UberBar")),
+                            ),
+                        )
+                }
+            val group = groupOf(a, b, c, sources = sources)
+            group.setLeader(a)
+            val mirrors = group.siblingUberBars()
+            assertEquals(2, mirrors.size)
+            assertEquals(GROUP_MIRROR_PREFIX + 1, mirrors[0].name)
+            assertEquals(GROUP_MIRROR_PREFIX + 2, mirrors[1].name)
+        }
+
+    @Test
+    fun `a sibling with no UberBar window gets no mirror`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] =
+                FakePanelSource("A").apply {
+                    windows.value =
+                        listOf(
+                            WindowUiState(
+                                "UberBar",
+                                mutableStateOf(null),
+                                StyleDefinition(),
+                                data = PanelWindowData(ComposePanelState("UberBar")),
+                            ),
+                        )
+                }
+            sources[b] = FakePanelSource("B")
+            val group = groupOf(a, b, sources = sources)
+            group.setLeader(a)
+            assertTrue(group.siblingUberBars().isEmpty())
+        }
+
+    @Test
+    fun `the leader's own UberBar is not mirrored`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] =
+                FakePanelSource("A").apply {
+                    windows.value =
+                        listOf(
+                            WindowUiState(
+                                "UberBar",
+                                mutableStateOf(null),
+                                StyleDefinition(),
+                                data = PanelWindowData(ComposePanelState("UberBar")),
+                            ),
+                        )
+                }
+            sources[b] = FakePanelSource("B")
+            val group = groupOf(a, b, sources = sources)
+            group.setLeader(a)
+            assertTrue(group.siblingUberBars().isEmpty())
+        }
+
+    @Test
+    fun `a non-panel window named UberBar is not mirrored`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] =
+                FakePanelSource("A").apply {
+                    windows.value =
+                        listOf(
+                            WindowUiState("UberBar", mutableStateOf(null), StyleDefinition(), data = null),
+                        )
+                }
+            sources[b] =
+                FakePanelSource("B").apply {
+                    windows.value =
+                        listOf(
+                            WindowUiState("UberBar", mutableStateOf(null), StyleDefinition(), data = null),
+                        )
+                }
+            val group = groupOf(a, b, sources = sources)
+            group.setLeader(a)
+            assertTrue(group.siblingUberBars().isEmpty())
+        }
+
+    @Test
+    fun `mirrors come out in tab order`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] =
+                FakePanelSource("A").apply {
+                    windows.value =
+                        listOf(
+                            WindowUiState(
+                                "UberBar",
+                                mutableStateOf(null),
+                                StyleDefinition(),
+                                data = PanelWindowData(ComposePanelState("UberBar")),
+                            ),
+                        )
+                }
+            sources[b] =
+                FakePanelSource("B").apply {
+                    windows.value =
+                        listOf(
+                            WindowUiState(
+                                "UberBar",
+                                mutableStateOf(null),
+                                StyleDefinition(),
+                                data = PanelWindowData(ComposePanelState("UberBar")),
+                            ),
+                        )
+                }
+            sources[c] =
+                FakePanelSource("C").apply {
+                    windows.value =
+                        listOf(
+                            WindowUiState(
+                                "UberBar",
+                                mutableStateOf(null),
+                                StyleDefinition(),
+                                data = PanelWindowData(ComposePanelState("UberBar")),
+                            ),
+                        )
+                }
+            val group = groupOf(a, b, c, sources = sources)
+            group.setLeader(a)
+            val mirrors = group.siblingUberBars()
+            assertEquals(2, mirrors.size)
+            assertEquals(GROUP_MIRROR_PREFIX + 1, mirrors[0].name)
+            assertEquals(GROUP_MIRROR_PREFIX + 2, mirrors[1].name)
+        }
+
+    @Test
+    fun `no leader, no mirrors`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] =
+                FakePanelSource("A").apply {
+                    windows.value =
+                        listOf(
+                            WindowUiState(
+                                "UberBar",
+                                mutableStateOf(null),
+                                StyleDefinition(),
+                                data = PanelWindowData(ComposePanelState("UberBar")),
+                            ),
+                        )
+                }
+            sources[b] =
+                FakePanelSource("B").apply {
+                    windows.value =
+                        listOf(
+                            WindowUiState(
+                                "UberBar",
+                                mutableStateOf(null),
+                                StyleDefinition(),
+                                data = PanelWindowData(ComposePanelState("UberBar")),
+                            ),
+                        )
+                }
+            val group = groupOf(a, b, sources = sources)
+            // no setLeader
+            assertTrue(group.siblingUberBars().isEmpty())
+        }
+
+    @Test
+    fun `a closing sibling is not mirrored`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] =
+                FakePanelSource("A").apply {
+                    windows.value =
+                        listOf(
+                            WindowUiState(
+                                "UberBar",
+                                mutableStateOf(null),
+                                StyleDefinition(),
+                                data = PanelWindowData(ComposePanelState("UberBar")),
+                            ),
+                        )
+                }
+            sources[b] =
+                FakePanelSource("B").apply {
+                    windows.value =
+                        listOf(
+                            WindowUiState(
+                                "UberBar",
+                                mutableStateOf(null),
+                                StyleDefinition(),
+                                data = PanelWindowData(ComposePanelState("UberBar")),
+                            ),
+                        )
+                }
+            sources[c] =
+                FakePanelSource("C").apply {
+                    windows.value =
+                        listOf(
+                            WindowUiState(
+                                "UberBar",
+                                mutableStateOf(null),
+                                StyleDefinition(),
+                                data = PanelWindowData(ComposePanelState("UberBar")),
+                            ),
+                        )
+                }
+            val group = groupOf(a, b, c, sources = sources)
+            group.setLeader(a)
+            b.beginClose()
+            val mirrors = group.siblingUberBars()
+            assertEquals(1, mirrors.size)
+            assertEquals(GROUP_MIRROR_PREFIX + 2, mirrors[0].name)
+        }
+
+    private fun panelWindow(name: String) =
+        WindowUiState(
+            name,
+            mutableStateOf(null),
+            StyleDefinition(),
+            data = PanelWindowData(ComposePanelState(name)),
+        )
+
+    @Test
+    fun `the mirrors are published only to the leader's dock host`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A").apply { windows.value = listOf(panelWindow("UberBar")) }
+            sources[b] = FakePanelSource("B").apply { windows.value = listOf(panelWindow("UberBar")) }
+            sources[c] = FakePanelSource("C").apply { windows.value = listOf(panelWindow("UberBar")) }
+            val group = groupOf(a, b, c, sources = sources)
+            group.setLeader(a)
+            assertNotNull(group.dockHost(a).mirrors, "the leader's host carries the mirrors")
+            assertNull(group.dockHost(b).mirrors, "a non-leader host must not carry the mirrors")
+            assertNull(group.dockHost(c).mirrors, "a non-leader host must not carry the mirrors")
+            group.setLeader(b)
+            assertNull(group.dockHost(a).mirrors, "the old leader's host must be cleared")
+            assertNotNull(group.dockHost(b).mirrors, "the new leader's host carries the mirrors")
+            assertNull(group.dockHost(c).mirrors, "a non-leader host must not carry the mirrors")
+            group.setLeader(null)
+            assertNull(group.dockHost(a).mirrors)
+            assertNull(group.dockHost(b).mirrors)
+            assertNull(group.dockHost(c).mirrors)
+        }
+
+    @Test
+    fun `a sibling's other panel windows are not mirrored`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A").apply { windows.value = listOf(panelWindow("UberBar")) }
+            sources[b] =
+                FakePanelSource("B").apply {
+                    windows.value = listOf(panelWindow("Buffs"), panelWindow("UberBar"))
+                }
+            sources[c] = FakePanelSource("C").apply { windows.value = listOf(panelWindow("Buffs")) }
+            val group = groupOf(a, b, c, sources = sources)
+            group.setLeader(a)
+            val mirrors = group.siblingUberBars()
+            assertEquals(1, mirrors.size, "only the sibling with an UberBar window is mirrored")
+            assertEquals(GROUP_MIRROR_PREFIX + 1, mirrors[0].name, "the mirror belongs to the UberBar sibling")
+            val data = mirrors[0].uiState.data
+            assertTrue(data is PanelWindowData)
+            assertEquals("UberBar", (data as PanelWindowData).panelData.id, "the mirror carries the UberBar, not the Buffs window")
+        }
 }

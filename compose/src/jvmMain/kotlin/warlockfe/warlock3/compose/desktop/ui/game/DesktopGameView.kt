@@ -25,6 +25,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import com.seanproctor.docking.jewel.JewelDocking
 import com.seanproctor.docking.spi.LocalDockingRenderer
 import com.seanproctor.docking.state.DockState
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.jewel.ui.component.Text
@@ -68,12 +70,15 @@ import warlockfe.warlock3.core.text.toWarlockColor
 import warlockfe.warlock3.core.window.WindowInfo
 import warlockfe.warlock3.core.window.WindowType
 
+private val EMPTY_MIRRORS = MutableStateFlow<List<OpenGameWindow>>(emptyList())
+
 @Suppress("ktlint:compose:vm-forwarding-check")
 @Composable
 fun DesktopGameView(
     viewModel: GameViewModel,
     sideBarVisible: Boolean,
     modifier: Modifier = Modifier,
+    leaderItem: LeaderItem? = null,
 ) {
     val entryFocusRequester = remember { FocusRequester() }
     val handleKey = rememberGameKeyHandler(viewModel, entryFocusRequester)
@@ -183,10 +188,16 @@ fun DesktopGameView(
                 // Both lambdas read everything they need from the view model at invocation time and
                 // capture only it, so their instances survive recomposition and a keystroke in the
                 // entry (which recomposes this view) does not invalidate every docked window.
+                val leaderItemState = rememberUpdatedState(leaderItem)
                 val trailingActions =
                     remember(viewModel) {
                         @Composable { state: DockState, window: OpenGameWindow ->
-                            DesktopDockWindowActions(state = state, viewModel = viewModel, window = window)
+                            DesktopDockWindowActions(
+                                state = state,
+                                viewModel = viewModel,
+                                window = window,
+                                leaderItem = leaderItemState.value,
+                            )
                         }
                     }
                 val windowContent =
@@ -206,14 +217,15 @@ fun DesktopGameView(
                             TabActivityDot(hasUnreadText, gameChrome.accentSubtle)
                         }
                     }
+                val dockHost = LocalDesktopDockHost.current
                 val dockState =
                     rememberGameDockState(
                         viewModel = viewModel,
                         trailingActions = trailingActions,
                         windowContent = windowContent,
                         tabActions = tabActions,
+                        mirrors = dockHost?.mirrors ?: EMPTY_MIRRORS,
                     )
-                val dockHost = LocalDesktopDockHost.current
                 SideEffect { dockHost?.publish(viewModel, dockState) }
                 // The game's own pane frame, over Jewel's chrome for everything else. Provided
                 // inside JewelDocking, which installs the Jewel renderer this one delegates to.
