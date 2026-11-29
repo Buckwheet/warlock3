@@ -71,8 +71,8 @@ Rows for the other text windows: they use the same "default" unless a window set
 | health bar | #800000 (skin.json:8) | #D33F3C (skin.json:24) | #E0524F (skin.json:24) |
 | health2 bar | #800000 (skin.json:19) | #D33F3C (skin.json:35) | #E0524F (skin.json:35) |
 | health background | #888888 (skin.json:9) | #C6C6BE (skin.json:25) | #2C2F34 (skin.json:25) |
-| mana bar | #0000FF (skin.json:31) | #2A6FC2 (skin.json:47) | #2D7DD2 (skin.json:47) |
-| mana background | #888888 (skin.json:32) | #C6C6BE (skin.json:48) | #2C2F34 (skin.json:48) |
+| mana bar | #0000FF (skin.json:30) | #2A6FC2 (skin.json:47) | #2D7DD2 (skin.json:47) |
+| mana background | #888888 (skin.json:31) | #C6C6BE (skin.json:48) | #2C2F34 (skin.json:48) |
 | stamina bar | #D0982F (skin.json:41) | #C9930F (skin.json:59) | #F2C039 (skin.json:59) |
 | stamina background | #888888 (skin.json:42) | #C6C6BE (skin.json:60) | #2C2F34 (skin.json:60) |
 | spirit bar | #CCCCCC (skin.json:52) | #7E54C8 (skin.json:71) | #9B72E0 (skin.json:71) |
