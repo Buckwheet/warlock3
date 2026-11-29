@@ -1,6 +1,7 @@
 package warlockfe.warlock3.app
 
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
@@ -77,8 +78,9 @@ internal class TelemetryRecorder(
         val run = enqueuedRun
         queue.offer {
             val counters = telemetryCounters()
-            writeLine(samples, run, JsonObject(body + counters))
-            writeSnapshot(run, body, counters)
+            val bodyWithRun = JsonObject(mapOf("runId" to JsonPrimitive(run)) + body.filterKeys { it != "runId" })
+            writeLine(samples, run, JsonObject(bodyWithRun + counters))
+            writeSnapshot(run, bodyWithRun, counters)
         }
     }
 
