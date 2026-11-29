@@ -18,6 +18,7 @@ import warlockfe.warlock3.core.text.StyleDefinition
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -607,5 +608,61 @@ class GroupLeaderTest {
             val mirrors = group.siblingUberBars()
             assertEquals(1, mirrors.size)
             assertEquals(GROUP_MIRROR_PREFIX + 2, mirrors[0].name)
+        }
+
+    private fun panelWindow(name: String) =
+        WindowUiState(
+            name,
+            mutableStateOf(null),
+            StyleDefinition(),
+            data = PanelWindowData(ComposePanelState(name)),
+        )
+
+    @Test
+    fun `the mirrors are published only to the leader's dock host`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A").apply { windows.value = listOf(panelWindow("UberBar")) }
+            sources[b] = FakePanelSource("B").apply { windows.value = listOf(panelWindow("UberBar")) }
+            sources[c] = FakePanelSource("C").apply { windows.value = listOf(panelWindow("UberBar")) }
+            val group = groupOf(a, b, c, sources = sources)
+            group.setLeader(a)
+            assertNotNull(group.dockHost(a).mirrors, "the leader's host carries the mirrors")
+            assertNull(group.dockHost(b).mirrors, "a non-leader host must not carry the mirrors")
+            assertNull(group.dockHost(c).mirrors, "a non-leader host must not carry the mirrors")
+            group.setLeader(b)
+            assertNull(group.dockHost(a).mirrors, "the old leader's host must be cleared")
+            assertNotNull(group.dockHost(b).mirrors, "the new leader's host carries the mirrors")
+            assertNull(group.dockHost(c).mirrors, "a non-leader host must not carry the mirrors")
+            group.setLeader(null)
+            assertNull(group.dockHost(a).mirrors)
+            assertNull(group.dockHost(b).mirrors)
+            assertNull(group.dockHost(c).mirrors)
+        }
+
+    @Test
+    fun `a sibling's other panel windows are not mirrored`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A").apply { windows.value = listOf(panelWindow("UberBar")) }
+            sources[b] =
+                FakePanelSource("B").apply {
+                    windows.value = listOf(panelWindow("Buffs"), panelWindow("UberBar"))
+                }
+            sources[c] = FakePanelSource("C").apply { windows.value = listOf(panelWindow("Buffs")) }
+            val group = groupOf(a, b, c, sources = sources)
+            group.setLeader(a)
+            val mirrors = group.siblingUberBars()
+            assertEquals(1, mirrors.size, "only the sibling with an UberBar window is mirrored")
+            assertEquals(GROUP_MIRROR_PREFIX + 1, mirrors[0].name, "the mirror belongs to the UberBar sibling")
+            val data = mirrors[0].uiState.data
+            assertTrue(data is PanelWindowData)
+            assertEquals("UberBar", (data as PanelWindowData).panelData.id, "the mirror carries the UberBar, not the Buffs window")
         }
 }

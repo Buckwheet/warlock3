@@ -90,6 +90,7 @@ import warlockfe.warlock3.compose.crash.CrashReporter
 import warlockfe.warlock3.compose.crash.CrashReporting
 import warlockfe.warlock3.compose.desktop.shim.WarlockDialog
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
+import warlockfe.warlock3.compose.desktop.ui.game.DesktopGameView
 import warlockfe.warlock3.compose.desktop.ui.game.DetachedWindowsForTab
 import warlockfe.warlock3.compose.desktop.ui.game.LocalDesktopDockHost
 import warlockfe.warlock3.compose.desktop.ui.game.showsGroupLeaderItem
@@ -2416,4 +2417,66 @@ class WindowGroupTabsTest {
         assertFalse(showsGroupLeaderItem(windowNamed("UberBar"), inTitleBar = false))
         assertFalse(showsGroupLeaderItem(windowNamed(MAIN_WINDOW_NAME), inTitleBar = true))
     }
+
+    @Test
+    fun `a click on a widget in a mirror window runs as the sibling`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-mirror-widget-click") { container ->
+                val leaderRegistry = container.windowRegistryFactory.create()
+                val siblingRegistry = container.windowRegistryFactory.create()
+                val leaderTab = GameState()
+                val siblingTab = GameState()
+                val leaderClient =
+                    RecordingClient(container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)))
+                val siblingClient = announcingClient(container, siblingRegistry)
+                var leaderModel: GameViewModel? = null
+                try {
+                    leaderModel = connectTab(container, leaderTab, leaderRegistry, leaderClient)
+                    connectTab(container, siblingTab, siblingRegistry, siblingClient)
+                    val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                    group.setLeader(leaderTab)
+                    siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
+                    waitUntil(timeoutMillis = 5_000) { group.mirrors.value.isNotEmpty() }
+                    val panel = siblingRegistry.getOrCreatePanel("UberBar") as ComposePanelState
+                    panel.setObject(
+                        PanelObject.Link(
+                            id = "cure-link",
+                            left = null,
+                            top = null,
+                            width = null,
+                            height = null,
+                            align = null,
+                            topAnchor = null,
+                            leftAnchor = null,
+                            tooltip = null,
+                            value = "cure leftArm",
+                            cmd = "cure leftArm",
+                            echo = null,
+                        ),
+                    )
+                    panel.updateState()
+                    setContent {
+                        CompositionLocalProvider(LocalDesktopDockHost provides group.dockHost(leaderTab)) {
+                            DesktopGameView(
+                                viewModel = leaderModel!!,
+                                sideBarVisible = false,
+                            )
+                        }
+                    }
+                    waitUntil(timeoutMillis = 5_000) {
+                        onAllNodesWithText("cure leftArm").fetchSemanticsNodes().isNotEmpty()
+                    }
+                    onNodeWithText("cure leftArm").performClick()
+                    waitUntil(timeoutMillis = 5_000) { siblingClient.sent.contains("cure leftArm") }
+                    assertEquals(listOf("cure leftArm"), siblingClient.sent)
+                    assertTrue(leaderClient.sent.isEmpty(), "leader client received: ${leaderClient.sent}")
+                } finally {
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
+                    runCatching { siblingClient.close() }
+                    runCatching { leaderClient.close() }
+                }
+            }
+        }
 }
