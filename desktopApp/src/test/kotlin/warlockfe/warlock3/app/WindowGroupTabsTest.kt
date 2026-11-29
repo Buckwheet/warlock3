@@ -95,8 +95,8 @@ import warlockfe.warlock3.compose.desktop.ui.game.LocalDesktopDockHost
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.openPrefsDatabase
-import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.compose.ui.game.GROUP_MIRROR_PREFIX
+import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.compose.ui.sge.SgeViewModel
 import warlockfe.warlock3.compose.ui.sge.SgeViewModelFactory
 import warlockfe.warlock3.compose.ui.sge.SgeViewState
@@ -2110,10 +2110,11 @@ class WindowGroupTabsTest {
                     connectTab(container, leaderTab, leaderRegistry, leaderClient)
                     connectTab(container, sibling1Tab, sibling1Registry, sibling1Client)
                     connectTab(container, sibling2Tab, sibling2Registry, sibling2Client)
-                    val group = GameWindowGroup(1, leaderTab).apply {
-                        addTab(sibling1Tab, select = false)
-                        addTab(sibling2Tab, select = false)
-                    }
+                    val group =
+                        GameWindowGroup(1, leaderTab).apply {
+                            addTab(sibling1Tab, select = false)
+                            addTab(sibling2Tab, select = false)
+                        }
                     group.setLeader(leaderTab)
                     sibling1Client.events.emit(ClientOpenWindowEvent("UberBar"))
                     sibling2Client.events.emit(ClientOpenWindowEvent("UberBar"))
@@ -2121,8 +2122,18 @@ class WindowGroupTabsTest {
                     val mirrors = group.mirrors.value
                     assertEquals(GROUP_MIRROR_PREFIX + 1, mirrors[0].name)
                     assertEquals(GROUP_MIRROR_PREFIX + 2, mirrors[1].name)
-                    assertEquals("UberBar", mirrors[0].uiState.windowInfo.value?.title)
-                    assertEquals("UberBar", mirrors[1].uiState.windowInfo.value?.title)
+                    assertEquals(
+                        "UberBar",
+                        mirrors[0]
+                            .uiState.windowInfo.value
+                            ?.title,
+                    )
+                    assertEquals(
+                        "UberBar",
+                        mirrors[1]
+                            .uiState.windowInfo.value
+                            ?.title,
+                    )
                 } finally {
                     runCatching { assertIs<GameScreen.ConnectedGameState>(sibling2Tab.screen).viewModel.close() }
                     runCatching { assertIs<GameScreen.ConnectedGameState>(sibling1Tab.screen).viewModel.close() }
@@ -2154,7 +2165,12 @@ class WindowGroupTabsTest {
                     siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
                     waitUntil(timeoutMillis = 5_000) { group.mirrors.value.isNotEmpty() }
                     assertEquals(1, group.mirrors.value.size)
-                    assertSame(assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel, group.mirrors.value.single().source)
+                    assertSame(
+                        assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel,
+                        group.mirrors.value
+                            .single()
+                            .source,
+                    )
                 } finally {
                     runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
                     runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
@@ -2185,9 +2201,17 @@ class WindowGroupTabsTest {
                     waitUntil(timeoutMillis = 5_000) { group.mirrors.value.isNotEmpty() }
                     val mirror = group.mirrors.value.single()
                     val panel = siblingRegistry.getOrCreatePanel("UberBar") as ComposePanelState
-                    panel.setObject(PanelObject.Skin("updated", null, null, null, null, null, null, null, null, name = "n", controls = emptyList()))
+                    panel.setObject(
+                        PanelObject.Skin("updated", null, null, null, null, null, null, null, null, name = "n", controls = emptyList()),
+                    )
                     panel.updateState()
-                    waitUntil(timeoutMillis = 5_000) { mirror.uiState.data.let { it is PanelWindowData && it.panelData.objects.value.any { o -> (o as PanelObject.Skin).id == "updated" } } }
+                    waitUntil(timeoutMillis = 5_000) {
+                        mirror.uiState.data.let {
+                            it is PanelWindowData &&
+                                it.panelData.objects.value
+                                    .any { o -> (o as PanelObject.Skin).id == "updated" }
+                        }
+                    }
                 } finally {
                     runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
                     runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
@@ -2241,17 +2265,18 @@ class WindowGroupTabsTest {
                 val siblingTab = GameState()
                 val leaderClient =
                     RecordingClient(container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)))
-                val siblingClient = LossyAnnouncingClient(
-                    container.warlockClientFactory.createClient(siblingRegistry, NetworkSocket(Dispatchers.Default)),
-                    WindowInfo(
-                        name = "UberBar",
-                        title = "UberBar",
-                        subtitle = null,
-                        windowType = WindowType.PANEL,
-                        showTimestamps = false,
-                        backgroundImage = null,
-                    ),
-                )
+                val siblingClient =
+                    LossyAnnouncingClient(
+                        container.warlockClientFactory.createClient(siblingRegistry, NetworkSocket(Dispatchers.Default)),
+                        WindowInfo(
+                            name = "UberBar",
+                            title = "UberBar",
+                            subtitle = null,
+                            windowType = WindowType.PANEL,
+                            showTimestamps = false,
+                            backgroundImage = null,
+                        ),
+                    )
                 try {
                     connectTab(container, leaderTab, leaderRegistry, leaderClient)
                     connectTab(container, siblingTab, siblingRegistry, siblingClient)

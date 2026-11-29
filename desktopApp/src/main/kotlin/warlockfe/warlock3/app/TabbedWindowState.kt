@@ -214,8 +214,11 @@ internal class GameWindowGroup(
                 rows
                     .filter { (tab, closing, source) -> leader != null && tab !== leader && !closing && source != null }
                     .map { it.third!! }
-            if (sources.isEmpty()) flowOf<List<OpenGameWindow>>(emptyList())
-            else combine(sources.map { it.windowUiStates }) { siblingUberBars() }
+            if (sources.isEmpty()) {
+                flowOf<List<OpenGameWindow>>(emptyList())
+            } else {
+                combine(sources.map { it.windowUiStates }) { siblingUberBars() }
+            }
         }
 
     /** Clears every host's mirrors; with a leader, starts the collector and publishes the live mirrors to its host. */
