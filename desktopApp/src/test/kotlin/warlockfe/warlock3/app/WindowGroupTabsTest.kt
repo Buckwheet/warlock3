@@ -99,6 +99,7 @@ import warlockfe.warlock3.compose.ui.sge.SgeViewModel
 import warlockfe.warlock3.compose.ui.sge.SgeViewModelFactory
 import warlockfe.warlock3.compose.ui.sge.SgeViewState
 import warlockfe.warlock3.compose.ui.window.ComposePanelState
+import warlockfe.warlock3.core.client.PanelObject
 import warlockfe.warlock3.core.client.WarlockClient
 import warlockfe.warlock3.core.prefs.PrefsDatabase
 import warlockfe.warlock3.core.prefs.models.AccountEntity
@@ -219,6 +220,8 @@ class WindowGroupTabsTest {
         object : ArrayList<GameWindowGroup>() {
             override fun remove(element: GameWindowGroup) = super.remove(element).also { check() }
         }
+
+    private fun skin(id: String) = PanelObject.Skin(id, null, null, null, null, null, null, null, null, name = "n", controls = emptyList())
 
     @Test
     fun `a suspended close clears stores, closes connections, and refuses tabs joined meanwhile`() =
@@ -1697,6 +1700,44 @@ class WindowGroupTabsTest {
                 } finally {
                     runCatching { (tab.screen as? GameScreen.ConnectedGameState)?.viewModel?.close() }
                     runCatching { client.close() }
+                }
+            }
+        }
+
+    @Test
+    fun `a sibling's panel update reaches the group projection through its real view model`() =
+        androidx.compose.ui.test.v2.runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-group-sibling") { container ->
+                val leaderRegistry = container.windowRegistryFactory.create()
+                val siblingRegistry = container.windowRegistryFactory.create()
+                val leaderTab = GameState()
+                val siblingTab = GameState()
+                val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                val leaderClient =
+                    ConnectedClient(container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)))
+                val siblingClient =
+                    ConnectedClient(container.warlockClientFactory.createClient(siblingRegistry, NetworkSocket(Dispatchers.Default)))
+                try {
+                    runBlocking { connectTab(container, leaderTab, leaderRegistry, leaderClient) }
+                    val siblingModel = connectTab(container, siblingTab, siblingRegistry, siblingClient)
+                    group.setLeader(leaderTab)
+                    (siblingRegistry.getOrCreatePanel("status") as ComposePanelState).setObject(skin("w1"))
+                    (siblingRegistry.getOrCreatePanel("status") as ComposePanelState).updateState()
+                    val p = group.siblingPanels(listOf("status")).single()
+                    assertSame(siblingClient.characterName, p.characterName)
+                    assertEquals(listOf(skin("w1")), p.panels.getValue("status").value)
+                    assertNull(p.panels["minivitals"])
+                    runCatching { siblingModel.close() }
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
+                    siblingClient.close()
+                    leaderClient.close()
+                } finally {
+                    runCatching {
+                        assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close()
+                        runCatching { siblingClient.close() }
+                        runCatching { leaderClient.close() }
+                    }
                 }
             }
         }
