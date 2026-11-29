@@ -21,6 +21,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
+import warlockfe.warlock3.compose.ui.window.ComposePanelState
+import warlockfe.warlock3.compose.ui.window.PanelWindowData
 import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.core.prefs.repositories.ConditionalWriteResult
 import warlockfe.warlock3.core.window.WindowInfo
@@ -154,6 +156,47 @@ class GameDockingTest {
                 )
             }
         }
+
+    // A panel window as a sibling's registry would hand it over: its own ComposePanelState, not one the leader made.
+    private fun siblingPanelWindow(name: String): OpenGameWindow =
+        OpenGameWindow(
+            WindowUiState(
+                name = name,
+                windowInfo =
+                    mutableStateOf(
+                        WindowInfo(
+                            name = name,
+                            title = name,
+                            subtitle = null,
+                            windowType = WindowType.PANEL,
+                            showTimestamps = false,
+                            backgroundImage = null,
+                            location = WindowLocation.CENTER,
+                        ),
+                    ),
+                style = warlockfe.warlock3.compose.util.SAFE_DEFAULT_STYLE,
+                data = PanelWindowData(ComposePanelState("UberBar")),
+            ),
+        )
+
+    @Test
+    fun `an open window carrying another registry's panel is docked, and undocked when it leaves`() {
+        val mirror = siblingPanelWindow("group-uberbar-1")
+        val state = newState()
+        val base = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER)
+        reconcile(state, base + ("group-uberbar-1" to mirror), register(state), DockSpotMemory())
+        assertTrue(state.isOpen(DockableId("group-uberbar-1")), "the sibling's window should be docked")
+        reconcile(state, base, register(state), DockSpotMemory())
+        assertFalse(state.isOpen(DockableId("group-uberbar-1")), "the window left the open map and should be undocked")
+    }
+
+    @Test
+    fun `a window that is not in the open map is never docked`() {
+        val state = newState()
+        val base = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER)
+        reconcile(state, base, register(state), DockSpotMemory())
+        assertFalse(state.isOpen(DockableId("group-uberbar-1")))
+    }
 
     @Test
     fun reconcileDocksEveryOpenWindowAndKeepsMain() {
