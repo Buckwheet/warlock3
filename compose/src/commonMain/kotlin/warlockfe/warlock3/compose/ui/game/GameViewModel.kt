@@ -549,6 +549,11 @@ class GameViewModel(
 
     val disconnected = client.disconnected
 
+    private val connectionLostState = mutableStateOf(false)
+
+    /** True once this connection is lost or closed. Also reads the client, so a loss shows before its mirror lands. */
+    val connectionLost: Boolean get() = connectionLostState.value || client.disconnected.value
+
     override val characterName: StateFlow<String?> get() = client.characterName
 
     override fun panelObjects(id: String): StateFlow<List<PanelObject>> = (windowRegistry.getOrCreatePanel(id) as ComposePanelState).objects
@@ -617,6 +622,7 @@ class GameViewModel(
         publishRunningScripts()
         trackHistorySearchQuery()
         runTheMudsScript()
+        client.disconnected.onEach { if (it) connectionLostState.value = true }.launchIn(viewModelScope)
     }
 
     /**
@@ -1980,6 +1986,7 @@ class GameViewModel(
 
     /** Tear down this game's client and window registry without touching any reconnect in flight. */
     private suspend fun closeClient() {
+        connectionLostState.value = true
         // The tab's retirement must not be signalled before this release has run.
         if (!clientReleased.compareAndSet(expect = false, update = true)) return
         // Scripts run on the app's scope, not this view model's, so they would carry on against a

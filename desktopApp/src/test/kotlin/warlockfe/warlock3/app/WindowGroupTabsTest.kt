@@ -16,6 +16,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
@@ -69,6 +70,8 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -750,6 +753,18 @@ class WindowGroupTabsTest {
         delegate: WarlockClient,
     ) : WarlockClient by delegate {
         override suspend fun connect(key: String) = Unit
+    }
+
+    /** A connected client whose loss the test raises through [lost] alone: no close, no socket. */
+    private class LossyClient(
+        delegate: WarlockClient,
+    ) : WarlockClient by delegate {
+        val lost = MutableStateFlow(false)
+        override val disconnected: StateFlow<Boolean> = lost
+
+        override suspend fun connect(key: String) = Unit
+
+        override suspend fun sendCommandDirect(command: String) = Unit // the parting quit must not block on the unconnected delegate
     }
 
     /** A connected client whose parting quit suspends, so a real close can be held open. */
@@ -1569,6 +1584,77 @@ class WindowGroupTabsTest {
                     runCatching { model?.close() }
                     runCatching { client.close() }
                 }
+            }
+        }
+
+    @Test
+    fun `a live connection is not reported lost`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-group-single") { container ->
+                val tab = GameState()
+                val registry = container.windowRegistryFactory.create()
+                val client = LossyClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
+                runBlocking { container.gameViewModelFactory.connect(client, "key", registry, tab) }
+                val model = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
+                assertFalse(model.connectionLost)
+            }
+        }
+
+    @Test
+    fun `a connection loss reaches a running snapshot observer of connectionLost`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-group-single") { container ->
+                val tab = GameState()
+                val registry = container.windowRegistryFactory.create()
+                val client = LossyClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
+                runBlocking { container.gameViewModelFactory.connect(client, "key", registry, tab) }
+                val model = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
+                var seen = mutableListOf<Boolean>()
+                val job =
+                    CoroutineScope(Dispatchers.Unconfined).launch {
+                        snapshotFlow { model.connectionLost }.collect { seen += it }
+                    }
+                try {
+                    client.lost.value = true
+                    waitUntil(timeoutMillis = 5_000) { seen.lastOrNull() == true }
+                    assertTrue(seen.lastOrNull() == true)
+                } finally {
+                    job.cancel()
+                }
+            }
+        }
+
+    @Test
+    fun `a connection loss is visible to a plain read before its mirror lands`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-group-single") { container ->
+                val tab = GameState()
+                val registry = container.windowRegistryFactory.create()
+                val client = LossyClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
+                runBlocking { container.gameViewModelFactory.connect(client, "key", registry, tab) }
+                val model = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
+                client.lost.value = true
+                // No wait in between — the collector's resume is queued (off Edt), so plain read must already say true.
+                assertTrue(model.connectionLost)
+            }
+        }
+
+    @Test
+    fun `closing the model reports connectionLost though the client flow still says connected`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-group-single") { container ->
+                val tab = GameState()
+                val registry = container.windowRegistryFactory.create()
+                val client = LossyClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
+                runBlocking { container.gameViewModelFactory.connect(client, "key", registry, tab) }
+                val model = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
+                runBlocking { model.close() }
+                assertFalse(client.lost.value)
+                assertTrue(model.connectionLost)
             }
         }
 }
