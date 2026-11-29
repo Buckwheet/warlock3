@@ -6,12 +6,12 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 
 class TelemetryRecorderTest {
     private fun readLines(file: java.io.File): List<JsonObject> =
@@ -259,7 +259,10 @@ class TelemetryRecorderTest {
         val started = CountDownLatch(1)
         try {
             val recorder = TelemetryRecorder(dir, pid = 4242, queueCapacity = 1, queue = queue)
-            queue.offer { started.countDown(); release.await() }
+            queue.offer {
+                started.countDown()
+                release.await()
+            }
             assertTrue(started.await(5, TimeUnit.SECONDS))
             repeat(5) { recorder.recordSample(buildJsonObject { put("fps", it) }) }
             release.countDown()
