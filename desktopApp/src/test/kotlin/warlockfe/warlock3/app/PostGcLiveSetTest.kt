@@ -57,6 +57,11 @@ class PostGcLiveSetTest {
         registerPostGcLiveSet(registry, attach = { false })
         assertEquals(JsonPrimitive(false), registry.capabilitiesJson()["postGcLiveSet"])
         assertEquals(JsonNull, registry.read()["heap.postGcLiveMb"])
-        assertFalse((registry.read()["heap.postGcLiveMb"] is JsonPrimitive && registry.read()["heap.postGcLiveMb"]!!.jsonPrimitive.content == "0.0"))
+        assertFalse(
+            (
+                registry.read()["heap.postGcLiveMb"] is JsonPrimitive &&
+                    registry.read()["heap.postGcLiveMb"]!!.jsonPrimitive.content == "0.0"
+            ),
+        )
     }
 }
