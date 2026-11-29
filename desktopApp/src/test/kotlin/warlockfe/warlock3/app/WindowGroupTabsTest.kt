@@ -797,6 +797,8 @@ class WindowGroupTabsTest {
         override val characterId = MutableStateFlow<String?>("test-character")
         override val windowInfo = MutableStateFlow<List<WindowInfo>>(listOf(uberBar))
 
+        override suspend fun connect(key: String) = Unit
+
         override suspend fun sendWidgetCommand(
             command: String,
             echo: String?,
