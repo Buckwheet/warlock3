@@ -161,6 +161,15 @@ internal class GameWindowGroup(
         }
     }
 
+    /** Every live tab but the leader, in tab order. Empty without a valid leader. */
+    internal fun siblingPanels(panelIds: List<String> = GROUP_PANEL_IDS): List<SiblingPanels> {
+        val leader = leaderTab ?: return emptyList()
+        return tabs.filter { it !== leader && !it.closing }.mapNotNull { tab ->
+            val source = panelSourceOf(tab) ?: return@mapNotNull null
+            SiblingPanels(tab, source.characterName, panelIds.associateWith { source.panelObjects(it) })
+        }
+    }
+
     /** Selects the neighbour a close of [game] leaves active, before [game] leaves composition. */
     fun selectNeighbourOf(game: GameState) {
         val index = tabs.indexOf(game)

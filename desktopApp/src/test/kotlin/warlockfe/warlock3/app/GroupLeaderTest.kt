@@ -153,4 +153,101 @@ class GroupLeaderTest {
             assertEquals(2, closes)
             assertNull(group.storedLeader)
         }
+
+    @Test
+    fun `no leader projects nothing`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B")
+            sources[c] = FakePanelSource("C")
+            val group = groupOf(a, b, c, sources = sources)
+            assertEquals(emptyList(), group.siblingPanels())
+        }
+
+    @Test
+    fun `the leader is excluded and siblings project in tab order`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            val sourceB = FakePanelSource("B")
+            sources[b] = sourceB
+            sources[c] = FakePanelSource("C")
+            val group = groupOf(a, b, c, sources = sources)
+            group.setLeader(b)
+            assertEquals(listOf(a, c), group.siblingPanels().map { it.tab })
+        }
+
+    @Test
+    fun `the projection reads the ids it is given, not a fixed list`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B")
+            val group = groupOf(a, b, sources = sources)
+            group.setLeader(a)
+            assertEquals(
+                setOf("custom"),
+                group
+                    .siblingPanels(listOf("custom"))
+                    .first()
+                    .panels.keys,
+            )
+        }
+
+    @Test
+    fun `the projection hands out the sibling's live flows`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            val sourceB = FakePanelSource("B")
+            sourceB.panel("minivitals")
+            sources[b] = sourceB
+            val group = groupOf(a, b, sources = sources)
+            group.setLeader(a)
+            val p = group.siblingPanels().single { it.tab === b }
+            assertSame(sourceB.characterName, p.characterName)
+            assertSame(sourceB.panel("minivitals"), p.panels.getValue("minivitals"))
+        }
+
+    @Test
+    fun `a closing sibling is not projected`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B")
+            sources[c] = FakePanelSource("C")
+            val group = groupOf(a, b, c, sources = sources)
+            group.setLeader(a)
+            b.beginClose()
+            assertEquals(listOf(c), group.siblingPanels().map { it.tab })
+        }
+
+    @Test
+    fun `a sibling with no panel source is not projected`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[c] = FakePanelSource("C")
+            // no entry for b
+            val group = groupOf(a, b, c, sources = sources)
+            group.setLeader(a)
+            assertEquals(listOf(c), group.siblingPanels().map { it.tab })
+        }
 }
