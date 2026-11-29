@@ -295,4 +295,92 @@ class TelemetryRecorderTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `each sample row carries the metrics object`() {
+        val dir = Files.createTempDirectory("telemetry-recorder-test").toFile()
+        try {
+            val registry = MetricRegistry()
+            registry.gauge("x") { 3.0 }
+            val recorder = TelemetryRecorder(dir, pid = 4242, registry = registry)
+            recorder.runStarted(7)
+            recorder.recordSample(buildJsonObject { put("fps", 60) })
+            assertTrue(recorder.flush(5000))
+
+            val samples = readLines(java.io.File(dir, "samples.jsonl"))
+            assertEquals(1, samples.size)
+            val metrics = samples[0]["metrics"] as JsonObject
+            assertEquals(3.0, (metrics["x"] as JsonPrimitive).content.toDouble())
+            assertTrue(metrics.containsKey("telemetryDroppedSeries"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `snapshot json carries the same metrics object at top level`() {
+        val dir = Files.createTempDirectory("telemetry-recorder-test").toFile()
+        try {
+            val registry = MetricRegistry()
+            registry.gauge("x") { 3.0 }
+            val recorder = TelemetryRecorder(dir, pid = 4242, registry = registry)
+            recorder.runStarted(7)
+            recorder.recordSample(buildJsonObject { put("fps", 60) })
+            assertTrue(recorder.flush(5000))
+
+            val snapshot = Json.parseToJsonElement(java.io.File(dir, "snapshot.json").readText()) as JsonObject
+            val metrics = snapshot["metrics"] as JsonObject
+            assertEquals(3.0, (metrics["x"] as JsonPrimitive).content.toDouble())
+            assertTrue(metrics.containsKey("telemetryDroppedSeries"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `metrics does not leak into events jsonl`() {
+        val dir = Files.createTempDirectory("telemetry-recorder-test").toFile()
+        try {
+            val registry = MetricRegistry()
+            registry.gauge("x") { 3.0 }
+            val recorder = TelemetryRecorder(dir, pid = 4242, registry = registry)
+            recorder.runStarted(7)
+            recorder.recordSample(buildJsonObject { put("fps", 60) })
+            recorder.recordEvent("stream_stall", buildJsonObject { put("ms", 250) })
+            assertTrue(recorder.flush(5000))
+
+            val events = readLines(java.io.File(dir, "events.jsonl"))
+            assertTrue(events.isNotEmpty())
+            assertTrue(events.all { !it.containsKey("metrics") })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `existing P1 sample fields are unchanged`() {
+        val dir = Files.createTempDirectory("telemetry-recorder-test").toFile()
+        try {
+            val registry = MetricRegistry()
+            registry.gauge("x") { 3.0 }
+            val recorder = TelemetryRecorder(dir, pid = 4242, registry = registry)
+            recorder.runStarted(7)
+            recorder.recordSample(buildJsonObject { put("fps", 60); put("heapUsedMb", 128) })
+            assertTrue(recorder.flush(5000))
+
+            val samples = readLines(java.io.File(dir, "samples.jsonl"))
+            assertEquals(1, samples.size)
+            val sample = samples[0]
+            assertEquals(
+                setOf("schemaVersion", "pid", "runId", "seq", "tsEpochMs", "tsIso", "fps", "heapUsedMb", "telemetryOverheadMs", "telemetryDropped", "telemetryErrors", "metrics"),
+                sample.keys,
+            )
+            assertTrue(sample.containsKey("fps"))
+            assertTrue(sample.containsKey("heapUsedMb"))
+            val metrics = sample["metrics"] as JsonObject
+            assertTrue(metrics.containsKey("telemetryDroppedSeries"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

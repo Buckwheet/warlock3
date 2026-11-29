@@ -33,7 +33,8 @@ internal interface TelemetrySink {
 internal fun telemetryForProcess(
     dataDir: File,
     pid: Long,
-): TelemetrySink = RecorderSink(TelemetryRecorder(File(dataDir, "telemetry-$pid"), pid))
+    registry: MetricRegistry = MetricRegistry(),
+): TelemetrySink = RecorderSink(TelemetryRecorder(File(dataDir, "telemetry-$pid"), pid, registry = registry))
 
 internal class RecorderSink(
     private val recorder: TelemetryRecorder,

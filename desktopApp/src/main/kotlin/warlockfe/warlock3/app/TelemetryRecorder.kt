@@ -1,5 +1,6 @@
 package warlockfe.warlock3.app
 
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -50,6 +51,7 @@ internal class TelemetryRecorder(
     queueCapacity: Int = QUEUE_CAPACITY,
     internal val queue: TelemetryWriterQueue = TelemetryWriterQueue(queueCapacity),
     private val session: TelemetrySession = currentTelemetrySession(),
+    private val registry: MetricRegistry = MetricRegistry(),
 ) {
     private val samples = TelemetryJsonlStream(File(dir, "samples.jsonl"), maxStreamBytes)
     private val events = TelemetryJsonlStream(File(dir, "events.jsonl"), maxStreamBytes)
@@ -76,11 +78,12 @@ internal class TelemetryRecorder(
 
     fun recordSample(body: JsonObject) {
         val run = enqueuedRun
+        val metrics = registry.snapshotJson()
         queue.offer {
             val counters = telemetryCounters()
-            val bodyWithRun = JsonObject(mapOf("runId" to JsonPrimitive(run)) + body.filterKeys { it != "runId" })
+            val bodyWithRun = JsonObject(mapOf("runId" to JsonPrimitive(run)) + body.filterKeys { it != "runId" } + ("metrics" to metrics))
             writeLine(samples, run, JsonObject(bodyWithRun + counters))
-            writeSnapshot(run, bodyWithRun, counters)
+            writeSnapshot(run, bodyWithRun, counters, metrics)
         }
     }
 
@@ -123,6 +126,7 @@ internal class TelemetryRecorder(
         run: Long,
         latest: JsonObject,
         counters: JsonObject,
+        metrics: JsonElement,
     ) {
         val now = clock()
         snapshotSeq += 1
@@ -139,6 +143,7 @@ internal class TelemetryRecorder(
                 )
                 put("latestSample", latest)
                 put("session", session.toJson())
+                put("metrics", metrics)
                 put("capabilities", capabilities)
                 counters.forEach { (k, v) -> put(k, v) }
             }
