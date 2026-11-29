@@ -15,22 +15,31 @@ internal data class TelemetrySession(
     val intervalMs: Long,
 )
 
-internal fun currentTelemetrySession(): TelemetrySession = TelemetrySession(
-    build = "unknown",
-    nativeImage = System.getProperty("org.graalvm.nativeimage.imagecode") != null,
-    maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L),
-    os = "${System.getProperty("os.name")} ${System.getProperty("os.version")}",
-    intervalMs = TELEMETRY_INTERVAL_MS,
-)
+internal fun currentTelemetrySession(): TelemetrySession =
+    TelemetrySession(
+        build = "unknown",
+        nativeImage = System.getProperty("org.graalvm.nativeimage.imagecode") != null,
+        maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L),
+        os = "${System.getProperty("os.name")} ${System.getProperty("os.version")}",
+        intervalMs = TELEMETRY_INTERVAL_MS,
+    )
 
-internal fun TelemetrySession.toJson(): JsonObject = buildJsonObject {
-    put("build", build); put("jvm", if (nativeImage) "native" else "jvm")
-    put("maxHeapMb", maxHeapMb); put("os", os); put("intervalMs", intervalMs)
-}
+internal fun TelemetrySession.toJson(): JsonObject =
+    buildJsonObject {
+        put("build", build)
+        put("jvm", if (nativeImage) "native" else "jvm")
+        put("maxHeapMb", maxHeapMb)
+        put("os", os)
+        put("intervalMs", intervalMs)
+    }
 
-private val capabilities = buildJsonObject {
-    put("heapMemory", true); put("nonHeapMemory", true); put("threadCount", true); put("gc", true)
-}
+private val capabilities =
+    buildJsonObject {
+        put("heapMemory", true)
+        put("nonHeapMemory", true)
+        put("threadCount", true)
+        put("gc", true)
+    }
 
 internal class TelemetryRecorder(
     private val dir: File,
