@@ -15,7 +15,7 @@ import warlockfe.warlock3.core.util.toWarlockColor
 val SAFE_DEFAULT_STYLE =
     StyleDefinition(
         textColor = WarlockColor("#F0F0FF"),
-        backgroundColor = WarlockColor("#1E1F22"),
+        backgroundColor = WarlockColor("#191932"),
     )
 
 /** Converts a "presets" child [SkinObject] to a [StyleDefinition], resolving colors for the mode. */

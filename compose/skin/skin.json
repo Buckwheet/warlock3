@@ -1,7 +1,7 @@
 {
   "presets": {
     "children": {
-      "default": { "color": { "light": "#1E1F22", "dark": "#F0F0FF" }, "background": { "light": "#FFFFFF", "dark": "#1E1F22" } },
+      "default": { "color": { "light": "#1E1F22", "dark": "#F0F0FF" }, "background": { "light": "#FFFFFF", "dark": "#191932" } },
       "bold": { "color": { "light": "#D49200", "dark": "#FFFF00" } },
       "command": { "background": { "light": "#E0E0E0", "dark": "#3A3A3E" } },
       "echo": { "color": { "light": "#546E7A", "dark": "#B0BEC5" } },
