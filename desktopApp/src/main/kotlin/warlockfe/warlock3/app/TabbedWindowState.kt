@@ -142,6 +142,25 @@ internal class GameWindowGroup(
         if (game in tabs && !game.closing) activeTab = game
     }
 
+    // The group's leader, in memory only, as state so a derived read follows it. Read it through [leaderTab], which drops a stale choice.
+    private var chosenLeader by mutableStateOf<GameState?>(null)
+
+    /** The raw stored choice; it may name a tab that has since left the group. Tests read it to prove a close released it. */
+    internal val storedLeader: GameState? get() = chosenLeader
+
+    /** The leader while it is a live member: in [tabs], not closing, and offering a panel source. */
+    val leaderTab: GameState?
+        get() = chosenLeader?.takeIf { it in tabs && !it.closing && panelSourceOf(it) != null }
+
+    /** Chooses [game] as leader. A tab not in [tabs], or closing, is ignored; null clears the choice. */
+    fun setLeader(game: GameState?) {
+        if (game == null) {
+            chosenLeader = null
+        } else if (game in tabs && !game.closing) {
+            chosenLeader = game
+        }
+    }
+
     /** Selects the neighbour a close of [game] leaves active, before [game] leaves composition. */
     fun selectNeighbourOf(game: GameState) {
         val index = tabs.indexOf(game)
