@@ -70,6 +70,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -97,6 +98,10 @@ import warlockfe.warlock3.compose.openPrefsDatabase
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.compose.ui.sge.SgeViewModel
 import warlockfe.warlock3.compose.ui.sge.SgeViewModelFactory
+import warlockfe.warlock3.core.client.ClientEvent
+import warlockfe.warlock3.core.client.ClientOpenWindowEvent
+import warlockfe.warlock3.core.window.WindowInfo
+import warlockfe.warlock3.core.window.WindowType
 import warlockfe.warlock3.compose.ui.sge.SgeViewState
 import warlockfe.warlock3.compose.ui.window.ComposePanelState
 import warlockfe.warlock3.core.client.PanelObject
@@ -772,6 +777,25 @@ class WindowGroupTabsTest {
             sent += line
             return SendCommandType.COMMAND
         }
+
+        override suspend fun sendWidgetCommand(
+            command: String,
+            echo: String?,
+        ) {
+            sent += command
+        }
+    }
+
+    /** A connected client that announces one UberBar panel window, so its sibling can mirror it. */
+    private class AnnouncingClient(
+        delegate: WarlockClient,
+        uberBar: WindowInfo,
+    ) : WarlockClient by delegate {
+        val sent = mutableListOf<String>()
+        val events = MutableSharedFlow<ClientEvent>(replay = 1)
+        override val eventFlow: SharedFlow<ClientEvent> = events
+        override val characterId = MutableStateFlow<String?>("test-character")
+        override val windowInfo = MutableStateFlow<List<WindowInfo>>(listOf(uberBar))
 
         override suspend fun sendWidgetCommand(
             command: String,
@@ -1930,6 +1954,115 @@ class WindowGroupTabsTest {
                 runCatching { secondModel.close() }
                 runCatching { firstClient.close() }
                 runCatching { secondClient.close() }
+            }
+        }
+
+    private fun announcingClient(container: AppContainer, registry: WindowRegistry): AnnouncingClient =
+        AnnouncingClient(
+            container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)),
+            WindowInfo(
+                name = "UberBar",
+                title = "UberBar",
+                subtitle = null,
+                windowType = WindowType.PANEL,
+                showTimestamps = false,
+                backgroundImage = null,
+            ),
+        )
+
+    @Test
+    fun `a mirror window carries its sibling's source`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-mirror-source") { container ->
+                val leaderRegistry = container.windowRegistryFactory.create()
+                val siblingRegistry = container.windowRegistryFactory.create()
+                val leaderTab = GameState()
+                val siblingTab = GameState()
+                val leaderClient =
+                    RecordingClient(container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)))
+                val siblingClient = announcingClient(container, siblingRegistry)
+                try {
+                    val leaderModel = connectTab(container, leaderTab, leaderRegistry, leaderClient)
+                    val siblingModel = connectTab(container, siblingTab, siblingRegistry, siblingClient)
+                    val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                    group.setLeader(leaderTab)
+                    siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
+                    waitUntil(timeoutMillis = 5_000) { group.siblingUberBars().isNotEmpty() }
+                    val mirror = group.siblingUberBars().single()
+                    assertSame(siblingModel, mirror.source)
+                    assertNotSame(leaderModel, mirror.source)
+                } finally {
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
+                    runCatching { siblingClient.close() }
+                    runCatching { leaderClient.close() }
+                }
+            }
+        }
+
+    @Test
+    fun `the mirror's click routes to the sibling, not the leader`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-mirror-route") { container ->
+                val leaderRegistry = container.windowRegistryFactory.create()
+                val siblingRegistry = container.windowRegistryFactory.create()
+                val leaderTab = GameState()
+                val siblingTab = GameState()
+                val leaderClient =
+                    RecordingClient(container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)))
+                val siblingClient = announcingClient(container, siblingRegistry)
+                try {
+                    connectTab(container, leaderTab, leaderRegistry, leaderClient)
+                    val siblingModel = connectTab(container, siblingTab, siblingRegistry, siblingClient)
+                    val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                    group.setLeader(leaderTab)
+                    siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
+                    waitUntil(timeoutMillis = 5_000) { group.siblingUberBars().isNotEmpty() }
+                    val mirror = group.siblingUberBars().single()
+                    assertSame(siblingModel, mirror.source)
+                    mirror.source!!.onWindowAction(WarlockAction.SendWidgetCommand("_ready weapon", "echo"))
+                    waitUntil(timeoutMillis = 5_000) { siblingClient.sent.contains("_ready weapon") }
+                    assertEquals(listOf("_ready weapon"), siblingClient.sent)
+                    assertTrue(leaderClient.sent.isEmpty(), "leader client received: ${leaderClient.sent}")
+                } finally {
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
+                    runCatching { siblingClient.close() }
+                    runCatching { leaderClient.close() }
+                }
+            }
+        }
+
+    @Test
+    fun `a mirror has no close, settings or scroll path to the leader`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-mirror-no-leader-path") { container ->
+                val leaderRegistry = container.windowRegistryFactory.create()
+                val siblingRegistry = container.windowRegistryFactory.create()
+                val leaderTab = GameState()
+                val siblingTab = GameState()
+                val leaderClient =
+                    RecordingClient(container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)))
+                val siblingClient = announcingClient(container, siblingRegistry)
+                try {
+                    connectTab(container, leaderTab, leaderRegistry, leaderClient)
+                    val siblingModel = connectTab(container, siblingTab, siblingRegistry, siblingClient)
+                    val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                    group.setLeader(leaderTab)
+                    siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
+                    waitUntil(timeoutMillis = 5_000) { group.siblingUberBars().isNotEmpty() }
+                    val mirror = group.siblingUberBars().single()
+                    assertNotNull(mirror.source)
+                    assertSame(siblingModel, mirror.source)
+                } finally {
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
+                    runCatching { siblingClient.close() }
+                    runCatching { leaderClient.close() }
+                }
             }
         }
 }

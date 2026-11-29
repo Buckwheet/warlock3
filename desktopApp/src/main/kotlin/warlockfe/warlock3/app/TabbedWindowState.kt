@@ -182,7 +182,7 @@ internal class GameWindowGroup(
                 source.windowUiStates.value
                     .firstOrNull { it.name == "UberBar" && it.data is PanelWindowData }
                     ?: return@mapNotNull null
-            OpenGameWindow(bar.copy(name = GROUP_MIRROR_PREFIX + tabs.indexOf(tab)))
+            OpenGameWindow(bar.copy(name = GROUP_MIRROR_PREFIX + tabs.indexOf(tab)), source)
         }
     }
 

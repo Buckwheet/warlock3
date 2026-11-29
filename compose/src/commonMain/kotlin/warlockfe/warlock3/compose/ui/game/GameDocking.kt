@@ -202,6 +202,7 @@ internal fun openGameWindows(
  */
 data class OpenGameWindow(
     val uiState: WindowUiState,
+    val source: PanelSource? = null,
 ) {
     val name: String get() = uiState.name
 
@@ -1277,6 +1278,29 @@ internal fun rememberGameDockState(
     return state
 }
 
+@Composable
+internal fun MirroredWindowContent(source: PanelSource, window: OpenGameWindow) {
+    val defaultStyle = LocalBaseStyle.current.toStyleDefinition()
+    val menuData by source.menuData.collectAsState()
+    WindowView(
+        modifier = Modifier.fillMaxSize(),
+        uiState = window.uiState,
+        canHide = false,
+        defaultStyle = defaultStyle,
+        isSelected = false,
+        openWindows = emptyList(),
+        menuData = menuData,
+        onActionClick = source::onWindowAction,
+        onCloseClick = {},
+        onOpenWindowSettings = {},
+        onSelect = {},
+        scrollEvents = emptyList(),
+        handledScrollEvent = {},
+        showHeader = false,
+        clearStream = {},
+    )
+}
+
 /**
  * A game window's body inside the dock area. Headerless: the dock header carries the title, the
  * drag handle, and the platform's window actions. Reads its inputs from the view model here (rather
@@ -1289,6 +1313,10 @@ internal fun DockedWindow(
     viewModel: GameViewModel,
     window: OpenGameWindow,
 ) {
+    if (window.source != null) {
+        MirroredWindowContent(window.source, window)
+        return
+    }
     val defaultStyle = LocalBaseStyle.current.toStyleDefinition()
     val menuData by viewModel.menuData.collectAsState()
     val openWindows by viewModel.openWindows.collectAsState(emptyList())
