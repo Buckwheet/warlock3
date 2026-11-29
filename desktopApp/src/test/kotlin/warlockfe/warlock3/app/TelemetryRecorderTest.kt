@@ -15,8 +15,15 @@ class TelemetryRecorderTest {
     private fun readLines(file: java.io.File): List<JsonObject> =
         file.readLines().filter { it.isNotBlank() }.map { Json.parseToJsonElement(it) as JsonObject }
 
-    private fun long(obj: JsonObject, key: String): Long = (obj[key] as JsonPrimitive).content.toLong()
-    private fun string(obj: JsonObject, key: String): String = (obj[key] as JsonPrimitive).content
+    private fun long(
+        obj: JsonObject,
+        key: String,
+    ): Long = (obj[key] as JsonPrimitive).content.toLong()
+
+    private fun string(
+        obj: JsonObject,
+        key: String,
+    ): String = (obj[key] as JsonPrimitive).content
 
     @Test
     fun `samples and events are written with the run's runId`() {

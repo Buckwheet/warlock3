@@ -37,17 +37,34 @@ internal class TelemetryRecorder(
         queue.offer { writeLine(samples, run, body) }
     }
 
-    fun recordEvent(kind: String, body: JsonObject) {
+    fun recordEvent(
+        kind: String,
+        body: JsonObject,
+    ) {
         val run = enqueuedRun
         queue.offer { writeEvent(run, kind, body) }
     }
 
     fun flush(timeoutMs: Long): Boolean = queue.flush(timeoutMs)
 
-    private fun writeEvent(run: Long, kind: String, body: JsonObject) =
-        writeLine(events, run, buildJsonObject { put("kind", kind); body.forEach { (k, v) -> put(k, v) } })
+    private fun writeEvent(
+        run: Long,
+        kind: String,
+        body: JsonObject,
+    ) = writeLine(
+        events,
+        run,
+        buildJsonObject {
+            put("kind", kind)
+            body.forEach { (k, v) -> put(k, v) }
+        },
+    )
 
-    private fun writeLine(stream: TelemetryJsonlStream, run: Long, body: JsonObject) {
+    private fun writeLine(
+        stream: TelemetryJsonlStream,
+        run: Long,
+        body: JsonObject,
+    ) {
         dir.mkdirs()
         stream.append { seq -> telemetryLine(pid, run, seq, clock(), body) }
     }
