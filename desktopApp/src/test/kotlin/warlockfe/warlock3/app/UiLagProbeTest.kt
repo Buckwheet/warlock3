@@ -35,6 +35,12 @@ class UiLagProbeTest {
     fun `the uiLag capability is true`() {
         val reg = MetricRegistry()
         UiLagProbe(reg) { 0L }
-        assertEquals(true, reg.capabilitiesJson()["uiLag"]!!.jsonPrimitive.content.toBoolean())
+        assertEquals(
+            true,
+            reg
+                .capabilitiesJson()["uiLag"]!!
+                .jsonPrimitive.content
+                .toBoolean(),
+        )
     }
 }

@@ -5,6 +5,7 @@ internal class UiLagProbe(
     private val now: () -> Long = System::nanoTime,
 ) {
     private val hist = registry.histogram("uiLagHistMs")
+
     @Volatile private var lastMs: Double? = null
 
     init {
