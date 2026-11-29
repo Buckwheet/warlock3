@@ -7,6 +7,31 @@ import java.io.File
 
 internal const val TELEMETRY_INTERVAL_MS = 5_000L
 
+internal data class TelemetrySession(
+    val build: String,
+    val nativeImage: Boolean,
+    val maxHeapMb: Long,
+    val os: String,
+    val intervalMs: Long,
+)
+
+internal fun currentTelemetrySession(): TelemetrySession = TelemetrySession(
+    build = "unknown",
+    nativeImage = System.getProperty("org.graalvm.nativeimage.imagecode") != null,
+    maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L),
+    os = "${System.getProperty("os.name")} ${System.getProperty("os.version")}",
+    intervalMs = TELEMETRY_INTERVAL_MS,
+)
+
+internal fun TelemetrySession.toJson(): JsonObject = buildJsonObject {
+    put("build", build); put("jvm", if (nativeImage) "native" else "jvm")
+    put("maxHeapMb", maxHeapMb); put("os", os); put("intervalMs", intervalMs)
+}
+
+private val capabilities = buildJsonObject {
+    put("heapMemory", true); put("nonHeapMemory", true); put("threadCount", true); put("gc", true)
+}
+
 internal class TelemetryRecorder(
     private val dir: File,
     private val pid: Long,
@@ -14,6 +39,7 @@ internal class TelemetryRecorder(
     maxStreamBytes: Long = MAX_STREAM_BYTES,
     queueCapacity: Int = QUEUE_CAPACITY,
     internal val queue: TelemetryWriterQueue = TelemetryWriterQueue(queueCapacity),
+    private val session: TelemetrySession = currentTelemetrySession(),
 ) {
     private val samples = TelemetryJsonlStream(File(dir, "samples.jsonl"), maxStreamBytes)
     private val events = TelemetryJsonlStream(File(dir, "events.jsonl"), maxStreamBytes)
@@ -30,6 +56,7 @@ internal class TelemetryRecorder(
             events.resetSeq()
             snapshotSeq = 0L
         }
+        queue.offer { writeEvent(runId, "session", JsonObject(session.toJson() + mapOf("capabilities" to capabilities))) }
     }
 
     fun runStopped() {
@@ -86,6 +113,8 @@ internal class TelemetryRecorder(
                     },
                 )
                 put("latestSample", latest)
+                put("session", session.toJson())
+                put("capabilities", capabilities)
             }
         writeAtomically(snapshotFile, telemetryLine(pid, run, snapshotSeq, now, snapshot))
     }

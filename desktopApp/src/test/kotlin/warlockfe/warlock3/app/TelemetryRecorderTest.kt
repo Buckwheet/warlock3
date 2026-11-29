@@ -43,8 +43,9 @@ class TelemetryRecorderTest {
             assertTrue(samples.all { long(it, "runId") == 7L })
 
             val events = readLines(java.io.File(dir, "events.jsonl"))
-            assertEquals(1, events.size)
-            assertEquals("stream_stall", string(events[0], "kind"))
+            assertEquals(2, events.size)
+            assertEquals("session", string(events[0], "kind"))
+            assertEquals("stream_stall", string(events[1], "kind"))
         } finally {
             dir.deleteRecursively()
         }
@@ -163,6 +164,63 @@ class TelemetryRecorderTest {
 
             val names = dir.listFiles()!!.map { it.name }.toSet()
             assertEquals(setOf("samples.jsonl", "events.jsonl", "snapshot.json"), names)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun testSession() = TelemetrySession("test", false, 256, "test-os", 5000)
+
+    @Test
+    fun `the first event of a run is the session header`() {
+        val dir = Files.createTempDirectory("telemetry-recorder-test").toFile()
+        try {
+            val recorder = TelemetryRecorder(dir, pid = 4242, session = testSession())
+            recorder.runStarted(7)
+            assertTrue(recorder.flush(5000))
+
+            val events = readLines(java.io.File(dir, "events.jsonl"))
+            assertEquals("session", string(events[0], "kind"))
+            assertEquals("test", string(events[0], "build"))
+            assertEquals(5000L, long(events[0], "intervalMs"))
+            assertEquals(256L, long(events[0], "maxHeapMb"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `snapshot carries session and capabilities`() {
+        val dir = Files.createTempDirectory("telemetry-recorder-test").toFile()
+        try {
+            val recorder = TelemetryRecorder(dir, pid = 4242, session = testSession())
+            recorder.runStarted(7)
+            recorder.recordSample(buildJsonObject { put("windows", 3) })
+            assertTrue(recorder.flush(5000))
+
+            val snapshot = Json.parseToJsonElement(java.io.File(dir, "snapshot.json").readText()) as JsonObject
+            val session = snapshot["session"] as JsonObject
+            assertEquals("jvm", string(session, "jvm"))
+            val capabilities = snapshot["capabilities"] as JsonObject
+            assertEquals(true, (capabilities["heapMemory"] as JsonPrimitive).content.toBoolean())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `capabilities lists only the metrics P1 reads`() {
+        val dir = Files.createTempDirectory("telemetry-recorder-test").toFile()
+        try {
+            val recorder = TelemetryRecorder(dir, pid = 4242, session = testSession())
+            recorder.runStarted(7)
+            recorder.recordSample(buildJsonObject { put("windows", 3) })
+            assertTrue(recorder.flush(5000))
+
+            val snapshot = Json.parseToJsonElement(java.io.File(dir, "snapshot.json").readText()) as JsonObject
+            val capabilities = snapshot["capabilities"] as JsonObject
+            assertFalse(capabilities.containsKey("cpuLoad"))
+            assertFalse(capabilities.containsKey("offHeap"))
         } finally {
             dir.deleteRecursively()
         }
