@@ -6,7 +6,10 @@ import java.nio.file.StandardCopyOption
 import java.util.UUID
 
 /** Readers see either the old or the new content, never a partial file. The temp file lives beside the target so the move stays on one filesystem. */
-internal fun writeAtomically(target: File, text: String) {
+internal fun writeAtomically(
+    target: File,
+    text: String,
+) {
     val dir = target.absoluteFile.parentFile
     dir.mkdirs()
     val tmp = File(dir, "${target.name}.${UUID.randomUUID()}.tmp")

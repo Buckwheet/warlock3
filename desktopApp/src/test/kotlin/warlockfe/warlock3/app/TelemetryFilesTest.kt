@@ -47,16 +47,17 @@ class TelemetryFilesTest {
             val stop = AtomicBoolean(false)
             val readerError = AtomicReference<Throwable?>(null)
             val successfulReads = AtomicInteger(0)
-            val reader = thread(isDaemon = true) {
-                while (!stop.get()) {
-                    try {
-                        Json.parseToJsonElement(target.readText())
-                        successfulReads.incrementAndGet()
-                    } catch (t: Throwable) {
-                        readerError.compareAndSet(null, t)
+            val reader =
+                thread(isDaemon = true) {
+                    while (!stop.get()) {
+                        try {
+                            Json.parseToJsonElement(target.readText())
+                            successfulReads.incrementAndGet()
+                        } catch (t: Throwable) {
+                            readerError.compareAndSet(null, t)
+                        }
                     }
                 }
-            }
             repeat(200) { i ->
                 writeAtomically(target, "{\"n\":$i,\"pad\":\"$pad\"}")
             }
