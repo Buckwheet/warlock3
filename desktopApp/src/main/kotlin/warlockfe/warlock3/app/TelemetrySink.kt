@@ -1,0 +1,117 @@
+package warlockfe.warlock3.app
+
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import warlockfe.warlock3.compose.ui.window.StreamProfileSnapshot
+import warlockfe.warlock3.compose.ui.window.StreamStallEvent
+import warlockfe.warlock3.wrayth.network.FeedProfileSnapshot
+import warlockfe.warlock3.wrayth.network.FeedStallEvent
+import java.io.File
+
+internal interface TelemetrySink {
+    fun runStarted(runId: Long) {}
+
+    fun runStopped() {}
+
+    fun sample(sample: PerformanceSample) {}
+
+    fun streamReport(report: StreamProfileSnapshot) {}
+
+    fun streamStall(event: StreamStallEvent) {}
+
+    fun feedReport(report: FeedProfileSnapshot) {}
+
+    fun feedStall(event: FeedStallEvent) {}
+
+    fun flush(timeoutMs: Long): Boolean = true
+
+    object Off : TelemetrySink
+}
+
+/** Creates no directory until a run starts. */
+internal fun telemetryForProcess(
+    dataDir: File,
+    pid: Long,
+): TelemetrySink = RecorderSink(TelemetryRecorder(File(dataDir, "telemetry-$pid"), pid))
+
+internal class RecorderSink(
+    private val recorder: TelemetryRecorder,
+) : TelemetrySink {
+    override fun runStarted(runId: Long) = recorder.runStarted(runId)
+
+    override fun runStopped() = recorder.runStopped()
+
+    override fun sample(sample: PerformanceSample) = recorder.recordSample(sample.toTelemetryBody())
+
+    override fun streamReport(report: StreamProfileSnapshot) = recorder.recordEvent("stream_report", report.toTelemetryBody())
+
+    override fun streamStall(event: StreamStallEvent) = recorder.recordEvent("stream_stall", event.toTelemetryBody())
+
+    override fun feedReport(report: FeedProfileSnapshot) = recorder.recordEvent("feed_report", report.toTelemetryBody())
+
+    override fun feedStall(event: FeedStallEvent) = recorder.recordEvent("feed_stall", event.toTelemetryBody())
+
+    override fun flush(timeoutMs: Long): Boolean = recorder.flush(timeoutMs)
+}
+
+internal fun PerformanceSample.toTelemetryBody(): JsonObject =
+    buildJsonObject {
+        put("sampledAt", timestamp)
+        put("windows", windowCount)
+        put("tabs", tabCount)
+        put("connected", connectedTabCount)
+        put("heapUsedMb", heapUsedMb)
+        put("heapCommittedMb", heapCommittedMb)
+        put("heapMaxMb", heapMaxMb)
+        put("nonHeapUsedMb", nonHeapUsedMb)
+        put("threads", threads)
+        put("gcCount", gcCount)
+        put("gcDeltaCount", gcDeltaCount)
+        put("gcDeltaTimeMs", gcDeltaTimeMs)
+        put("fps", fps.toTelemetryJson())
+        put("frameMaxMs", frameMaxMs.toTelemetryJson())
+    }
+
+internal fun StreamProfileSnapshot.toTelemetryBody(): JsonObject =
+    buildJsonObject {
+        put("tag", tag)
+        put("ops", ops)
+        put("windowMs", windowMs)
+        put("avgWaitMs", avgWaitMs.toTelemetryJson())
+        put("maxWaitMs", maxWaitMs.toTelemetryJson())
+        put("avgExecMs", avgExecMs.toTelemetryJson())
+        put("maxExecMs", maxExecMs.toTelemetryJson())
+        put("peakDepth", peakDepth)
+        put("flushCount", flushCount)
+        put("avgFlushMs", avgFlushMs.toTelemetryJson())
+        put("maxFlushMs", maxFlushMs.toTelemetryJson())
+    }
+
+internal fun StreamStallEvent.toTelemetryBody(): JsonObject =
+    buildJsonObject {
+        put("tag", tag)
+        put("label", label)
+        put("waitedMs", waitedMs.toTelemetryJson())
+        put("queueDepth", queueDepth)
+    }
+
+internal fun FeedProfileSnapshot.toTelemetryBody(): JsonObject =
+    buildJsonObject {
+        put("tag", tag)
+        put("lines", lines)
+        put("chars", chars)
+        put("events", events)
+        put("windowMs", windowMs)
+        put("avgParseUs", avgParseUs.toTelemetryJson())
+        put("maxParseMs", maxParseMs.toTelemetryJson())
+        put("avgDispatchUs", avgDispatchUs.toTelemetryJson())
+        put("maxDispatchMs", maxDispatchMs.toTelemetryJson())
+    }
+
+internal fun FeedStallEvent.toTelemetryBody(): JsonObject =
+    buildJsonObject {
+        put("tag", tag)
+        put("stage", stage)
+        put("durationMs", durationMs.toTelemetryJson())
+    }

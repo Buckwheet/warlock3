@@ -1,0 +1,72 @@
+package warlockfe.warlock3.app
+
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+class TelemetryWriterQueueTest {
+    @Test
+    fun `a full queue drops the OLDEST task`() {
+        val queue = TelemetryWriterQueue(capacity = 10)
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val executed = java.util.Collections.synchronizedList(mutableListOf<Int>())
+        queue.offer {
+            started.countDown()
+            release.await()
+            executed.add(0)
+        }
+        assertTrue(started.await(5, TimeUnit.SECONDS))
+        for (i in 1..60) queue.offer { executed.add(i) }
+        release.countDown()
+        assertTrue(queue.flush(5000))
+        // Executed list must equal [0, 51, 52, ..., 60]
+        assertEquals((listOf(0) + (51..60).toList()), executed.toList())
+        for (i in 51..60) assertTrue(executed.contains(i))
+        for (i in 1..50) assertTrue(!executed.contains(i))
+        assertEquals(50, queue.dropped.get())
+    }
+
+    @Test
+    fun `offer never blocks the producer`() {
+        val queue = TelemetryWriterQueue(capacity = 10)
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        queue.offer {
+            started.countDown()
+            release.await()
+        }
+        assertTrue(started.await(5, TimeUnit.SECONDS))
+        val start = System.currentTimeMillis()
+        for (i in 0 until 1000) queue.offer { }
+        val elapsed = System.currentTimeMillis() - start
+        release.countDown()
+        queue.flush(5000)
+        assertTrue(elapsed < 1000, "offer loop took $elapsed ms")
+    }
+
+    @Test
+    fun `a throwing task is counted and the worker survives`() {
+        val queue = TelemetryWriterQueue(capacity = 10)
+        val ran = CountDownLatch(1)
+        queue.offer { throw RuntimeException("boom") }
+        queue.offer { throw RuntimeException("boom") }
+        queue.offer { ran.countDown() }
+        assertTrue(queue.flush(5000))
+        assertEquals(2, queue.errors.get())
+        assertTrue(ran.await(5, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun `takeOverheadNanos reports writer time once`() {
+        val queue = TelemetryWriterQueue(capacity = 10)
+        queue.offer { Thread.sleep(5) }
+        assertTrue(queue.flush(5000))
+        assertTrue(queue.takeOverheadNanos() >= 5_000_000)
+        assertEquals(0, queue.takeOverheadNanos())
+    }
+}

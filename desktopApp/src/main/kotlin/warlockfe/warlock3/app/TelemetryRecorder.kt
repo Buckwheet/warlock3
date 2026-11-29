@@ -1,0 +1,156 @@
+package warlockfe.warlock3.app
+
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.io.File
+
+internal const val TELEMETRY_INTERVAL_MS = 5_000L
+
+internal data class TelemetrySession(
+    val build: String,
+    val nativeImage: Boolean,
+    val maxHeapMb: Long,
+    val os: String,
+    val intervalMs: Long,
+)
+
+internal fun currentTelemetrySession(): TelemetrySession =
+    TelemetrySession(
+        build = "unknown",
+        nativeImage = System.getProperty("org.graalvm.nativeimage.imagecode") != null,
+        maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L),
+        os = "${System.getProperty("os.name")} ${System.getProperty("os.version")}",
+        intervalMs = TELEMETRY_INTERVAL_MS,
+    )
+
+internal fun TelemetrySession.toJson(): JsonObject =
+    buildJsonObject {
+        put("build", build)
+        put("jvm", if (nativeImage) "native" else "jvm")
+        put("maxHeapMb", maxHeapMb)
+        put("os", os)
+        put("intervalMs", intervalMs)
+    }
+
+private val capabilities =
+    buildJsonObject {
+        put("heapMemory", true)
+        put("nonHeapMemory", true)
+        put("threadCount", true)
+        put("gc", true)
+    }
+
+internal class TelemetryRecorder(
+    private val dir: File,
+    private val pid: Long,
+    private val clock: () -> Long = System::currentTimeMillis,
+    maxStreamBytes: Long = MAX_STREAM_BYTES,
+    queueCapacity: Int = QUEUE_CAPACITY,
+    internal val queue: TelemetryWriterQueue = TelemetryWriterQueue(queueCapacity),
+    private val session: TelemetrySession = currentTelemetrySession(),
+) {
+    private val samples = TelemetryJsonlStream(File(dir, "samples.jsonl"), maxStreamBytes)
+    private val events = TelemetryJsonlStream(File(dir, "events.jsonl"), maxStreamBytes)
+    private val snapshotFile = File(dir, "snapshot.json")
+    private var snapshotSeq = 0L
+
+    // Written on the caller thread (under the monitor lock); read when a record is enqueued.
+    private var enqueuedRun = 0L
+
+    fun runStarted(runId: Long) {
+        enqueuedRun = runId
+        queue.offer {
+            samples.resetSeq()
+            events.resetSeq()
+            snapshotSeq = 0L
+        }
+        queue.offer { writeEvent(runId, "session", JsonObject(session.toJson() + mapOf("capabilities" to capabilities))) }
+    }
+
+    fun runStopped() {
+        val run = enqueuedRun
+        queue.offer { writeEvent(run, "run_stopped", JsonObject(emptyMap())) }
+    }
+
+    fun recordSample(body: JsonObject) {
+        val run = enqueuedRun
+        queue.offer {
+            val counters = telemetryCounters()
+            val bodyWithRun = JsonObject(mapOf("runId" to JsonPrimitive(run)) + body.filterKeys { it != "runId" })
+            writeLine(samples, run, JsonObject(bodyWithRun + counters))
+            writeSnapshot(run, bodyWithRun, counters)
+        }
+    }
+
+    fun recordEvent(
+        kind: String,
+        body: JsonObject,
+    ) {
+        val run = enqueuedRun
+        queue.offer { writeEvent(run, kind, body) }
+    }
+
+    fun flush(timeoutMs: Long): Boolean = queue.flush(timeoutMs)
+
+    private fun writeEvent(
+        run: Long,
+        kind: String,
+        body: JsonObject,
+    ) = writeLine(
+        events,
+        run,
+        buildJsonObject {
+            put("kind", kind)
+            body.forEach { (k, v) -> put(k, v) }
+        },
+    )
+
+    /**
+     * Telemetry counters read from the writer queue at write time. [telemetryOverheadMs] is the
+     * writer time accumulated since the previous sample record was written; this write does not
+     * count its own time yet.
+     */
+    private fun telemetryCounters(): JsonObject =
+        buildJsonObject {
+            put("telemetryOverheadMs", (queue.takeOverheadNanos() / 1_000_000.0).toTelemetryJson())
+            put("telemetryDropped", queue.dropped.get())
+            put("telemetryErrors", queue.errors.get())
+        }
+
+    private fun writeSnapshot(
+        run: Long,
+        latest: JsonObject,
+        counters: JsonObject,
+    ) {
+        val now = clock()
+        snapshotSeq += 1
+        val snapshot =
+            buildJsonObject {
+                put("writtenAtEpochMs", now)
+                put("intervalMs", TELEMETRY_INTERVAL_MS)
+                put(
+                    "lastSeq",
+                    buildJsonObject {
+                        put("samples", samples.lastSeq)
+                        put("events", events.lastSeq)
+                    },
+                )
+                put("latestSample", latest)
+                put("session", session.toJson())
+                put("capabilities", capabilities)
+                counters.forEach { (k, v) -> put(k, v) }
+            }
+        writeAtomically(snapshotFile, telemetryLine(pid, run, snapshotSeq, now, snapshot))
+    }
+
+    private fun writeLine(
+        stream: TelemetryJsonlStream,
+        run: Long,
+        body: JsonObject,
+    ) {
+        dir.mkdirs()
+        stream.append { seq -> telemetryLine(pid, run, seq, clock(), body) }
+    }
+}
