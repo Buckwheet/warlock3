@@ -1886,8 +1886,10 @@ class WindowGroupTabsTest {
                 val siblingRegistry = container.windowRegistryFactory.create()
                 val leaderTab = GameState()
                 val siblingTab = GameState()
-                val leaderClient = RecordingClient(container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)))
-                val siblingClient = RecordingClient(container.warlockClientFactory.createClient(siblingRegistry, NetworkSocket(Dispatchers.Default)))
+                val leaderClient =
+                    RecordingClient(container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)))
+                val siblingClient =
+                    RecordingClient(container.warlockClientFactory.createClient(siblingRegistry, NetworkSocket(Dispatchers.Default)))
                 val siblingModel = connectTab(container, siblingTab, siblingRegistry, siblingClient)
                 connectTab(container, leaderTab, leaderRegistry, leaderClient)
                 siblingModel.onWindowAction(WarlockAction.SendCommand("say hi"))
@@ -1910,14 +1912,18 @@ class WindowGroupTabsTest {
                 val secondRegistry = container.windowRegistryFactory.create()
                 val firstTab = GameState()
                 val secondTab = GameState()
-                val firstClient = RecordingClient(container.warlockClientFactory.createClient(firstRegistry, NetworkSocket(Dispatchers.Default)))
-                val secondClient = RecordingClient(container.warlockClientFactory.createClient(secondRegistry, NetworkSocket(Dispatchers.Default)))
+                val firstClient =
+                    RecordingClient(container.warlockClientFactory.createClient(firstRegistry, NetworkSocket(Dispatchers.Default)))
+                val secondClient =
+                    RecordingClient(container.warlockClientFactory.createClient(secondRegistry, NetworkSocket(Dispatchers.Default)))
                 val firstModel = connectTab(container, firstTab, firstRegistry, firstClient)
                 val secondModel = connectTab(container, secondTab, secondRegistry, secondClient)
                 val action = WarlockAction.SendWidgetCommand("_ready weapon", "echo")
                 firstModel.onWindowAction(action)
                 secondModel.onWindowAction(action)
-                waitUntil(timeoutMillis = 5_000) { firstClient.sent.contains("_ready weapon") && secondClient.sent.contains("_ready weapon") }
+                waitUntil(
+                    timeoutMillis = 5_000,
+                ) { firstClient.sent.contains("_ready weapon") && secondClient.sent.contains("_ready weapon") }
                 assertEquals(listOf("_ready weapon"), firstClient.sent)
                 assertEquals(listOf("_ready weapon"), secondClient.sent)
                 runCatching { firstModel.close() }
