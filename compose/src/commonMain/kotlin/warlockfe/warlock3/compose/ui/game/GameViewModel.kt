@@ -94,6 +94,7 @@ import warlockfe.warlock3.core.client.PanelObject
 import warlockfe.warlock3.core.client.ScriptableClient
 import warlockfe.warlock3.core.client.SendCommandType
 import warlockfe.warlock3.core.client.WarlockAction
+import warlockfe.warlock3.core.client.WarlockMenuData
 import warlockfe.warlock3.core.client.WarlockClient
 import warlockfe.warlock3.core.compass.Direction
 import warlockfe.warlock3.core.macro.MacroCommands
@@ -588,7 +589,8 @@ class GameViewModel(
         retirementAction.getAndUpdate { null }?.invoke()
     }
 
-    override val menuData = client.menuData
+    override val menuData: StateFlow<WarlockMenuData?> =
+        client.menuData.map { it }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /**
      * Observe a per-character flow, switching whenever the connected character changes and emitting
