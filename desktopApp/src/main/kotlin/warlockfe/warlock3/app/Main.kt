@@ -327,7 +327,11 @@ private class WarlockCommand : CliktCommand() {
         FileKit.init("warlock")
 
         // Live telemetry: `--profile` starts it, Help -> Performance toggles it, cleanups stops it.
-        val performanceMonitor = PerformanceMonitor(initialEnabled = profile)
+        val performanceMonitor =
+            PerformanceMonitor(
+                initialEnabled = profile,
+                telemetry = telemetryForProcess(File(appDirs.getUserDataDir()), ProcessHandle.current().pid()),
+            )
         registerPerformanceMonitor(performanceMonitor, cleanups)
         val perfLogFile = File(appDirs.getUserDataDir(), "perf-${ProcessHandle.current().pid()}.csv")
         val perfLogger = Logger.withTag("Perf")
