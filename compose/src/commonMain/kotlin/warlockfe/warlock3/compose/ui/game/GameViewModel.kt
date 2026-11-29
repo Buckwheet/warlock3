@@ -94,8 +94,8 @@ import warlockfe.warlock3.core.client.PanelObject
 import warlockfe.warlock3.core.client.ScriptableClient
 import warlockfe.warlock3.core.client.SendCommandType
 import warlockfe.warlock3.core.client.WarlockAction
-import warlockfe.warlock3.core.client.WarlockMenuData
 import warlockfe.warlock3.core.client.WarlockClient
+import warlockfe.warlock3.core.client.WarlockMenuData
 import warlockfe.warlock3.core.compass.Direction
 import warlockfe.warlock3.core.macro.MacroCommands
 import warlockfe.warlock3.core.macro.MacroHandler
