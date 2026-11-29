@@ -8,33 +8,47 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class PipelineHistogramsTest {
-    private fun feed(avgParseUs: Double = 0.0, maxParseMs: Double = 0.0, avgDispatchUs: Double = 0.0, maxDispatchMs: Double = 0.0, lines: Int = 0, chars: Long = 0L, events: Int = 0) =
-        FeedProfileSnapshot(
-            tag = "feed",
-            lines = lines,
-            chars = chars,
-            events = events,
-            windowMs = 1000L,
-            avgParseUs = avgParseUs,
-            maxParseMs = maxParseMs,
-            avgDispatchUs = avgDispatchUs,
-            maxDispatchMs = maxDispatchMs,
-        )
+    private fun feed(
+        avgParseUs: Double = 0.0,
+        maxParseMs: Double = 0.0,
+        avgDispatchUs: Double = 0.0,
+        maxDispatchMs: Double = 0.0,
+        lines: Int = 0,
+        chars: Long = 0L,
+        events: Int = 0,
+    ) = FeedProfileSnapshot(
+        tag = "feed",
+        lines = lines,
+        chars = chars,
+        events = events,
+        windowMs = 1000L,
+        avgParseUs = avgParseUs,
+        maxParseMs = maxParseMs,
+        avgDispatchUs = avgDispatchUs,
+        maxDispatchMs = maxDispatchMs,
+    )
 
-    private fun stream(avgWaitMs: Double = 0.0, maxWaitMs: Double = 0.0, avgExecMs: Double = 0.0, maxExecMs: Double = 0.0, peakDepth: Int = 0, avgFlushMs: Double = 0.0, maxFlushMs: Double = 0.0) =
-        StreamProfileSnapshot(
-            tag = "stream",
-            ops = 1,
-            windowMs = 1000L,
-            avgWaitMs = avgWaitMs,
-            maxWaitMs = maxWaitMs,
-            avgExecMs = avgExecMs,
-            maxExecMs = maxExecMs,
-            peakDepth = peakDepth,
-            topOps = "",
-            avgFlushMs = avgFlushMs,
-            maxFlushMs = maxFlushMs,
-        )
+    private fun stream(
+        avgWaitMs: Double = 0.0,
+        maxWaitMs: Double = 0.0,
+        avgExecMs: Double = 0.0,
+        maxExecMs: Double = 0.0,
+        peakDepth: Int = 0,
+        avgFlushMs: Double = 0.0,
+        maxFlushMs: Double = 0.0,
+    ) = StreamProfileSnapshot(
+        tag = "stream",
+        ops = 1,
+        windowMs = 1000L,
+        avgWaitMs = avgWaitMs,
+        maxWaitMs = maxWaitMs,
+        avgExecMs = avgExecMs,
+        maxExecMs = maxExecMs,
+        peakDepth = peakDepth,
+        topOps = "",
+        avgFlushMs = avgFlushMs,
+        maxFlushMs = maxFlushMs,
+    )
 
     @Test
     fun `a feed report records its parse average in ms`() {

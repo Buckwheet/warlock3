@@ -3,7 +3,9 @@ package warlockfe.warlock3.app
 import warlockfe.warlock3.compose.ui.window.StreamProfileSnapshot
 import warlockfe.warlock3.wrayth.network.FeedProfileSnapshot
 
-internal class PipelineHistograms(registry: MetricRegistry) {
+internal class PipelineHistograms(
+    registry: MetricRegistry,
+) {
     private val parseAvg = registry.histogram("feed.parseAvgMs")
     private val parseMax = registry.histogram("feed.parseMaxMs")
     private val dispatchAvg = registry.histogram("feed.dispatchAvgMs")
