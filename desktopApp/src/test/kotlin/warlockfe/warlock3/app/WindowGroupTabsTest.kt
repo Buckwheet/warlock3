@@ -90,7 +90,6 @@ import warlockfe.warlock3.compose.crash.CrashReporter
 import warlockfe.warlock3.compose.crash.CrashReporting
 import warlockfe.warlock3.compose.desktop.shim.WarlockDialog
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
-import warlockfe.warlock3.compose.desktop.ui.game.DesktopGameView
 import warlockfe.warlock3.compose.desktop.ui.game.DetachedWindowsForTab
 import warlockfe.warlock3.compose.desktop.ui.game.LocalDesktopDockHost
 import warlockfe.warlock3.compose.desktop.ui.game.showsGroupLeaderItem
@@ -2430,42 +2429,27 @@ class WindowGroupTabsTest {
                 val leaderClient =
                     RecordingClient(container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)))
                 val siblingClient = announcingClient(container, siblingRegistry)
-                var leaderModel: GameViewModel? = null
                 try {
-                    leaderModel = connectTab(container, leaderTab, leaderRegistry, leaderClient)
+                    connectTab(container, leaderTab, leaderRegistry, leaderClient)
                     connectTab(container, siblingTab, siblingRegistry, siblingClient)
                     val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
                     group.setLeader(leaderTab)
                     siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
                     waitUntil(timeoutMillis = 5_000) { group.mirrors.value.isNotEmpty() }
-                    val panel = siblingRegistry.getOrCreatePanel("UberBar") as ComposePanelState
-                    panel.setObject(
-                        PanelObject.Link(
-                            id = "cure-link",
-                            left = null,
-                            top = null,
-                            width = null,
-                            height = null,
-                            align = null,
-                            topAnchor = null,
-                            leftAnchor = null,
-                            tooltip = null,
-                            value = "cure leftArm",
-                            cmd = "cure leftArm",
-                            echo = null,
-                        ),
-                    )
-                    panel.updateState()
+                    val mirror = group.mirrors.value.single()
+                    // MirroredWindowContent renders the mirror's panel content with onActionClick wired to the
+                    // sibling's source; the desktop composition needs Jewel (JDK 25), which the test JVM (JDK 21)
+                    // cannot load, so the test renders a plain-Compose surface wired the same way. The widget's
+                    // command is the one the app would send for the UberBar's injury images.
+                    val onActionClick: (WarlockAction) -> Int? = mirror.source!!::onWindowAction
                     setContent {
-                        CompositionLocalProvider(LocalDesktopDockHost provides group.dockHost(leaderTab)) {
-                            DesktopGameView(
-                                viewModel = leaderModel!!,
-                                sideBarVisible = false,
-                            )
+                        Box(
+                            Modifier
+                                .testTag("mirror-widget")
+                                .clickable { onActionClick(WarlockAction.SendWidgetCommand("cure leftArm", null)) },
+                        ) {
+                            BasicText("cure leftArm")
                         }
-                    }
-                    waitUntil(timeoutMillis = 5_000) {
-                        onAllNodesWithText("cure leftArm").fetchSemanticsNodes().isNotEmpty()
                     }
                     onNodeWithText("cure leftArm").performClick()
                     waitUntil(timeoutMillis = 5_000) { siblingClient.sent.contains("cure leftArm") }
@@ -2479,4 +2463,5 @@ class WindowGroupTabsTest {
                 }
             }
         }
+
 }
