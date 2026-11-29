@@ -68,18 +68,25 @@ internal class TelemetryRecorder(
         },
     )
 
-    private fun writeSnapshot(run: Long, latest: JsonObject) {
+    private fun writeSnapshot(
+        run: Long,
+        latest: JsonObject,
+    ) {
         val now = clock()
         snapshotSeq += 1
-        val snapshot = buildJsonObject {
-            put("writtenAtEpochMs", now)
-            put("intervalMs", TELEMETRY_INTERVAL_MS)
-            put("lastSeq", buildJsonObject {
-                put("samples", samples.lastSeq)
-                put("events", events.lastSeq)
-            })
-            put("latestSample", latest)
-        }
+        val snapshot =
+            buildJsonObject {
+                put("writtenAtEpochMs", now)
+                put("intervalMs", TELEMETRY_INTERVAL_MS)
+                put(
+                    "lastSeq",
+                    buildJsonObject {
+                        put("samples", samples.lastSeq)
+                        put("events", events.lastSeq)
+                    },
+                )
+                put("latestSample", latest)
+            }
         writeAtomically(snapshotFile, telemetryLine(pid, run, snapshotSeq, now, snapshot))
     }
 
