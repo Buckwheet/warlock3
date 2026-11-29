@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import com.seanproctor.docking.jewel.JewelDocking
 import com.seanproctor.docking.spi.LocalDockingRenderer
 import com.seanproctor.docking.state.DockState
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.jewel.ui.component.Text
@@ -67,6 +68,8 @@ import warlockfe.warlock3.core.text.isSpecified
 import warlockfe.warlock3.core.text.toWarlockColor
 import warlockfe.warlock3.core.window.WindowInfo
 import warlockfe.warlock3.core.window.WindowType
+
+private val EMPTY_MIRRORS = MutableStateFlow<List<OpenGameWindow>>(emptyList())
 
 @Suppress("ktlint:compose:vm-forwarding-check")
 @Composable
@@ -206,14 +209,15 @@ fun DesktopGameView(
                             TabActivityDot(hasUnreadText, gameChrome.accentSubtle)
                         }
                     }
+                val dockHost = LocalDesktopDockHost.current
                 val dockState =
                     rememberGameDockState(
                         viewModel = viewModel,
                         trailingActions = trailingActions,
                         windowContent = windowContent,
                         tabActions = tabActions,
+                        mirrors = dockHost?.mirrors ?: EMPTY_MIRRORS,
                     )
-                val dockHost = LocalDesktopDockHost.current
                 SideEffect { dockHost?.publish(viewModel, dockState) }
                 // The game's own pane frame, over Jewel's chrome for everything else. Provided
                 // inside JewelDocking, which installs the Jewel renderer this one delegates to.

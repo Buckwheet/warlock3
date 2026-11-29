@@ -58,6 +58,7 @@ import dev.nucleusframework.window.styling.LocalTitleBarStyle
 import dev.nucleusframework.window.utils.linux.LinuxButtonLayout
 import dev.nucleusframework.window.utils.linux.LinuxTitleBarButton
 import dev.nucleusframework.window.utils.linux.rememberLinuxButtonLayout
+import kotlinx.coroutines.flow.StateFlow
 import org.jetbrains.jewel.ui.component.Icon
 import org.jetbrains.jewel.ui.component.IconButton
 import org.jetbrains.jewel.ui.component.Text
@@ -67,6 +68,7 @@ import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.SkinObject
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.compose.ui.game.GameWindowStyles
+import warlockfe.warlock3.compose.ui.game.OpenGameWindow
 import warlockfe.warlock3.compose.ui.game.openGameWindows
 import warlockfe.warlock3.compose.util.LocalSkin
 import warlockfe.warlock3.core.window.WindowInfo
@@ -89,6 +91,8 @@ class DesktopDockHost {
         private set
     var owner: GameViewModel? by mutableStateOf(null)
         private set
+    var mirrors: StateFlow<List<OpenGameWindow>>? by mutableStateOf(null)
+        private set
 
     /** Publishes [state] together with the connection it belongs to (state first, so no mix). */
     fun publish(
@@ -104,6 +108,16 @@ class DesktopDockHost {
         if (owner != null && this.owner !== owner) return
         state = null
         this.owner = null
+    }
+
+    /** Publishes [mirrors]; null clears it. */
+    fun publishMirrors(mirrors: StateFlow<List<OpenGameWindow>>?) {
+        this.mirrors = mirrors
+    }
+
+    /** Clears the mirrors. */
+    fun clearMirrors() {
+        mirrors = null
     }
 
     /** True while this host holds a state published by [owner]. */
