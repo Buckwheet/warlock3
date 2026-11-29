@@ -38,6 +38,7 @@ class TelemetryCollectorsTest {
                 "buffers.mapped.count",
                 "threads.total",
                 "threads.byGroup",
+                "process.openHandles",
             ),
             snapshot.keys.toSet(),
         )
