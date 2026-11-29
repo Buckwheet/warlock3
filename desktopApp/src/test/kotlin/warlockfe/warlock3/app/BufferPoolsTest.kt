@@ -11,9 +11,13 @@ private class FakeBufferPool(
     private val countValue: Long,
 ) : BufferPoolMXBean {
     override fun getName() = poolName
+
     override fun getCount() = countValue
+
     override fun getTotalCapacity() = capacity
+
     override fun getMemoryUsed() = 0L
+
     override fun getObjectName(): ObjectName? = null
 }
 

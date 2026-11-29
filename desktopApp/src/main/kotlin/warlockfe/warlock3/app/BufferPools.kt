@@ -5,8 +5,7 @@ import java.lang.management.ManagementFactory
 
 private const val MB_BYTES = 1024.0 * 1024.0
 
-internal fun readBufferPools(): List<BufferPoolMXBean> =
-    ManagementFactory.getPlatformMXBeans(BufferPoolMXBean::class.java)
+internal fun readBufferPools(): List<BufferPoolMXBean> = ManagementFactory.getPlatformMXBeans(BufferPoolMXBean::class.java)
 
 internal fun registerBufferPools(
     registry: MetricRegistry,
