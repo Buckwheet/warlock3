@@ -103,3 +103,25 @@ Notes: HEAD health2 bar/background (skin.json:35-36) are identical to health (sk
 A saved character or global base (WindowRegistryImpl.kt:445 or :447) overrides the skin slot, so a saved background of white also gives white. This is UNVERIFIED for the owner's machine.
 
 Conclusion: "Forced DARK shows #1E1F22 charcoal with #F0F0FF text, not navy #191932." Row values cite skin.json:4.
+
+## Q5: recommendation
+
+Proposed middle-ground values, each tied to its table row (Q3a). This is a proposal only, not validated against the owner's taste.
+
+- default background dark: #191932 (row "default background (story)", Q3a). 166 value from PresetRepository.kt:39 (3.0.166); the owner calls this look good. Proposed for the dark slot.
+- default text dark: keep #F0F0FF (row "default text", Q3a). 166 value (PresetRepository.kt:38) and HEAD dark slot already agree.
+- light slots: keep unchanged (row "default background (story)" and "command background", Q3a). Light background stays #FFFFFF (skin.json:4); command light stays #E0E0E0 (skin.json:6).
+- command dark background: proposal #404040 (row "command background", Q3a). 166 value (PresetRepository.kt:46); HEAD dark is #3A3A3E (skin.json:6). A muted navy-grey midpoint between the two is defensible; #404040 is the 166 value and is a proposal, not a validated choice.
+- SAFE_DEFAULT_STYLE background: proposal to match the dark default, #191932 (SkinPresets.kt:18). It only applies when no skin is loaded (BaseStyleCascadeTest.kt:37,44,59 confirm asserts use SAFE_DEFAULT_STYLE symbolically, not the literal #1E1F22, so the tests still pass). Alternative: keep #1E1F22.
+
+### 15b edit list
+
+Expected 2-4 lines (one line per edit). 15b is NOT part of 15a and changes nothing in this doc; no production or test file is edited by 15a.
+
+- compose/skin/skin.json:4 — dark background: #1E1F22 -> #191932 (proposal).
+- compose/src/commonMain/kotlin/warlockfe/warlock3/compose/util/SkinPresets.kt:18 — SAFE_DEFAULT_STYLE backgroundColor: #1E1F22 -> #191932 (proposal; if the match proposal is taken).
+- compose/skin/skin.json:6 — command dark background: #3A3A3E -> #404040 (proposal; if the proposal is taken).
+
+Line count: 3 lines (one per file edit above).
+
+Note: 15b edits nothing here; this section is documentation only. Do not edit any production file in 15a.
