@@ -5,4 +5,5 @@ internal fun registerDefaultCollectors(registry: MetricRegistry) {
     registerProcessCpu(registry)
     registerTopThreadCpu(registry)
     registerPostGcLiveSet(registry)
+    registerOffHeap(registry)
 }
