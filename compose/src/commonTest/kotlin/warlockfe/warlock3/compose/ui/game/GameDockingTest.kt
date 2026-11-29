@@ -143,7 +143,7 @@ class GameDockingTest {
                         id = id,
                         options =
                             DockableOptions(
-                                closable = name != MAIN_WINDOW_NAME,
+                                closable = dockableIsClosable(name),
                                 // Mirrors production: detaching is gated on this, so a registrar
                                 // that left it at the default would let main float and would test
                                 // a rule the app does not have.
@@ -188,6 +188,39 @@ class GameDockingTest {
         assertTrue(state.isOpen(DockableId("group-uberbar-1")), "the sibling's window should be docked")
         reconcile(state, base, register(state), DockSpotMemory())
         assertFalse(state.isOpen(DockableId("group-uberbar-1")), "the window left the open map and should be undocked")
+    }
+
+    @Test
+    fun `openGameWindows adds mirrors after the open windows`() {
+        val main = uiState(MAIN_WINDOW_NAME, WindowLocation.CENTER)
+        val windows = listOf(uiState("thoughts", WindowLocation.LEFT))
+        val mirror = siblingPanelWindow("group-uberbar-1")
+        val withMirror = openGameWindows(main, windows, listOf(mirror))
+        assertTrue("group-uberbar-1" in withMirror.keys, "the mirror should be docked")
+        val without = openGameWindows(main, windows)
+        val explicitEmpty = openGameWindows(main, windows, emptyList())
+        assertEquals(without.keys, explicitEmpty.keys)
+        assertFalse("group-uberbar-1" in without.keys)
+        assertFalse("group-uberbar-1" in explicitEmpty.keys)
+    }
+
+    @Test
+    fun `a mirror is docked by reconcile and is not closable`() {
+        val mirror = siblingPanelWindow("group-uberbar-1")
+        val state = newState()
+        val base = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER)
+        reconcile(state, base + ("group-uberbar-1" to mirror), register(state), DockSpotMemory())
+        assertTrue(state.isOpen(DockableId("group-uberbar-1")), "the mirror should be docked")
+        assertEquals(false, state.registry[DockableId("group-uberbar-1")]?.options?.closable)
+    }
+
+    @Test
+    fun `a main or real window is still closable`() {
+        val state = newState()
+        val logons = OpenGameWindow(uiState("logons", WindowLocation.LEFT))
+        val base = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER)
+        reconcile(state, base + ("logons" to logons), register(state), DockSpotMemory())
+        assertEquals(true, state.registry[DockableId("logons")]?.options?.closable)
     }
 
     @Test

@@ -57,6 +57,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -89,6 +90,11 @@ import kotlin.concurrent.Volatile
 import kotlin.time.Duration.Companion.seconds
 
 const val MAIN_WINDOW_NAME = "main"
+
+/** Main is fixed; a group mirror belongs to its sibling's UberBar, so it is not the user's to close. */
+internal fun dockableIsClosable(name: String): Boolean = name != MAIN_WINDOW_NAME && !name.startsWith(GROUP_MIRROR_PREFIX)
+
+private val NO_MIRRORS = MutableStateFlow<List<OpenGameWindow>>(emptyList())
 
 // How the docking library spells a floating window in the persisted layout.
 private const val FLOATING_WINDOW_KIND = "floating"
@@ -172,6 +178,7 @@ internal fun gameDockLayout(): DockLayout =
 internal fun openGameWindows(
     main: WindowUiState,
     windows: List<WindowUiState>,
+    mirrors: List<OpenGameWindow> = emptyList(),
 ): Map<String, OpenGameWindow> =
     buildMap {
         put(main.name, OpenGameWindow(main))
@@ -179,6 +186,7 @@ internal fun openGameWindows(
             .map { OpenGameWindow(it) }
             .filterNot { it.location.isChrome }
             .forEach { put(it.name, it) }
+        mirrors.forEach { put(it.name, it) }
     }
 
 /**
@@ -983,16 +991,19 @@ internal fun rememberGameDockState(
     trailingActions: @Composable (state: DockState, window: OpenGameWindow) -> Unit,
     windowContent: @Composable (window: OpenGameWindow) -> Unit,
     tabActions: @Composable (window: OpenGameWindow, hasUnreadText: Boolean) -> Unit = { _, _ -> },
+    mirrors: StateFlow<List<OpenGameWindow>> = NO_MIRRORS,
 ): DockState {
     val dock = viewModel.dockSession
     val main by viewModel.mainWindowUiState.collectAsState()
     val windows by viewModel.windowUiStates.collectAsState()
+    val mirrorNow by mirrors.collectAsState()
 
-    val openWindows: Map<String, OpenGameWindow> = openGameWindows(main, windows)
+    val openWindows: Map<String, OpenGameWindow> = openGameWindows(main, windows, mirrorNow)
     val currentOpenWindows: State<Map<String, OpenGameWindow>> = rememberUpdatedState(openWindows)
 
     // The open set now, not as last composed: reconciles can outpace recomposition, and a stale set undocks the restored arrangement.
-    fun liveOpenWindows(): Map<String, OpenGameWindow> = openGameWindows(viewModel.mainWindowUiState.value, viewModel.windowUiStates.value)
+    fun liveOpenWindows(): Map<String, OpenGameWindow> =
+        openGameWindows(viewModel.mainWindowUiState.value, viewModel.windowUiStates.value, mirrors.value)
 
     // Snapshot-state mirror read by the dockable specs' lambdas (title, actions, content), so a
     // registered dockable keeps rendering the live ui state without re-registration.
@@ -1060,7 +1071,7 @@ internal fun rememberGameDockState(
                 id = id,
                 options =
                     DockableOptions(
-                        closable = name != MAIN_WINDOW_NAME,
+                        closable = dockableIsClosable(name),
                         // Any window but main can be torn off into its own OS window, on a platform
                         // that has OS windows to tear it into - mobile does not, and the library
                         // gates its own drag-out gesture on the same capability flag.
