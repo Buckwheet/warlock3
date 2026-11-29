@@ -37,6 +37,7 @@ import com.seanproctor.docking.model.WindowBounds
 import com.seanproctor.docking.model.WindowId
 import com.seanproctor.docking.persistence.DockingPersistence
 import com.seanproctor.docking.persistence.PersistedApplicationLayout
+import com.seanproctor.docking.persistence.PersistedNode
 import com.seanproctor.docking.persistence.PersistedWindow
 import com.seanproctor.docking.persistence.captureLayout
 import com.seanproctor.docking.persistence.restoreLayout
@@ -727,7 +728,7 @@ internal class GameDockSession {
                 val captured = state.captureLayout()
                 if (hasUserEditSinceBaseline(captured)) latchUserEdit(captured)
                 PendingArrangement(
-                    DockingPersistence.encode(captured),
+                    DockingPersistence.encode(captured.withoutMirrors()),
                     capturedSpots(),
                     ++observedChanges,
                     // The edit decision now, not what an observer latched: a move replaces, an automatic change stays conditional.
@@ -834,6 +835,46 @@ internal class GameDockSession {
     private fun PersistedApplicationLayout.withPlacedBounds(placedById: Map<String, WindowBounds?>) =
         copy(windows = windows.map { it.placedAt(placedById[it.id]) })
 
+    /** Mirror windows never reach the saved layout: a closed mirror must not come back as a placeholder after restart. */
+    private fun PersistedApplicationLayout.withoutMirrors() =
+        copy(windows = windows.mapNotNull { it.withoutMirrors() })
+
+    private fun PersistedWindow.withoutMirrors(): PersistedWindow? {
+        val newRoot = root?.withoutMirrors()
+        if (root != null && newRoot == null) return null
+        val newMaximizedRoot = maximizedSavedRoot?.withoutMirrors()
+        val newMaximizedDockable = maximizedDockable?.takeIf { !it.startsWith(GROUP_MIRROR_PREFIX) }
+        return copy(root = newRoot, maximizedSavedRoot = newMaximizedRoot, maximizedDockable = newMaximizedDockable)
+    }
+
+    private fun PersistedNode.withoutMirrors(): PersistedNode? =
+        when (this) {
+            is PersistedNode.Leaf ->
+                if (dockableId.startsWith(GROUP_MIRROR_PREFIX)) null else this
+
+            is PersistedNode.Anchor -> this
+
+            is PersistedNode.Tabs -> {
+                val kept = tabs.filterNot { it.dockableId.startsWith(GROUP_MIRROR_PREFIX) }
+                if (kept.isEmpty()) {
+                    null
+                } else {
+                    copy(tabs = kept, selectedIndex = selectedIndex.coerceIn(0, kept.size - 1))
+                }
+            }
+
+            is PersistedNode.Split -> {
+                val newFirst = first.withoutMirrors()
+                val newSecond = second.withoutMirrors()
+                when {
+                    newFirst == null && newSecond == null -> null
+                    newFirst == null -> newSecond
+                    newSecond == null -> newFirst
+                    else -> copy(first = newFirst, second = newSecond)
+                }
+            }
+        }
+
     private fun PersistedWindow.placedAt(bounds: WindowBounds?) =
         if (this.bounds == null && kind == FLOATING_WINDOW_KIND) copy(bounds = bounds) else this
 
@@ -914,7 +955,7 @@ internal class GameDockSession {
             val spotsReadable = !spotsDue || mergeSavedSpotsBeforeFlush(loadSpots)
             if (dock != null && live != null && (!restorePending || edited)) {
                 // Inside the lock, so a started write cannot land after this one; a later change waits for the debounced writer.
-                val layout = DockingPersistence.encode(live)
+                val layout = DockingPersistence.encode(live.withoutMirrors())
                 val spotsToSave = if (spotsReadable) capturedSpotsAfterMerge(unreadSpots) else null
                 val policy = policyFor(edited)
                 val edit = LayoutEdit(editVersion, baselineSeq, live)

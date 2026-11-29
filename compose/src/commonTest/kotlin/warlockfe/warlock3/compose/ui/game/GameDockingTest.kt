@@ -9,6 +9,7 @@ import com.seanproctor.docking.model.DockableId
 import com.seanproctor.docking.model.DockableOptions
 import com.seanproctor.docking.model.WindowBounds
 import com.seanproctor.docking.persistence.DockingPersistence
+import com.seanproctor.docking.persistence.PersistedNode
 import com.seanproctor.docking.persistence.captureLayout
 import com.seanproctor.docking.persistence.restoreLayout
 import com.seanproctor.docking.state.DockState
@@ -2486,5 +2487,97 @@ class GameDockingTest {
             assertEquals(2, spotWrites.size, "the retry must write the spots the close dropped")
             assertNotNull(DockSpotMemory().apply { restore(spotWrites.last()) }.peek("room"))
             assertFalse(session.hasPendingSave, "the retry must clear the spots it stored")
+        }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun aSavedLayoutNeverCarriesAMirrorName() =
+        runTest {
+            val state = newState()
+            val session = GameDockSession().apply { this.state = state }
+            session.restoreFinished.complete(Unit)
+            val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "logons" to WindowLocation.LEFT)
+            reconcile(state, open, register(state), session.spots)
+            session.markProgrammaticLayout()
+            session.recordStoredLayout(DockingPersistence.encode(state.captureLayout()))
+            var stored: String? = null
+            backgroundScope.launch {
+                session.saveArrangement(
+                    { stored = it; true },
+                    { true },
+                    acceptConditional,
+                )
+            }
+            testScheduler.runCurrent()
+            reconcile(
+                state,
+                open + ("group-uberbar-1" to siblingPanelWindow("group-uberbar-1")),
+                register(state),
+                session.spots,
+            )
+            Snapshot.sendApplyNotifications()
+            testScheduler.runCurrent()
+            testScheduler.advanceTimeBy(1_000)
+            testScheduler.runCurrent()
+            val layout = DockingPersistence.decode(stored!!)
+            assertTrue(
+                layout.windows.none { it.id.startsWith(GROUP_MIRROR_PREFIX) },
+                "a mirror window must never reach the saved layout",
+            )
+            assertTrue(
+                layout.windows.flatMap { it.root?.let { root -> dockableIds(root) }.orEmpty() }.any { it == "logons" },
+                "the other docked window must reach the saved layout",
+            )
+            assertTrue(
+                layout.windows.flatMap { it.root?.let { root -> dockableIds(root) }.orEmpty() }.none { it.startsWith(GROUP_MIRROR_PREFIX) },
+                "no mirror leaf must reach the saved layout",
+            )
+        }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun aFlushedLayoutNeverCarriesAMirrorName() =
+        runTest {
+            val state = newState()
+            val session = GameDockSession().apply { this.state = state }
+            session.restoreFinished.complete(Unit)
+            val open = openWindows(MAIN_WINDOW_NAME to WindowLocation.CENTER, "logons" to WindowLocation.LEFT)
+            reconcile(state, open, register(state), session.spots)
+            reconcile(
+                state,
+                open + ("group-uberbar-1" to siblingPanelWindow("group-uberbar-1")),
+                register(state),
+                session.spots,
+            )
+            var stored: String? = null
+            session.flushPendingArrangement(
+                { true },
+                { true },
+                { _, value ->
+                    stored = value
+                    ConditionalWriteResult.Applied
+                },
+            )
+            val layout = DockingPersistence.decode(stored!!)
+            assertTrue(
+                layout.windows.none { it.id.startsWith(GROUP_MIRROR_PREFIX) },
+                "a mirror window must never reach the flushed layout",
+            )
+            assertTrue(
+                layout.windows.flatMap { it.root?.let { root -> dockableIds(root) }.orEmpty() }.any { it == "logons" },
+                "the other docked window must reach the flushed layout",
+            )
+            assertTrue(
+                layout.windows.flatMap { it.root?.let { root -> dockableIds(root) }.orEmpty() }.none { it.startsWith(GROUP_MIRROR_PREFIX) },
+                "no mirror leaf must reach the flushed layout",
+            )
+        }
+
+    private fun dockableIds(node: PersistedNode): List<String> =
+        when (node) {
+            is PersistedNode.Leaf -> listOf(node.dockableId)
+            is PersistedNode.Anchor -> emptyList()
+            is PersistedNode.Tabs -> node.tabs.flatMap { dockableIds(it) }
+            is PersistedNode.Split -> dockableIds(node.first) + dockableIds(node.second)
         }
 }
