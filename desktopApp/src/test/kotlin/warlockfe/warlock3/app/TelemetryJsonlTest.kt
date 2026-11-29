@@ -53,7 +53,13 @@ class TelemetryJsonlTest {
         stream.resetSeq()
         stream.append { seq -> telemetryLine(1, 6, seq, 0, JsonObject(emptyMap())) }
         val parsed = lines(file).map { Json.parseToJsonElement(it) as JsonObject }
-        assertEquals(1L, parsed.last()["seq"]!!.jsonPrimitive.content.toLong())
+        assertEquals(
+            1L,
+            parsed
+                .last()["seq"]!!
+                .jsonPrimitive.content
+                .toLong(),
+        )
         assertFalse(parsed.any { it["seq"]!!.jsonPrimitive.content.toLong() == 4L })
     }
 }

@@ -4,7 +4,9 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption
 
-internal class TelemetryJsonlStream(val file: File) {
+internal class TelemetryJsonlStream(
+    val file: File,
+) {
     /** Last seq written in the current run; 0 before the first record. */
     var lastSeq: Long = 0L
         private set
