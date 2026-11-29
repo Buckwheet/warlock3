@@ -250,4 +250,35 @@ class GroupLeaderTest {
             group.setLeader(a)
             assertEquals(listOf(c), group.siblingPanels().map { it.tab })
         }
+
+    @Test
+    fun `a sibling whose source disappears after the build is not projected`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B")
+            sources[c] = FakePanelSource("C")
+            val group = groupOf(a, b, c, sources = sources)
+            group.setLeader(a)
+            sources.remove(b)
+            assertEquals(listOf(c), group.siblingPanels().map { it.tab })
+        }
+
+    @Test
+    fun `closing a sibling through closeTab removes it from the projection`() {
+        val a = GameState()
+        val b = GameState()
+        val c = GameState()
+        val sources = mutableMapOf<GameState, FakePanelSource>()
+        sources[a] = FakePanelSource("A")
+        sources[b] = FakePanelSource("B")
+        sources[c] = FakePanelSource("C")
+        val group = groupOf(a, b, c, sources = sources)
+        group.setLeader(a)
+        group.closeTab(b)
+        assertEquals(listOf(c), group.siblingPanels().map { it.tab })
+    }
 }
