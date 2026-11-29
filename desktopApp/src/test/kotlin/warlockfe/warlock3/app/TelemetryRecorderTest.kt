@@ -365,14 +365,32 @@ class TelemetryRecorderTest {
             registry.gauge("x") { 3.0 }
             val recorder = TelemetryRecorder(dir, pid = 4242, registry = registry)
             recorder.runStarted(7)
-            recorder.recordSample(buildJsonObject { put("fps", 60); put("heapUsedMb", 128) })
+            recorder.recordSample(
+                buildJsonObject {
+                    put("fps", 60)
+                    put("heapUsedMb", 128)
+                },
+            )
             assertTrue(recorder.flush(5000))
 
             val samples = readLines(java.io.File(dir, "samples.jsonl"))
             assertEquals(1, samples.size)
             val sample = samples[0]
             assertEquals(
-                setOf("schemaVersion", "pid", "runId", "seq", "tsEpochMs", "tsIso", "fps", "heapUsedMb", "telemetryOverheadMs", "telemetryDropped", "telemetryErrors", "metrics"),
+                setOf(
+                    "schemaVersion",
+                    "pid",
+                    "runId",
+                    "seq",
+                    "tsEpochMs",
+                    "tsIso",
+                    "fps",
+                    "heapUsedMb",
+                    "telemetryOverheadMs",
+                    "telemetryDropped",
+                    "telemetryErrors",
+                    "metrics",
+                ),
                 sample.keys,
             )
             assertTrue(sample.containsKey("fps"))
