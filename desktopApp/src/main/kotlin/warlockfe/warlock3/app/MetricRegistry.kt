@@ -1,6 +1,9 @@
 package warlockfe.warlock3.app
 
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import java.util.concurrent.atomic.AtomicLong
@@ -24,6 +27,7 @@ internal class MetricRegistry(
     private val lock = Any()
     private val gauges = LinkedHashMap<String, () -> JsonElement?>()
     private val counters = LinkedHashMap<String, AtomicLong>()
+    private val histograms = LinkedHashMap<String, MetricHistogram>()
 
     fun gauge(
         name: String,
@@ -53,11 +57,30 @@ internal class MetricRegistry(
             counters[key] ?: if (admit()) AtomicLong(0).also { counters[key] = it } else AtomicLong(0)
         }
 
+    fun histogram(
+        name: String,
+        tags: Map<String, String> = emptyMap(),
+    ): MetricHistogram =
+        synchronized(lock) {
+            val key = seriesKey(name, tags)
+            histograms[key] ?: if (admit()) MetricHistogram().also { histograms[key] = it } else MetricHistogram()
+        }
+
     // Caller holds [lock].
     private fun admit(): Boolean {
-        if (gauges.size + counters.size < maxSeries) return true
+        if (gauges.size + counters.size + histograms.size < maxSeries) return true
         droppedSeries.incrementAndGet()
         return false
+    }
+
+    /** One flat object: gauge/counter values, histogram summaries as objects, and telemetryDroppedSeries. Drains histograms: call once per sample. */
+    internal fun snapshotJson(): JsonObject {
+        val out = LinkedHashMap<String, JsonElement>()
+        read().forEach { (k, v) -> out[k] = v ?: JsonNull }
+        val hs = synchronized(lock) { histograms.entries.map { it.key to it.value } }
+        hs.forEach { (k, h) -> out[k] = h.drain().toJson() }
+        out["telemetryDroppedSeries"] = JsonPrimitive(droppedSeries.get())
+        return JsonObject(out)
     }
 
     /** Current values by series key. Readers run outside [lock]; a throwing reader reads as null. */
@@ -66,4 +89,9 @@ internal class MetricRegistry(
         return g.associate { (k, v) -> k to (runCatching { v() }.getOrNull() ?: JsonNull) } +
             c.associate { (k, v) -> k to JsonPrimitive(v) }
     }
+}
+
+private fun HistogramSummary.toJson(): JsonObject = buildJsonObject {
+    put("count", count); put("min", min.toTelemetryJson()); put("p50", p50.toTelemetryJson())
+    put("p95", p95.toTelemetryJson()); put("p99", p99.toTelemetryJson()); put("max", max.toTelemetryJson())
 }

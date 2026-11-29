@@ -1,6 +1,9 @@
 package warlockfe.warlock3.app
 
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import kotlinx.serialization.json.JsonPrimitive
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
@@ -73,5 +76,58 @@ class MetricRegistryTest {
         val c = reg.counter("c")
         c.incrementAndGet()
         assertFalse(reg.read().containsKey("c"))
+    }
+}
+
+class MetricRegistryHistogramTest {
+    @Test
+    fun `a histogram appears in the snapshot with count and p95`() {
+        val reg = MetricRegistry()
+        val h = reg.histogram("lat")
+        repeat(100) { h.record(it.toDouble() * 0.1) }
+        val snap = reg.snapshotJson()
+        val obj = snap["lat"]!!.jsonObject
+        assertTrue(obj.containsKey("count"))
+        assertTrue(obj.containsKey("p95"))
+        assertEquals(100L, obj["count"]!!.jsonPrimitive.long)
+    }
+
+    @Test
+    fun `an empty histogram appears with count 0 and no zero percentiles`() {
+        val reg = MetricRegistry()
+        reg.histogram("lat")
+        val obj = reg.snapshotJson()["lat"]!!.jsonObject
+        assertEquals(0L, obj["count"]!!.jsonPrimitive.long)
+        assertFalse(obj.toString().contains("0.0"))
+    }
+
+    @Test
+    fun `snapshotJson drains histograms, the second snapshot has count 0`() {
+        val reg = MetricRegistry()
+        val h = reg.histogram("lat")
+        repeat(10) { h.record(1.0) }
+        assertEquals(10L, reg.snapshotJson()["lat"]!!.jsonObject["count"]!!.jsonPrimitive.long)
+        assertEquals(0L, reg.snapshotJson()["lat"]!!.jsonObject["count"]!!.jsonPrimitive.long)
+    }
+
+    @Test
+    fun `telemetryDroppedSeries is present at 0 and counts overflow`() {
+        val reg = MetricRegistry()
+        assertEquals(0L, reg.snapshotJson()["telemetryDroppedSeries"]!!.jsonPrimitive.long)
+        val reg2 = MetricRegistry(maxSeries = 1)
+        reg2.gauge("g1") { 1.0 }
+        reg2.gauge("g2") { 2.0 }
+        assertEquals(1L, reg2.snapshotJson()["telemetryDroppedSeries"]!!.jsonPrimitive.long)
+    }
+
+    @Test
+    fun `a histogram over the cap is dropped and counted`() {
+        val reg = MetricRegistry(maxSeries = 1)
+        reg.gauge("g1") { 1.0 }
+        val h = reg.histogram("lat")
+        h.record(1.0)
+        val snap = reg.snapshotJson()
+        assertFalse(snap.containsKey("lat"))
+        assertEquals(1L, snap["telemetryDroppedSeries"]!!.jsonPrimitive.long)
     }
 }
