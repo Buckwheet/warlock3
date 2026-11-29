@@ -1279,7 +1279,10 @@ internal fun rememberGameDockState(
 }
 
 @Composable
-internal fun MirroredWindowContent(source: PanelSource, window: OpenGameWindow) {
+internal fun MirroredWindowContent(
+    source: PanelSource,
+    window: OpenGameWindow,
+) {
     val defaultStyle = LocalBaseStyle.current.toStyleDefinition()
     val menuData by source.menuData.collectAsState()
     WindowView(

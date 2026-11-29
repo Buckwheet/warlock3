@@ -70,8 +70,8 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -98,12 +98,10 @@ import warlockfe.warlock3.compose.openPrefsDatabase
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.compose.ui.sge.SgeViewModel
 import warlockfe.warlock3.compose.ui.sge.SgeViewModelFactory
-import warlockfe.warlock3.core.client.ClientEvent
-import warlockfe.warlock3.core.client.ClientOpenWindowEvent
-import warlockfe.warlock3.core.window.WindowInfo
-import warlockfe.warlock3.core.window.WindowType
 import warlockfe.warlock3.compose.ui.sge.SgeViewState
 import warlockfe.warlock3.compose.ui.window.ComposePanelState
+import warlockfe.warlock3.core.client.ClientEvent
+import warlockfe.warlock3.core.client.ClientOpenWindowEvent
 import warlockfe.warlock3.core.client.PanelObject
 import warlockfe.warlock3.core.client.SendCommandType
 import warlockfe.warlock3.core.client.WarlockAction
@@ -122,7 +120,9 @@ import warlockfe.warlock3.core.sge.SimuGameCredentials
 import warlockfe.warlock3.core.sge.StoredConnection
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.util.WarlockDirs
+import warlockfe.warlock3.core.window.WindowInfo
 import warlockfe.warlock3.core.window.WindowRegistry
+import warlockfe.warlock3.core.window.WindowType
 import warlockfe.warlock3.wrayth.network.NetworkSocket
 import java.awt.EventQueue
 import java.net.InetAddress
@@ -1957,7 +1957,10 @@ class WindowGroupTabsTest {
             }
         }
 
-    private fun announcingClient(container: AppContainer, registry: WindowRegistry): AnnouncingClient =
+    private fun announcingClient(
+        container: AppContainer,
+        registry: WindowRegistry,
+    ): AnnouncingClient =
         AnnouncingClient(
             container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)),
             WindowInfo(
