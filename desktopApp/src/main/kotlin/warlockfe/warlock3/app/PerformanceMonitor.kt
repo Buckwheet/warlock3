@@ -150,6 +150,7 @@ internal class PerformanceMonitor(
             reports.addLast(snapshot)
             while (reports.size > MAX_STREAM_REPORTS) reports.removeFirst()
             _state.value = state.copy(streamReports = reports.toList())
+            telemetry.streamReport(snapshot)
         }
     }
 
@@ -160,6 +161,7 @@ internal class PerformanceMonitor(
             stallEvents.addLast(event)
             while (stallEvents.size > MAX_STALLS) stallEvents.removeFirst()
             _state.value = state.copy(stalls = stallEvents.toList())
+            telemetry.streamStall(event)
         }
     }
 
@@ -169,6 +171,7 @@ internal class PerformanceMonitor(
             feedReports.addLast(snapshot)
             while (feedReports.size > MAX_FEED_REPORTS) feedReports.removeFirst()
             _state.value = _state.value.copy(feedReports = feedReports.toList())
+            telemetry.feedReport(snapshot)
         }
 
     fun recordFeedStall(event: FeedStallEvent): Unit =
@@ -177,6 +180,7 @@ internal class PerformanceMonitor(
             feedStallEvents.addLast(event)
             while (feedStallEvents.size > MAX_FEED_STALLS) feedStallEvents.removeFirst()
             _state.value = _state.value.copy(feedStalls = feedStallEvents.toList())
+            telemetry.feedStall(event)
         }
 
     // Only the CSV sampler advances [gcBaseline]; a manual sample advances its own interval, so it
