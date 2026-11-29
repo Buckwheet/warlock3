@@ -39,3 +39,27 @@ Which layer wins (first non-null in the list wins, per attribute):
 - (a) No user base saved: character/global bases are empty layers; legacy presets are absent; the skin's `"default"` (skin.json:4) wins (WindowRegistryImpl.kt:449). Result: light background #FFFFFF, dark background #1E1F22.
 - (b) A saved character base background (WindowRegistryImpl.kt:445): the character base wins over the skin and everything below. Result: character's saved background.
 - (c) A saved global base (WindowRegistryImpl.kt:447): global base wins over the skin (:449) and SAFE_DEFAULT_STYLE, but loses to any character base/legacy. Result: global's saved background.
+
+## Q3a: text presets and story window
+
+| Element | 166 value + cite | HEAD light + cite | HEAD dark + cite |
+|---|---|---|---|
+| default text | #F0F0FF (PresetRepository.kt:38) | #1E1F22 (skin.json:4) | #F0F0FF (skin.json:4) |
+| default background (story) | #191932 (PresetRepository.kt:39) | #FFFFFF (skin.json:4) | #1E1F22 (skin.json:4) |
+| command text | #FFFFFF (PresetRepository.kt:45) | no key (skin.json:6) | no key (skin.json:6) |
+| command background | #404040 (PresetRepository.kt:46) | #E0E0E0 (skin.json:6) | #3A3A3E (skin.json:6) |
+| bold text | #FFFF00 (PresetRepository.kt:42) | #D49200 (skin.json:5) | #FFFF00 (skin.json:5) |
+| echo text | #FFFF80 (PresetRepository.kt:49) | #546E7A (skin.json:7) | #B0BEC5 (skin.json:7) |
+| error text | #FF0000 (PresetRepository.kt:52, via red=0xFF) | #C62828 (skin.json:8) | #DB5C5C (skin.json:8) |
+| link text | #ADD8E6 (PresetRepository.kt:55), underline true (PresetRepository.kt:56) | #2962FF (skin.json:9), underline true (skin.json:9) | #82B1FF (skin.json:9), underline true (skin.json:9) |
+| roomName text | #FFFFFF (PresetRepository.kt:60) | #FFFFFF (skin.json:10) | #1E1F22 (skin.json:10) |
+| roomName background | #0000FF (PresetRepository.kt:61) | #1565C0 (skin.json:10) | #82B1FF (skin.json:10) |
+| speech text | #80FF80 (PresetRepository.kt:65) | #1E9E40 (skin.json:11) | #6EE787 (skin.json:11) |
+| thought text | #FF8000 (PresetRepository.kt:68) | #7E57C2 (skin.json:12) | #B39DDB (skin.json:12) |
+| watching text | #FFFF00 (PresetRepository.kt:71) | #4E837A (skin.json:13) | #84ADA6 (skin.json:13) |
+| whisper text | #80FFFF (PresetRepository.kt:74) | #0277BD (skin.json:14) | #4FC3F7 (skin.json:14) |
+| mono | font only, Monospace (PresetRepository.kt:58) | none | none |
+
+Story window uses presets['default'] (166: GameView.kt:115; HEAD: WindowRegistryImpl.kt:445-450).
+
+Rows for the other text windows: they use the same "default" unless a window setting overrides it. That override is UNVERIFIED until Q1's WindowSettingsEntity read is confirmed (see slice 2 doc).
