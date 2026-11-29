@@ -10,6 +10,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class TelemetryRecorderTest {
     private fun readLines(file: java.io.File): List<JsonObject> =
@@ -221,6 +223,71 @@ class TelemetryRecorderTest {
             val capabilities = snapshot["capabilities"] as JsonObject
             assertFalse(capabilities.containsKey("cpuLoad"))
             assertFalse(capabilities.containsKey("offHeap"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `every sample line carries the three telemetry counters`() {
+        val dir = Files.createTempDirectory("telemetry-recorder-test").toFile()
+        try {
+            val recorder = TelemetryRecorder(dir, pid = 4242)
+            recorder.runStarted(7)
+            recorder.recordSample(buildJsonObject { put("fps", 60) })
+            recorder.recordSample(buildJsonObject { put("fps", 61) })
+            assertTrue(recorder.flush(5000))
+
+            val samples = readLines(java.io.File(dir, "samples.jsonl"))
+            assertEquals(2, samples.size)
+            for (sample in samples) {
+                assertTrue(sample.containsKey("telemetryOverheadMs"))
+                assertTrue(sample.containsKey("telemetryDropped"))
+                assertTrue(sample.containsKey("telemetryErrors"))
+                assertTrue((sample["telemetryOverheadMs"] as JsonPrimitive).content.toDoubleOrNull() != null)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `drops appear in the next sample`() {
+        val dir = Files.createTempDirectory("telemetry-recorder-test").toFile()
+        val queue = TelemetryWriterQueue(1)
+        val release = CountDownLatch(1)
+        val started = CountDownLatch(1)
+        try {
+            val recorder = TelemetryRecorder(dir, pid = 4242, queueCapacity = 1, queue = queue)
+            queue.offer { started.countDown(); release.await() }
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            repeat(5) { recorder.recordSample(buildJsonObject { put("fps", it) }) }
+            release.countDown()
+            assertTrue(recorder.flush(5000))
+
+            val samples = readLines(java.io.File(dir, "samples.jsonl"))
+            assertTrue(samples.isNotEmpty())
+            assertTrue(long(samples.last(), "telemetryDropped") > 0)
+        } finally {
+            release.countDown()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `no drops are reported when none happened`() {
+        val dir = Files.createTempDirectory("telemetry-recorder-test").toFile()
+        try {
+            val recorder = TelemetryRecorder(dir, pid = 4242)
+            recorder.runStarted(7)
+            recorder.recordSample(buildJsonObject { put("fps", 60) })
+            recorder.recordSample(buildJsonObject { put("fps", 61) })
+            assertTrue(recorder.flush(5000))
+
+            val samples = readLines(java.io.File(dir, "samples.jsonl"))
+            assertEquals(2, samples.size)
+            assertTrue(samples.all { long(it, "telemetryDropped") == 0L })
+            assertTrue(samples.all { long(it, "telemetryErrors") == 0L })
         } finally {
             dir.deleteRecursively()
         }

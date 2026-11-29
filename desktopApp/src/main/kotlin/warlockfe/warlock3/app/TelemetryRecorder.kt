@@ -76,8 +76,9 @@ internal class TelemetryRecorder(
     fun recordSample(body: JsonObject) {
         val run = enqueuedRun
         queue.offer {
-            writeLine(samples, run, body)
-            writeSnapshot(run, body)
+            val counters = telemetryCounters()
+            writeLine(samples, run, JsonObject(body + counters))
+            writeSnapshot(run, body, counters)
         }
     }
 
@@ -104,9 +105,22 @@ internal class TelemetryRecorder(
         },
     )
 
+    /**
+     * Telemetry counters read from the writer queue at write time. [telemetryOverheadMs] is the
+     * writer time accumulated since the previous sample record was written; this write does not
+     * count its own time yet.
+     */
+    private fun telemetryCounters(): JsonObject =
+        buildJsonObject {
+            put("telemetryOverheadMs", (queue.takeOverheadNanos() / 1_000_000.0).toTelemetryJson())
+            put("telemetryDropped", queue.dropped.get())
+            put("telemetryErrors", queue.errors.get())
+        }
+
     private fun writeSnapshot(
         run: Long,
         latest: JsonObject,
+        counters: JsonObject,
     ) {
         val now = clock()
         snapshotSeq += 1
@@ -124,6 +138,7 @@ internal class TelemetryRecorder(
                 put("latestSample", latest)
                 put("session", session.toJson())
                 put("capabilities", capabilities)
+                counters.forEach { (k, v) -> put(k, v) }
             }
         writeAtomically(snapshotFile, telemetryLine(pid, run, snapshotSeq, now, snapshot))
     }
