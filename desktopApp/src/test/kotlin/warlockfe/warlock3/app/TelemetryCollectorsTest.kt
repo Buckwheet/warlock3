@@ -13,6 +13,7 @@ class TelemetryCollectorsTest {
         assertTrue(snapshot.containsKey("telemetryDroppedSeries"))
         assertTrue(snapshot.keys.any { it == "process.cpuLoad" })
         assertTrue(snapshot.keys.any { it == "threads.topCpu" })
+        assertTrue(snapshot.keys.any { it == "heap.postGcLiveMb" })
     }
 
     @Test
@@ -21,6 +22,6 @@ class TelemetryCollectorsTest {
         registerDefaultCollectors(registry)
         registerDefaultCollectors(registry)
         val snapshot = registry.snapshotJson()
-        assertEquals(setOf("telemetryDroppedSeries", "process.cpuLoad", "threads.topCpu"), snapshot.keys.toSet())
+        assertEquals(setOf("telemetryDroppedSeries", "process.cpuLoad", "threads.topCpu", "gc.pauseMs", "heap.postGcLiveMb", "heap.postGcLiveHistoryMb"), snapshot.keys.toSet())
     }
 }

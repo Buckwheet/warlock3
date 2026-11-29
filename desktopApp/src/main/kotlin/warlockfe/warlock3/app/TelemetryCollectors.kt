@@ -4,4 +4,5 @@ package warlockfe.warlock3.app
 internal fun registerDefaultCollectors(registry: MetricRegistry) {
     registerProcessCpu(registry)
     registerTopThreadCpu(registry)
+    registerPostGcLiveSet(registry)
 }
