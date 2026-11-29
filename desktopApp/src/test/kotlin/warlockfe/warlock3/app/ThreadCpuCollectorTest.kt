@@ -1,0 +1,85 @@
+package warlockfe.warlock3.app
+
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+private class FakeThreadCpuSource(
+    private val ids: LongArray,
+    private val cpu: Map<Long, Long>,
+    private val names: Map<Long, String?>,
+) : ThreadCpuSource {
+    override fun threadIds(): LongArray = ids
+    override fun cpuNanos(id: Long): Long = cpu[id] ?: -1L
+    override fun name(id: Long): String? = names[id]
+}
+
+class ThreadCpuCollectorTest {
+    @Test
+    fun `the top five threads by CPU delta are listed, largest first`() {
+        val ids = longArrayOf(1, 2, 3, 4, 5, 6, 7)
+        val cpu = mapOf(1L to 70_000_000L, 2L to 60_000_000L, 3L to 50_000_000L, 4L to 40_000_000L, 5L to 30_000_000L, 6L to 20_000_000L, 7L to 10_000_000L)
+        val names = mapOf(1L to "t1", 2L to "t2", 3L to "t3", 4L to "t4", 5L to "t5", 6L to "t6", 7L to "t7")
+        val collector = TopThreadCpu(FakeThreadCpuSource(ids, cpu, names))
+        val result = collector.sample()
+        assertEquals(5, result.size)
+        val cpuMs = result.map { it.jsonObject.getValue("cpuMs").jsonPrimitive.content.toDouble() }
+        assertEquals(cpuMs.sortedDescending(), cpuMs)
+        assertEquals("t1", result[0].jsonObject.getValue("name").jsonPrimitive.content)
+    }
+
+    @Test
+    fun `a thread beyond the fifth is not listed`() {
+        val ids = longArrayOf(1, 2, 3, 4, 5, 6, 7)
+        val cpu = (1L..7L).associateWith { (8 - it) * 10_000_000L }
+        val names = (1L..7L).associateWith { "t$it" }
+        val collector = TopThreadCpu(FakeThreadCpuSource(ids, cpu, names))
+        val result = collector.sample()
+        val names_ = result.map { it.jsonObject.getValue("name").jsonPrimitive.content }
+        assertFalse(names_.contains("t6"))
+        assertFalse(names_.contains("t7"))
+    }
+
+    @Test
+    fun `an exited thread (negative CPU) is not listed`() {
+        val ids = longArrayOf(1, 2, 3)
+        val cpu = mapOf(1L to 50_000_000L, 2L to -1L, 3L to 10_000_000L)
+        val names = mapOf(1L to "alive", 2L to "dead", 3L to "alive2")
+        val collector = TopThreadCpu(FakeThreadCpuSource(ids, cpu, names))
+        val result = collector.sample()
+        val names_ = result.map { it.jsonObject.getValue("name").jsonPrimitive.content }
+        assertFalse(names_.contains("dead"))
+        assertTrue(names_.contains("alive"))
+    }
+
+    @Test
+    fun `a thread's delta is against the previous interval, not the running total`() {
+        val ids = longArrayOf(1)
+        val cpu = mutableMapOf(1L to 100_000_000L)
+        val names = mapOf(1L to "t1")
+        val source = object : ThreadCpuSource {
+            override fun threadIds(): LongArray = ids
+            override fun cpuNanos(id: Long): Long = cpu[id] ?: -1L
+            override fun name(id: Long): String? = names[id]
+        }
+        val collector = TopThreadCpu(source)
+        collector.sample()
+        cpu[1L] = 150_000_000L
+        val result = collector.sample()
+        assertEquals(1, result.size)
+        assertEquals(50_000_000.0 / 1_000_000.0, result[0].jsonObject.getValue("cpuMs").jsonPrimitive.content.toDouble())
+    }
+
+    @Test
+    fun `unsupported thread CPU reads as JSON null and the capability is false`() {
+        val registry = MetricRegistry()
+        registerTopThreadCpu(registry, source = null)
+        assertEquals(kotlinx.serialization.json.JsonPrimitive(false), registry.capabilitiesJson()["threadCpu"])
+        assertEquals(JsonNull, registry.read()["threads.topCpu"])
+    }
+}
