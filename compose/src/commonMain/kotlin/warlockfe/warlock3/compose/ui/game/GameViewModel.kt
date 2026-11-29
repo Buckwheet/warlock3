@@ -588,7 +588,7 @@ class GameViewModel(
         retirementAction.getAndUpdate { null }?.invoke()
     }
 
-    val menuData = client.menuData
+    override val menuData = client.menuData
 
     /**
      * Observe a per-character flow, switching whenever the connected character changes and emitting
@@ -1770,7 +1770,7 @@ class GameViewModel(
     }
 
     /** Shared handling for a clickable game-text action (command link or menu). */
-    fun onWindowAction(action: WarlockAction): Int? =
+    override fun onWindowAction(action: WarlockAction): Int? =
         when (action) {
             is WarlockAction.SendCommand -> {
                 sendCommand(action.command)

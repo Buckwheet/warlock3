@@ -12,6 +12,8 @@ import warlockfe.warlock3.compose.ui.window.ComposePanelState
 import warlockfe.warlock3.compose.ui.window.PanelWindowData
 import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.core.client.PanelObject
+import warlockfe.warlock3.core.client.WarlockAction
+import warlockfe.warlock3.core.client.WarlockMenuData
 import warlockfe.warlock3.core.text.StyleDefinition
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -35,6 +37,10 @@ internal class FakePanelSource(
 
     val windows = MutableStateFlow<List<WindowUiState>>(emptyList())
     override val windowUiStates: StateFlow<List<WindowUiState>> get() = windows
+
+    override val menuData: StateFlow<WarlockMenuData?> = MutableStateFlow(null)
+
+    override fun onWindowAction(action: WarlockAction): Int? = null
 }
 
 /** A group whose tabs' sources come only from [sources]: a tab with no entry offers none. */
