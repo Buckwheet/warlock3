@@ -21,3 +21,21 @@ Skin: 3.0.166 skin.json has no presets key, so it cannot change the navy.
 Game-sent colors: PresetHandler.kt:10-16 sets no color. SkinHandler.kt only builds a DialogObject.Skin (id/name/controls/geometry), no color. WraythColor (settings/WraythColor.kt) is only a palette entry in WraythSettings.kt:17, not applied to the story background.
 Window settings default: WindowSettingsEntity.kt:22 `backgroundColor: WarlockColor` with `@ColumnInfo(defaultValue = "-1")` at line 21 (field at :22); not applied to the story window navy by GameView.kt:115-128.
 Light/dark: navy is the same in OS light and OS dark (Main.kt:314-323 selects only Jewel/Material chrome).
+
+## Q2: HEAD white
+Layer order for the story window's base style, from `resolveBaseStyle` (WindowRegistryImpl.kt:435). The ordered list of layers, first match wins per attribute (merger `resolve(...)` at WindowRegistryImpl.kt:443):
+1. `charBase.resolveRefs(palette)` (WindowRegistryImpl.kt:445)
+2. `charLegacy?.toLayer()` (WindowRegistryImpl.kt:446)
+3. `globalBase.resolveRefs(palette)` (WindowRegistryImpl.kt:447)
+4. `globalLegacy?.toLayer()` (WindowRegistryImpl.kt:448)
+5. `skin["default"]?.toLayer()` (WindowRegistryImpl.kt:449)
+6. `SAFE_DEFAULT_STYLE.toLayer()` (WindowRegistryImpl.kt:450)
+
+`baseStyle` combines character base, character legacy, global base, global legacy, and `skinPresets` (WindowRegistryImpl.kt:292-300), then calls `resolveBaseStyle`. `skinPresets` is `skin` (SkinObserver.kt:24: `skinFile?.let { readSkinFile(it) } ?: Res.readBytes("files/skin.zip")`; `compose/build.gradle.kts:233-242` zips `skin/`) combined with `darkMode` (AppContainer.kt:134 `val darkMode = MutableStateFlow(false)`; :136 `combine(skin, darkMode) { skinMap, isDark -> skinMap.toPresets(isDark) }`). `darkMode` is set in `Main.kt:448-455`: `observeTheme().collectAsState(ThemeSetting.AUTO)` (:448), `AUTO -> isSystemInDarkTheme()` (Main.kt:451), `LIGHT -> false` (:452), `DARK -> true` (:453), pushed to `appContainer.darkMode` at :455. `ThemeSetting` is `AUTO, DARK, LIGHT` (ThemeSetting.kt:3-7). `SkinPresets.kt:22-31` `SkinObject.toStyleDefinition(isDark)` uses `color.forMode(isDark)` (:24) and `background.forMode(isDark)` (:25); `SkinColor.forMode` (SkinColor.kt:30) returns `dark ?: light` when dark, `light ?: dark` when light. `SAFE_DEFAULT_STYLE` (SkinPresets.kt:15-19) is text `#F0F0FF`, background `#1E1F22` (safety net only, below the skin).
+
+Story window (`skin.json:4`, `"default"`): color light `#1E1F22` / dark `#F0F0FF`; background light `#FFFFFF` / dark `#1E1F22`. So under HEAD, the light background is WHITE. The `"default"` preset is dropped from the preset map (WindowRegistryImpl.kt:285 `- "default"`) and only feeds the base style. (For contrast: `command` background light `#E0E0E0`/dark `#3A3A3E` at skin.json:6; `roomName` text light `#FFFFFF`/dark `#1E1F22`, background light `#1565C0`/dark `#82B1FF` at skin.json:10.)
+
+Which layer wins (first non-null in the list wins, per attribute):
+- (a) No user base saved: character/global bases are empty layers; legacy presets are absent; the skin's `"default"` (skin.json:4) wins (WindowRegistryImpl.kt:449). Result: light background #FFFFFF, dark background #1E1F22.
+- (b) A saved character base background (WindowRegistryImpl.kt:445): the character base wins over the skin and everything below. Result: character's saved background.
+- (c) A saved global base (WindowRegistryImpl.kt:447): global base wins over the skin (:449) and SAFE_DEFAULT_STYLE, but loses to any character base/legacy. Result: global's saved background.
