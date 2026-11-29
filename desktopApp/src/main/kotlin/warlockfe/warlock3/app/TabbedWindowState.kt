@@ -165,8 +165,8 @@ internal class GameWindowGroup(
     internal fun siblingPanels(panelIds: List<String> = GROUP_PANEL_IDS): List<SiblingPanels> {
         val leader = leaderTab ?: return emptyList()
         return tabs.filter { it !== leader && !it.closing }.mapNotNull { tab ->
-            val source = defaultPanelSource(leader) ?: return@mapNotNull null
-            SiblingPanels(tab, source.characterName, GROUP_PANEL_IDS.associateWith { source.panelObjects(it) })
+            val source = panelSourceOf(tab) ?: return@mapNotNull null
+            SiblingPanels(tab, source.characterName, panelIds.associateWith { source.panelObjects(it) })
         }
     }
 
