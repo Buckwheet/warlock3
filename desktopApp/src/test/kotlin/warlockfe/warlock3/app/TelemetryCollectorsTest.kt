@@ -30,6 +30,8 @@ class TelemetryCollectorsTest {
                 "gc.pauseMs",
                 "heap.postGcLiveMb",
                 "heap.postGcLiveHistoryMb",
+                "process.committedMb",
+                "process.offHeapGapMb",
             ),
             snapshot.keys.toSet(),
         )
