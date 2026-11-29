@@ -88,3 +88,18 @@ Rows for the other text windows: they use the same "default" unless a window set
 | time bars (TimeBarColors.kt) | UNVERIFIED: 166 has no roundtime/casttime skin keys; 166 does not have TimeBarColors.kt | light: roundTime bar/text #E03C31, castTime bar #3871B7 / text #3871B7; fallbacks roundtimeBarOnDark/roundtimeTextOnDark/castBarOnDark/castTextOnDark in TimeBarColors.kt; resolved against entryBackground luminance (TimeBarColors.kt) | dark: roundTime bar #C5483F / text #CF6259, castTime bar #3F7CC5 / text #5B9BD6 (TimeBarColors.kt fallbacks mirror skin.json:92-93,96-97) |
 
 Notes: HEAD health2 bar/background (skin.json:35-36) are identical to health (skin.json:24-25), confirmed by re-reading. ScrollbarSkinColors.kt: gutter/thumb resolved via `children[name].color.forMode(isDark)`, falling back to IntelliJ track/thumb (#1A808080 / #59808080) when a skin omits the section. TimeBarColors.kt: `timeBarColors(entryBackground)` resolves roundtime/casttime by the entryBackground's luminance, not the app theme.
+
+## Q4: why the owner sees white
+
+`darkMode` is derived in Main.kt:449-454: `AUTO -> isSystemInDarkTheme()`, `LIGHT -> false`, `DARK -> true`. Default `ThemeSetting.AUTO` (Main.kt:448). `AppContainer.kt:134` initializes `darkMode` to `false` and `Main.kt:455` pushes the value in a `LaunchedEffect`, so the skin's light slot is used until that runs. `SkinPresets.kt:22-25` picks the dark or light slot via `SkinColor.forMode` (SkinColor.kt:30). The style chain (WindowRegistryImpl.kt:445-450) is char base, char legacy, global base, global legacy, skin "default", SAFE (SAFE_DEFAULT_STYLE #1E1F22 bg, :15-19 SkinPresets.kt); first match wins per attribute. `skin.json:4`: light background `#FFFFFF`, light text `#1E1F22`; dark background `#1E1F22`, dark text `#F0F0FF`. `PresetHandler.kt:10-16`: game `<preset>` tags set no color (only a style name).
+
+| OS theme | ThemeSetting | darkMode (Main.kt:449-454) | story bg slot | story text slot | Result |
+|---|---|---|---|---|---|
+| Light | AUTO | false | light #FFFFFF | light #1E1F22 | WHITE (owner's case) |
+| Dark | AUTO | true | dark #1E1F22 | dark #F0F0FF | charcoal, not white |
+| any | LIGHT | false | light | light | WHITE |
+| any | DARK | true | dark #1E1F22 | dark #F0F0FF | charcoal |
+
+A saved character or global base (WindowRegistryImpl.kt:445 or :447) overrides the skin slot, so a saved background of white also gives white. This is UNVERIFIED for the owner's machine.
+
+Conclusion: "Forced DARK shows #1E1F22 charcoal with #F0F0FF text, not navy #191932." Row values cite skin.json:4.
