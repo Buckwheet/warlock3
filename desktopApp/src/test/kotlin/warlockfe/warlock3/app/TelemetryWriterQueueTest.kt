@@ -9,7 +9,6 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class TelemetryWriterQueueTest {
-
     @Test
     fun `a full queue drops the OLDEST task`() {
         val queue = TelemetryWriterQueue(capacity = 10)
@@ -47,7 +46,7 @@ class TelemetryWriterQueueTest {
         val elapsed = System.currentTimeMillis() - start
         release.countDown()
         queue.flush(5000)
-        assertTrue(elapsed < 1000, "offer loop took ${elapsed} ms")
+        assertTrue(elapsed < 1000, "offer loop took $elapsed ms")
     }
 
     @Test
