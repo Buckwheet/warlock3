@@ -11,13 +11,13 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class PostGcLiveSetTest {
-    private val MB = 1024.0 * 1024.0
+    private val mb = 1024.0 * 1024.0
 
     @Test
     fun `each collection records one post-GC point`() {
         val registry = MetricRegistry()
         val live = PostGcLiveSet(registry)
-        live.onCollection((3 * MB).toLong(), 5.0)
+        live.onCollection((3 * mb).toLong(), 5.0)
         assertEquals(3.0, live.latestMb())
         assertEquals(1, live.historyMb().size)
     }
@@ -26,7 +26,7 @@ class PostGcLiveSetTest {
     fun `only the last ten post-GC values are kept`() {
         val registry = MetricRegistry()
         val live = PostGcLiveSet(registry)
-        for (i in 1..12) live.onCollection((i * MB).toLong(), 1.0)
+        for (i in 1..12) live.onCollection((i * mb).toLong(), 1.0)
         val history = live.historyMb()
         assertEquals(10, history.size)
         assertEquals(3.0, history[0].jsonPrimitive.content.toDouble())
@@ -36,7 +36,7 @@ class PostGcLiveSetTest {
     fun `each collection records its pause in gc pauseMs`() {
         val registry = MetricRegistry()
         val live = PostGcLiveSet(registry)
-        live.onCollection((1 * MB).toLong(), 12.0)
+        live.onCollection((1 * mb).toLong(), 12.0)
         val snapshot = registry.snapshotJson()
         val count = (snapshot["gc.pauseMs"] as JsonObject)["count"]!!.jsonPrimitive.content.toInt()
         assertEquals(1, count)
