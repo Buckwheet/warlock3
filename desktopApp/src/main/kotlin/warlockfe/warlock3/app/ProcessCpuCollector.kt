@@ -8,8 +8,7 @@ internal fun cpuLoadOrNull(raw: Double): Double? = raw.takeIf { it >= 0.0 }
 internal fun readJdkProcessCpuLoad(): Double? =
     (ManagementFactory.getOperatingSystemMXBean() as? com.sun.management.OperatingSystemMXBean)?.let { cpuLoadOrNull(it.processCpuLoad) }
 
-internal fun isJdkOperatingSystemBean(): Boolean =
-    ManagementFactory.getOperatingSystemMXBean() is com.sun.management.OperatingSystemMXBean
+internal fun isJdkOperatingSystemBean(): Boolean = ManagementFactory.getOperatingSystemMXBean() is com.sun.management.OperatingSystemMXBean
 
 internal fun registerProcessCpu(
     registry: MetricRegistry,
