@@ -28,6 +28,7 @@ internal class MetricRegistry(
     private val gauges = LinkedHashMap<String, () -> JsonElement?>()
     private val counters = LinkedHashMap<String, AtomicLong>()
     private val histograms = LinkedHashMap<String, MetricHistogram>()
+    private val capabilities = LinkedHashMap<String, Boolean>()
 
     fun gauge(
         name: String,
@@ -65,6 +66,11 @@ internal class MetricRegistry(
             val key = seriesKey(name, tags)
             histograms[key] ?: if (admit()) MetricHistogram().also { histograms[key] = it } else MetricHistogram()
         }
+
+    /** A collector declares whether the platform can read its metric. Shown as a flag, never as 0. */
+    fun declareCapability(name: String, available: Boolean) = synchronized(lock) { capabilities[name] = available }
+
+    internal fun capabilitiesJson(): JsonObject = synchronized(lock) { JsonObject(capabilities.mapValues { JsonPrimitive(it.value) }) }
 
     // Caller holds [lock].
     private fun admit(): Boolean {

@@ -35,7 +35,7 @@ internal fun TelemetrySession.toJson(): JsonObject =
         put("intervalMs", intervalMs)
     }
 
-private val capabilities =
+private val defaultCapabilities =
     buildJsonObject {
         put("heapMemory", true)
         put("nonHeapMemory", true)
@@ -58,6 +58,8 @@ internal class TelemetryRecorder(
     private val snapshotFile = File(dir, "snapshot.json")
     private var snapshotSeq = 0L
 
+    private fun capabilities(): JsonObject = JsonObject(defaultCapabilities + registry.capabilitiesJson())
+
     // Written on the caller thread (under the monitor lock); read when a record is enqueued.
     private var enqueuedRun = 0L
 
@@ -68,7 +70,7 @@ internal class TelemetryRecorder(
             events.resetSeq()
             snapshotSeq = 0L
         }
-        queue.offer { writeEvent(runId, "session", JsonObject(session.toJson() + mapOf("capabilities" to capabilities))) }
+        queue.offer { writeEvent(runId, "session", JsonObject(session.toJson() + mapOf("capabilities" to capabilities()))) }
     }
 
     fun runStopped() {
@@ -144,7 +146,7 @@ internal class TelemetryRecorder(
                 put("latestSample", latest)
                 put("session", session.toJson())
                 put("metrics", metrics)
-                put("capabilities", capabilities)
+                put("capabilities", capabilities())
                 counters.forEach { (k, v) -> put(k, v) }
             }
         writeAtomically(snapshotFile, telemetryLine(pid, run, snapshotSeq, now, snapshot))
