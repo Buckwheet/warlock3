@@ -27,7 +27,10 @@ import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.WindowBounds
 import warlockfe.warlock3.compose.storeKeys
+import warlockfe.warlock3.compose.ui.game.GROUP_MIRROR_PREFIX
+import warlockfe.warlock3.compose.ui.game.OpenGameWindow
 import warlockfe.warlock3.compose.ui.game.PanelSource
+import warlockfe.warlock3.compose.ui.window.PanelWindowData
 import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
 
 /** One game window's view-model store, held outside the window, which has no host of its own. */
@@ -167,6 +170,19 @@ internal class GameWindowGroup(
         return tabs.filter { it !== leader && !it.closing }.mapNotNull { tab ->
             val source = panelSourceOf(tab) ?: return@mapNotNull null
             SiblingPanels(tab, source.characterName, panelIds.associateWith { source.panelObjects(it) })
+        }
+    }
+
+    /** Each live sibling's own UberBar window, copied under a mirror name keyed by its position in [tabs], in tab order. Empty without a leader. */
+    internal fun siblingUberBars(): List<OpenGameWindow> {
+        val leader = leaderTab ?: return emptyList()
+        return tabs.filter { it !== leader && !it.closing }.mapNotNull { tab ->
+            val source = panelSourceOf(tab) ?: return@mapNotNull null
+            val bar =
+                source.windowUiStates.value
+                    .firstOrNull { it.name == "UberBar" && it.data is PanelWindowData }
+                    ?: return@mapNotNull null
+            OpenGameWindow(bar.copy(name = GROUP_MIRROR_PREFIX + tabs.indexOf(tab)))
         }
     }
 

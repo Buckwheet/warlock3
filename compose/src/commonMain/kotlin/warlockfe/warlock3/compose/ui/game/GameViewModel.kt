@@ -484,7 +484,7 @@ class GameViewModel(
     // tree from this; where each window docks is the layout JSON's business (with the
     // game-announced location as the seed for windows the JSON does not know).
     private val _windowUiStates = MutableStateFlow<List<WindowUiState>>(emptyList())
-    val windowUiStates: StateFlow<List<WindowUiState>> = _windowUiStates.asStateFlow()
+    override val windowUiStates: StateFlow<List<WindowUiState>> = _windowUiStates.asStateFlow()
 
     // Completed once the saved window layout has been restored into the dock lists (also on a
     // failed restore - see restoreWindowLayoutOnConnect). A Deferred rather than a resettable
