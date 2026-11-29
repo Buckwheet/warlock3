@@ -32,6 +32,10 @@ class TelemetryCollectorsTest {
                 "heap.postGcLiveHistoryMb",
                 "process.committedMb",
                 "process.offHeapGapMb",
+                "buffers.direct.capacityMb",
+                "buffers.direct.count",
+                "buffers.mapped.capacityMb",
+                "buffers.mapped.count",
             ),
             snapshot.keys.toSet(),
         )
