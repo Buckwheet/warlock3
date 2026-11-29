@@ -8,8 +8,10 @@ import warlockfe.warlock3.compose.ui.game.PanelSource
 import warlockfe.warlock3.core.client.PanelObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertSame
+import kotlin.test.assertTrue
 
 /** A panel source the test drives: its character name and each panel's objects are flows it holds. */
 internal class FakePanelSource(
@@ -211,13 +213,13 @@ class GroupLeaderTest {
             val sources = mutableMapOf<GameState, FakePanelSource>()
             sources[a] = FakePanelSource("A")
             val sourceB = FakePanelSource("B")
-            sourceB.panel("minivitals")
+            sourceB.panel("UberBar")
             sources[b] = sourceB
             val group = groupOf(a, b, sources = sources)
             group.setLeader(a)
             val p = group.siblingPanels().single { it.tab === b }
             assertSame(sourceB.characterName, p.characterName)
-            assertSame(sourceB.panel("minivitals"), p.panels.getValue("minivitals"))
+            assertSame(sourceB.panel("UberBar"), p.panels.getValue("UberBar"))
         }
 
     @Test
@@ -280,5 +282,11 @@ class GroupLeaderTest {
         group.setLeader(a)
         group.closeTab(b)
         assertEquals(listOf(c), group.siblingPanels().map { it.tab })
+    }
+
+    @Test
+    fun `the default group panel is UberBar and not minivitals`() {
+        assertTrue("UberBar" in GROUP_PANEL_IDS)
+        assertFalse("minivitals" in GROUP_PANEL_IDS)
     }
 }

@@ -1580,9 +1580,9 @@ class WindowGroupTabsTest {
                     // The model's characterName is the client's characterName (same instance).
                     assertSame(client.characterName, model.characterName)
                     // The model's panelObjects delegates to the panel's own objects flow (same instance).
-                    assertSame((registry.getOrCreatePanel("minivitals") as ComposePanelState).objects, model.panelObjects("minivitals"))
+                    assertSame((registry.getOrCreatePanel("UberBar") as ComposePanelState).objects, model.panelObjects("UberBar"))
                     // Different panel IDs return different flows (not the same StateFlow).
-                    assertNotSame(model.panelObjects("other"), model.panelObjects("minivitals"))
+                    assertNotSame(model.panelObjects("other"), model.panelObjects("UberBar"))
                 } finally {
                     runCatching { model?.close() }
                     runCatching { client.close() }
@@ -1762,7 +1762,7 @@ class WindowGroupTabsTest {
                     val p = group.siblingPanels(listOf("status")).single()
                     assertSame(siblingClient.characterName, p.characterName)
                     assertEquals(listOf(skin("w1")), p.panels.getValue("status").value)
-                    assertNull(p.panels["minivitals"])
+                    assertNull(p.panels["UberBar"])
                     runCatching { siblingModel.close() }
                     runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
                     siblingClient.close()
