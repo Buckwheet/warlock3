@@ -8,4 +8,5 @@ internal fun registerDefaultCollectors(registry: MetricRegistry) {
     registerOffHeap(registry)
     registerBufferPools(registry)
     registerThreadGroups(registry)
+    registerOpenHandles(registry)
 }
