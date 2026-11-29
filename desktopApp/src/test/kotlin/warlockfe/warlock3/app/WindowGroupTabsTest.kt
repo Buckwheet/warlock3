@@ -1741,4 +1741,81 @@ class WindowGroupTabsTest {
                 }
             }
         }
+
+    @Test
+    fun `a menu disconnect of a sibling removes it from the group projection`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-disconnect-sibling") { container ->
+                val leaderRegistry = container.windowRegistryFactory.create()
+                val siblingRegistry = container.windowRegistryFactory.create()
+                val leaderTab = GameState()
+                val siblingTab = GameState()
+                val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                val leaderClient =
+                    ConnectedClient(container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)))
+                val siblingClient =
+                    ConnectedClient(container.warlockClientFactory.createClient(siblingRegistry, NetworkSocket(Dispatchers.Default)))
+                val job = SupervisorJob()
+                val actions = WindowGroupActions(mutableListOf(group), Any(), CoroutineScope(job + Edt), {}, {})
+                try {
+                    runBlocking { connectTab(container, leaderTab, leaderRegistry, leaderClient) }
+                    val siblingModel = connectTab(container, siblingTab, siblingRegistry, siblingClient)
+                    group.setLeader(leaderTab)
+                    assertEquals(listOf(siblingTab), group.siblingPanels().map { it.tab })
+                    runBlocking { actions.disconnect(siblingTab).join() }
+                    assertIs<GameScreen.ConnectedGameState>(siblingTab.screen)
+                    assertEquals(emptyList<GameState>(), group.siblingPanels().map { it.tab })
+                    assertSame(leaderTab, group.leaderTab)
+                    runCatching { siblingModel.close() }
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
+                } finally {
+                    runCatching {
+                        assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close()
+                        runCatching { siblingClient.close() }
+                        runCatching { leaderClient.close() }
+                    }
+                    job.cancelAndJoin()
+                }
+            }
+        }
+
+    @Test
+    fun `a menu disconnect of the leader leaves no leader and an empty projection`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-disconnect-leader") { container ->
+                val leaderRegistry = container.windowRegistryFactory.create()
+                val siblingRegistry = container.windowRegistryFactory.create()
+                val leaderTab = GameState()
+                val siblingTab = GameState()
+                val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                val leaderClient =
+                    ConnectedClient(container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)))
+                val siblingClient =
+                    ConnectedClient(container.warlockClientFactory.createClient(siblingRegistry, NetworkSocket(Dispatchers.Default)))
+                val job = SupervisorJob()
+                val actions = WindowGroupActions(mutableListOf(group), Any(), CoroutineScope(job + Edt), {}, {})
+                try {
+                    runBlocking { connectTab(container, leaderTab, leaderRegistry, leaderClient) }
+                    val siblingModel = connectTab(container, siblingTab, siblingRegistry, siblingClient)
+                    group.setLeader(leaderTab)
+                    runBlocking { actions.disconnect(leaderTab).join() }
+                    assertSame(leaderTab, group.storedLeader)
+                    assertIs<GameScreen.ConnectedGameState>(leaderTab.screen)
+                    assertNull(group.leaderTab)
+                    assertEquals(emptyList<GameState>(), group.siblingPanels().map { it.tab })
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
+                    runCatching { siblingModel.close() }
+                } finally {
+                    runCatching {
+                        assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close()
+                        runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
+                        runCatching { siblingClient.close() }
+                        runCatching { leaderClient.close() }
+                    }
+                    job.cancelAndJoin()
+                }
+            }
+        }
 }
