@@ -36,6 +36,8 @@ class TelemetryCollectorsTest {
                 "buffers.direct.count",
                 "buffers.mapped.capacityMb",
                 "buffers.mapped.count",
+                "threads.total",
+                "threads.byGroup",
             ),
             snapshot.keys.toSet(),
         )

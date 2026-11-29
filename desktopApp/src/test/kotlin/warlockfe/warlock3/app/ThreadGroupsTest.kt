@@ -31,7 +31,7 @@ class ThreadGroupsTest {
     }
 
     @Test
-    fun `the group counts add up to the total`() {
+    fun `the group counts add up to threads total`() {
         val registry = MetricRegistry()
         registerThreadGroups(registry) { names }
         val snapshot = registry.snapshotJson()
@@ -42,7 +42,7 @@ class ThreadGroupsTest {
     }
 
     @Test
-    fun `an empty group is absent not zero`() {
+    fun `an empty group is absent, not 0`() {
         val registry = MetricRegistry()
         registerThreadGroups(registry) { names }
         val snapshot = registry.snapshotJson()
