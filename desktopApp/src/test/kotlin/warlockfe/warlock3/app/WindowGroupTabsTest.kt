@@ -1630,6 +1630,41 @@ class WindowGroupTabsTest {
         }
 
     @Test
+    fun `a running projection observer drops a sibling when only client disconnected changes`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-projection-disconnect") { container ->
+                val leaderRegistry = container.windowRegistryFactory.create()
+                val siblingRegistry = container.windowRegistryFactory.create()
+                val leaderTab = GameState()
+                val siblingTab = GameState()
+                val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                val leaderClient =
+                    ConnectedClient(container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)))
+                val lossy = LossyClient(container.warlockClientFactory.createClient(siblingRegistry, NetworkSocket(Dispatchers.Default)))
+                val leaderModel = connectTab(container, leaderTab, leaderRegistry, leaderClient)
+                val siblingModel = connectTab(container, siblingTab, siblingRegistry, lossy)
+                group.setLeader(leaderTab)
+                val seen = mutableListOf<List<GameState>>()
+                val observer =
+                    CoroutineScope(Dispatchers.Unconfined).launch {
+                        snapshotFlow { group.siblingPanels().map { it.tab } }.collect { seen.add(it) }
+                    }
+                try {
+                    waitUntil(timeoutMillis = 5_000) { seen.isNotEmpty() }
+                    assertEquals(listOf(siblingTab), seen.last())
+                    lossy.lost.value = true
+                    waitUntil(timeoutMillis = 5_000) { seen.last().isEmpty() }
+                    assertIs<GameScreen.ConnectedGameState>(siblingTab.screen)
+                } finally {
+                    observer.cancel()
+                    runCatching { siblingModel.close() }
+                    runCatching { leaderModel.close() }
+                }
+            }
+        }
+
+    @Test
     fun `a connection loss is visible to a plain read before its mirror lands`() =
         runComposeUiTest {
             Dispatchers.setMain(Edt)
