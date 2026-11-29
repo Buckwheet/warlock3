@@ -95,6 +95,7 @@ import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.compose.ui.sge.SgeViewModel
 import warlockfe.warlock3.compose.ui.sge.SgeViewModelFactory
 import warlockfe.warlock3.compose.ui.sge.SgeViewState
+import warlockfe.warlock3.compose.ui.window.ComposePanelState
 import warlockfe.warlock3.core.client.WarlockClient
 import warlockfe.warlock3.core.prefs.PrefsDatabase
 import warlockfe.warlock3.core.prefs.models.AccountEntity
@@ -110,6 +111,7 @@ import warlockfe.warlock3.core.sge.SimuGameCredentials
 import warlockfe.warlock3.core.sge.StoredConnection
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.util.WarlockDirs
+import warlockfe.warlock3.core.window.WindowRegistry
 import warlockfe.warlock3.wrayth.network.NetworkSocket
 import java.awt.EventQueue
 import java.net.InetAddress
@@ -193,6 +195,17 @@ class WindowGroupTabsTest {
 
     private fun GameWindowGroup.tracking(game: GameState): TrackingViewModel =
         ViewModelProvider.create(viewModelStoreOwner(game), ViewModelProvider.NewInstanceFactory()).get(TrackingViewModel::class)
+
+    /** Connects [tab] on [registry] over [client], as the game's own factory does, and returns the view model it shows. */
+    private suspend fun connectTab(
+        container: AppContainer,
+        tab: GameState,
+        registry: WindowRegistry,
+        client: WarlockClient,
+    ): GameViewModel {
+        container.gameViewModelFactory.connect(client, "key", registry, tab)
+        return assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
+    }
 
     private fun twoTabs(bounds: TabWindowBounds = TabWindowBounds { _, _ -> }): Pair<GameWindowGroup, List<GameState>> {
         val tabs = List(2) { GameState() }
@@ -1504,4 +1517,58 @@ class WindowGroupTabsTest {
         assertNull(menu.openMenu)
         assertTrue(clicked)
     }
+
+    @Test
+    fun `a connected tab exposes its client's character name and the panel's own flow`() =
+        androidx.compose.ui.test.v2.runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            var model: GameViewModel? = null
+            withGameApp("warlock-tab-panel-source") { container ->
+                val registry = container.windowRegistryFactory.create()
+                val client = ConnectedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
+                try {
+                    val tab = GameState()
+                    val other = GameState()
+                    val group = GameWindowGroup(1, tab).apply { addTab(other, select = false) }
+                    val job = SupervisorJob()
+                    val actions = WindowGroupActions(mutableListOf(group), Any(), CoroutineScope(job + Edt), {}, {})
+                    val windowScope =
+                        object : DecoratedWindowScope {
+                            override val state = DecoratedWindowState.of()
+                        }
+                    model = connectTab(container, tab, registry, client)
+                    setContent {
+                        if (group.activeTab === tab) {
+                            windowScope.WarlockApp(
+                                title = "Warlock - test",
+                                warlockVersion = "test",
+                                appContainer = container,
+                                gameState = tab,
+                                games = group.tabs,
+                                openNewWindow = {},
+                                openNewTab = {},
+                                goToDashboard = { actions.goToDashboard(tab) },
+                                disconnect = { actions.disconnect(tab) },
+                                showUpdateDialog = {},
+                                sgeSettings = SgeSettings("localhost", 1, ByteArray(0), secure = false),
+                                viewModelStoreProvider = group.navigationProvider(tab),
+                                titleBarContent = { menus, dashboard -> TestTitleBar(menus, dashboard) },
+                                content = {},
+                            )
+                        }
+                    }
+                    waitForIdle()
+
+                    // The model's characterName is the client's characterName (same instance).
+                    assertSame(client.characterName, model.characterName)
+                    // The model's panelObjects delegates to the panel's own objects flow (same instance).
+                    assertSame((registry.getOrCreatePanel("minivitals") as ComposePanelState).objects, model.panelObjects("minivitals"))
+                    // Different panel IDs return different flows (not the same StateFlow).
+                    assertNotSame(model.panelObjects("other"), model.panelObjects("minivitals"))
+                } finally {
+                    runCatching { model?.close() }
+                    runCatching { client.close() }
+                }
+            }
+        }
 }

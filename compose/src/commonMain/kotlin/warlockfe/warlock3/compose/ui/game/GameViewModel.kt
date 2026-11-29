@@ -177,7 +177,8 @@ class GameViewModel(
     // Told the names of the scripts a reconnect stopped, once the game that replaced this one is up.
     private val onReconnectStoppedScripts: suspend (names: List<String>) -> Unit = {},
 ) : ViewModel(),
-    MacroHandler {
+    MacroHandler,
+    PanelSource {
     private val logger = Logger.withTag("GameViewModel")
 
     val entryTextState = TextFieldState()
@@ -547,6 +548,10 @@ class GameViewModel(
     private var historySize = ClientSettingRepository.DEFAULT_HISTORY_SIZE
 
     val disconnected = client.disconnected
+
+    override val characterName: StateFlow<String?> get() = client.characterName
+
+    override fun panelObjects(id: String): StateFlow<List<PanelObject>> = (windowRegistry.getOrCreatePanel(id) as ComposePanelState).objects
 
     val canReconnect: Boolean = reconnectAction != null
 
