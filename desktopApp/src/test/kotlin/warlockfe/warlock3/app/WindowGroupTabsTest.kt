@@ -2463,5 +2463,4 @@ class WindowGroupTabsTest {
                 }
             }
         }
-
 }
