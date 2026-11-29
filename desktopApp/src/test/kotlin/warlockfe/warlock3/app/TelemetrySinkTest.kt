@@ -80,56 +80,66 @@ class TelemetrySinkTest {
         }
     }
 
-    private fun streamSnapshot(tag: String = "main", runId: Long, topOps: String = "say") =
-        StreamProfileSnapshot(
-            tag = tag,
-            ops = 10,
-            windowMs = 5_000,
-            avgWaitMs = 0.5,
-            maxWaitMs = 2.0,
-            avgExecMs = 0.1,
-            maxExecMs = 1.0,
-            peakDepth = 3,
-            topOps = topOps,
-            runId = runId,
-            flushCount = 1,
-            avgFlushMs = 0.4,
-            maxFlushMs = 0.9,
-        )
+    private fun streamSnapshot(
+        tag: String = "main",
+        runId: Long,
+        topOps: String = "say",
+    ) = StreamProfileSnapshot(
+        tag = tag,
+        ops = 10,
+        windowMs = 5_000,
+        avgWaitMs = 0.5,
+        maxWaitMs = 2.0,
+        avgExecMs = 0.1,
+        maxExecMs = 1.0,
+        peakDepth = 3,
+        topOps = topOps,
+        runId = runId,
+        flushCount = 1,
+        avgFlushMs = 0.4,
+        maxFlushMs = 0.9,
+    )
 
-    private fun streamStallEvent(tag: String = "main", runId: Long) =
-        StreamStallEvent(
-            tag = tag,
-            label = "say",
-            waitedMs = 22.5,
-            queueDepth = 4,
-            timestamp = "2026-11-26T00:00:01Z",
-            runId = runId,
-        )
+    private fun streamStallEvent(
+        tag: String = "main",
+        runId: Long,
+    ) = StreamStallEvent(
+        tag = tag,
+        label = "say",
+        waitedMs = 22.5,
+        queueDepth = 4,
+        timestamp = "2026-11-26T00:00:01Z",
+        runId = runId,
+    )
 
-    private fun feedReport(tag: String = "main", runId: Long) =
-        FeedProfileSnapshot(
-            tag = tag,
-            lines = 10,
-            chars = 250L,
-            events = 12,
-            windowMs = 5_000,
-            avgParseUs = 120.5,
-            maxParseMs = 3.5,
-            avgDispatchUs = 80.25,
-            maxDispatchMs = 2.0,
-            runId = runId,
-        )
+    private fun feedReport(
+        tag: String = "main",
+        runId: Long,
+    ) = FeedProfileSnapshot(
+        tag = tag,
+        lines = 10,
+        chars = 250L,
+        events = 12,
+        windowMs = 5_000,
+        avgParseUs = 120.5,
+        maxParseMs = 3.5,
+        avgDispatchUs = 80.25,
+        maxDispatchMs = 2.0,
+        runId = runId,
+    )
 
-    private fun feedStallEvent(tag: String = "main", runId: Long, detail: String = "chars=40 events=1") =
-        FeedStallEvent(
-            tag = tag,
-            stage = "parse",
-            durationMs = 22.5,
-            detail = detail,
-            timestamp = "2026-11-26T00:00:02Z",
-            runId = runId,
-        )
+    private fun feedStallEvent(
+        tag: String = "main",
+        runId: Long,
+        detail: String = "chars=40 events=1",
+    ) = FeedStallEvent(
+        tag = tag,
+        stage = "parse",
+        durationMs = 22.5,
+        detail = detail,
+        timestamp = "2026-11-26T00:00:02Z",
+        runId = runId,
+    )
 
     @Test
     fun `each report and stall becomes one events jsonl line with its kind`() {
