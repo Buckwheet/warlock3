@@ -4,11 +4,11 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import java.time.Instant
-import kotlin.test.assertEquals
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -27,10 +27,11 @@ class TelemetryRecordTest {
 
     @Test
     fun `telemetryLine keeps the body and drops a body key that shadows a header`() {
-        val body = buildJsonObject {
-            put("windows", 2)
-            put("seq", 99)
-        }
+        val body =
+            buildJsonObject {
+                put("windows", 2)
+                put("seq", 99)
+            }
         val line = telemetryLine(1L, 2L, 7L, 0L, body)
         val parsed = Json.parseToJsonElement(line) as JsonObject
         assertEquals(2, parsed["windows"]!!.jsonPrimitive.content.toInt())
@@ -39,10 +40,11 @@ class TelemetryRecordTest {
 
     @Test
     fun `NaN and infinity are written as JSON null`() {
-        val body = buildJsonObject {
-            put("fps", Double.NaN.toTelemetryJson())
-            put("frameMaxMs", Double.POSITIVE_INFINITY.toTelemetryJson())
-        }
+        val body =
+            buildJsonObject {
+                put("fps", Double.NaN.toTelemetryJson())
+                put("frameMaxMs", Double.POSITIVE_INFINITY.toTelemetryJson())
+            }
         val line = telemetryLine(1L, 2L, 3L, 0L, body)
         assertFalse(line.contains("NaN"))
         assertFalse(line.contains("Infinity"))
@@ -53,9 +55,10 @@ class TelemetryRecordTest {
 
     @Test
     fun `a null number is a JSON null key, not zero`() {
-        val body = buildJsonObject {
-            put("gcDeltaCount", (null as Number?).toTelemetryJson())
-        }
+        val body =
+            buildJsonObject {
+                put("gcDeltaCount", (null as Number?).toTelemetryJson())
+            }
         val line = telemetryLine(1L, 2L, 3L, 0L, body)
         val parsed = Json.parseToJsonElement(line) as JsonObject
         assertTrue(parsed.containsKey("gcDeltaCount"))

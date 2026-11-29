@@ -11,15 +11,22 @@ import java.time.Instant
 internal const val TELEMETRY_SCHEMA_VERSION = 1
 
 /** One JSON object per line. Header keys come first; a body key with the same name is ignored. */
-internal fun telemetryLine(pid: Long, runId: Long, seq: Long, epochMs: Long, body: JsonObject): String {
-    val header = buildJsonObject {
-        put("schemaVersion", TELEMETRY_SCHEMA_VERSION)
-        put("pid", pid)
-        put("runId", runId)
-        put("seq", seq)
-        put("tsEpochMs", epochMs)
-        put("tsIso", Instant.ofEpochMilli(epochMs).toString())
-    }
+internal fun telemetryLine(
+    pid: Long,
+    runId: Long,
+    seq: Long,
+    epochMs: Long,
+    body: JsonObject,
+): String {
+    val header =
+        buildJsonObject {
+            put("schemaVersion", TELEMETRY_SCHEMA_VERSION)
+            put("pid", pid)
+            put("runId", runId)
+            put("seq", seq)
+            put("tsEpochMs", epochMs)
+            put("tsIso", Instant.ofEpochMilli(epochMs).toString())
+        }
     return JsonObject(header + body.filterKeys { it !in header.keys }).toString()
 }
 
