@@ -63,14 +63,14 @@ class ThreadCpuCollectorTest {
         val names = (1L..7L).associateWith { "t$it" }
         val collector = TopThreadCpu(FakeThreadCpuSource(ids, cpu, names))
         val result = collector.sample()
-        val names_ =
+        val namesOut =
             result.map {
                 it.jsonObject
                     .getValue("name")
                     .jsonPrimitive.content
             }
-        assertFalse(names_.contains("t6"))
-        assertFalse(names_.contains("t7"))
+        assertFalse(namesOut.contains("t6"))
+        assertFalse(namesOut.contains("t7"))
     }
 
     @Test
@@ -80,14 +80,14 @@ class ThreadCpuCollectorTest {
         val names = mapOf(1L to "alive", 2L to "dead", 3L to "alive2")
         val collector = TopThreadCpu(FakeThreadCpuSource(ids, cpu, names))
         val result = collector.sample()
-        val names_ =
+        val namesOut =
             result.map {
                 it.jsonObject
                     .getValue("name")
                     .jsonPrimitive.content
             }
-        assertFalse(names_.contains("dead"))
-        assertTrue(names_.contains("alive"))
+        assertFalse(namesOut.contains("dead"))
+        assertTrue(namesOut.contains("alive"))
     }
 
     @Test
