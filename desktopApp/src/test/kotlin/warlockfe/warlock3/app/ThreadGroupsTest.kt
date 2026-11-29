@@ -6,12 +6,13 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class ThreadGroupsTest {
-    private val names = listOf(
-        "telemetry-writer",
-        "telemetry-reader",
-        "DefaultDispatcher-worker-1",
-        "main",
-    )
+    private val names =
+        listOf(
+            "telemetry-writer",
+            "telemetry-reader",
+            "DefaultDispatcher-worker-1",
+            "main",
+        )
 
     @Test
     fun `threads are grouped by the first matching prefix`() {
