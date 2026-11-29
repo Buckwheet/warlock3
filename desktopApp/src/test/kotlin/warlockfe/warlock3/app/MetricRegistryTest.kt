@@ -2,12 +2,12 @@ package warlockfe.warlock3.app
 
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
-import java.util.concurrent.atomic.AtomicLong
 
 class MetricRegistryTest {
     @Test
@@ -52,7 +52,7 @@ class MetricRegistryTest {
     fun `tag order does not make a second series`() {
         assertEquals(
             seriesKey("n", mapOf("b" to "2", "a" to "1")),
-            seriesKey("n", mapOf("a" to "1", "b" to "2"))
+            seriesKey("n", mapOf("a" to "1", "b" to "2")),
         )
     }
 
