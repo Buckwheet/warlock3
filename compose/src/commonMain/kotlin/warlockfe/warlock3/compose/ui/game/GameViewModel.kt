@@ -590,7 +590,7 @@ class GameViewModel(
     }
 
     override val menuData: StateFlow<WarlockMenuData?> =
-        client.menuData.map { it }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+        client.menuData.map<WarlockMenuData, WarlockMenuData?> { it }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /**
      * Observe a per-character flow, switching whenever the connected character changes and emitting
