@@ -1,5 +1,7 @@
 SIZE_GUARD_MAX: 700
 # Step 14c: performance telemetry an LLM poller can read, including the group UberBar mirror   [spec v1, owner request 2026-11-29; builds on 14b]
+> **Rebased onto #16 (2026-11-29):** the general telemetry platform (`16-llm-telemetry-platform.md`) now owns the JSON snapshot, the incremental streams, the registry and the alerts. Build #16 first; this ticket then shrinks to registering the group UberBar mirror's metrics (decision 3 below) through #16's registry plus its tests and doc rows. Decisions 2 and 4 (the standalone JSON file and the CSV columns) are superseded by #16 P1.
+
 ## Problem
 `docs/PERFORMANCE_MONITORING.md` tells investigating agents how to read live telemetry. Today that surface has two gaps for an automated poller, and a third once 14b lands:
 1. **Only the CSV is machine-readable.** `perf-<pid>.csv` (every 5 s while profiling, schema in `PerformanceMonitor.csvHeader`) carries `windows,tabs,connected`, heap, threads, GC and `fps,frameMaxMs`. The richer data (last stream-queue reports and stalls, last feed/parse reports and stalls, peaks) exists only in `PerformanceMonitor.formatReport()`, which a human reaches through Help -> Performance... -> Copy report, or an agent scrapes from the `Perf` log line. A poller cannot read it.
