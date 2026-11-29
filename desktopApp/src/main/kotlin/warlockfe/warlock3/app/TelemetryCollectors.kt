@@ -9,4 +9,5 @@ internal fun registerDefaultCollectors(registry: MetricRegistry) {
     registerBufferPools(registry)
     registerThreadGroups(registry)
     registerOpenHandles(registry)
+    registerGcRate(registry)
 }
