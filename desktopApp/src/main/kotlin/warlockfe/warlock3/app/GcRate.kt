@@ -55,6 +55,9 @@ private fun readAllocatedBytesLocal(): Long? {
     return bean.allThreadIds.sumOf { bean.getThreadAllocatedBytes(it) }.coerceAtLeast(0)
 }
 
-internal fun registerGcRate(registry: MetricRegistry, rate: GcRate = GcRate(allocatedBytes = ::readAllocatedBytesLocal)) {
+internal fun registerGcRate(
+    registry: MetricRegistry,
+    rate: GcRate = GcRate(allocatedBytes = ::readAllocatedBytesLocal),
+) {
     registry.jsonGauge("gc.rate") { rate.read() }
 }
