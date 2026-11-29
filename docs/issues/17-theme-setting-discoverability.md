@@ -1,6 +1,6 @@
 # Issue #17: The theme setting (Auto / Dark / Light) is hard to find
 
-> **Status: STUB, filed 2026-11-29 from the owner's report. Not started. Design decisions are open; do not implement from this stub.**
+> **Status: WITHDRAWN 2026-11-29. The owner found the setting (General Settings, "Select theme") and does not want it changed. Kept for the record only; do not implement.**
 
 ## Problem
 The owner could not find where to switch from the current (white) look to the dark theme and wondered if the control was not exposed. It is exposed, but poorly discoverable. On the desktop it is the "Select theme" radio group on the **General Settings** page (`compose/src/jvmMain/kotlin/warlockfe/warlock3/compose/desktop/ui/settings/DesktopGeneralSettingsView.kt`, around lines 236-246), near the bottom of a long page below the script-directory list, labelled with the raw enum names `AUTO`, `DARK`, `LIGHT` (`ThemeSetting.entries`, `core/.../prefs/ThemeSetting.kt`). There is no preview and no menu entry. The default is `AUTO`, which follows the operating system, so with Windows in light mode the app is white and nothing hints that a dark theme exists.
