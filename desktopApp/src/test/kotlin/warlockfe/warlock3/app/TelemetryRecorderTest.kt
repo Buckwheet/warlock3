@@ -88,4 +88,83 @@ class TelemetryRecorderTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `snapshot json is rewritten after each sample`() {
+        val dir = Files.createTempDirectory("telemetry-recorder-test").toFile()
+        try {
+            val recorder = TelemetryRecorder(dir, pid = 4242)
+            recorder.runStarted(7)
+            recorder.recordSample(buildJsonObject { put("windows", 3) })
+            recorder.recordSample(buildJsonObject { put("windows", 4) })
+            assertTrue(recorder.flush(5000))
+
+            val snapshot = Json.parseToJsonElement(java.io.File(dir, "snapshot.json").readText()) as JsonObject
+            assertTrue(snapshot.containsKey("schemaVersion"))
+            assertTrue(snapshot.containsKey("pid"))
+            assertTrue(snapshot.containsKey("runId"))
+            assertEquals(2L, long(snapshot, "seq"))
+            assertEquals(5000L, long(snapshot, "intervalMs"))
+            assertTrue(snapshot["writtenAtEpochMs"] is JsonPrimitive)
+            assertTrue((snapshot["writtenAtEpochMs"] as JsonPrimitive).content.toLongOrNull() != null)
+            val lastSeq = snapshot["lastSeq"] as JsonObject
+            assertEquals(2L, long(lastSeq, "samples"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `snapshot lastSeq matches the samples file`() {
+        val dir = Files.createTempDirectory("telemetry-recorder-test").toFile()
+        try {
+            val recorder = TelemetryRecorder(dir, pid = 4242)
+            recorder.runStarted(7)
+            recorder.recordSample(buildJsonObject { put("windows", 3) })
+            recorder.recordSample(buildJsonObject { put("windows", 4) })
+            assertTrue(recorder.flush(5000))
+
+            val samples = readLines(java.io.File(dir, "samples.jsonl"))
+            val snapshot = Json.parseToJsonElement(java.io.File(dir, "snapshot.json").readText()) as JsonObject
+            val lastSeq = snapshot["lastSeq"] as JsonObject
+            assertEquals(long(samples.last(), "seq"), long(lastSeq, "samples"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `snapshot json carries the latest sample body`() {
+        val dir = Files.createTempDirectory("telemetry-recorder-test").toFile()
+        try {
+            val recorder = TelemetryRecorder(dir, pid = 4242)
+            recorder.runStarted(7)
+            recorder.recordSample(buildJsonObject { put("windows", 3) })
+            recorder.recordSample(buildJsonObject { put("windows", 42) })
+            assertTrue(recorder.flush(5000))
+
+            val snapshot = Json.parseToJsonElement(java.io.File(dir, "snapshot.json").readText()) as JsonObject
+            val latest = snapshot["latestSample"] as JsonObject
+            assertEquals(42L, long(latest, "windows"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `no temp file is left next to snapshot json`() {
+        val dir = Files.createTempDirectory("telemetry-recorder-test").toFile()
+        try {
+            val recorder = TelemetryRecorder(dir, pid = 4242)
+            recorder.runStarted(7)
+            recorder.recordSample(buildJsonObject { put("windows", 3) })
+            recorder.recordEvent("stream_stall", buildJsonObject { put("ms", 1) })
+            assertTrue(recorder.flush(5000))
+
+            val names = dir.listFiles()!!.map { it.name }.toSet()
+            assertEquals(setOf("samples.jsonl", "events.jsonl", "snapshot.json"), names)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
