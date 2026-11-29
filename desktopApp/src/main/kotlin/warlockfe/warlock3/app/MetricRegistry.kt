@@ -68,7 +68,10 @@ internal class MetricRegistry(
         }
 
     /** A collector declares whether the platform can read its metric. Shown as a flag, never as 0. */
-    fun declareCapability(name: String, available: Boolean) = synchronized(lock) { capabilities[name] = available }
+    fun declareCapability(
+        name: String,
+        available: Boolean,
+    ) = synchronized(lock) { capabilities[name] = available }
 
     internal fun capabilitiesJson(): JsonObject = synchronized(lock) { JsonObject(capabilities.mapValues { JsonPrimitive(it.value) }) }
 
