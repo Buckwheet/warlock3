@@ -39,6 +39,7 @@ class TelemetryCollectorsTest {
                 "threads.total",
                 "threads.byGroup",
                 "process.openHandles",
+                "gc.rate",
             ),
             snapshot.keys.toSet(),
         )
