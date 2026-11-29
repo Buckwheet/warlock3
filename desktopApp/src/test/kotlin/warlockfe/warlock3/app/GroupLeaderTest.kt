@@ -2,10 +2,12 @@ package warlockfe.warlock3.app
 
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.runBlocking
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.game.PanelSource
 import warlockfe.warlock3.core.client.PanelObject
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 
@@ -103,4 +105,52 @@ class GroupLeaderTest {
         group2.setLeader(a)
         assertNull(group2.leaderTab)
     }
+
+    @Test
+    fun `closing the leader tab releases the stored leader`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B")
+            val group = groupOf(a, b, sources = sources)
+            group.setLeader(a)
+            group.closeTab(a)
+            assertNull(group.storedLeader)
+            assertNull(group.leaderTab)
+        }
+
+    @Test
+    fun `closing a sibling keeps the leader`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B")
+            val group = groupOf(a, b, sources = sources)
+            group.setLeader(a)
+            group.closeTab(b)
+            assertSame(a, group.storedLeader)
+        }
+
+    @Test
+    fun `closeTabs releases the stored leader before the first close runs`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B")
+            val group = groupOf(a, b, sources = sources)
+            group.setLeader(a)
+            var closes = 0
+            group.closeTabs { tab ->
+                assertNull(group.storedLeader)
+                closes++
+            }
+            assertEquals(2, closes)
+            assertNull(group.storedLeader)
+        }
 }

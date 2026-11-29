@@ -176,6 +176,7 @@ internal class GameWindowGroup(
         val index = tabs.indexOf(game)
         if (index < 0) return tabs.isEmpty()
         tabs.removeAt(index)
+        if (chosenLeader === game) chosenLeader = null
         clearStore(game)
         dockHosts.remove(game)
         if (game === activeTab) {
@@ -189,6 +190,7 @@ internal class GameWindowGroup(
 
     suspend fun closeTabs(close: suspend (GameState) -> Unit) {
         closing = true
+        chosenLeader = null
         val toClose = tabs.toList()
         val released = toClose.flatMap { clearStore(it) }
         toClose.forEach { close(it) }
