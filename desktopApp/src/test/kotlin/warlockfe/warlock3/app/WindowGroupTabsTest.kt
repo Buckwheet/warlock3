@@ -1657,4 +1657,47 @@ class WindowGroupTabsTest {
                 assertTrue(model.connectionLost)
             }
         }
+
+    @Test
+    fun `the default panel source is none for a tab that is not connected`() {
+        assertNull(defaultPanelSource(GameState()))
+    }
+
+    @Test
+    fun `the default panel source is a live tab's own view model`() =
+        androidx.compose.ui.test.v2.runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-panel-source-live") { container ->
+                val tab = GameState()
+                val registry = container.windowRegistryFactory.create()
+                val client = ConnectedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
+                try {
+                    val model = connectTab(container, tab, registry, client)
+                    assertSame(model, defaultPanelSource(tab))
+                } finally {
+                    runCatching { (tab.screen as? GameScreen.ConnectedGameState)?.viewModel?.close() }
+                    runCatching { client.close() }
+                }
+            }
+        }
+
+    @Test
+    fun `the default panel source drops a tab whose connection is lost, before any snapshot update`() =
+        androidx.compose.ui.test.v2.runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-panel-source-loss") { container ->
+                val tab = GameState()
+                val registry = container.windowRegistryFactory.create()
+                val client = LossyClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
+                try {
+                    connectTab(container, tab, registry, client)
+                    client.lost.value = true
+                    assertNull(defaultPanelSource(tab))
+                    assertIs<GameScreen.ConnectedGameState>(tab.screen)
+                } finally {
+                    runCatching { (tab.screen as? GameScreen.ConnectedGameState)?.viewModel?.close() }
+                    runCatching { client.close() }
+                }
+            }
+        }
 }

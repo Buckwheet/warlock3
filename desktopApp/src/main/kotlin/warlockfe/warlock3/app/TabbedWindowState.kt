@@ -27,6 +27,7 @@ import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.WindowBounds
 import warlockfe.warlock3.compose.storeKeys
+import warlockfe.warlock3.compose.ui.game.PanelSource
 import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
 
 /** One game window's view-model store, held outside the window, which has no host of its own. */
@@ -48,6 +49,7 @@ internal class GameWindowGroup(
     val id: Long,
     initialTab: GameState,
     val bounds: TabWindowBounds = TabWindowBounds { _, _ -> },
+    internal val panelSourceOf: (GameState) -> PanelSource? = ::defaultPanelSource,
 ) {
     val tabs = mutableStateListOf(initialTab)
     var activeTab by mutableStateOf(initialTab)
