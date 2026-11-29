@@ -1,10 +1,10 @@
 package warlockfe.warlock3.app
 
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
-import kotlinx.serialization.json.JsonPrimitive
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -106,8 +106,20 @@ class MetricRegistryHistogramTest {
         val reg = MetricRegistry()
         val h = reg.histogram("lat")
         repeat(10) { h.record(1.0) }
-        assertEquals(10L, reg.snapshotJson()["lat"]!!.jsonObject["count"]!!.jsonPrimitive.long)
-        assertEquals(0L, reg.snapshotJson()["lat"]!!.jsonObject["count"]!!.jsonPrimitive.long)
+        assertEquals(
+            10L,
+            reg
+                .snapshotJson()["lat"]!!
+                .jsonObject["count"]!!
+                .jsonPrimitive.long,
+        )
+        assertEquals(
+            0L,
+            reg
+                .snapshotJson()["lat"]!!
+                .jsonObject["count"]!!
+                .jsonPrimitive.long,
+        )
     }
 
     @Test

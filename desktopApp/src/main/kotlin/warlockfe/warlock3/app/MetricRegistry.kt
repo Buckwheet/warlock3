@@ -1,11 +1,11 @@
 package warlockfe.warlock3.app
 
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.JsonPrimitive
 import java.util.concurrent.atomic.AtomicLong
 
 internal const val MAX_METRIC_SERIES = 500 // ASSUMED default from issue #16 decision 5
@@ -91,7 +91,12 @@ internal class MetricRegistry(
     }
 }
 
-private fun HistogramSummary.toJson(): JsonObject = buildJsonObject {
-    put("count", count); put("min", min.toTelemetryJson()); put("p50", p50.toTelemetryJson())
-    put("p95", p95.toTelemetryJson()); put("p99", p99.toTelemetryJson()); put("max", max.toTelemetryJson())
-}
+private fun HistogramSummary.toJson(): JsonObject =
+    buildJsonObject {
+        put("count", count)
+        put("min", min.toTelemetryJson())
+        put("p50", p50.toTelemetryJson())
+        put("p95", p95.toTelemetryJson())
+        put("p99", p99.toTelemetryJson())
+        put("max", max.toTelemetryJson())
+    }
