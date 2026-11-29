@@ -2503,7 +2503,10 @@ class GameDockingTest {
             var stored: String? = null
             backgroundScope.launch {
                 session.saveArrangement(
-                    { stored = it; true },
+                    {
+                        stored = it
+                        true
+                    },
                     { true },
                     acceptConditional,
                 )

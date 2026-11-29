@@ -836,8 +836,7 @@ internal class GameDockSession {
         copy(windows = windows.map { it.placedAt(placedById[it.id]) })
 
     /** Mirror windows never reach the saved layout: a closed mirror must not come back as a placeholder after restart. */
-    private fun PersistedApplicationLayout.withoutMirrors() =
-        copy(windows = windows.mapNotNull { it.withoutMirrors() })
+    private fun PersistedApplicationLayout.withoutMirrors() = copy(windows = windows.mapNotNull { it.withoutMirrors() })
 
     private fun PersistedWindow.withoutMirrors(): PersistedWindow? {
         val newRoot = root?.withoutMirrors()
@@ -849,10 +848,13 @@ internal class GameDockSession {
 
     private fun PersistedNode.withoutMirrors(): PersistedNode? =
         when (this) {
-            is PersistedNode.Leaf ->
+            is PersistedNode.Leaf -> {
                 if (dockableId.startsWith(GROUP_MIRROR_PREFIX)) null else this
+            }
 
-            is PersistedNode.Anchor -> this
+            is PersistedNode.Anchor -> {
+                this
+            }
 
             is PersistedNode.Tabs -> {
                 val kept = tabs.filterNot { it.dockableId.startsWith(GROUP_MIRROR_PREFIX) }
