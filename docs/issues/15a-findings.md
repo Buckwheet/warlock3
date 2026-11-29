@@ -63,3 +63,28 @@ Which layer wins (first non-null in the list wins, per attribute):
 Story window uses presets['default'] (166: GameView.kt:115; HEAD: WindowRegistryImpl.kt:445-450).
 
 Rows for the other text windows: they use the same "default" unless a window setting overrides it. That override is UNVERIFIED until Q1's WindowSettingsEntity read is confirmed (see slice 2 doc).
+
+## Q3b: bars, panels, chrome, scrollbar, command input
+
+| Element | 166 value + cite | HEAD light + cite | HEAD dark + cite |
+|---|---|---|---|
+| health bar | #800000 (skin.json:8) | #D33F3C (skin.json:24) | #E0524F (skin.json:24) |
+| health2 bar | #800000 (skin.json:19) | #D33F3C (skin.json:35) | #E0524F (skin.json:35) |
+| health background | #888888 (skin.json:9) | #C6C6BE (skin.json:25) | #2C2F34 (skin.json:25) |
+| mana bar | #0000FF (skin.json:31) | #2A6FC2 (skin.json:47) | #2D7DD2 (skin.json:47) |
+| mana background | #888888 (skin.json:32) | #C6C6BE (skin.json:48) | #2C2F34 (skin.json:48) |
+| stamina bar | #D0982F (skin.json:41) | #C9930F (skin.json:59) | #F2C039 (skin.json:59) |
+| stamina background | #888888 (skin.json:42) | #C6C6BE (skin.json:60) | #2C2F34 (skin.json:60) |
+| spirit bar | #CCCCCC (skin.json:52) | #7E54C8 (skin.json:71) | #9B72E0 (skin.json:71) |
+| spirit background | #888888 (skin.json:53) | #C6C6BE (skin.json:72) | #2C2F34 (skin.json:72) |
+| progressBar | UNVERIFIED: 166 skin.json has no `progressBar` key (grep -iE "progressBar|roundtime|casttime|scrollbar|gameChrome|indicator" on 3.0.166 skin.json returned no matches) | #546E8C bar / #C6C6BE bg (skin.json:88-89), color #FFFFFF (skin.json:87) | #7C97B6 bar / #2C2F34 bg (skin.json:88-89), color #FFFFFF (skin.json:87) |
+| roundtime | UNVERIFIED: 166 skin.json has no `roundtime` key (same grep result) | bar #E03C31 / color #E03C31 (skin.json:92-93) | bar #C5483F / color #CF6259 (skin.json:92-93) |
+| casttime | UNVERIFIED: 166 skin.json has no `casttime` key (same grep result) | bar #3871B7 / color #3871B7 (skin.json:96-97) | bar #3F7CC5 / color #5B9BD6 (skin.json:96-97) |
+| gameChrome panel background | UNVERIFIED: 166 skin.json has no `gameChrome` key (same grep result) | #FCFCFD (skin.json:288) | #1B1E24 (skin.json:288) |
+| gameChrome entryBackground (command input) | UNVERIFIED: 166 skin.json has no `gameChrome` key (same grep result) | #FFFFFF (skin.json:300); confirmed as the command-input default background via `grep -rn entryBackground compose/src` -> DesktopWarlockEntry.kt:118 `?: gameChrome.entryBackground` (GameChrome.kt:103) | #0A0C0F (skin.json:300); same cite |
+| scrollbar gutter | UNVERIFIED: 166 skin.json has no `scrollbar` key (same grep result) | #808080 (skin.json:314), ScrollbarSkinColors.kt default track #1A808080 | #808080 (skin.json:314), ScrollbarSkinColors.kt default track #1A808080 |
+| scrollbar thumb | UNVERIFIED: 166 skin.json has no `scrollbar` key (same grep result) | #E6000000 (skin.json:315); ScrollbarSkinColors.kt default thumb #59808080 | #E6D8D2C4 (skin.json:315); ScrollbarSkinColors.kt default thumb #59808080 |
+| window chrome (Jewel) | JewelTheme.lightThemeDefinition()/darkThemeDefinition(), no custom colors (Main.kt:319-323); no WindowChrome file (`git grep -l WindowChrome 3.0.166` returned nothing) | Jewel panel background + Jewel border normal + Jewel content color, via WarlockWindowChrome.kt (background = JewelTheme.globalColors.panelBackground; border = JewelTheme.globalColors.borders.normal; content = JewelTheme.contentColor) | same (dark: Jewel dark theme) |
+| time bars (TimeBarColors.kt) | UNVERIFIED: 166 has no roundtime/casttime skin keys; 166 does not have TimeBarColors.kt | light: roundTime bar/text #E03C31, castTime bar #3871B7 / text #3871B7; fallbacks roundtimeBarOnDark/roundtimeTextOnDark/castBarOnDark/castTextOnDark in TimeBarColors.kt; resolved against entryBackground luminance (TimeBarColors.kt) | dark: roundTime bar #C5483F / text #CF6259, castTime bar #3F7CC5 / text #5B9BD6 (TimeBarColors.kt fallbacks mirror skin.json:92-93,96-97) |
+
+Notes: HEAD health2 bar/background (skin.json:35-36) are identical to health (skin.json:24-25), confirmed by re-reading. ScrollbarSkinColors.kt: gutter/thumb resolved via `children[name].color.forMode(isDark)`, falling back to IntelliJ track/thumb (#1A808080 / #59808080) when a skin omits the section. TimeBarColors.kt: `timeBarColors(entryBackground)` resolves roundtime/casttime by the entryBackground's luminance, not the app theme.
