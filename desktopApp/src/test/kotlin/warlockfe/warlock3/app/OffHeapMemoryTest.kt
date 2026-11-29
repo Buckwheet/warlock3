@@ -18,7 +18,13 @@ class OffHeapMemoryTest {
             processCommitted = { (1000 * mb).toLong() },
             committedPools = { (300 * mb).toLong() to (200 * mb).toLong() },
         )
-        assertEquals(500.0, registry.read()["process.offHeapGapMb"]!!.jsonPrimitive.content.toDouble())
+        assertEquals(
+            500.0,
+            registry
+                .read()["process.offHeapGapMb"]!!
+                .jsonPrimitive.content
+                .toDouble(),
+        )
     }
 
     @Test
@@ -29,7 +35,13 @@ class OffHeapMemoryTest {
             processCommitted = { (1000 * mb).toLong() },
             committedPools = { (300 * mb).toLong() to (200 * mb).toLong() },
         )
-        assertEquals(1000.0, registry.read()["process.committedMb"]!!.jsonPrimitive.content.toDouble())
+        assertEquals(
+            1000.0,
+            registry
+                .read()["process.committedMb"]!!
+                .jsonPrimitive.content
+                .toDouble(),
+        )
     }
 
     @Test

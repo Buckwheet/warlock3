@@ -6,7 +6,10 @@ private const val MB_BYTES = 1024.0 * 1024.0
 
 /** Process committed virtual memory in bytes, or null. Meaning differs per OS; see docs (P6). */
 internal fun readProcessCommittedBytes(): Long? =
-    (ManagementFactory.getOperatingSystemMXBean() as? com.sun.management.OperatingSystemMXBean)?.committedVirtualMemorySize?.takeIf { it >= 0 }
+    (ManagementFactory.getOperatingSystemMXBean() as? com.sun.management.OperatingSystemMXBean)?.committedVirtualMemorySize?.takeIf {
+        it >=
+            0
+    }
 
 /** Heap committed and non-heap committed, in bytes. */
 internal fun readHeapAndNonHeapCommittedBytes(): Pair<Long, Long> {
