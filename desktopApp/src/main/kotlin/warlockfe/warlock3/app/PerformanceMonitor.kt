@@ -76,6 +76,7 @@ internal class PerformanceMonitor(
     // Runs inside the CSV lock, before the run is revalidated, so a test can park a writer there.
     private val beforeSample: () -> Unit = {},
     private val afterCsvSample: () -> Unit = {},
+    private val telemetry: TelemetrySink = TelemetrySink.Off,
 ) {
     private val lock = Any()
     private val frames = ArrayDeque<Long>()
@@ -96,6 +97,7 @@ internal class PerformanceMonitor(
         FeedProfiling.enabled = initialEnabled
         _state.value = _state.value.copy(runId = StreamProfiling.currentSession().runId)
         if (initialEnabled) manualGcBaseline = readGcTotals().also { gcBaseline = it }
+        if (initialEnabled) telemetry.runStarted(_state.value.runId)
     }
 
     fun setEnabled(enabled: Boolean) {
@@ -110,9 +112,13 @@ internal class PerformanceMonitor(
                 if (enabled) {
                     // Baseline now, not the process's whole GC history.
                     manualGcBaseline = readGcTotals().also { gcBaseline = it }
+                    telemetry.runStarted(runId)
+                } else {
+                    telemetry.runStopped()
                 }
                 _state.value = current.copy(enabled = enabled, runId = runId)
             } else if (current.runId != runId) {
+                telemetry.runStarted(runId)
                 _state.value = current.copy(runId = runId)
             }
         }
@@ -294,6 +300,7 @@ internal class PerformanceMonitor(
             // Admission is the point of no return, taken under the same lock as the run transition:
             // a Stop that committed first rejects this row, while a row admitted first may finish.
             if (!admitWrite(runId)) return@synchronized null
+            telemetry.sample(sample)
             sample to runCatching { writeCsv(file, sample) }.isSuccess
         }
     }
