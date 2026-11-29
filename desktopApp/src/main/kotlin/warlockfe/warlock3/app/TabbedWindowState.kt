@@ -283,6 +283,12 @@ internal class GameWindowGroup(
     }
 }
 
+/** The toggle's state for [tab]: checked exactly when it is the leader. */
+internal fun GameWindowGroup.isLeaderChecked(tab: GameState): Boolean = leaderTab === tab
+
+/** Choosing the item: makes [tab] the leader, or clears the leader when it already is. */
+internal fun GameWindowGroup.toggleLeader(tab: GameState) = setLeader(if (isLeaderChecked(tab)) null else tab)
+
 internal class WindowGroupCloser(
     private val groups: MutableList<GameWindowGroup>,
     private val lock: Any,

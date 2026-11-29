@@ -27,6 +27,7 @@ import warlockfe.warlock3.compose.desktop.shim.WarlockAlertDialog
 import warlockfe.warlock3.compose.desktop.shim.WarlockButton
 import warlockfe.warlock3.compose.desktop.ui.DesktopMainScreen
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopReconnectingDialog
+import warlockfe.warlock3.compose.desktop.ui.game.LeaderItem
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.settings.SettingsPage
@@ -88,6 +89,8 @@ internal fun DecoratedWindowScope.WarlockApp(
     tabStrip: @Composable () -> Unit = {},
     // The tab's navigation stores; they outlive this UI leaving composition for another tab.
     viewModelStoreProvider: ViewModelStoreProvider? = null,
+    // The tab's "Group leader" item; built by the caller where the group is in scope.
+    leaderItem: LeaderItem? = null,
     // Mounts the title bar's window actions through a test renderer instead of the native window chrome, which Jewel's class file needs a
     // newer JVM than the tests run on. It is handed production's own bindings, so clicking them exercises the real wiring.
     titleBarContent: (@Composable (menus: List<AppMenu>, goToDashboard: () -> Unit) -> Unit)? = null,
@@ -355,6 +358,7 @@ internal fun DecoratedWindowScope.WarlockApp(
             sgeSettings = sgeSettings,
             sideBarVisible = sideBarVisible,
             viewModelStoreProvider = viewModelStoreProvider,
+            leaderItem = leaderItem,
         )
     }
 

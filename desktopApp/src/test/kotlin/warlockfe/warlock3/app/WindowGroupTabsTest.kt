@@ -38,6 +38,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.window.WindowState
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -92,17 +93,23 @@ import warlockfe.warlock3.compose.desktop.shim.WarlockDialog
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
 import warlockfe.warlock3.compose.desktop.ui.game.DetachedWindowsForTab
 import warlockfe.warlock3.compose.desktop.ui.game.LocalDesktopDockHost
+import warlockfe.warlock3.compose.desktop.ui.game.showsGroupLeaderItem
+import warlockfe.warlock3.compose.desktop.ui.game.showsWindowSettings
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.openPrefsDatabase
 import warlockfe.warlock3.compose.ui.game.GROUP_MIRROR_PREFIX
 import warlockfe.warlock3.compose.ui.game.GameViewModel
+import warlockfe.warlock3.compose.ui.game.MAIN_WINDOW_NAME
+import warlockfe.warlock3.compose.ui.game.OpenGameWindow
 import warlockfe.warlock3.compose.ui.sge.SgeViewModel
 import warlockfe.warlock3.compose.ui.sge.SgeViewModelFactory
 import warlockfe.warlock3.compose.ui.sge.SgeViewState
 import warlockfe.warlock3.compose.ui.window.ComposePanelState
 import warlockfe.warlock3.compose.ui.window.PanelWindowData
+import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.core.client.ClientEvent
+import warlockfe.warlock3.core.text.StyleDefinition
 import warlockfe.warlock3.core.client.ClientOpenWindowEvent
 import warlockfe.warlock3.core.client.PanelObject
 import warlockfe.warlock3.core.client.SendCommandType
@@ -2338,4 +2345,76 @@ class WindowGroupTabsTest {
                 }
             }
         }
+
+    private fun fakeGroup(vararg tabs: GameState): GameWindowGroup {
+        val sources = mutableMapOf<GameState, FakePanelSource>()
+        tabs.forEach { sources[it] = FakePanelSource("A") }
+        return groupOf(*tabs, sources = sources)
+    }
+
+    private fun windowNamed(name: String): OpenGameWindow =
+        OpenGameWindow(
+            WindowUiState(
+                name = name,
+                windowInfo = mutableStateOf(null),
+                style = StyleDefinition(),
+                data = null,
+            ),
+        )
+
+    @Test
+    fun `choosing Group leader makes the tab the leader and checks the item`() {
+        val a = GameState()
+        val b = GameState()
+        val group = fakeGroup(a, b)
+        group.toggleLeader(a)
+        assertTrue(group.isLeaderChecked(a))
+    }
+
+    @Test
+    fun `choosing it again clears the leader`() {
+        val a = GameState()
+        val b = GameState()
+        val group = fakeGroup(a, b)
+        group.toggleLeader(a)
+        group.toggleLeader(a)
+        assertFalse(group.isLeaderChecked(a))
+        assertNull(group.leaderTab)
+    }
+
+    @Test
+    fun `a non-member or closing tab cannot be made leader`() {
+        val a = GameState()
+        val b = GameState()
+        val group = fakeGroup(a, b)
+        group.setLeader(a)
+        group.toggleLeader(GameState())
+        assertSame(a, group.leaderTab)
+        b.beginClose()
+        group.toggleLeader(b)
+        assertSame(a, group.leaderTab)
+    }
+
+    @Test
+    fun `the check is on only for the leader tab`() {
+        val a = GameState()
+        val b = GameState()
+        val group = fakeGroup(a, b)
+        group.toggleLeader(a)
+        assertTrue(group.isLeaderChecked(a))
+        assertFalse(group.isLeaderChecked(b))
+    }
+
+    @Test
+    fun `a mirror window has no Window settings item`() {
+        assertFalse(showsWindowSettings(windowNamed(GROUP_MIRROR_PREFIX + "0")))
+        assertTrue(showsWindowSettings(windowNamed("UberBar")))
+    }
+
+    @Test
+    fun `only the main window's menu offers Group leader`() {
+        assertTrue(showsGroupLeaderItem(windowNamed(MAIN_WINDOW_NAME), inTitleBar = false))
+        assertFalse(showsGroupLeaderItem(windowNamed("UberBar"), inTitleBar = false))
+        assertFalse(showsGroupLeaderItem(windowNamed(MAIN_WINDOW_NAME), inTitleBar = true))
+    }
 }

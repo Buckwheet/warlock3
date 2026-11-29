@@ -14,6 +14,7 @@ import warlockfe.warlock3.compose.MainScreen
 import warlockfe.warlock3.compose.desktop.shim.WarlockButton
 import warlockfe.warlock3.compose.desktop.ui.dashboard.DesktopDashboardView
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopGameView
+import warlockfe.warlock3.compose.desktop.ui.game.LeaderItem
 import warlockfe.warlock3.compose.desktop.ui.sge.DesktopSgeWizard
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.dashboard.DashboardViewModelFactory
@@ -36,6 +37,7 @@ fun DesktopMainScreen(
     modifier: Modifier = Modifier,
     // The tab's navigation stores, kept while its UI leaves composition behind another tab.
     viewModelStoreProvider: ViewModelStoreProvider? = null,
+    leaderItem: LeaderItem? = null,
 ) {
     MainScreen(
         sgeViewModelFactory = sgeViewModelFactory,
@@ -57,6 +59,7 @@ fun DesktopMainScreen(
             DesktopGameView(
                 viewModel = viewModel,
                 sideBarVisible = sideBarVisible,
+                leaderItem = leaderItem,
             )
         },
         errorContent = { message, onDismiss ->

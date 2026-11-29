@@ -25,6 +25,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,6 +78,7 @@ fun DesktopGameView(
     viewModel: GameViewModel,
     sideBarVisible: Boolean,
     modifier: Modifier = Modifier,
+    leaderItem: LeaderItem? = null,
 ) {
     val entryFocusRequester = remember { FocusRequester() }
     val handleKey = rememberGameKeyHandler(viewModel, entryFocusRequester)
@@ -186,10 +188,16 @@ fun DesktopGameView(
                 // Both lambdas read everything they need from the view model at invocation time and
                 // capture only it, so their instances survive recomposition and a keystroke in the
                 // entry (which recomposes this view) does not invalidate every docked window.
+                val leaderItemState = rememberUpdatedState(leaderItem)
                 val trailingActions =
                     remember(viewModel) {
                         @Composable { state: DockState, window: OpenGameWindow ->
-                            DesktopDockWindowActions(state = state, viewModel = viewModel, window = window)
+                            DesktopDockWindowActions(
+                                state = state,
+                                viewModel = viewModel,
+                                window = window,
+                                leaderItem = leaderItemState.value,
+                            )
                         }
                     }
                 val windowContent =
