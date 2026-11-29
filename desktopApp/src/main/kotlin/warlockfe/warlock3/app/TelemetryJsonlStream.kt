@@ -40,5 +40,9 @@ internal class TelemetryJsonlStream(
     }
 
     private fun rotatedName(i: Int) = File(file.path + ".$i")
-    private fun move(from: File, to: File) = Files.move(from.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING)
+
+    private fun move(
+        from: File,
+        to: File,
+    ) = Files.move(from.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING)
 }
