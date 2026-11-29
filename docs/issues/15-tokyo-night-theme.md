@@ -1,6 +1,6 @@
 # Issue #15: Investigate "Tokyo Night" Theme & Dark Graphics Support
 
-> **Status: STUB — Investigation / Not Started**
+> **Status: REFRAMED 2026-11-29 — the owner does not specifically want Tokyo Night; they want to know why 3.2's story window is white where 3.0.166's is dark navy, then a "nice middle ground". Step 15a (`15a-theme-investigation.md`) is that investigation; 15b (the actual palette change) waits for its findings and the owner's pick. The stub below is background only.**
 > Do **not** implement yet. Investigate the two visual layers below, answer the open questions, then slice via **Haiku 5.5** (`SCOPE_REVIEW=1`) and `run-warlock3.sh` (`AGY_ENABLE=1`, `AGY_AFTER=3`).
 
 ---
