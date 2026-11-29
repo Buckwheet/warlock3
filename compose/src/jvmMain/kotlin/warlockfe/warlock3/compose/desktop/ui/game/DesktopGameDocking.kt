@@ -20,9 +20,9 @@ import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.jewel.ui.component.Text
 import warlockfe.warlock3.compose.generated.resources.Res
 import warlockfe.warlock3.compose.generated.resources.close
+import warlockfe.warlock3.compose.ui.game.GROUP_MIRROR_PREFIX
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.compose.ui.game.OpenGameWindow
-import warlockfe.warlock3.compose.ui.game.GROUP_MIRROR_PREFIX
 import warlockfe.warlock3.compose.ui.game.detachWindow
 import warlockfe.warlock3.compose.ui.game.isDetached
 import warlockfe.warlock3.compose.ui.game.openGameWindows
@@ -39,7 +39,10 @@ data class LeaderItem(
 fun showsWindowSettings(window: OpenGameWindow): Boolean = !window.name.startsWith(GROUP_MIRROR_PREFIX)
 
 /** Whether the menu offers the "Group leader" item: the main window only, and not in a title bar. */
-fun showsGroupLeaderItem(window: OpenGameWindow, inTitleBar: Boolean): Boolean = window.isMain && !inTitleBar
+fun showsGroupLeaderItem(
+    window: OpenGameWindow,
+    inTitleBar: Boolean,
+): Boolean = window.isMain && !inTitleBar
 
 /**
  * The dock-header buttons for a game window: the "..." menu (settings, clear, maximize) and a close
