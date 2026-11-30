@@ -9,4 +9,5 @@ internal fun defaultDetectors(): List<Detector> =
         ThreadsGrowingDetector(),
         HeapNearMaxDetector(),
         CpuSustainedDetector(),
+        GcThrashDetector(),
     )
