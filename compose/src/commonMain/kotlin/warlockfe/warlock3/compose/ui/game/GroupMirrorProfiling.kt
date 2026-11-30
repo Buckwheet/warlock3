@@ -1,8 +1,8 @@
 package warlockfe.warlock3.compose.ui.game
 
-import kotlin.concurrent.Volatile
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.drop
+import kotlin.concurrent.Volatile
 
 /** Hooks the desktop app sets to count mirror work; null means nobody is counting. */
 object GroupMirrorProfiling {
@@ -19,7 +19,10 @@ object GroupMirrorProfiling {
     }
 
     /** Collects [objects] and reports every change; the value present when collection starts is not an update. Returns at once for a null flow. */
-    internal suspend fun watchPanel(objects: Flow<*>?, characterName: () -> String?) {
+    internal suspend fun watchPanel(
+        objects: Flow<*>?,
+        characterName: () -> String?,
+    ) {
         objects?.drop(1)?.collect { onPanelUpdate?.invoke(characterName().orEmpty()) }
     }
 }
