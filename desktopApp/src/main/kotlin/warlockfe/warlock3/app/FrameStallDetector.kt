@@ -38,7 +38,10 @@ internal class FrameStallDetector(
     }
 
     /** Closes the open gap, returns one event when it was at least [FRAME_STALL_NANOS], then starts the next gap. */
-    fun onFrame(uiThread: Thread, focused: Boolean?): FrameStallEvent? =
+    fun onFrame(
+        uiThread: Thread,
+        focused: Boolean?,
+    ): FrameStallEvent? =
         synchronized(lock) {
             val now = clock()
             val last = lastFrameNanos
