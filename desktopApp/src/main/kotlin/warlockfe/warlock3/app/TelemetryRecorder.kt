@@ -1,5 +1,6 @@
 package warlockfe.warlock3.app
 
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -52,6 +53,7 @@ internal class TelemetryRecorder(
     internal val queue: TelemetryWriterQueue = TelemetryWriterQueue(queueCapacity),
     private val session: TelemetrySession = currentTelemetrySession(),
     private val registry: MetricRegistry = MetricRegistry(),
+    private val alertEngine: AlertEngine = AlertEngine(defaultDetectors()),
 ) {
     private val samples = TelemetryJsonlStream(File(dir, "samples.jsonl"), maxStreamBytes)
     private val events = TelemetryJsonlStream(File(dir, "events.jsonl"), maxStreamBytes)
@@ -69,6 +71,7 @@ internal class TelemetryRecorder(
             samples.resetSeq()
             events.resetSeq()
             snapshotSeq = 0L
+            alertEngine.reset()
         }
         queue.offer { writeEvent(runId, "session", JsonObject(session.toJson() + mapOf("capabilities" to capabilities()))) }
     }
@@ -85,7 +88,9 @@ internal class TelemetryRecorder(
             val counters = telemetryCounters()
             val bodyWithRun = JsonObject(mapOf("runId" to JsonPrimitive(run)) + body.filterKeys { it != "runId" } + ("metrics" to metrics))
             writeLine(samples, run, JsonObject(bodyWithRun + counters))
-            writeSnapshot(run, bodyWithRun, counters, metrics)
+            val input = DetectorInput(samples.lastSeq, clock(), session.intervalMs, body, metrics, counters)
+            alertEngine.onSample(input).forEach { writeEvent(run, "alert", it.toJson()) }
+            writeSnapshot(run, bodyWithRun, counters, metrics, alertEngine.activeAlerts())
         }
     }
 
@@ -129,6 +134,7 @@ internal class TelemetryRecorder(
         latest: JsonObject,
         counters: JsonObject,
         metrics: JsonElement,
+        alerts: List<TelemetryAlert>,
     ) {
         val now = clock()
         snapshotSeq += 1
@@ -147,6 +153,7 @@ internal class TelemetryRecorder(
                 put("session", session.toJson())
                 put("metrics", metrics)
                 put("capabilities", capabilities())
+                put("activeAlerts", JsonArray(alerts.map { it.toJson() }))
                 counters.forEach { (k, v) -> put(k, v) }
             }
         writeAtomically(snapshotFile, telemetryLine(pid, run, snapshotSeq, now, snapshot))

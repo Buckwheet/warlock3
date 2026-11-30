@@ -1,0 +1,4 @@
+package warlockfe.warlock3.app
+
+/** The only list of detectors. Each detector slice adds one line here. */
+internal fun defaultDetectors(): List<Detector> = emptyList()
