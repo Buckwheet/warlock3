@@ -87,7 +87,7 @@ internal fun FrameTimingEffect(
     }
 }
 
-// The process main thread: the native event loop (Tao) runs on it and there is no AWT, so a stall can sit there.
+// The process main thread: it can hold a stall that the AWT frame thread does not show, so it is sampled too.
 internal fun findProcessMainThread(): Thread? = Thread.getAllStackTraces().keys.firstOrNull { it.name == "main" }
 
 @Composable
