@@ -72,6 +72,22 @@ Implemented in `desktopApp/src/main/kotlin/warlockfe/warlock3/app/FrameStallDete
 - The watchdog's cost is a few wakeups per second while profiling is on. It is declared here and measured in a live run.
 - Note: there is no enumerated list of `events.jsonl` kinds in the repo; `frame_stall` is recorded here rather than in a central kinds list.
 
+### D. Group mirror metrics (telemetry snapshot)
+
+Implemented in `GroupMirrorGauges.kt` (`desktopApp/src/main/kotlin/warlockfe/warlock3/app/`) and recorded through `TelemetryRecorder.kt`. The keys live under the `metrics` object of `telemetry-<pid>/snapshot.json`, published only while profiling is on.
+
+- `groupMirror.leaderPresent` (bool): whether a leader sibling is present.
+- `groupMirror.liveSiblings` (int): live siblings in the group.
+- `groupMirror.mirrorWindows` (int): mirror windows rendered.
+- `groupMirror.trackedSiblings` (int): siblings tracked by the mirror; `null` until the first publish.
+- `groupMirror.mirrorRecompositions` (int): mirror recompositions since the last sample.
+- `groupMirror.panelUpdates` (`{"total": n, "bySibling": {name: n}}`): panel updates since the last sample.
+- `groupMirror` (capability): true once the mirror has published; `null` values with `groupMirror` false mean the mirror is not measured yet.
+
+A short poller recipe: read `metrics` from `telemetry-<pid>/snapshot.json` each sample; compare `trackedSiblings` with `liveSiblings` over two consecutive samples, since the async release can lag one sample after a close.
+
+Note: Help -> Performance shows a `Group mirror:` section with the same numbers.
+
 ---
 
 ## 2. Understanding Memory Accounting (Why Task Manager Looks Higher Than `heapUsedMb`)
@@ -165,3 +181,6 @@ $jstat = Join-Path (Split-Path $jcmd) "jstat.exe"
 | `PrivateMemorySize64` / `WorkingSet64` is `600 MB+` while `(heapCommitted + nonHeap)` is `< 350 MB` | Native off-heap memory (Skia glyph/surface/image caches, Direct3D/OpenGL textures, `DirectByteBuffer`, SQLite WAL/cache) | Run `VM.native_memory summary.diff`; inspect Skia resource cache / window redraws, Coil `ImageLoaderConfig`, and `java.nio.Bits` / `DirectByteBuffer` in `GC.class_histogram`. |
 | `threads` increases as tabs/reconnections happen | Coroutine dispatcher / socket / logger / Skiko thread leak | Run `jcmd <PID> Thread.print`; inspect `AppContainer`, `SgeClientImpl`, `NetworkSocket`, `LoggingRepository`, `TabbedWindowState`. |
 | `frameMaxMs > 16.7` or `StreamStallEvent` / `FeedStallEvent` > `15ms` | UI frame / GC safepoint / queue flush / parse stall | First check `frame_stall` events in `events.jsonl` for a frame gap; compare stall timestamps in `Help -> Performance...` against `gc-<pid>.log` (`-PgcLog`) and check `flushCount`/`maxFlushMs`/`topOps`. |
+| `groupMirror.mirrorRecompositions` high while `groupMirror.panelUpdates.total` is low | over-composition of the mirror | Inspect mirror window recomposition in `GroupMirrorProfiling` / the mirrored sibling panels. |
+| `groupMirror.trackedSiblings` above `groupMirror.liveSiblings` on two consecutive samples | A closed sibling is still retained (leak) | Check the async release path and `GroupMirrorStat` accounting in `GroupMirrorGauges` / `Main.kt`. |
+| `groupMirror` false with `null` values | The mirror is not measured (profiling off, or no sample yet) | Start profiling in `Help -> Performance...` and wait for the first publish. |
