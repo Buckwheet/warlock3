@@ -1,17 +1,17 @@
 package warlockfe.warlock3.app
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
-import kotlinx.serialization.json.Json
 
 class DiagnosticsBundleTest {
     private val histogramText = "  1: 1234  5678 java.lang.String\n  2: 100 200 java.lang.Integer\n"
@@ -24,8 +24,10 @@ class DiagnosticsBundleTest {
 
     private fun alert() = TelemetryAlert("LEAK_SUSPECT", AlertSeverity.WARN, AlertState.RAISED, buildJsonObject { put("x", 1) }, "check")
 
-    private fun input(trigger: String = "manual", ts: Long = 1000L) =
-        BundleInput(pid = 42, run = 7, trigger = trigger, tsEpochMs = ts, metrics = metrics(), alerts = listOf(alert()))
+    private fun input(
+        trigger: String = "manual",
+        ts: Long = 1000L,
+    ) = BundleInput(pid = 42, run = 7, trigger = trigger, tsEpochMs = ts, metrics = metrics(), alerts = listOf(alert()))
 
     private fun names(dir: File) = dir.listFiles()!!.map { it.name }.toSet()
 
@@ -33,10 +35,18 @@ class DiagnosticsBundleTest {
     fun `a bundle holds exactly the five files`() {
         val tmp = createTempDir()
         try {
-            val name = writeDiagnosticsBundle(tmp, input(), histogram(histogramText), threads(listOf(DumpThread("t", "RUNNABLE", 1L, listOf("A.b")))))
+            val name =
+                writeDiagnosticsBundle(
+                    tmp,
+                    input(),
+                    histogram(histogramText),
+                    threads(listOf(DumpThread("t", "RUNNABLE", 1L, listOf("A.b")))),
+                )
             val dir = File(tmp, name)
             assertEquals(setOf("classes.txt", "threads.json", "metrics.json", "alerts.json", "manifest.json"), names(dir))
-        } finally { tmp.deleteRecursively() }
+        } finally {
+            tmp.deleteRecursively()
+        }
     }
 
     @Test
@@ -46,14 +56,17 @@ class DiagnosticsBundleTest {
             val name = writeDiagnosticsBundle(tmp, input(), histogram(histogramText), threads(emptyList()))
             val content = File(File(tmp, name), "classes.txt").readText()
             assertTrue(content.contains("1234 5678 java.lang.String"))
-        } finally { tmp.deleteRecursively() }
+        } finally {
+            tmp.deleteRecursively()
+        }
     }
 
     @Test
     fun `with no histogram the bundle says so and still holds threads and metrics`() {
         val tmp = createTempDir()
         try {
-            val name = writeDiagnosticsBundle(tmp, input(), histogram(null), threads(listOf(DumpThread("t", "RUNNABLE", 1L, listOf("A.b")))))
+            val name =
+                writeDiagnosticsBundle(tmp, input(), histogram(null), threads(listOf(DumpThread("t", "RUNNABLE", 1L, listOf("A.b")))))
             val dir = File(tmp, name)
             assertEquals("$HISTOGRAM_UNAVAILABLE\n", File(dir, "classes.txt").readText())
             File(dir, "threads.json").readText() // parses
@@ -61,7 +74,9 @@ class DiagnosticsBundleTest {
             assertTrue(File(dir, "metrics.json").readText().contains("cpu"))
             val manifest = Json.parseToJsonElement(File(dir, "manifest.json").readText()).jsonObject
             assertEquals("unavailable", manifest["classHistogram"]!!.jsonPrimitive.content)
-        } finally { tmp.deleteRecursively() }
+        } finally {
+            tmp.deleteRecursively()
+        }
     }
 
     @Test
@@ -74,16 +89,21 @@ class DiagnosticsBundleTest {
             assertEquals("[]", File(dir, "threads.json").readText())
             val manifest = Json.parseToJsonElement(File(dir, "manifest.json").readText()).jsonObject
             assertEquals("unavailable", manifest["threads"]!!.jsonPrimitive.content)
-        } finally { tmp.deleteRecursively() }
+        } finally {
+            tmp.deleteRecursively()
+        }
     }
 
     @Test
     fun `the bundle name starts with the zero-padded timestamp and the trigger`() {
         val tmp = createTempDir()
         try {
-            val name = writeDiagnosticsBundle(tmp, input(trigger = "LEAK_SUSPECT", ts = 1000L), histogram(histogramText), threads(emptyList()))
+            val name =
+                writeDiagnosticsBundle(tmp, input(trigger = "LEAK_SUSPECT", ts = 1000L), histogram(histogramText), threads(emptyList()))
             assertEquals("0000000001000-LEAK_SUSPECT", name)
-        } finally { tmp.deleteRecursively() }
+        } finally {
+            tmp.deleteRecursively()
+        }
     }
 
     @Test
@@ -95,7 +115,9 @@ class DiagnosticsBundleTest {
             assertTrue(b.endsWith("-2"))
             assertTrue(File(tmp, a).exists())
             assertTrue(File(tmp, b).exists())
-        } finally { tmp.deleteRecursively() }
+        } finally {
+            tmp.deleteRecursively()
+        }
     }
 
     @Test
@@ -106,8 +128,16 @@ class DiagnosticsBundleTest {
             val dir = File(tmp, name)
             assertFalse(dir.listFiles()!!.any { it.name.endsWith(".hprof") })
             assertEquals(setOf("classes.txt", "threads.json", "metrics.json", "alerts.json", "manifest.json"), names(dir))
-        } finally { tmp.deleteRecursively() }
+        } finally {
+            tmp.deleteRecursively()
+        }
     }
 
-    private fun createTempDir(): File = File(System.getProperty("java.io.tmpdir"), "diag-bundle-test-${System.currentTimeMillis()}-${kotlin.random.Random.nextInt()}").apply { mkdirs() }
+    private fun createTempDir(): File =
+        File(
+            System.getProperty("java.io.tmpdir"),
+            "diag-bundle-test-${System.currentTimeMillis()}-${kotlin.random.Random.nextInt()}",
+        ).apply {
+            mkdirs()
+        }
 }
