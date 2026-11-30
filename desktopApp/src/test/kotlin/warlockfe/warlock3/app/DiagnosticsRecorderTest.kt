@@ -228,4 +228,21 @@ class DiagnosticsRecorderTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `a raised alert is written to events jsonl`() {
+        val dir = createTempDir()
+        try {
+            val detector = ScriptedDetector("LEAK_SUSPECT")
+            val recorder = buildRecorder(dir, detector)
+            recorder.runStarted(1)
+            recorder.recordSample(buildJsonObject { put("fps", 60) })
+            assertTrue(recorder.flush(5000))
+            val alerts = events(dir).filter { (it["kind"] as? JsonPrimitive)?.content == "alert" }
+            assertEquals(1, alerts.size)
+            assertEquals("LEAK_SUSPECT", (alerts[0]["code"] as JsonPrimitive).content)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
