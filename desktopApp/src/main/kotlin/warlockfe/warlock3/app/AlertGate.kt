@@ -3,7 +3,9 @@ package warlockfe.warlock3.app
 internal enum class Transition { RAISED, CLEARED }
 
 /** Entry needs one bad sample. Exit needs clearAfter good samples in a row. Only transitions are returned. */
-internal class AlertGate(private val clearAfter: Int = AlertThresholds.CLEAR_AFTER_SAMPLES) {
+internal class AlertGate(
+    private val clearAfter: Int = AlertThresholds.CLEAR_AFTER_SAMPLES,
+) {
     var raised = false
         private set
     private var goodStreak = 0
