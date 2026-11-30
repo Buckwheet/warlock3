@@ -92,3 +92,99 @@ class ReadNewTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+import contextlib
+import io
+
+def make_snapshot(written=1000, interval=5000, alerts=None, latest=None):
+    return {"writtenAtEpochMs": written, "intervalMs": interval,
+            "latestSample": latest if latest is not None else {
+                "runId": 1, "pid": 123, "heapUsedMb": 128, "heapMaxMb": 512,
+                "fps": 60, "frameMaxMs": 33},
+            "activeAlerts": alerts if alerts is not None else []}
+
+def sample(seq, run=1):
+    return {"runId": run, "seq": seq}
+
+def event(kind="sample", code=None, state=None, run=1, seq=1):
+    e = {"runId": run, "seq": seq, "kind": kind}
+    if code is not None:
+        e["code"] = code
+    if state is not None:
+        e["state"] = state
+    return e
+
+def alert(code, severity, state):
+    return {"code": code, "severity": severity, "state": state}
+
+class ExitCodeTest(unittest.TestCase):
+    def test_fresh_snapshot_without_alerts_exits_0(self):
+        self.assertEqual(telemetry_poll.exit_code(make_snapshot(), 1000 + 1000), 0)
+
+    def test_raised_critical_alert_exits_2(self):
+        snap = make_snapshot(alerts=[alert("heap", "critical", "raised")])
+        self.assertEqual(telemetry_poll.exit_code(snap, 2000), 2)
+
+    def test_cleared_critical_alert_exits_0(self):
+        snap = make_snapshot(alerts=[alert("heap", "critical", "cleared")])
+        self.assertEqual(telemetry_poll.exit_code(snap, 2000), 0)
+
+    def test_warn_alert_exits_0(self):
+        snap = make_snapshot(alerts=[alert("heap", "warn", "raised")])
+        self.assertEqual(telemetry_poll.exit_code(snap, 2000), 0)
+
+    def test_missing_snapshot_exits_1(self):
+        self.assertEqual(telemetry_poll.exit_code(None, 2000), 1)
+
+    def test_snapshot_exactly_three_intervals_old_is_not_stale(self):
+        snap = make_snapshot(written=1000, interval=1000)
+        self.assertEqual(telemetry_poll.exit_code(snap, 1000 + 3000), 0)
+
+    def test_snapshot_one_ms_past_three_intervals_is_stale(self):
+        snap = make_snapshot(written=1000, interval=1000)
+        self.assertEqual(telemetry_poll.exit_code(snap, 1000 + 3001), 1)
+
+    def test_critical_wins_over_stale(self):
+        snap = make_snapshot(written=0, interval=1000,
+                             alerts=[alert("heap", "critical", "raised")])
+        self.assertEqual(telemetry_poll.exit_code(snap, 10_000), 2)
+
+class DigestTest(unittest.TestCase):
+    def test_digest_names_the_active_alert_code(self):
+        snap = make_snapshot(alerts=[alert("heap_growth", "critical", "raised")])
+        text = telemetry_poll.digest(snap, [sample(1)], [])
+        self.assertIn("heap_growth", text)
+        self.assertIn("critical", text)
+
+    def test_digest_says_no_active_alerts_when_none(self):
+        text = telemetry_poll.digest(make_snapshot(), [sample(1)], [])
+        self.assertIn("no active alerts", text)
+        self.assertNotIn("critical", text)
+
+class MainTest(unittest.TestCase):
+    def test_main_second_call_prints_only_new_samples(self):
+        with tempfile.TemporaryDirectory() as root:
+            d = os.path.join(root, "telemetry-1")
+            os.mkdir(d)
+            snap = make_snapshot()
+            with open(os.path.join(d, "snapshot.json"), "w") as f:
+                json.dump(snap, f)
+            with open(os.path.join(d, "samples.jsonl"), "w") as f:
+                f.write(json.dumps({"runId": 1, "seq": 1}) + "\n")
+                f.write(json.dumps({"runId": 1, "seq": 2}) + "\n")
+            cursor = os.path.join(root, "cursor.json")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                telemetry_poll.main([root, "--cursor", cursor])
+            first = buf.getvalue()
+            buf = io.StringIO()
+            with open(os.path.join(d, "samples.jsonl"), "a") as f:
+                f.write(json.dumps({"runId": 1, "seq": 3}) + "\n")
+            with contextlib.redirect_stdout(buf):
+                telemetry_poll.main([root, "--cursor", cursor])
+            second = buf.getvalue()
+            self.assertIn("new samples: 1", second)
+            self.assertNotIn("(seq range 1-2)", second)
+
+if __name__ == "__main__":
+    unittest.main()
