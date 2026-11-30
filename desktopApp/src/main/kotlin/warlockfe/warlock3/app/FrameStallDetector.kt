@@ -15,10 +15,15 @@ internal data class FrameStallEvent(
     val focusedAfter: Boolean?,
     val stack: List<String> = emptyList(),
     val stackAtMs: Double? = null,
+    val mainStack: List<String> = emptyList(),
+    val stackThreadName: String? = null,
+    val mainStackThreadName: String? = null,
 )
 
 /** Pure gap tracker: no threads, no Compose. [clock] is nanoTime. Guarded by [lock] because slice 6 calls it from a second thread. */
 internal class FrameStallDetector(
+    // The process main thread, sampled in the same capture as the frame thread; null when it cannot be found.
+    private val mainThread: () -> Thread? = { null },
     private val clock: () -> Long,
 ) {
     private val lock = Any()
@@ -27,6 +32,9 @@ internal class FrameStallDetector(
     private var uiThread: Thread? = null
     private var capturedAtNanos: Long? = null
     private var stack: List<String> = emptyList()
+    private var mainStack: List<String> = emptyList()
+    private var stackThreadName: String? = null
+    private var mainStackThreadName: String? = null
 
     /** Called by the watchdog. Captures the UI thread's stack at most once per gap, and only once the gap is at least the threshold. */
     fun poll() {
@@ -35,10 +43,16 @@ internal class FrameStallDetector(
             val thread = uiThread ?: return
             val now = clock()
             if (capturedAtNanos != null || now - last < FRAME_STALL_NANOS) return
-            stack = thread.stackTrace.take(MAX_STACK_FRAMES).map { "${it.className}.${it.methodName}" }
+            val main = mainThread()
+            stack = framesOf(thread)
+            stackThreadName = thread.name
+            mainStack = main?.let { framesOf(it) } ?: emptyList()
+            mainStackThreadName = main?.name
             capturedAtNanos = now
         }
     }
+
+    private fun framesOf(thread: Thread): List<String> = thread.stackTrace.take(MAX_STACK_FRAMES).map { "${it.className}.${it.methodName}" }
 
     /** Closes the open gap, returns one event when it was at least [FRAME_STALL_NANOS], then starts the next gap. */
     fun onFrame(
@@ -52,7 +66,16 @@ internal class FrameStallDetector(
             val event =
                 if (last != null && gap >= FRAME_STALL_NANOS) {
                     val capturedAt = capturedAtNanos
-                    FrameStallEvent(gap / 1_000_000.0, lastFocused, focused, stack, capturedAt?.let { (it - last) / 1_000_000.0 })
+                    FrameStallEvent(
+                        gap / 1_000_000.0,
+                        lastFocused,
+                        focused,
+                        stack,
+                        capturedAt?.let { (it - last) / 1_000_000.0 },
+                        mainStack = mainStack,
+                        stackThreadName = stackThreadName,
+                        mainStackThreadName = mainStackThreadName,
+                    )
                 } else {
                     null
                 }
@@ -61,6 +84,9 @@ internal class FrameStallDetector(
             lastFocused = focused
             capturedAtNanos = null
             stack = emptyList()
+            mainStack = emptyList()
+            stackThreadName = null
+            mainStackThreadName = null
             event
         }
 }

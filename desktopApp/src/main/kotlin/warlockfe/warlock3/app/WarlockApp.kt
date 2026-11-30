@@ -48,6 +48,8 @@ internal fun FrameTimingEffect(
     awaitFrameNanos: suspend () -> Long = { withFrameNanos { it } },
     // The stall detector's clock; injectable so a test can open a gap without waiting in real time.
     stallClockNanos: () -> Long = System::nanoTime,
+    // The process main thread's finder is injectable so a test can supply a thread with a known stack.
+    mainThread: () -> Thread? = ::findProcessMainThread,
 ) {
     // Window-owned, never per-tab: switching tabs must not interrupt it; profiling off runs nothing.
     if (!enabled) return
@@ -63,9 +65,10 @@ internal fun FrameTimingEffect(
     val frame = rememberUpdatedState(awaitFrameNanos)
     val focused = rememberUpdatedState(LocalWindowInfo.current.isWindowFocused)
     val stallClock = rememberUpdatedState(stallClockNanos)
+    val mainThreadFinder = rememberUpdatedState(mainThread)
     LaunchedEffect(monitor, runId) {
         var last = frame.value()
-        val detector = FrameStallDetector({ stallClock.value() })
+        val detector = FrameStallDetector(mainThread = { mainThreadFinder.value() }, clock = { stallClock.value() })
         // The baseline frame goes to the detector too, so it sees the same frame sequence as recordFrameNanos.
         detector.onFrame(Thread.currentThread(), focused.value)
         // The one watchdog. It only reads the clock and the UI stack; it never awaits a frame, so the frame clock is untouched.
@@ -83,6 +86,9 @@ internal fun FrameTimingEffect(
         }
     }
 }
+
+// The process main thread: the native event loop (Tao) runs on it and there is no AWT, so a stall can sit there.
+internal fun findProcessMainThread(): Thread? = Thread.getAllStackTraces().keys.firstOrNull { it.name == "main" }
 
 @Composable
 internal fun DecoratedWindowScope.WarlockApp(

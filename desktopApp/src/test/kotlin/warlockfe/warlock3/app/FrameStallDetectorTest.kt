@@ -176,4 +176,141 @@ class FrameStallDetectorTest {
         assertEquals(emptyList(), second.stack)
         assertNull(second.stackAtMs)
     }
+
+    @Test
+    fun `poll at the threshold captures the main thread stack too`() {
+        var now = 0L
+        val detector = FrameStallDetector(mainThread = { FakeThread("main", 3) }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(listOf("fake.Main.frame0", "fake.Main.frame1", "fake.Main.frame2"), event.mainStack)
+        assertTrue(event.stack.isNotEmpty())
+    }
+
+    @Test
+    fun `no main stack is taken before the threshold`() {
+        var now = 0L
+        var calls = 0
+        val detector =
+            FrameStallDetector(mainThread = {
+                calls++
+                FakeThread("main", 3)
+            }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 249_000_000L
+        detector.poll()
+        assertEquals(0, calls)
+        now = 300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(emptyList(), event.mainStack)
+    }
+
+    @Test
+    fun `polling many times in one gap calls the main provider once`() {
+        var now = 0L
+        var calls = 0
+        val detector =
+            FrameStallDetector(mainThread = {
+                calls++
+                FakeThread("main", 3)
+            }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        repeat(10) { detector.poll() }
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun `the main stack is capped at 25 frames`() {
+        var now = 0L
+        val detector = FrameStallDetector(mainThread = { FakeThread("main", 40) }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(25, event.mainStack.size)
+    }
+
+    @Test
+    fun `a missing main thread leaves mainStack empty and the event otherwise normal`() {
+        var now = 0L
+        val detector = FrameStallDetector(mainThread = { null }) { now }
+        detector.onFrame(Thread.currentThread(), true)
+        now = 250_000_000L
+        detector.poll()
+        now = 300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), false)
+        assertNotNull(event)
+        assertEquals(emptyList(), event.mainStack)
+        assertTrue(event.stack.isNotEmpty())
+        assertEquals(250.0, event.stackAtMs!!, 0.001)
+        assertEquals(300.0, event.gapMs, 0.001)
+        assertEquals(true, event.focusedBefore)
+    }
+
+    @Test
+    fun `a gap that ends before any poll has an empty mainStack`() {
+        var now = 0L
+        val detector = FrameStallDetector(mainThread = { FakeThread("main", 3) }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(emptyList(), event.mainStack)
+        assertNull(event.stackAtMs)
+    }
+
+    @Test
+    fun `both captured stacks carry their thread names`() {
+        var now = 0L
+        val detector = FrameStallDetector(mainThread = { FakeThread("main", 3) }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(Thread.currentThread().name, event.stackThreadName)
+        assertEquals("main", event.mainStackThreadName)
+    }
+
+    @Test
+    fun `thread names stay null when the gap ends before a capture`() {
+        var now = 0L
+        val detector = FrameStallDetector { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertNull(event.stackThreadName)
+        assertNull(event.mainStackThreadName)
+    }
+
+    @Test
+    fun `mainStackThreadName is null when the main thread is missing`() {
+        var now = 0L
+        val detector = FrameStallDetector(mainThread = { null }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(Thread.currentThread().name, event.stackThreadName)
+        assertNull(event.mainStackThreadName)
+    }
+
+    private class FakeThread(
+        name: String,
+        private val frameCount: Int,
+    ) : Thread(name) {
+        override fun getStackTrace(): Array<StackTraceElement> = Array(frameCount) { StackTraceElement("fake.Main", "frame$it", null, -1) }
+    }
 }

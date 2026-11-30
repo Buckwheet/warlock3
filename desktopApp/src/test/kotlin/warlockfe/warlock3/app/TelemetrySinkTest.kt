@@ -351,4 +351,115 @@ class TelemetrySinkTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `a frame stall writes the main stack and both thread names`() {
+        val dir = Files.createTempDirectory("telemetry-sink-test").toFile()
+        try {
+            val telemetry = telemetryForProcess(dir, 1)
+            val monitor = PerformanceMonitor(telemetry = telemetry)
+            monitor.setEnabled(true)
+            val runId = monitor.state.value.runId
+            monitor.recordFrameStall(
+                FrameStallEvent(
+                    gapMs = 300.0,
+                    focusedBefore = true,
+                    focusedAfter = false,
+                    stack = listOf("frameA"),
+                    stackAtMs = 250.0,
+                    mainStack = listOf("mainA", "mainB"),
+                    stackThreadName = "frame",
+                    mainStackThreadName = "main",
+                ),
+                runId,
+            )
+            assertTrue(telemetry.flush(5000))
+
+            val lines = readLines(File(File(dir, "telemetry-1"), "events.jsonl"))
+            val frameStalls = lines.filter { (it["kind"] as JsonPrimitive).content == "frame_stall" }
+            assertEquals(1, frameStalls.size)
+            val line = frameStalls[0]
+            val mainStack = line["mainStack"] as JsonArray
+            assertEquals(2, mainStack.size)
+            assertEquals("frame", (line["stackThreadName"] as JsonPrimitive).content)
+            assertEquals("main", (line["mainStackThreadName"] as JsonPrimitive).content)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a frame stall with no captured main stack writes an empty mainStack and null names`() {
+        val dir = Files.createTempDirectory("telemetry-sink-test").toFile()
+        try {
+            val telemetry = telemetryForProcess(dir, 1)
+            val monitor = PerformanceMonitor(telemetry = telemetry)
+            monitor.setEnabled(true)
+            val runId = monitor.state.value.runId
+            monitor.recordFrameStall(
+                FrameStallEvent(
+                    gapMs = 300.0,
+                    focusedBefore = true,
+                    focusedAfter = true,
+                ),
+                runId,
+            )
+            assertTrue(telemetry.flush(5000))
+
+            val lines = readLines(File(File(dir, "telemetry-1"), "events.jsonl"))
+            val frameStalls = lines.filter { (it["kind"] as JsonPrimitive).content == "frame_stall" }
+            assertEquals(1, frameStalls.size)
+            val line = frameStalls[0]
+            assertEquals(0, (line["mainStack"] as JsonArray).size)
+            assertEquals(JsonNull, line["stackThreadName"])
+            assertEquals(JsonNull, line["mainStackThreadName"])
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `the frame_stall keys keep their order and the new keys come last`() {
+        val dir = Files.createTempDirectory("telemetry-sink-test").toFile()
+        try {
+            val telemetry = telemetryForProcess(dir, 1)
+            val monitor = PerformanceMonitor(telemetry = telemetry)
+            monitor.setEnabled(true)
+            val runId = monitor.state.value.runId
+            monitor.recordFrameStall(
+                FrameStallEvent(
+                    gapMs = 300.0,
+                    focusedBefore = true,
+                    focusedAfter = false,
+                    stack = listOf("frameA"),
+                    stackAtMs = 250.0,
+                    mainStack = listOf("mainA"),
+                    stackThreadName = "frame",
+                    mainStackThreadName = "main",
+                ),
+                runId,
+            )
+            assertTrue(telemetry.flush(5000))
+
+            val lines = readLines(File(File(dir, "telemetry-1"), "events.jsonl"))
+            val frameStalls = lines.filter { (it["kind"] as JsonPrimitive).content == "frame_stall" }
+            assertEquals(1, frameStalls.size)
+            val line = frameStalls[0]
+            val frameStallKeys =
+                listOf(
+                    "gapMs",
+                    "focusedBefore",
+                    "focusedAfter",
+                    "stack",
+                    "stackAtMs",
+                    "mainStack",
+                    "stackThreadName",
+                    "mainStackThreadName",
+                )
+            val keys = line.keys.filter { it in frameStallKeys }
+            assertEquals(frameStallKeys, keys)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

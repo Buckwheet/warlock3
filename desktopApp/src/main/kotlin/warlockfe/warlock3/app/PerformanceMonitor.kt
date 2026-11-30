@@ -384,6 +384,12 @@ internal class PerformanceMonitor(
             state.feedStalls.takeLast(5).forEach {
                 appendLine("  ${it.timestamp} [${it.tag}] ${it.stage} ${formatDecimal(it.durationMs)}ms ${it.detail}")
             }
+            appendLine("Frame stalls (${state.frameStalls.size}):")
+            state.frameStalls.takeLast(5).forEach {
+                appendLine("  gap=${formatDecimal(it.gapMs)}ms focus=${it.focusedBefore}->${it.focusedAfter}")
+                appendLine("    [${it.stackThreadName ?: "frame"}] ${it.stack.take(3).joinToString(" < ").ifEmpty { "no stack" }}")
+                appendLine("    [${it.mainStackThreadName ?: "main"}] ${it.mainStack.take(3).joinToString(" < ").ifEmpty { "no stack" }}")
+            }
         }
     }
 

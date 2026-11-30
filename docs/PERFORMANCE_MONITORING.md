@@ -63,11 +63,13 @@ Implemented in `desktopApp/src/main/kotlin/warlockfe/warlock3/app/PerformanceDia
 
 ### C. Frame stalls (frame_stall events)
 
-Implemented in `desktopApp/src/main/kotlin/warlockfe/warlock3/app/FrameStallDetector.kt` and wired in `FrameTimingEffect` (`WarlockApp.kt:41`).
+Implemented in `desktopApp/src/main/kotlin/warlockfe/warlock3/app/FrameStallDetector.kt` and wired in `FrameTimingEffect` (`WarlockApp.kt:44`).
 
 - The `FrameTimingEffect` loop requests a frame on every display refresh, even with nothing to draw. While profiling is on, idle CPU is higher than with profiling off. Profiling changes what it measures.
 - Each frame gap of at least 250 ms emits one `frame_stall` event in `events.jsonl` with `gapMs`, `focusedBefore`, `focusedAfter`, `stack` (up to 25 frames of the UI thread, from a 50 ms watchdog) and `stackAtMs` (ms into the gap at which the stack was taken; null if the gap ended first).
 - Reading an event: `focusedBefore=false` or `focusedAfter=false` suggests a presentation pause (minimized, occluded or unfocused window). Both `true` with a `stack` ending in native or Skia frames suggests a real render or present stall, and the stack names where.
+- `mainStack` is the process `main` thread's stack, captured in the same sample as `stack` (same 25-frame cap). `stackThreadName` and `mainStackThreadName` name the two threads; `mainStack` is empty and `mainStackThreadName` is null when the main thread could not be found.
+- Read the pair together: identical stacks mean the frame thread and `main` are the same thread. Different stacks mean the cause may be on `main` (for example the native event loop), not on the frame thread.
 - `null` focus means the platform could not say. The focus flag is a proxy for "presented"; true minimized or occluded state is not available.
 - The watchdog's cost is a few wakeups per second while profiling is on. It is declared here and measured in a live run.
 - Note: there is no enumerated list of `events.jsonl` kinds in the repo; `frame_stall` is recorded here rather than in a central kinds list.

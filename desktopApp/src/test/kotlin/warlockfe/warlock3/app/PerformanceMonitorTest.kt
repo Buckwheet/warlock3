@@ -110,6 +110,15 @@ class PerformanceMonitorTest {
 
     private fun frameStall(gapMs: Double = 300.0) = FrameStallEvent(gapMs = gapMs, focusedBefore = true, focusedAfter = false)
 
+    private class FakeMainThread(
+        private val onSample: () -> Unit,
+    ) : Thread("main") {
+        override fun getStackTrace(): Array<StackTraceElement> {
+            onSample()
+            return arrayOf(StackTraceElement("fake.Main", "loop", null, -1))
+        }
+    }
+
     private class FrameStallSink : TelemetrySink {
         val events = mutableListOf<FrameStallEvent>()
 
@@ -397,6 +406,38 @@ class PerformanceMonitorTest {
         assertTrue(report.contains("parse avg=120.5us max=3.5ms"))
         assertTrue(report.contains("dispatch avg=80.3us max=2.0ms"))
         assertTrue(report.contains("[main] parse 22.5ms chars=40 events=1"))
+    }
+
+    @Test
+    fun `formatReport lists the frame stall with the top frames of both threads`() {
+        val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
+        val runId = monitor.state.value.runId
+        monitor.recordFrameStall(
+            FrameStallEvent(
+                gapMs = 300.0,
+                focusedBefore = true,
+                focusedAfter = false,
+                stack = listOf("uiA", "uiB"),
+                stackThreadName = "frame",
+                mainStack = listOf("mainA"),
+                mainStackThreadName = "main",
+            ),
+            runId,
+        )
+        val report = monitor.formatReport()
+        assertTrue(report.contains("Frame stalls (1):"))
+        assertTrue(report.contains("gap=300.0ms"))
+        assertTrue(report.contains("[frame] uiA < uiB"))
+        assertTrue(report.contains("[main] mainA"))
+    }
+
+    @Test
+    fun `formatReport shows no frame stall lines when there are none`() {
+        val monitor = PerformanceMonitor()
+        val report = monitor.formatReport()
+        assertTrue(report.contains("Frame stalls (0):"))
+        assertFalse(report.contains("gap="))
     }
 
     @Test
@@ -1139,6 +1180,67 @@ class PerformanceMonitorTest {
             assertEquals(300.0, stall.gapMs, 0.01)
             assertEquals(focusedSeen, stall.focusedBefore)
             assertEquals(focusedSeen, stall.focusedAfter)
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `the frame stall carries the main thread stack from the effect`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            val stallNanos = AtomicLong(0L)
+            val sampled = CountDownLatch(1)
+            val main = FakeMainThread { sampled.countDown() }
+            setContent {
+                FrameTimingEffect(monitor, true, stallClockNanos = { stallNanos.get() }, mainThread = { main })
+            }
+            repeat(2) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            stallNanos.set(300_000_000L)
+            assertTrue(sampled.await(5, TimeUnit.SECONDS))
+            mainClock.advanceTimeByFrame()
+            waitForIdle()
+            assertEquals(1, monitor.state.value.frameStalls.size)
+            assertEquals(
+                listOf("fake.Main.loop"),
+                monitor.state.value.frameStalls[0]
+                    .mainStack,
+            )
+            assertEquals(
+                "main",
+                monitor.state.value.frameStalls[0]
+                    .mainStackThreadName,
+            )
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `a missing main thread leaves the effect's frame stall mainStack empty`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            val stallNanos = AtomicLong(0L)
+            setContent {
+                FrameTimingEffect(monitor, true, stallClockNanos = { stallNanos.get() }, mainThread = { null })
+            }
+            repeat(2) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            stallNanos.set(300_000_000L)
+            Thread.sleep(200)
+            mainClock.advanceTimeByFrame()
+            waitForIdle()
+            assertEquals(1, monitor.state.value.frameStalls.size)
+            assertTrue(
+                monitor.state.value.frameStalls[0]
+                    .mainStack
+                    .isEmpty(),
+            )
+            assertNull(
+                monitor.state.value.frameStalls[0]
+                    .mainStackThreadName,
+            )
         }
 
     @OptIn(ExperimentalTestApi::class)
