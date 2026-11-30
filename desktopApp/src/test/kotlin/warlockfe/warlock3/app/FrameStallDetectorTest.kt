@@ -307,7 +307,6 @@ class FrameStallDetectorTest {
         assertNull(event.mainStackThreadName)
     }
 
-
     @Test
     fun `a later stall with no capture carries an empty mainStack`() {
         var now = 0L
