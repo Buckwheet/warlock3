@@ -4,8 +4,8 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.int
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
@@ -67,14 +67,15 @@ class DiagnosticsPrivacyTest {
 
     @Test
     fun `withSafeStrings keeps numbers, booleans and null unchanged`() {
-        val tree = JsonObject(
-            mapOf(
-                "n" to JsonPrimitive(42),
-                "b" to JsonPrimitive(true),
-                "z" to JsonNull,
-                "list" to JsonArray(listOf(JsonPrimitive("plain"), JsonPrimitive("pw=hunter2"))),
+        val tree =
+            JsonObject(
+                mapOf(
+                    "n" to JsonPrimitive(42),
+                    "b" to JsonPrimitive(true),
+                    "z" to JsonNull,
+                    "list" to JsonArray(listOf(JsonPrimitive("plain"), JsonPrimitive("pw=hunter2"))),
+                ),
             )
-        )
         val out = tree.withSafeStrings().jsonObject
         assertEquals(42, out["n"]!!.jsonPrimitive.int)
         assertEquals(true, out["b"]!!.jsonPrimitive.boolean)
