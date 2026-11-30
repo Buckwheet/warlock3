@@ -1,6 +1,7 @@
 package warlockfe.warlock3.app
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -455,6 +456,123 @@ class TelemetryRecorderTest {
             assertTrue(sample.containsKey("heapUsedMb"))
             val metrics = sample["metrics"] as JsonObject
             assertTrue(metrics.containsKey("telemetryDroppedSeries"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private class FakeDetector(
+        override val code: String = "fake",
+    ) : Detector {
+        override fun judge(input: DetectorInput): Verdict =
+            Verdict(true, AlertSeverity.WARN, buildJsonObject { put("evidence", 1) }, "do something")
+    }
+
+    @Test
+    fun `a raised alert is written to events jsonl as kind alert`() {
+        val dir = Files.createTempDirectory("telemetry-recorder-test").toFile()
+        try {
+            val recorder = TelemetryRecorder(dir, pid = 4242, alertEngine = AlertEngine(listOf(FakeDetector())))
+            recorder.runStarted(7)
+            recorder.recordSample(buildJsonObject { put("fps", 60) })
+            assertTrue(recorder.flush(5000))
+
+            val events = readLines(java.io.File(dir, "events.jsonl"))
+            val alerts = events.filter { string(it, "kind") == "alert" }
+            assertEquals(1, alerts.size)
+            assertEquals("fake", string(alerts[0], "code"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a detector that stays bad writes one alert event, not one per sample`() {
+        val dir = Files.createTempDirectory("telemetry-recorder-test").toFile()
+        try {
+            val recorder = TelemetryRecorder(dir, pid = 4242, alertEngine = AlertEngine(listOf(FakeDetector())))
+            recorder.runStarted(7)
+            repeat(3) { recorder.recordSample(buildJsonObject { put("fps", 60) }) }
+            assertTrue(recorder.flush(5000))
+
+            val events = readLines(java.io.File(dir, "events.jsonl"))
+            val alerts = events.filter { string(it, "kind") == "alert" }
+            assertEquals(1, alerts.size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `snapshot activeAlerts lists the raised alert`() {
+        val dir = Files.createTempDirectory("telemetry-recorder-test").toFile()
+        try {
+            val recorder = TelemetryRecorder(dir, pid = 4242, alertEngine = AlertEngine(listOf(FakeDetector())))
+            recorder.runStarted(7)
+            recorder.recordSample(buildJsonObject { put("fps", 60) })
+            assertTrue(recorder.flush(5000))
+
+            val snapshot = Json.parseToJsonElement(java.io.File(dir, "snapshot.json").readText()) as JsonObject
+            val alerts = snapshot["activeAlerts"] as JsonArray
+            assertEquals(1, alerts.size)
+            assertEquals("fake", string(alerts[0] as JsonObject, "code"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `snapshot activeAlerts is an empty array when no detector raised`() {
+        val dir = Files.createTempDirectory("telemetry-recorder-test").toFile()
+        try {
+            val recorder = TelemetryRecorder(dir, pid = 4242)
+            recorder.runStarted(7)
+            recorder.recordSample(buildJsonObject { put("fps", 60) })
+            assertTrue(recorder.flush(5000))
+
+            val snapshot = Json.parseToJsonElement(java.io.File(dir, "snapshot.json").readText()) as JsonObject
+            assertTrue(snapshot.containsKey("activeAlerts"))
+            assertEquals(0, (snapshot["activeAlerts"] as JsonArray).size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a new run resets the alert state and can raise again`() {
+        val dir = Files.createTempDirectory("telemetry-recorder-test").toFile()
+        try {
+            val recorder = TelemetryRecorder(dir, pid = 4242, alertEngine = AlertEngine(listOf(FakeDetector())))
+            recorder.runStarted(7)
+            recorder.recordSample(buildJsonObject { put("fps", 60) })
+            assertTrue(recorder.flush(5000))
+
+            recorder.runStarted(8)
+            recorder.recordSample(buildJsonObject { put("fps", 61) })
+            assertTrue(recorder.flush(5000))
+
+            val events = readLines(java.io.File(dir, "events.jsonl"))
+            val alerts = events.filter { string(it, "kind") == "alert" }
+            assertEquals(2, alerts.size)
+            assertEquals(8L, long(alerts[1], "runId"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `an alert event never leaks the sample body into events jsonl`() {
+        val dir = Files.createTempDirectory("telemetry-recorder-test").toFile()
+        try {
+            val recorder = TelemetryRecorder(dir, pid = 4242, alertEngine = AlertEngine(listOf(FakeDetector())))
+            recorder.runStarted(7)
+            recorder.recordSample(buildJsonObject { put("fps", 60) })
+            assertTrue(recorder.flush(5000))
+
+            val events = readLines(java.io.File(dir, "events.jsonl"))
+            val alerts = events.filter { string(it, "kind") == "alert" }
+            assertTrue(alerts.isNotEmpty())
+            assertTrue(alerts.all { !it.containsKey("metrics") && !it.containsKey("fps") })
         } finally {
             dir.deleteRecursively()
         }
