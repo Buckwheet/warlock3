@@ -1,18 +1,32 @@
 package warlockfe.warlock3.app
 
 import androidx.compose.runtime.mutableStateOf
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import warlockfe.warlock3.compose.ui.window.ComposePanelState
+import warlockfe.warlock3.compose.ui.window.ComposeTextStream
 import warlockfe.warlock3.compose.ui.window.PanelWindowData
+import warlockfe.warlock3.compose.ui.window.StreamWindowData
+import warlockfe.warlock3.compose.ui.window.StreamWorkQueue
 import warlockfe.warlock3.compose.ui.window.WindowUiState
+import warlockfe.warlock3.compose.util.HighlightIndex
 import warlockfe.warlock3.core.client.PanelJustify
 import warlockfe.warlock3.core.client.PanelObject
 import warlockfe.warlock3.core.text.StyleDefinition
+import warlockfe.warlock3.core.text.StyledString
+import warlockfe.warlock3.core.util.SoundPlayer
 import kotlin.test.Test
+import kotlin.time.Duration.Companion.seconds
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
@@ -102,4 +116,50 @@ class TabGaugesTest {
         assertEquals(0, stat.maxStreamLines)
         assertEquals(0, stat.panelObjects)
     }
+
+    private fun newStream(id: String, scope: CoroutineScope) =
+        ComposeTextStream(
+            id = id,
+            maxLines = 100,
+            markLinks = false,
+            showImages = false,
+            showTimestamps = false,
+            suppressPrompts = false,
+            highlights = MutableStateFlow(HighlightIndex(emptyList())),
+            names = MutableStateFlow(emptyList()),
+            ignores = MutableStateFlow(emptyList()),
+            alterations = MutableStateFlow(emptyList()),
+            presets = MutableStateFlow(emptyMap()),
+            monoFont = MutableStateFlow(null),
+            soundPlayer =
+                object : SoundPlayer {
+                    override suspend fun playSound(filename: String): String? = null
+                },
+            workQueue = StreamWorkQueue(scope),
+            scope = scope,
+        )
+
+    @Test
+    fun `tabStatOf sums and maximizes stream lines from real streams`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val s1 = newStream("s1", scope)
+                val s2 = newStream("s2", scope)
+                repeat(3) { s1.appendLine(StyledString("line$it"), ignoreWhenBlank = false, showWhenClosed = null) }
+                repeat(5) { s2.appendLine(StyledString("line$it"), ignoreWhenBlank = false, showWhenClosed = null) }
+                withTimeout(5.seconds) { s1.lines.first { it.size == 3 } }
+                withTimeout(5.seconds) { s2.lines.first { it.size == 5 } }
+                val stat =
+                    tabStatOf(
+                        "bob",
+                        true,
+                        listOf(window(StreamWindowData(s1)), window(StreamWindowData(s2))),
+                    )
+                assertEquals(8, stat.streamLines)
+                assertEquals(5, stat.maxStreamLines)
+            } finally {
+                scope.cancel()
+            }
+        }
 }
