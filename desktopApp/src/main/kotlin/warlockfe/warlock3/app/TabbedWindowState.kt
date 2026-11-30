@@ -19,11 +19,15 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -37,6 +41,7 @@ import warlockfe.warlock3.compose.ui.game.GROUP_MIRROR_PREFIX
 import warlockfe.warlock3.compose.ui.game.OpenGameWindow
 import warlockfe.warlock3.compose.ui.game.PanelSource
 import warlockfe.warlock3.compose.ui.window.PanelWindowData
+import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
 
 /** One game window's view-model store, held outside the window, which has no host of its own. */
@@ -69,6 +74,7 @@ internal class GameWindowGroup(
     // The live mirrors of every live sibling, published to the leader's dock host. Collected by
     // [mirrorsCollector], which must stop when the group empties (it captures the group).
     internal val mirrors = MutableStateFlow<List<OpenGameWindow>>(emptyList())
+    internal val trackedSiblingCount = AtomicInteger(0)
     private var mirrorsCollector: Job? = null
     private val mirrorScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -183,6 +189,10 @@ internal class GameWindowGroup(
         publishMirrors()
     }
 
+    // Counts a sibling only while the mirror collector holds its flow; the leak signal compares this with liveSiblings.
+    private fun StateFlow<List<WindowUiState>>.tracked(): Flow<List<WindowUiState>> =
+        onStart { trackedSiblingCount.incrementAndGet() }.onCompletion { trackedSiblingCount.decrementAndGet() }
+
     /** Every live tab but the leader, in tab order. Empty without a valid leader. */
     internal fun siblingPanels(panelIds: List<String> = GROUP_PANEL_IDS): List<SiblingPanels> {
         val leader = leaderTab ?: return emptyList()
@@ -217,7 +227,7 @@ internal class GameWindowGroup(
             if (sources.isEmpty()) {
                 flowOf<List<OpenGameWindow>>(emptyList())
             } else {
-                combine(sources.map { it.windowUiStates }) { siblingUberBars() }
+                combine(sources.map { it.windowUiStates.tracked() }) { siblingUberBars() }
             }
         }
 

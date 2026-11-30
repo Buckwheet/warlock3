@@ -1,6 +1,7 @@
 package warlockfe.warlock3.app
 
 import androidx.compose.runtime.mutableStateOf
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -122,5 +123,72 @@ class GroupMirrorGaugesTest {
             group.setLeader(a)
             withTimeout(5.seconds) { group.mirrors.first { it.size == 1 } }
             assertEquals(1, group.mirrorStat().mirrorWindows)
+        }
+
+    @Test
+    fun `two live siblings are tracked once each`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B")
+            sources[c] = FakePanelSource("C")
+            val group = groupOf(a, b, c, sources = sources)
+            group.setLeader(a)
+            withTimeout(5.seconds) { while (group.trackedSiblingCount.get() != 2) delay(10) }
+            assertEquals(2, group.mirrorStat().liveSiblings)
+        }
+
+    @Test
+    fun `closing a sibling drops it from the tracked count`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B")
+            sources[c] = FakePanelSource("C")
+            val group = groupOf(a, b, c, sources = sources)
+            group.setLeader(a)
+            withTimeout(5.seconds) { while (group.trackedSiblingCount.get() != 2) delay(10) }
+            group.closeTab(b)
+            withTimeout(5.seconds) { while (group.trackedSiblingCount.get() != 1) delay(10) }
+            assertEquals(1, group.mirrorStat().liveSiblings)
+        }
+
+    @Test
+    fun `no leader tracks nothing`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B")
+            val group = groupOf(a, b, sources = sources)
+            assertEquals(0, group.trackedSiblingCount.get())
+            group.setLeader(a)
+            withTimeout(5.seconds) { while (group.trackedSiblingCount.get() != 1) delay(10) }
+            group.setLeader(null)
+            withTimeout(5.seconds) { while (group.trackedSiblingCount.get() != 0) delay(10) }
+        }
+
+    @Test
+    fun `a reference the mirror never released makes trackedSiblings differ from liveSiblings`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B")
+            val group = groupOf(a, b, sources = sources)
+            group.setLeader(a)
+            withTimeout(5.seconds) { while (group.trackedSiblingCount.get() != 1) delay(10) }
+            group.trackedSiblingCount.incrementAndGet()
+            val stat = group.mirrorStat()
+            assertEquals(2, stat.trackedSiblings)
+            assertEquals(1, stat.liveSiblings)
         }
 }
