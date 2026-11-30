@@ -60,10 +60,11 @@ internal fun leakSuspectDetector(): Detector =
         onlyOnChange = true,
     ) { input -> input.metrics.number("heap.postGcLiveMb") }
 
-internal fun offHeapGrowthDetector(): Detector = GrowthDetector(
-    code = "OFFHEAP_GROWTH",
-    suggestion = "compare process.committedMb with heap and non-heap; check buffers.* and threads.byGroup",
-    unit = "mb",
-    minPerHour = AlertThresholds.OFFHEAP_MIN_MB_PER_HOUR,
-    onlyOnChange = false,
-) { input -> input.metrics.number("process.offHeapGapMb") }
+internal fun offHeapGrowthDetector(): Detector =
+    GrowthDetector(
+        code = "OFFHEAP_GROWTH",
+        suggestion = "compare process.committedMb with heap and non-heap; check buffers.* and threads.byGroup",
+        unit = "mb",
+        minPerHour = AlertThresholds.OFFHEAP_MIN_MB_PER_HOUR,
+        onlyOnChange = false,
+    ) { input -> input.metrics.number("process.offHeapGapMb") }

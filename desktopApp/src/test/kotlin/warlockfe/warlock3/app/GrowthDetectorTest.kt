@@ -12,11 +12,16 @@ import kotlin.test.fail
 
 private fun metricsWithValue(value: Double): JsonObject = buildJsonObject { put("heap.postGcLiveMb", value) }
 
-private fun metricsWithOffHeap(value: Double?): JsonObject = buildJsonObject {
-    if (value == null) put("process.offHeapGapMb", JsonNull) else put("process.offHeapGapMb", value)
-}
+private fun metricsWithOffHeap(value: Double?): JsonObject =
+    buildJsonObject {
+        if (value == null) put("process.offHeapGapMb", JsonNull) else put("process.offHeapGapMb", value)
+    }
 
-private fun offHeapInput(seq: Long, ts: Long, value: Double?) = testDetectorInput(
+private fun offHeapInput(
+    seq: Long,
+    ts: Long,
+    value: Double?,
+) = testDetectorInput(
     seq = seq,
     ts = ts,
     intervalMs = 5000,
