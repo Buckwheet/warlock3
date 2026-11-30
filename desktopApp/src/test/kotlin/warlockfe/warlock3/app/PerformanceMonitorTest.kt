@@ -1185,6 +1185,138 @@ class PerformanceMonitorTest {
             assertEquals(300.0, monitor.state.value.frameMaxMs, 0.01)
         }
 
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `the watchdog captures the UI stack during a long gap`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            val stallNanos = AtomicLong(0L)
+            val clockReads = AtomicInteger()
+            val requests = AtomicInteger()
+            setContent {
+                FrameTimingEffect(
+                    monitor,
+                    true,
+                    awaitFrameNanos = { requests.incrementAndGet(); withFrameNanos { it } },
+                    stallClockNanos = { clockReads.incrementAndGet(); stallNanos.get() },
+                )
+            }
+            repeat(2) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            stallNanos.set(300_000_000L)
+            val readsBefore = clockReads.get()
+            val requestsBefore = requests.get()
+            val deadline = System.currentTimeMillis() + 5_000
+            while (clockReads.get() < readsBefore + 2 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10)
+            }
+            // The watchdog never requests a frame: it only reads the clock and the UI stack.
+            assertEquals(requestsBefore, requests.get())
+            mainClock.advanceTimeByFrame()
+            waitForIdle()
+            assertEquals(1, monitor.state.value.frameStalls.size)
+            val stall = monitor.state.value.frameStalls[0]
+            assertTrue(stall.stack.isNotEmpty(), "the watchdog captured no UI stack")
+            assertNotNull(stall.stackAtMs, "the watchdog captured no stack timestamp")
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `the watchdog never requests a frame`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            val stallNanos = AtomicLong(0L)
+            val clockReads = AtomicInteger()
+            val requests = AtomicInteger()
+            setContent {
+                FrameTimingEffect(
+                    monitor,
+                    true,
+                    awaitFrameNanos = { requests.incrementAndGet(); withFrameNanos { it } },
+                    stallClockNanos = { clockReads.incrementAndGet(); stallNanos.get() },
+                )
+            }
+            repeat(2) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            stallNanos.set(300_000_000L)
+            val readsBefore = clockReads.get()
+            val requestsBefore = requests.get()
+            val deadline = System.currentTimeMillis() + 5_000
+            while (clockReads.get() < readsBefore + 2 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10)
+            }
+            assertEquals(requestsBefore, requests.get())
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `the watchdog stops once profiling is off`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            val stallNanos = AtomicLong(0L)
+            val clockReads = AtomicInteger()
+            setContent {
+                FrameTimingEffect(
+                    monitor,
+                    true,
+                    stallClockNanos = { clockReads.incrementAndGet(); stallNanos.get() },
+                )
+            }
+            repeat(2) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            stallNanos.set(300_000_000L)
+            val deadline = System.currentTimeMillis() + 5_000
+            val readsAtSetup = clockReads.get()
+            while (clockReads.get() < readsAtSetup + 2 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10)
+            }
+
+            monitor.setEnabled(false)
+            mainClock.advanceTimeBy(16)
+            waitForIdle()
+            val reads = clockReads.get()
+            Thread.sleep(300)
+            assertEquals(reads, clockReads.get(), "the watchdog kept polling after profiling stopped")
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `a gap below the threshold captures no stack`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            val stallNanos = AtomicLong(0L)
+            val clockReads = AtomicInteger()
+            setContent {
+                FrameTimingEffect(
+                    monitor,
+                    true,
+                    stallClockNanos = { clockReads.incrementAndGet(); stallNanos.get() },
+                )
+            }
+            repeat(2) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            stallNanos.set(249_000_000L)
+            val deadline = System.currentTimeMillis() + 5_000
+            val readsAtSetup = clockReads.get()
+            while (clockReads.get() < readsAtSetup + 2 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10)
+            }
+            mainClock.advanceTimeByFrame()
+            waitForIdle()
+            assertTrue(
+                monitor.state.value.frameStalls.isEmpty(),
+                "a gap below the threshold recorded a stall with no stack",
+            )
+        }
+
     @Test
     fun `a profiled launch stays local instead of deferring to the running instance`() {
         val dir = Files.createTempDirectory("warlock-profiled-launch").toFile()

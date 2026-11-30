@@ -3,6 +3,9 @@ package warlockfe.warlock3.app
 // A gap at or above this is a stall; a shorter gap is a slow frame clock, not a stall.
 internal const val FRAME_STALL_NANOS = 250_000_000L
 
+// Watchdog period while profiling is on: a handful of wakeups per second, measured in the live run.
+internal const val FRAME_STALL_POLL_MS = 50L
+
 private const val MAX_STACK_FRAMES = 25
 
 /** One long gap between two frames. [stack] is empty when the gap ended before a capture. */

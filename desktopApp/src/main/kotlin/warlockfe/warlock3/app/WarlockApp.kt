@@ -21,6 +21,8 @@ import io.github.vinceglb.filekit.dialogs.compose.rememberFileSaverLauncher
 import io.github.vinceglb.filekit.utils.toKotlinxIoPath
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import warlockfe.warlock3.compose.AppContainer
@@ -66,6 +68,13 @@ internal fun FrameTimingEffect(
         val detector = FrameStallDetector({ stallClock.value() })
         // The baseline frame goes to the detector too, so it sees the same frame sequence as recordFrameNanos.
         detector.onFrame(Thread.currentThread(), focused.value)
+        // The one watchdog. It only reads the clock and the UI stack; it never awaits a frame, so the frame clock is untouched.
+        launch(Dispatchers.Default) {
+            while (true) {
+                delay(FRAME_STALL_POLL_MS)
+                detector.poll()
+            }
+        }
         while (true) {
             val now = frame.value()
             monitor.recordFrameNanos(now - last, runId)
