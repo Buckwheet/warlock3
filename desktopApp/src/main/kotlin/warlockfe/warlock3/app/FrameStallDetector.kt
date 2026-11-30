@@ -21,13 +21,14 @@ internal class FrameStallDetector(
     private var lastFocused: Boolean? = null
 
     /** Closes the open gap, returns one event when it was at least [FRAME_STALL_NANOS], then starts the next gap. */
-    fun onFrame(focused: Boolean?): FrameStallEvent? = synchronized(lock) {
-        val now = clock()
-        val last = lastFrameNanos
-        val gap = if (last == null) 0L else now - last
-        val event = if (last != null && gap >= FRAME_STALL_NANOS) FrameStallEvent(gap / 1_000_000.0, lastFocused, focused) else null
-        lastFrameNanos = now
-        lastFocused = focused
-        event
-    }
+    fun onFrame(focused: Boolean?): FrameStallEvent? =
+        synchronized(lock) {
+            val now = clock()
+            val last = lastFrameNanos
+            val gap = if (last == null) 0L else now - last
+            val event = if (last != null && gap >= FRAME_STALL_NANOS) FrameStallEvent(gap / 1_000_000.0, lastFocused, focused) else null
+            lastFrameNanos = now
+            lastFocused = focused
+            event
+        }
 }

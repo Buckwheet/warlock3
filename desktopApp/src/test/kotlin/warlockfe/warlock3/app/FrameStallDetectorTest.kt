@@ -6,7 +6,6 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
 class FrameStallDetectorTest {
-
     @Test
     fun `a gap of 249 ms produces no event`() {
         var now = 0L
