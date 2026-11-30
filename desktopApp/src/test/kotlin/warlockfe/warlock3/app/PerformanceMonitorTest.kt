@@ -1172,7 +1172,10 @@ class PerformanceMonitorTest {
             monitor.setEnabled(true)
             val stallNanos = AtomicLong(0L)
             setContent {
-                FrameTimingEffect(monitor, true, awaitFrameNanos = { withFrameNanos { }; stallNanos.get() }, stallClockNanos = { stallNanos.get() })
+                FrameTimingEffect(monitor, true, awaitFrameNanos = {
+                    withFrameNanos { }
+                    stallNanos.get()
+                }, stallClockNanos = { stallNanos.get() })
             }
             repeat(2) { mainClock.advanceTimeByFrame() }
             waitForIdle()
