@@ -118,7 +118,9 @@ class PerformanceMonitorTest {
         }
     }
 
-    private class FakeCaptureSink(val captureResult: Boolean) : TelemetrySink {
+    private class FakeCaptureSink(
+        val captureResult: Boolean,
+    ) : TelemetrySink {
         var captureCalls = 0
 
         override fun captureDiagnostics(): Boolean {
@@ -1601,6 +1603,7 @@ class PerformanceMonitorTest {
                 .gapMs,
         )
     }
+
     @Test
     fun `captureDiagnostics asks the sink when profiling is on`() {
         val sink = FakeCaptureSink(true)
@@ -1638,6 +1641,7 @@ class PerformanceMonitorTest {
         )
     }
 }
+
 /**
  * Runs only the work it is handed when the test pumps it, so a resumption can be parked between a
  * child dispatcher finishing and the caller continuing.
@@ -1656,5 +1660,4 @@ private class ManualDispatcher : CoroutineDispatcher() {
         val next = queue.poll(5, TimeUnit.SECONDS) ?: error("nothing was dispatched")
         next.run()
     }
-
 }
