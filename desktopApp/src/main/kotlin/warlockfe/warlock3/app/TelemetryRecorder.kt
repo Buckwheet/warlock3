@@ -92,8 +92,13 @@ internal class TelemetryRecorder(
     // Written on the caller thread (under the monitor lock); read when a record is enqueued.
     private var enqueuedRun = 0L
 
+    private var lastMetrics: JsonElement = JsonObject(emptyMap())
+    private var lastAlerts: List<TelemetryAlert> = emptyList()
+    @Volatile private var runActive = false
+
     fun runStarted(runId: Long) {
         enqueuedRun = runId
+        runActive = true
         queue.offer {
             samples.resetSeq()
             events.resetSeq()
@@ -105,6 +110,7 @@ internal class TelemetryRecorder(
     }
 
     fun runStopped() {
+        runActive = false
         val run = enqueuedRun
         queue.offer { writeEvent(run, "run_stopped", JsonObject(emptyMap())) }
     }
@@ -141,6 +147,14 @@ internal class TelemetryRecorder(
 
     fun flush(timeoutMs: Long): Boolean = queue.flush(timeoutMs)
 
+    /** Any thread. False when no run is active. True means queued; the limiter may still refuse on the writer thread. */
+    fun requestManualDiagnostics(): Boolean {
+        if (!runActive) return false
+        val run = enqueuedRun
+        queue.offer { diagnostics?.request(run, "manual", true, lastMetrics, lastAlerts) }
+        return true
+    }
+
     private fun writeEvent(
         run: Long,
         kind: String,
@@ -173,6 +187,8 @@ internal class TelemetryRecorder(
         metrics: JsonElement,
         alerts: List<TelemetryAlert>,
     ) {
+        lastMetrics = metrics
+        lastAlerts = alerts
         val now = clock()
         snapshotSeq += 1
         val snapshot =
