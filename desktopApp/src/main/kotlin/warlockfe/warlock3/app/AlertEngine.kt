@@ -1,6 +1,8 @@
 package warlockfe.warlock3.app
 
-internal class AlertEngine(private val detectors: List<Detector>) {
+internal class AlertEngine(
+    private val detectors: List<Detector>,
+) {
     private var gates = detectors.associateWith { AlertGate() }
     private val active = LinkedHashMap<Detector, TelemetryAlert>()
 
@@ -15,11 +17,15 @@ internal class AlertEngine(private val detectors: List<Detector>) {
                     active[d] = alert
                     out += alert
                 }
+
                 Transition.CLEARED -> {
                     val prev = active.remove(d) ?: continue
                     out += TelemetryAlert(d.code, prev.severity, AlertState.CLEARED, verdict.evidence, prev.suggestion)
                 }
-                null -> Unit
+
+                null -> {
+                    Unit
+                }
             }
         }
         return out

@@ -21,8 +21,10 @@ internal class FakeDetector(
     }
 }
 
-private fun badVerdict(suggestion: String = "fix it", severity: AlertSeverity = AlertSeverity.WARN) =
-    Verdict(true, severity, buildJsonObject { put("bad", true) }, suggestion)
+private fun badVerdict(
+    suggestion: String = "fix it",
+    severity: AlertSeverity = AlertSeverity.WARN,
+) = Verdict(true, severity, buildJsonObject { put("bad", true) }, suggestion)
 
 private fun goodVerdict(suggestion: String = "all good") =
     Verdict(false, AlertSeverity.INFO, buildJsonObject { put("bad", false) }, suggestion)
