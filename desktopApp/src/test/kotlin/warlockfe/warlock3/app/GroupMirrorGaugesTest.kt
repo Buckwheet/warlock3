@@ -108,17 +108,19 @@ class GroupMirrorGaugesTest {
     }
 
     @Test
-    fun `mirrorWindows counts the mirrors once they publish`() = runBlocking {
-        val a = GameState()
-        val b = GameState()
-        val sources = mutableMapOf<GameState, FakePanelSource>()
-        sources[a] = FakePanelSource("A")
-        sources[b] = FakePanelSource("B").apply {
-            windows.value = listOf(uberBarWindow())
+    fun `mirrorWindows counts the mirrors once they publish`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] =
+                FakePanelSource("B").apply {
+                    windows.value = listOf(uberBarWindow())
+                }
+            val group = groupOf(a, b, sources = sources)
+            group.setLeader(a)
+            withTimeout(5.seconds) { group.mirrors.first { it.size == 1 } }
+            assertEquals(1, group.mirrorStat().mirrorWindows)
         }
-        val group = groupOf(a, b, sources = sources)
-        group.setLeader(a)
-        withTimeout(5.seconds) { group.mirrors.first { it.size == 1 } }
-        assertEquals(1, group.mirrorStat().mirrorWindows)
-    }
 }
