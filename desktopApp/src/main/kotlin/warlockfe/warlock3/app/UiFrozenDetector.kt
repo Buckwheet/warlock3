@@ -17,11 +17,12 @@ internal class UiFrozenDetector : Detector {
         return Verdict(
             bad = lagBad || frameBad,
             severity = if (lagBad) AlertSeverity.CRITICAL else AlertSeverity.WARN,
-            evidence = buildJsonObject {
-                put("uiLagMs", lag.toTelemetryJson())
-                put("frameMaxMs", frame.toTelemetryJson())
-                put("framesOverBudgetIntervals", overBudget)
-            },
+            evidence =
+                buildJsonObject {
+                    put("uiLagMs", lag.toTelemetryJson())
+                    put("frameMaxMs", frame.toTelemetryJson())
+                    put("framesOverBudgetIntervals", overBudget)
+                },
             suggestion = "capture a thread dump, then check the UI thread in it (issue #16 P4)",
         )
     }

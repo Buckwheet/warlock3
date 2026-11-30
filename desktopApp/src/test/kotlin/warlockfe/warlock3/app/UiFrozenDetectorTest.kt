@@ -17,12 +17,14 @@ private fun input(
     seq = seq,
     ts = seq * 5000,
     intervalMs = 5000,
-    body = buildJsonObject {
-        if (frame == null) put("frameMaxMs", JsonNull) else put("frameMaxMs", frame)
-    },
-    metrics = buildJsonObject {
-        if (lag == null) put("uiLagMs", JsonNull) else put("uiLagMs", lag)
-    },
+    body =
+        buildJsonObject {
+            if (frame == null) put("frameMaxMs", JsonNull) else put("frameMaxMs", frame)
+        },
+    metrics =
+        buildJsonObject {
+            if (lag == null) put("uiLagMs", JsonNull) else put("uiLagMs", lag)
+        },
 )
 
 private fun runSeries(
@@ -82,11 +84,12 @@ class UiFrozenDetectorTest {
 
     @Test
     fun `raises once and clears once through the engine`() {
-        val events = runSeries(
-            UiFrozenDetector(),
-            listOf(1500.0, 1500.0, 1500.0) + List(5) { 20.0 },
-            listOf(20.0, 20.0, 20.0) + List(5) { 20.0 },
-        )
+        val events =
+            runSeries(
+                UiFrozenDetector(),
+                listOf(1500.0, 1500.0, 1500.0) + List(5) { 20.0 },
+                listOf(20.0, 20.0, 20.0) + List(5) { 20.0 },
+            )
         assertEquals(1, events.count { it.state == AlertState.RAISED })
         assertEquals(1, events.count { it.state == AlertState.CLEARED })
     }
