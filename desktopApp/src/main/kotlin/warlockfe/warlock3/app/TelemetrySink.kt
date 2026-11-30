@@ -24,6 +24,8 @@ internal interface TelemetrySink {
 
     fun feedStall(event: FeedStallEvent) {}
 
+    fun frameStall(event: FrameStallEvent) {}
+
     fun flush(timeoutMs: Long): Boolean = true
 
     object Off : TelemetrySink

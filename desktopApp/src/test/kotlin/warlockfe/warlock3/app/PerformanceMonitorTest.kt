@@ -106,6 +106,13 @@ class PerformanceMonitorTest {
         runId = runId,
     )
 
+    private fun frameStall(gapMs: Double = 300.0) = FrameStallEvent(gapMs = gapMs, focusedBefore = true, focusedAfter = false)
+
+    private class FrameStallSink : TelemetrySink {
+        val events = mutableListOf<FrameStallEvent>()
+        override fun frameStall(event: FrameStallEvent) { events += event }
+    }
+
     private fun stall(
         label: String = "say",
         runId: Long,
@@ -1284,6 +1291,63 @@ class PerformanceMonitorTest {
             Logger.setLogWriters(savedWriters)
             dir.toFile().deleteRecursively()
         }
+    }
+
+    @Test
+    fun `recordFrameStall keeps the event for the current run`() {
+        val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
+        val event = frameStall()
+        monitor.recordFrameStall(event)
+        assertEquals(listOf(event), monitor.state.value.frameStalls)
+    }
+
+    @Test
+    fun `recordFrameStall forwards the kept event to telemetry`() {
+        val sink = FrameStallSink()
+        val monitor = PerformanceMonitor(telemetry = sink)
+        monitor.setEnabled(true)
+        monitor.recordFrameStall(frameStall())
+        assertEquals(1, sink.events.size)
+    }
+
+    @Test
+    fun `recordFrameStall drops an event from a stopped run`() {
+        val sink = FrameStallSink()
+        val monitor = PerformanceMonitor(telemetry = sink)
+        monitor.setEnabled(true)
+        val old = monitor.state.value.runId
+        monitor.setEnabled(false)
+        monitor.setEnabled(true)
+        monitor.recordFrameStall(frameStall(), old)
+        assertTrue(monitor.state.value.frameStalls.isEmpty())
+        assertTrue(sink.events.isEmpty())
+    }
+
+    @Test
+    fun `recordFrameStall drops an event while profiling is off`() {
+        val monitor = PerformanceMonitor()
+        monitor.recordFrameStall(frameStall())
+        assertTrue(monitor.state.value.frameStalls.isEmpty())
+    }
+
+    @Test
+    fun `recordFrameStall keeps at most 50 events and drops the oldest`() {
+        val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
+        repeat(51) { monitor.recordFrameStall(frameStall(gapMs = it + 1.0)) }
+        val stalls = monitor.state.value.frameStalls
+        assertEquals(50, stalls.size)
+        assertEquals(2.0, stalls.first().gapMs)
+    }
+
+    @Test
+    fun `reset clears recorded frame stalls`() {
+        val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
+        monitor.recordFrameStall(frameStall())
+        monitor.reset()
+        assertTrue(monitor.state.value.frameStalls.isEmpty())
     }
 }
 
