@@ -12,9 +12,11 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class DiagnosticsRecorderTest {
-    private class ScriptedDetector(override val code: String, var bad: Boolean = true) : Detector {
-        override fun judge(input: DetectorInput): Verdict =
-            Verdict(bad, AlertSeverity.WARN, JsonObject(emptyMap()), "look")
+    private class ScriptedDetector(
+        override val code: String,
+        var bad: Boolean = true,
+    ) : Detector {
+        override fun judge(input: DetectorInput): Verdict = Verdict(bad, AlertSeverity.WARN, JsonObject(emptyMap()), "look")
     }
 
     private fun createTempDir(): File =
@@ -64,7 +66,10 @@ class DiagnosticsRecorderTest {
         return diag.listFiles()?.filter { it.isDirectory }?.toList() ?: emptyList()
     }
 
-    private fun awaitDiagCaptured(dir: File, timeoutMs: Long = 5000): List<JsonObject> {
+    private fun awaitDiagCaptured(
+        dir: File,
+        timeoutMs: Long = 5000,
+    ): List<JsonObject> {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             val found = diagCaptured(dir)
@@ -74,7 +79,11 @@ class DiagnosticsRecorderTest {
         return diagCaptured(dir)
     }
 
-    private fun awaitErrors(recorder: TelemetryRecorder, expected: Long, timeoutMs: Long = 5000): Boolean {
+    private fun awaitErrors(
+        recorder: TelemetryRecorder,
+        expected: Long,
+        timeoutMs: Long = 5000,
+    ): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             if (recorder.queue.errors.get() >= expected) return true
