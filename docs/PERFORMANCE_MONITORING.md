@@ -53,13 +53,24 @@ Implemented in `desktopApp/src/main/kotlin/warlockfe/warlock3/app/PerformanceDia
   - **Reset:** clears ring buffers and re-baselines GC totals (keeps current `runId`).
   - **Copy report:** copies `PerformanceMonitor.formatReport()` to clipboard.
 - **Ring-buffer bounds inside `PerformanceMonitor.kt:17-22`:**
-  - `MAX_FRAMES = 120`, `MAX_SAMPLES = 60`, `MAX_STREAM_REPORTS = 20`, `MAX_STALLS = 20`, `MAX_FEED_REPORTS = 20`, `MAX_FEED_STALLS = 20`.
+  - `MAX_FRAMES = 120`, `MAX_SAMPLES = 60`, `MAX_STREAM_REPORTS = 20`, `MAX_STALLS = 20`, `MAX_FEED_REPORTS = 20`, `MAX_FEED_STALLS = 20`, `MAX_FRAME_STALLS = 50`.
 - **Report sections (`formatReport()`, lines 319-359):**
-  1. `Frames`: rolling 120-frame `fps` and `maxFrame` (ms).
+  1. `Frames`: rolling 120-frame `fps` and `maxFrame` (ms). `fps` and `frameMaxMs` are inter-frame intervals over the last 120 frames. They read stale when the window stops presenting, because the frame clock pauses.
   2. `Latest` & `Peak`: `heapUsed/heapCommitted/heapMax` (MB), `nonHeap` (MB), cumulative + delta `gc`, `threads`, `windows`, `tabs`, `connected`, `fps`, `maxFrame`.
   3. `Stream reports`: last 5 `StreamProfileSnapshot` entries (`tag`, `ops`, `windowMs`, `maxWait`, `exec max`, `depth`, `flushCount`, `avgFlushMs`, `maxFlushMs`, `topOps`).
   4. `Stalls`: last 5 `StreamStallEvent` entries (ops/flushes exceeding `15ms`).
   5. `Feed / Parse reports / stalls`: last 5 `FeedProfileSnapshot` entries (`lines`, `chars`, `events`, `parse avg/max`, `dispatch avg/max`) and `FeedStallEvent` entries (`stage = parse | dispatch` exceeding `15ms`).
+
+### C. Frame stalls (frame_stall events)
+
+Implemented in `desktopApp/src/main/kotlin/warlockfe/warlock3/app/FrameStallDetector.kt` and wired in `FrameTimingEffect` (`WarlockApp.kt:41`).
+
+- The `FrameTimingEffect` loop requests a frame on every display refresh, even with nothing to draw. While profiling is on, idle CPU is higher than with profiling off. Profiling changes what it measures.
+- Each frame gap of at least 250 ms emits one `frame_stall` event in `events.jsonl` with `gapMs`, `focusedBefore`, `focusedAfter`, `stack` (up to 25 frames of the UI thread, from a 50 ms watchdog) and `stackAtMs` (ms into the gap at which the stack was taken; null if the gap ended first).
+- Reading an event: `focusedBefore=false` or `focusedAfter=false` suggests a presentation pause (minimized, occluded or unfocused window). Both `true` with a `stack` ending in native or Skia frames suggests a real render or present stall, and the stack names where.
+- `null` focus means the platform could not say. The focus flag is a proxy for "presented"; true minimized or occluded state is not available.
+- The watchdog's cost is a few wakeups per second while profiling is on. It is declared here and measured in a live run.
+- Note: there is no enumerated list of `events.jsonl` kinds in the repo; `frame_stall` is recorded here rather than in a central kinds list.
 
 ---
 
@@ -153,4 +164,4 @@ $jstat = Join-Path (Split-Path $jcmd) "jstat.exe"
 | `heapUsedMb` is modest (`< 120 MB`), `nonHeapUsedMb` is `150–250 MB` | Normal HotSpot Java 25 dev overhead (Metaspace + JIT CodeCache + Compose/Jewel classes) | Compare `VM.native_memory summary` `Class` + `Code` buckets; test packaged GraalVM build (`packageGraalvm*`). |
 | `PrivateMemorySize64` / `WorkingSet64` is `600 MB+` while `(heapCommitted + nonHeap)` is `< 350 MB` | Native off-heap memory (Skia glyph/surface/image caches, Direct3D/OpenGL textures, `DirectByteBuffer`, SQLite WAL/cache) | Run `VM.native_memory summary.diff`; inspect Skia resource cache / window redraws, Coil `ImageLoaderConfig`, and `java.nio.Bits` / `DirectByteBuffer` in `GC.class_histogram`. |
 | `threads` increases as tabs/reconnections happen | Coroutine dispatcher / socket / logger / Skiko thread leak | Run `jcmd <PID> Thread.print`; inspect `AppContainer`, `SgeClientImpl`, `NetworkSocket`, `LoggingRepository`, `TabbedWindowState`. |
-| `frameMaxMs > 16.7` or `StreamStallEvent` / `FeedStallEvent` > `15ms` | UI frame / GC safepoint / queue flush / parse stall | Compare stall timestamps in `Help -> Performance...` against `gc-<pid>.log` (`-PgcLog`) and check `flushCount`/`maxFlushMs`/`topOps`. |
+| `frameMaxMs > 16.7` or `StreamStallEvent` / `FeedStallEvent` > `15ms` | UI frame / GC safepoint / queue flush / parse stall | First check `frame_stall` events in `events.jsonl` for a frame gap; compare stall timestamps in `Help -> Performance...` against `gc-<pid>.log` (`-PgcLog`) and check `flushCount`/`maxFlushMs`/`topOps`. |
