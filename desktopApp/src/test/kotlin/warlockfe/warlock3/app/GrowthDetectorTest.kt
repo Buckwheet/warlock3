@@ -11,14 +11,23 @@ import kotlin.test.fail
 
 private fun metricsWithValue(value: Double): JsonObject = buildJsonObject { put("heap.postGcLiveMb", value) }
 
-private fun input(seq: Long, ts: Long, value: Double) = testDetectorInput(
+private fun input(
+    seq: Long,
+    ts: Long,
+    value: Double,
+) = testDetectorInput(
     seq = seq,
     ts = ts,
     intervalMs = 5000,
     metrics = metricsWithValue(value),
 )
 
-private fun runSeries(detector: Detector, values: List<Double>, startSeq: Long = 1, tsStepMs: Long = 5000): List<TelemetryAlert> {
+private fun runSeries(
+    detector: Detector,
+    values: List<Double>,
+    startSeq: Long = 1,
+    tsStepMs: Long = 5000,
+): List<TelemetryAlert> {
     val engine = AlertEngine(listOf(detector))
     val events = mutableListOf<TelemetryAlert>()
     values.forEachIndexed { i, v ->
@@ -69,13 +78,14 @@ class GrowthDetectorTest {
 
     @Test
     fun `raises once and clears once through the engine`() {
-        val detector = GrowthDetector(
-            code = "GROWTH",
-            suggestion = "check growth",
-            unit = "mb",
-            minPerHour = AlertThresholds.LEAK_MIN_MB_PER_HOUR,
-            onlyOnChange = false,
-        ) { input -> input.metrics.number("heap.postGcLiveMb") }
+        val detector =
+            GrowthDetector(
+                code = "GROWTH",
+                suggestion = "check growth",
+                unit = "mb",
+                minPerHour = AlertThresholds.LEAK_MIN_MB_PER_HOUR,
+                onlyOnChange = false,
+            ) { input -> input.metrics.number("heap.postGcLiveMb") }
         val rising = (0 until 12).map { 100.0 + it }
         val flat = List(20) { 112.0 }
         val events = runSeries(detector, rising + flat)

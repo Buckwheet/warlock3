@@ -32,14 +32,18 @@ internal open class GrowthDetector(
         return Verdict(bad, AlertSeverity.WARN, evidence(fit, perHour), suggestion)
     }
 
-    private fun evidence(fit: Fit, perHour: Double): JsonObject = buildJsonObject {
-        put("unit", unit)
-        put("slopePerHour", perHour)
-        put("rSquared", fit.rSquared)
-        put("window", window.size)
-        put("first", window.first())
-        put("last", window.last())
-    }
+    private fun evidence(
+        fit: Fit,
+        perHour: Double,
+    ): JsonObject =
+        buildJsonObject {
+            put("unit", unit)
+            put("slopePerHour", perHour)
+            put("rSquared", fit.rSquared)
+            put("window", window.size)
+            put("first", window.first())
+            put("last", window.last())
+        }
 
     override fun reset() {
         window.clear()
@@ -47,10 +51,11 @@ internal open class GrowthDetector(
     }
 }
 
-internal fun leakSuspectDetector(): Detector = GrowthDetector(
-    code = "LEAK_SUSPECT",
-    suggestion = "capture a class histogram (diagnostics, issue #16 P4)",
-    unit = "mb",
-    minPerHour = AlertThresholds.LEAK_MIN_MB_PER_HOUR,
-    onlyOnChange = true,
-) { input -> input.metrics.number("heap.postGcLiveMb") }
+internal fun leakSuspectDetector(): Detector =
+    GrowthDetector(
+        code = "LEAK_SUSPECT",
+        suggestion = "capture a class histogram (diagnostics, issue #16 P4)",
+        unit = "mb",
+        minPerHour = AlertThresholds.LEAK_MIN_MB_PER_HOUR,
+        onlyOnChange = true,
+    ) { input -> input.metrics.number("heap.postGcLiveMb") }
