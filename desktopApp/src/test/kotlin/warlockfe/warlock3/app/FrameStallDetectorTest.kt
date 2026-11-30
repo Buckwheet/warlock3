@@ -3,6 +3,7 @@ package warlockfe.warlock3.app
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 import kotlin.test.assertNull
 
 class FrameStallDetectorTest {
@@ -10,27 +11,27 @@ class FrameStallDetectorTest {
     fun `a gap of 249 ms produces no event`() {
         var now = 0L
         val detector = FrameStallDetector { now }
-        assertNull(detector.onFrame(null))
+        assertNull(detector.onFrame(Thread.currentThread(), null))
         now = 249_000_000L
-        assertNull(detector.onFrame(null))
+        assertNull(detector.onFrame(Thread.currentThread(), null))
     }
 
     @Test
     fun `a gap of exactly 250 ms produces one event`() {
         var now = 0L
         val detector = FrameStallDetector { now }
-        detector.onFrame(null)
+        detector.onFrame(Thread.currentThread(), null)
         now = 250_000_000L
-        assertNotNull(detector.onFrame(null))
+        assertNotNull(detector.onFrame(Thread.currentThread(), null))
     }
 
     @Test
     fun `the event reports the gap in milliseconds`() {
         var now = 0L
         val detector = FrameStallDetector { now }
-        detector.onFrame(null)
+        detector.onFrame(Thread.currentThread(), null)
         now = 250_000_000L
-        val event = detector.onFrame(null)
+        val event = detector.onFrame(Thread.currentThread(), null)
         assertNotNull(event)
         assertEquals(250.0, event.gapMs, 0.001)
     }
@@ -39,9 +40,9 @@ class FrameStallDetectorTest {
     fun `focus is taken from the frame that opened the gap and the frame that closed it`() {
         var now = 0L
         val detector = FrameStallDetector { now }
-        detector.onFrame(true)
+        detector.onFrame(Thread.currentThread(), true)
         now = 300_000_000L
-        val event = detector.onFrame(false)
+        val event = detector.onFrame(Thread.currentThread(), false)
         assertNotNull(event)
         assertEquals(true, event.focusedBefore)
         assertEquals(false, event.focusedAfter)
@@ -51,9 +52,9 @@ class FrameStallDetectorTest {
     fun `a null focus is passed through as null`() {
         var now = 0L
         val detector = FrameStallDetector { now }
-        detector.onFrame(null)
+        detector.onFrame(Thread.currentThread(), null)
         now = 300_000_000L
-        val event = detector.onFrame(null)
+        val event = detector.onFrame(Thread.currentThread(), null)
         assertNotNull(event)
         assertNull(event.focusedBefore)
         assertNull(event.focusedAfter)
@@ -63,11 +64,11 @@ class FrameStallDetectorTest {
     fun `two long gaps produce two events`() {
         var now = 0L
         val detector = FrameStallDetector { now }
-        detector.onFrame(null)
+        detector.onFrame(Thread.currentThread(), null)
         now = 300_000_000L
-        val first = detector.onFrame(null)
+        val first = detector.onFrame(Thread.currentThread(), null)
         now = 600_000_000L
-        val second = detector.onFrame(null)
+        val second = detector.onFrame(Thread.currentThread(), null)
         assertNotNull(first)
         assertNotNull(second)
     }
@@ -76,17 +77,103 @@ class FrameStallDetectorTest {
     fun `a short gap after a long one is not an event`() {
         var now = 0L
         val detector = FrameStallDetector { now }
-        detector.onFrame(null)
+        detector.onFrame(Thread.currentThread(), null)
         now = 300_000_000L
-        assertNotNull(detector.onFrame(null))
+        assertNotNull(detector.onFrame(Thread.currentThread(), null))
         now = 310_000_000L
-        assertNull(detector.onFrame(null))
+        assertNull(detector.onFrame(Thread.currentThread(), null))
     }
 
     @Test
     fun `a fresh detector has no open gap`() {
         var now = 5_000_000_000L
         val detector = FrameStallDetector { now }
-        assertNull(detector.onFrame(null))
+        assertNull(detector.onFrame(Thread.currentThread(), null))
+    }
+
+    @Test
+    fun `poll below the threshold captures nothing`() {
+        var now = 0L
+        val detector = FrameStallDetector { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 249_000_000L
+        detector.poll()
+        now = 300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(emptyList(), event.stack)
+        assertNull(event.stackAtMs)
+    }
+
+    @Test
+    fun `poll at the threshold captures the UI thread stack`() {
+        var now = 0L
+        val detector = FrameStallDetector { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertTrue(event.stack.isNotEmpty())
+        assertEquals(250.0, event.stackAtMs!!, 0.001)
+    }
+
+    @Test
+    fun `the stack is bounded at 25 frames`() {
+        var now = 0L
+        val detector = FrameStallDetector { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertTrue(event.stack.size in 1..25)
+    }
+
+    @Test
+    fun `polling many times in one gap captures once and keeps the first time`() {
+        var now = 0L
+        val detector = FrameStallDetector { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 400_000_000L
+        repeat(10) { detector.poll() }
+        now = 500_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(250.0, event.stackAtMs!!, 0.001)
+    }
+
+    @Test
+    fun `a gap that ends before any poll has an empty stack and null stackAtMs`() {
+        var now = 0L
+        val detector = FrameStallDetector { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(emptyList(), event.stack)
+        assertNull(event.stackAtMs)
+    }
+
+    @Test
+    fun `a capture does not carry into the next gap`() {
+        var now = 0L
+        val detector = FrameStallDetector { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 300_000_000L
+        val first = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(first)
+        assertTrue(first.stack.isNotEmpty())
+        now = 600_000_000L
+        val second = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(second)
+        assertEquals(emptyList(), second.stack)
+        assertNull(second.stackAtMs)
     }
 }
