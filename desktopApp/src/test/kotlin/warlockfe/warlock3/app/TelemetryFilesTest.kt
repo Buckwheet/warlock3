@@ -77,6 +77,8 @@ class TelemetryFilesTest {
                         try {
                             Json.parseToJsonElement(target.readText())
                             successfulReads.incrementAndGet()
+                        } catch (e: java.io.IOException) {
+                            // Windows: the file is briefly locked during the rename; a refused open is not a partial read
                         } catch (t: Throwable) {
                             readerError.compareAndSet(null, t)
                         }
