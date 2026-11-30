@@ -123,6 +123,7 @@ class DiagnosticsCaptureTest {
         val tmp = createTempDir()
         try {
             val seenName = AtomicReference<String>()
+            val seenDaemon = AtomicReference<Boolean>()
             val latch = CountDownLatch(1)
             val capture =
                 DiagnosticsCapture(
@@ -131,6 +132,7 @@ class DiagnosticsCaptureTest {
                     histogram =
                         HistogramSource {
                             seenName.set(Thread.currentThread().name)
+                            seenDaemon.set(Thread.currentThread().isDaemon)
                             histogramText()
                         },
                     threads = ThreadDumpSource { emptyList() },
@@ -142,6 +144,7 @@ class DiagnosticsCaptureTest {
             assertEquals("telemetry-diagnostics", seenName.get())
             assertNotNull(seenName.get())
             assertFalse(seenName.get() == Thread.currentThread().name)
+            assertEquals(true, seenDaemon.get())
         } finally {
             tmp.deleteRecursively()
         }
