@@ -2,14 +2,16 @@ package warlockfe.warlock3.app
 
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-private class FakeThreadDumpSource(private val threads: List<DumpThread>) : ThreadDumpSource {
+private class FakeThreadDumpSource(
+    private val threads: List<DumpThread>,
+) : ThreadDumpSource {
     override fun threads(): List<DumpThread> = threads
 }
 
@@ -28,11 +30,12 @@ class DiagnosticsThreadsTest {
 
     @Test
     fun `threads are listed by CPU, largest first`() {
-        val result = dump(
-            DumpThread("a", "RUNNABLE", 1_000_000L, emptyList()),
-            DumpThread("b", "RUNNABLE", 5_000_000L, emptyList()),
-            DumpThread("c", "RUNNABLE", 3_000_000L, emptyList()),
-        )
+        val result =
+            dump(
+                DumpThread("a", "RUNNABLE", 1_000_000L, emptyList()),
+                DumpThread("b", "RUNNABLE", 5_000_000L, emptyList()),
+                DumpThread("c", "RUNNABLE", 3_000_000L, emptyList()),
+            )
         assertEquals(listOf("b", "c", "a"), result.map { it.jsonObject["name"]!!.jsonPrimitive.content })
     }
 
