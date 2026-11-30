@@ -1,0 +1,91 @@
+package warlockfe.warlock3.app
+
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+import kotlin.test.fail
+
+private fun metricsWithValue(value: Double): JsonObject = buildJsonObject { put("heap.postGcLiveMb", value) }
+
+private fun input(seq: Long, ts: Long, value: Double) = testDetectorInput(
+    seq = seq,
+    ts = ts,
+    intervalMs = 5000,
+    metrics = metricsWithValue(value),
+)
+
+private fun runSeries(detector: Detector, values: List<Double>, startSeq: Long = 1, tsStepMs: Long = 5000): List<TelemetryAlert> {
+    val engine = AlertEngine(listOf(detector))
+    val events = mutableListOf<TelemetryAlert>()
+    values.forEachIndexed { i, v ->
+        events += engine.onSample(input(startSeq + i, (startSeq + i) * tsStepMs, v))
+    }
+    return events
+}
+
+class GrowthDetectorTest {
+    @Test
+    fun `a rising post-GC live set raises LEAK_SUSPECT with slope, R-squared, window, first and last`() {
+        val detector = leakSuspectDetector()
+        val events = runSeries(detector, (100..112).toList().map { it.toDouble() })
+        val raised = events.filter { it.state == AlertState.RAISED }
+        assertEquals(1, raised.size)
+        val e = raised[0].evidence
+        for (key in listOf("unit", "slopePerHour", "rSquared", "window", "first", "last")) {
+            assertTrue(e.containsKey(key), "evidence missing $key")
+        }
+        assertEquals("mb", (e["unit"] as JsonPrimitive).content)
+    }
+
+    @Test
+    fun `a flat post-GC live set is silent`() {
+        val events = runSeries(leakSuspectDetector(), List(30) { 100.0 })
+        assertTrue(events.none { it.state == AlertState.RAISED })
+    }
+
+    @Test
+    fun `a noisy post-GC live set with no trend is silent`() {
+        val values = (0 until 20).map { if (it % 2 == 0) 100.0 else 150.0 }
+        val events = runSeries(leakSuspectDetector(), values)
+        assertTrue(events.none { it.state == AlertState.RAISED })
+    }
+
+    @Test
+    fun `a slow rise below the MB-per-hour floor is silent`() {
+        val values = (0 until 12).map { 100.0 + it * 0.01 }
+        val events = runSeries(leakSuspectDetector(), values)
+        assertTrue(events.none { it.state == AlertState.RAISED })
+    }
+
+    @Test
+    fun `fewer than GROWTH_MIN_POINTS points are silent`() {
+        val events = runSeries(leakSuspectDetector(), (0 until 5).map { 100.0 + it })
+        assertTrue(events.none { it.state == AlertState.RAISED })
+    }
+
+    @Test
+    fun `raises once and clears once through the engine`() {
+        val detector = GrowthDetector(
+            code = "GROWTH",
+            suggestion = "check growth",
+            unit = "mb",
+            minPerHour = AlertThresholds.LEAK_MIN_MB_PER_HOUR,
+            onlyOnChange = false,
+        ) { input -> input.metrics.number("heap.postGcLiveMb") }
+        val rising = (0 until 12).map { 100.0 + it }
+        val flat = List(20) { 112.0 }
+        val events = runSeries(detector, rising + flat)
+        assertEquals(1, events.count { it.state == AlertState.RAISED })
+        assertEquals(1, events.count { it.state == AlertState.CLEARED })
+    }
+
+    @Test
+    fun `the leak detector is registered in defaultDetectors`() {
+        val codes = defaultDetectors().map { it.code }
+        assertTrue(codes.contains("LEAK_SUSPECT"))
+    }
+}
