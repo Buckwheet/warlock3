@@ -43,14 +43,15 @@ class TelemetryFilesTest {
         try {
             val target = java.io.File(dir, "snapshot.json")
             writeAtomically(target, "old")
-            val reader = thread(isDaemon = true) {
-                val input = java.io.FileInputStream(target)
-                try {
-                    Thread.sleep(100)
-                } finally {
-                    input.close()
+            val reader =
+                thread(isDaemon = true) {
+                    val input = java.io.FileInputStream(target)
+                    try {
+                        Thread.sleep(100)
+                    } finally {
+                        input.close()
+                    }
                 }
-            }
             Thread.sleep(20)
             writeAtomically(target, "new")
             reader.join(10_000)
