@@ -68,7 +68,10 @@ class DiagnosticsManualTest {
         return diag.listFiles()?.filter { it.isDirectory }?.toList() ?: emptyList()
     }
 
-    private fun awaitDiagCaptured(dir: File, timeoutMs: Long = 5000): List<JsonObject> {
+    private fun awaitDiagCaptured(
+        dir: File,
+        timeoutMs: Long = 5000,
+    ): List<JsonObject> {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             val found = diagCaptured(dir)
@@ -78,7 +81,11 @@ class DiagnosticsManualTest {
         return diagCaptured(dir)
     }
 
-    private fun awaitBundleDirs(dir: File, count: Int, timeoutMs: Long = 5000): List<File> {
+    private fun awaitBundleDirs(
+        dir: File,
+        count: Int,
+        timeoutMs: Long = 5000,
+    ): List<File> {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             val found = bundleDirs(dir)

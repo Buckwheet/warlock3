@@ -94,6 +94,7 @@ internal class TelemetryRecorder(
 
     private var lastMetrics: JsonElement = JsonObject(emptyMap())
     private var lastAlerts: List<TelemetryAlert> = emptyList()
+
     @Volatile private var runActive = false
 
     fun runStarted(runId: Long) {
