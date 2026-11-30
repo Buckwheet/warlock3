@@ -150,7 +150,7 @@ class TelemetryContractTest {
         val dir = Files.createTempDirectory("telemetry-contract-test").toFile()
         try {
             val recorder = TelemetryRecorder(dir, pid = 1, maxStreamBytes = 4_000, queueCapacity = 1024)
-            recorder.runStarted(1)              // session event is seq 1
+            recorder.runStarted(1) // session event is seq 1
             repeat(8) { recorder.recordEvent("stream_stall", sampleBody()) }
             assertTrue(recorder.flush(5000))
             assertTrue(File(dir, "events.jsonl.1").exists(), "expected an events rotation")
