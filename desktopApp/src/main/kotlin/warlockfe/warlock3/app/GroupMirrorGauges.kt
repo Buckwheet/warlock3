@@ -80,6 +80,13 @@ internal class MirrorTally {
     }
 }
 
+/** What the Help -> Performance report prints: the last published stat and the last interval counts. Reading never drains. */
+internal data class GroupMirrorReport(
+    val stat: GroupMirrorStat?,
+    val recompositions: Long,
+    val panelUpdates: Map<String, Long>,
+)
+
 internal class GroupMirrorGauges(
     private val registry: MetricRegistry,
 ) {
@@ -104,6 +111,8 @@ internal class GroupMirrorGauges(
             }
         }
     }
+
+    internal fun report(): GroupMirrorReport = GroupMirrorReport(stat, tally.lastRecompositions, tally.lastPanelUpdates)
 
     /** Call on the UI thread, once per sample. The capability turns true at the first publish. */
     fun update(groups: List<GroupMirrorStat>) {

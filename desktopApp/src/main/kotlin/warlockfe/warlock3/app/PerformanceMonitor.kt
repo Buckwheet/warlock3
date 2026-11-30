@@ -79,6 +79,7 @@ internal class PerformanceMonitor(
     private val beforeSample: () -> Unit = {},
     private val afterCsvSample: () -> Unit = {},
     private val telemetry: TelemetrySink = TelemetrySink.Off,
+    private val groupMirror: () -> GroupMirrorReport? = { null },
 ) {
     private val lock = Any()
     private val frames = ArrayDeque<Long>()
@@ -383,6 +384,16 @@ internal class PerformanceMonitor(
             }
             state.feedStalls.takeLast(5).forEach {
                 appendLine("  ${it.timestamp} [${it.tag}] ${it.stage} ${formatDecimal(it.durationMs)}ms ${it.detail}")
+            }
+            appendLine("Group mirror:")
+            val mirror = groupMirror()?.takeIf { it.stat != null }
+            if (mirror == null) {
+                appendLine("  no data yet")
+            } else {
+                val s = mirror.stat!!
+                appendLine("  leaderPresent=${s.leaderPresent} liveSiblings=${s.liveSiblings} mirrorWindows=${s.mirrorWindows} trackedSiblings=${s.trackedSiblings}")
+                appendLine("  mirrorRecompositions=${mirror.recompositions} (last interval)")
+                appendLine("  panelUpdates=${mirror.panelUpdates.values.sum()} ${mirror.panelUpdates}")
             }
         }
     }

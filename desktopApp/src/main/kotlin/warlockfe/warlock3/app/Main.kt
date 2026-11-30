@@ -338,6 +338,7 @@ private class WarlockCommand : CliktCommand() {
             PerformanceMonitor(
                 initialEnabled = profile,
                 telemetry = telemetryForProcess(File(appDirs.getUserDataDir()), ProcessHandle.current().pid(), metricRegistry),
+                groupMirror = groupMirror::report,
             )
         registerPerformanceMonitor(performanceMonitor, cleanups)
         val perfLogFile = File(appDirs.getUserDataDir(), "perf-${ProcessHandle.current().pid()}.csv")
