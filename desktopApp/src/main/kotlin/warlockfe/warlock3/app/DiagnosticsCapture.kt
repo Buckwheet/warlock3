@@ -4,8 +4,8 @@ import co.touchlab.kermit.Logger
 import kotlinx.serialization.json.JsonElement
 import java.io.File
 import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -14,8 +14,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal val DIAG_TRIGGER_CODES = setOf("LEAK_SUSPECT", "OFFHEAP_GROWTH", "HEAP_NEAR_MAX", "CPU_SUSTAINED")
 
 /** True for the transitions that capture: a RAISED event with one of the four codes. */
-internal fun isDiagnosticsTrigger(code: String, state: AlertState): Boolean =
-    state == AlertState.RAISED && code in DIAG_TRIGGER_CODES
+internal fun isDiagnosticsTrigger(
+    code: String,
+    state: AlertState,
+): Boolean = state == AlertState.RAISED && code in DIAG_TRIGGER_CODES
 
 internal fun newDiagnosticsExecutor(): ExecutorService =
     ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(2)) { r ->
@@ -41,7 +43,13 @@ internal class DiagnosticsCapture(
     private val loggedFailure = AtomicBoolean(false)
 
     /** False when the limiter refuses or the executor rejects. True means the capture is queued. */
-    fun request(run: Long, trigger: String, manual: Boolean, metrics: JsonElement, alerts: List<TelemetryAlert>): Boolean {
+    fun request(
+        run: Long,
+        trigger: String,
+        manual: Boolean,
+        metrics: JsonElement,
+        alerts: List<TelemetryAlert>,
+    ): Boolean {
         if (limiter.check(trigger, manual) != DiagRefusal.NONE) return false
         val input = BundleInput(pid, run, trigger, clock(), metrics, alerts)
         return try {
@@ -54,7 +62,10 @@ internal class DiagnosticsCapture(
 
     fun resetSession() = limiter.resetSession()
 
-    private fun capture(run: Long, input: BundleInput) {
+    private fun capture(
+        run: Long,
+        input: BundleInput,
+    ) {
         try {
             val name = writeDiagnosticsBundle(diagDir, input, histogram, threads)
             enforceDiagnosticsCap(diagDir, maxBytes)
