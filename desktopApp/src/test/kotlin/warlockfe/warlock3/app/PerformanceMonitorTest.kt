@@ -1585,7 +1585,12 @@ class PerformanceMonitorTest {
         )
         monitor.recordFrameStall(frameStall(500.0))
         assertEquals(1, monitor.state.value.frameStalls.size)
-        assertEquals(500.0, monitor.state.value.frameStalls.single().gapMs)
+        assertEquals(
+            500.0,
+            monitor.state.value.frameStalls
+                .single()
+                .gapMs,
+        )
     }
 }
 
