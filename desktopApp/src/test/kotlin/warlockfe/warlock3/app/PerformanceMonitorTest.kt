@@ -1157,7 +1157,10 @@ class PerformanceMonitorTest {
             stallNanos.set(249_000_000L)
             mainClock.advanceTimeByFrame()
             waitForIdle()
-            assertTrue(monitor.state.value.frameStalls.isEmpty())
+            assertTrue(
+                monitor.state.value.frameStalls
+                    .isEmpty(),
+            )
         }
 
     @OptIn(ExperimentalTestApi::class)
