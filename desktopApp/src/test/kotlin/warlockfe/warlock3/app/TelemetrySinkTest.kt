@@ -445,7 +445,17 @@ class TelemetrySinkTest {
             val frameStalls = lines.filter { (it["kind"] as JsonPrimitive).content == "frame_stall" }
             assertEquals(1, frameStalls.size)
             val line = frameStalls[0]
-            val FRAME_STALL_KEYS = listOf("gapMs", "focusedBefore", "focusedAfter", "stack", "stackAtMs", "mainStack", "stackThreadName", "mainStackThreadName")
+            val FRAME_STALL_KEYS =
+                listOf(
+                    "gapMs",
+                    "focusedBefore",
+                    "focusedAfter",
+                    "stack",
+                    "stackAtMs",
+                    "mainStack",
+                    "stackThreadName",
+                    "mainStackThreadName",
+                )
             val keys = line.keys.filter { it in FRAME_STALL_KEYS }
             assertEquals(FRAME_STALL_KEYS, keys)
         } finally {
