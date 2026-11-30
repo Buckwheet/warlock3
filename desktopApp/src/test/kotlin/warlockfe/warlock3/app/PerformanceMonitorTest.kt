@@ -110,7 +110,10 @@ class PerformanceMonitorTest {
 
     private class FrameStallSink : TelemetrySink {
         val events = mutableListOf<FrameStallEvent>()
-        override fun frameStall(event: FrameStallEvent) { events += event }
+
+        override fun frameStall(event: FrameStallEvent) {
+            events += event
+        }
     }
 
     private fun stall(
@@ -1320,7 +1323,10 @@ class PerformanceMonitorTest {
         monitor.setEnabled(false)
         monitor.setEnabled(true)
         monitor.recordFrameStall(frameStall(), old)
-        assertTrue(monitor.state.value.frameStalls.isEmpty())
+        assertTrue(
+            monitor.state.value.frameStalls
+                .isEmpty(),
+        )
         assertTrue(sink.events.isEmpty())
     }
 
@@ -1328,7 +1334,10 @@ class PerformanceMonitorTest {
     fun `recordFrameStall drops an event while profiling is off`() {
         val monitor = PerformanceMonitor()
         monitor.recordFrameStall(frameStall())
-        assertTrue(monitor.state.value.frameStalls.isEmpty())
+        assertTrue(
+            monitor.state.value.frameStalls
+                .isEmpty(),
+        )
     }
 
     @Test
@@ -1347,7 +1356,10 @@ class PerformanceMonitorTest {
         monitor.setEnabled(true)
         monitor.recordFrameStall(frameStall())
         monitor.reset()
-        assertTrue(monitor.state.value.frameStalls.isEmpty())
+        assertTrue(
+            monitor.state.value.frameStalls
+                .isEmpty(),
+        )
     }
 }
 
