@@ -307,6 +307,58 @@ class FrameStallDetectorTest {
         assertNull(event.mainStackThreadName)
     }
 
+
+    @Test
+    fun `a later stall with no capture carries an empty mainStack`() {
+        var now = 0L
+        val detector = FrameStallDetector(mainThread = { FakeThread("main", 3) }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 300_000_000L
+        val first = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(first)
+        assertTrue(first.mainStack.isNotEmpty())
+        now = 600_000_000L
+        val second = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(second)
+        assertEquals(emptyList(), second.mainStack)
+    }
+
+    @Test
+    fun `a later stall with no capture carries a null stackThreadName`() {
+        var now = 0L
+        val detector = FrameStallDetector(mainThread = { FakeThread("main", 3) }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 300_000_000L
+        val first = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(first)
+        assertEquals(Thread.currentThread().name, first.stackThreadName)
+        now = 600_000_000L
+        val second = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(second)
+        assertNull(second.stackThreadName)
+    }
+
+    @Test
+    fun `a later stall with no capture carries a null mainStackThreadName`() {
+        var now = 0L
+        val detector = FrameStallDetector(mainThread = { FakeThread("main", 3) }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 300_000_000L
+        val first = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(first)
+        assertEquals("main", first.mainStackThreadName)
+        now = 600_000_000L
+        val second = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(second)
+        assertNull(second.mainStackThreadName)
+    }
+
     private class FakeThread(
         name: String,
         private val frameCount: Int,
