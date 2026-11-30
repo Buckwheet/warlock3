@@ -44,6 +44,19 @@ class AlertGateTest {
     }
 
     @Test
+    fun `a bad sample restarts the good streak`() {
+        val gate = AlertGate()
+        gate.update(true)
+        val almost = AlertThresholds.CLEAR_AFTER_SAMPLES - 1
+        repeat(almost) { assertNull(gate.update(false)) }
+        gate.update(true)
+        // absence: without the reset these almost-enough good samples would add to the earlier ones and clear
+        repeat(almost) { assertNull(gate.update(false)) }
+        assertTrue(gate.raised)
+        assertEquals(Transition.CLEARED, gate.update(false))
+    }
+
+    @Test
     fun `good samples while not raised do nothing`() {
         val gate = AlertGate()
         val transitions = (1..5).map { gate.update(false) }

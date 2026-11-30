@@ -38,6 +38,13 @@ class GcThrashDetectorTest {
     }
 
     @Test
+    fun `GC time exactly at the threshold is not above it`() {
+        val verdict = GcThrashDetector().judge(gcInput(1, 5000, AlertThresholds.GC_THRASH_PERCENT))
+        assertNotNull(verdict)
+        assertEquals(false, verdict.bad)
+    }
+
+    @Test
     fun `GC time below the threshold is silent`() {
         val verdict = GcThrashDetector().judge(gcInput(1, 5000, 2.0))
         assertNotNull(verdict)
