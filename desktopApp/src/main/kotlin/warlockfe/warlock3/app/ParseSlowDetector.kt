@@ -15,11 +15,12 @@ internal class ParseSlowDetector : Detector {
         return Verdict(
             bad = (parse ?: 0.0) > limit || (dispatch ?: 0.0) > limit,
             severity = AlertSeverity.WARN,
-            evidence = buildJsonObject {
-                put("parseP95Ms", parse.toTelemetryJson())
-                put("dispatchP95Ms", dispatch.toTelemetryJson())
-                put("limitMs", limit)
-            },
+            evidence =
+                buildJsonObject {
+                    put("parseP95Ms", parse.toTelemetryJson())
+                    put("dispatchP95Ms", dispatch.toTelemetryJson())
+                    put("limitMs", limit)
+                },
             suggestion = "check feed.parseMaxMs and stream.execMaxMs; capture a thread dump on the parse thread (issue #16 P4)",
         )
     }
