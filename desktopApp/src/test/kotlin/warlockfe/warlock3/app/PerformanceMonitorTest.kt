@@ -110,6 +110,13 @@ class PerformanceMonitorTest {
 
     private fun frameStall(gapMs: Double = 300.0) = FrameStallEvent(gapMs = gapMs, focusedBefore = true, focusedAfter = false)
 
+    private class FakeMainThread(private val onSample: () -> Unit) : Thread("main") {
+        override fun getStackTrace(): Array<StackTraceElement> {
+            onSample()
+            return arrayOf(StackTraceElement("fake.Main", "loop", null, -1))
+        }
+    }
+
     private class FrameStallSink : TelemetrySink {
         val events = mutableListOf<FrameStallEvent>()
 
@@ -1171,6 +1178,52 @@ class PerformanceMonitorTest {
             assertEquals(300.0, stall.gapMs, 0.01)
             assertEquals(focusedSeen, stall.focusedBefore)
             assertEquals(focusedSeen, stall.focusedAfter)
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `the frame stall carries the main thread stack from the effect`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            val stallNanos = AtomicLong(0L)
+            val sampled = CountDownLatch(1)
+            val main = FakeMainThread { sampled.countDown() }
+            setContent {
+                FrameTimingEffect(monitor, true, stallClockNanos = { stallNanos.get() }, mainThread = { main })
+            }
+            repeat(2) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            stallNanos.set(300_000_000L)
+            assertTrue(sampled.await(5, TimeUnit.SECONDS))
+            mainClock.advanceTimeByFrame()
+            waitForIdle()
+            assertEquals(1, monitor.state.value.frameStalls.size)
+            assertEquals(listOf("fake.Main.loop"), monitor.state.value.frameStalls[0].mainStack)
+            assertEquals("main", monitor.state.value.frameStalls[0].mainStackThreadName)
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `a missing main thread leaves the effect's frame stall mainStack empty`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            val stallNanos = AtomicLong(0L)
+            setContent {
+                FrameTimingEffect(monitor, true, stallClockNanos = { stallNanos.get() }, mainThread = { null })
+            }
+            repeat(2) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            stallNanos.set(300_000_000L)
+            Thread.sleep(200)
+            mainClock.advanceTimeByFrame()
+            waitForIdle()
+            assertEquals(1, monitor.state.value.frameStalls.size)
+            assertTrue(monitor.state.value.frameStalls[0].mainStack.isEmpty())
+            assertNull(monitor.state.value.frameStalls[0].mainStackThreadName)
         }
 
     @OptIn(ExperimentalTestApi::class)
