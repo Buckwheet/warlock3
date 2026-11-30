@@ -71,4 +71,11 @@ class DiagnosticsThreadsTest {
         assertFalse(obj.containsKey("path"))
         assertEquals(setOf("name", "state", "cpuMs", "frames"), obj.keys)
     }
+
+    @Test
+    fun `jdk source returns live threads with stack frames`() {
+        val threads = jdkThreadDumpSource().threads()
+        assertTrue(threads.isNotEmpty())
+        assertTrue(threads.any { it.frames.isNotEmpty() })
+    }
 }
