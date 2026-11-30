@@ -15,11 +15,12 @@ internal data class TelemetryAlert(
     val evidence: JsonObject,
     val suggestion: String,
 ) {
-    fun toJson(): JsonObject = buildJsonObject {
-        put("code", code)
-        put("severity", severity.name.lowercase())
-        put("state", state.name.lowercase())
-        put("evidence", evidence)
-        put("suggestion", suggestion)
-    }
+    fun toJson(): JsonObject =
+        buildJsonObject {
+            put("code", code)
+            put("severity", severity.name.lowercase())
+            put("state", state.name.lowercase())
+            put("evidence", evidence)
+            put("suggestion", suggestion)
+        }
 }

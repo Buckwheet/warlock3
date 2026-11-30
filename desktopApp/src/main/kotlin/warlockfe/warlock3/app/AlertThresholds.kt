@@ -4,42 +4,61 @@ package warlockfe.warlock3.app
 internal object AlertThresholds {
     /** ASSUMED (issue #16 decision 7) */
     const val CLEAR_AFTER_SAMPLES = 2
+
     /** ASSUMED (issue #16 decision 7) */
     const val GROWTH_WINDOW = 20
+
     /** ASSUMED (issue #16 decision 7) */
     const val GROWTH_MIN_POINTS = 10
+
     /** ASSUMED (issue #16 decision 7) */
     const val GROWTH_MIN_R2 = 0.8
+
     /** ASSUMED (issue #16 decision 7) */
     const val LEAK_MIN_MB_PER_HOUR = 50.0
+
     /** ASSUMED (issue #16 decision 7) */
     const val OFFHEAP_MIN_MB_PER_HOUR = 50.0
+
     /** ASSUMED (issue #16 decision 7) */
     const val HANDLES_MIN_PER_HOUR = 60.0
+
     /** ASSUMED (issue #16 decision 7) */
     const val THREADS_MIN_PER_HOUR = 60.0
+
     /** ASSUMED (issue #16 decision 7) */
     const val HEAP_NEAR_MAX_FRACTION = 0.9
+
     /** ASSUMED (issue #16 decision 7) */
     const val HEAP_CRITICAL_FRACTION = 0.95
+
     /** ASSUMED (issue #16 decision 7) */
     const val CPU_SUSTAINED_LOAD = 0.85
+
     /** ASSUMED (issue #16 decision 7) */
     const val SUSTAINED_INTERVALS = 3
+
     /** ASSUMED (issue #16 decision 7) */
     const val GC_THRASH_PERCENT = 10.0
+
     /** ASSUMED (issue #16 decision 7) */
     const val PARSE_SLOW_P95_MS = 20.0
+
     /** ASSUMED (issue #16 decision 7) */
     const val THROUGHPUT_WINDOW = 10
+
     /** ASSUMED (issue #16 decision 7) */
     const val THROUGHPUT_FLOOR = 0.25
+
     /** ASSUMED (issue #16 decision 7) */
     const val STALL_BURST_PER_INTERVAL = 5
+
     /** ASSUMED (issue #16 decision 7) */
     const val UI_LAG_MS = 1000.0
+
     /** ASSUMED (issue #16 decision 7) */
     const val FRAME_BUDGET_MS = 250.0
+
     /** ASSUMED (issue #16 decision 7) */
     const val TELEMETRY_OVERHEAD_FRACTION = 0.01
 }

@@ -14,13 +14,14 @@ class TelemetryAlertTest {
     private fun sampleAlert(
         severity: AlertSeverity = AlertSeverity.WARN,
         state: AlertState = AlertState.RAISED,
-    ): TelemetryAlert = TelemetryAlert(
-        code = "LEAK",
-        severity = severity,
-        state = state,
-        evidence = buildJsonObject { put("mbPerHour", 75.0) },
-        suggestion = "Look at the leak",
-    )
+    ): TelemetryAlert =
+        TelemetryAlert(
+            code = "LEAK",
+            severity = severity,
+            state = state,
+            evidence = buildJsonObject { put("mbPerHour", 75.0) },
+            suggestion = "Look at the leak",
+        )
 
     @Test
     fun `a raised alert renders code severity state evidence and suggestion`() {
