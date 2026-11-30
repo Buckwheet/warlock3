@@ -15,6 +15,7 @@ dependencies {
     implementation(project(":core"))
     implementation(project(":wrayth"))
     implementation(project(":compose"))
+    implementation(libs.coil.compose)
 
     implementation(compose.desktop.currentOs)
 

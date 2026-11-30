@@ -26,6 +26,7 @@ import kotlin.io.path.deleteRecursively
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
@@ -137,6 +138,23 @@ class LoggingRepositoryTest {
         field.isAccessible = true
         val writer = field.get(logger) as PlatformBufferedWriter
         assertFailsWith<IOException> { writer.writer!!.write("closed") }
+    }
+
+    @Test
+    fun openLoggerCountIsZeroBeforeAnyLoggingAndOneAfterOneLoggedLine() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val repository =
+                LoggingRepository(newClientSettings(), scope) { path ->
+                    FileLogger.getLogger(path)
+                }
+            assertEquals(0, repository.openLoggerCount)
+            runBlocking { repository.logSimple("tholan") { "stunned" } }
+            assertEquals(1, repository.openLoggerCount)
+            runBlocking { repository.close() }
+        } finally {
+            scope.cancel()
+        }
     }
 
     private fun newClientSettings(): ClientSettingRepository =
