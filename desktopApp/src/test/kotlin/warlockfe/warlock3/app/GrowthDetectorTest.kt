@@ -1,5 +1,6 @@
 package warlockfe.warlock3.app
 
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -10,6 +11,31 @@ import kotlin.test.assertTrue
 import kotlin.test.fail
 
 private fun metricsWithValue(value: Double): JsonObject = buildJsonObject { put("heap.postGcLiveMb", value) }
+
+private fun metricsWithOffHeap(value: Double?): JsonObject = buildJsonObject {
+    if (value == null) put("process.offHeapGapMb", JsonNull) else put("process.offHeapGapMb", value)
+}
+
+private fun offHeapInput(seq: Long, ts: Long, value: Double?) = testDetectorInput(
+    seq = seq,
+    ts = ts,
+    intervalMs = 5000,
+    metrics = metricsWithOffHeap(value),
+)
+
+private fun runOffHeapSeries(
+    detector: Detector,
+    values: List<Double?>,
+    startSeq: Long = 1,
+    tsStepMs: Long = 5000,
+): List<TelemetryAlert> {
+    val engine = AlertEngine(listOf(detector))
+    val events = mutableListOf<TelemetryAlert>()
+    values.forEachIndexed { i, v ->
+        events += engine.onSample(offHeapInput(startSeq + i, (startSeq + i) * tsStepMs, v))
+    }
+    return events
+}
 
 private fun input(
     seq: Long,
@@ -91,6 +117,35 @@ class GrowthDetectorTest {
         val events = runSeries(detector, rising + flat)
         assertEquals(1, events.count { it.state == AlertState.RAISED })
         assertEquals(1, events.count { it.state == AlertState.CLEARED })
+    }
+
+    @Test
+    fun `a rising off-heap gap raises OFFHEAP_GROWTH`() {
+        val detector = offHeapGrowthDetector()
+        val events = runOffHeapSeries(detector, (100..112).toList().map { it.toDouble() })
+        val raised = events.filter { it.state == AlertState.RAISED }
+        assertTrue(raised.isNotEmpty(), "expected OFFHEAP_GROWTH to raise")
+        assertTrue(raised.any { it.code == "OFFHEAP_GROWTH" })
+        val e = raised.first { it.code == "OFFHEAP_GROWTH" }.evidence
+        assertEquals("mb", (e["unit"] as JsonPrimitive).content)
+    }
+
+    @Test
+    fun `an unreadable off-heap gap (null) is silent`() {
+        val events = runOffHeapSeries(offHeapGrowthDetector(), List(30) { null })
+        assertTrue(events.none { it.state == AlertState.RAISED })
+    }
+
+    @Test
+    fun `a flat off-heap gap is silent`() {
+        val events = runOffHeapSeries(offHeapGrowthDetector(), List(30) { 100.0 })
+        assertTrue(events.none { it.state == AlertState.RAISED })
+    }
+
+    @Test
+    fun `the off-heap detector is registered in defaultDetectors`() {
+        val codes = defaultDetectors().map { it.code }
+        assertTrue(codes.contains("OFFHEAP_GROWTH"))
     }
 
     @Test
