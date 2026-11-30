@@ -328,10 +328,13 @@ private class WarlockCommand : CliktCommand() {
         FileKit.init("warlock")
 
         // Live telemetry: `--profile` starts it, Help -> Performance toggles it, cleanups stops it.
+        val metricRegistry = MetricRegistry()
+        registerDefaultCollectors(metricRegistry)
+        val uiLag = UiLagProbe(metricRegistry)
         val performanceMonitor =
             PerformanceMonitor(
                 initialEnabled = profile,
-                telemetry = telemetryForProcess(File(appDirs.getUserDataDir()), ProcessHandle.current().pid()),
+                telemetry = telemetryForProcess(File(appDirs.getUserDataDir()), ProcessHandle.current().pid(), metricRegistry),
             )
         registerPerformanceMonitor(performanceMonitor, cleanups)
         val perfLogFile = File(appDirs.getUserDataDir(), "perf-${ProcessHandle.current().pid()}.csv")
@@ -432,6 +435,8 @@ private class WarlockCommand : CliktCommand() {
                         val tabsSnapshot = allGames.toList()
                         val tabs = tabsSnapshot.size
                         val connected = tabsSnapshot.count { it.screen is GameScreen.ConnectedGameState }
+                        val probeStart = uiLag.started()
+                        launch { uiLag.ranOnUi(probeStart) }
                         // Sample and append under the CSV lock so rows stay in sampling order.
                         val logged =
                             sampleAndLogPerformance(

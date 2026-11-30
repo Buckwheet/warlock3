@@ -40,10 +40,16 @@ internal interface TelemetrySink {
 internal fun telemetryForProcess(
     dataDir: File,
     pid: Long,
-): TelemetrySink = RecorderSink(TelemetryRecorder(File(dataDir, "telemetry-$pid"), pid))
+    registry: MetricRegistry = MetricRegistry(),
+): TelemetrySink =
+    RecorderSink(
+        TelemetryRecorder(File(dataDir, "telemetry-$pid"), pid, registry = registry),
+        PipelineHistograms(registry),
+    )
 
 internal class RecorderSink(
     private val recorder: TelemetryRecorder,
+    private val pipeline: PipelineHistograms? = null,
 ) : TelemetrySink {
     override fun runStarted(runId: Long) = recorder.runStarted(runId)
 
@@ -51,13 +57,25 @@ internal class RecorderSink(
 
     override fun sample(sample: PerformanceSample) = recorder.recordSample(sample.toTelemetryBody())
 
-    override fun streamReport(report: StreamProfileSnapshot) = recorder.recordEvent("stream_report", report.toTelemetryBody())
+    override fun streamReport(report: StreamProfileSnapshot) {
+        pipeline?.onStreamReport(report)
+        recorder.recordEvent("stream_report", report.toTelemetryBody())
+    }
 
-    override fun streamStall(event: StreamStallEvent) = recorder.recordEvent("stream_stall", event.toTelemetryBody())
+    override fun streamStall(event: StreamStallEvent) {
+        pipeline?.onStreamStall()
+        recorder.recordEvent("stream_stall", event.toTelemetryBody())
+    }
 
-    override fun feedReport(report: FeedProfileSnapshot) = recorder.recordEvent("feed_report", report.toTelemetryBody())
+    override fun feedReport(report: FeedProfileSnapshot) {
+        pipeline?.onFeedReport(report)
+        recorder.recordEvent("feed_report", report.toTelemetryBody())
+    }
 
-    override fun feedStall(event: FeedStallEvent) = recorder.recordEvent("feed_stall", event.toTelemetryBody())
+    override fun feedStall(event: FeedStallEvent) {
+        pipeline?.onFeedStall()
+        recorder.recordEvent("feed_stall", event.toTelemetryBody())
+    }
 
     override fun frameStall(event: FrameStallEvent) = recorder.recordEvent("frame_stall", event.toTelemetryBody())
 
