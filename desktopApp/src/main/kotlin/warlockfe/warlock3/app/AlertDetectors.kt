@@ -10,4 +10,5 @@ internal fun defaultDetectors(): List<Detector> =
         HeapNearMaxDetector(),
         CpuSustainedDetector(),
         GcThrashDetector(),
+        ParseSlowDetector(),
     )
