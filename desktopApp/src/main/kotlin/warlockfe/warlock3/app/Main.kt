@@ -434,7 +434,14 @@ private class WarlockCommand : CliktCommand() {
                         // a tab change and see a rebuilt list or mismatched counts.
                         val windows = windowGroups.size
                         val tabsSnapshot = allGames.toList()
-                        tabGauges.update(tabsSnapshot.map { g -> (g.screen as? GameScreen.ConnectedGameState)?.viewModel?.let { vm -> tabStatOf(vm.characterName.value ?: "tab", true, vm.windowUiStates.value) } ?: TabStat("tab", false, 0, 0, 0, 0) })
+                        tabGauges.update(
+                            tabsSnapshot.map { g ->
+                                (g.screen as? GameScreen.ConnectedGameState)?.viewModel?.let { vm ->
+                                    tabStatOf(vm.characterName.value ?: "tab", true, vm.windowUiStates.value)
+                                }
+                                    ?: TabStat("tab", false, 0, 0, 0, 0)
+                            },
+                        )
                         val tabs = tabsSnapshot.size
                         val connected = tabsSnapshot.count { it.screen is GameScreen.ConnectedGameState }
                         val probeStart = uiLag.started()

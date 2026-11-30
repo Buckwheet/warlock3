@@ -16,17 +16,20 @@ internal data class TabStat(
     val maxStreamLines: Int,
     val panelObjects: Int,
 ) {
-    internal fun toJson(): JsonObject = buildJsonObject {
-        put("name", name)
-        put("connected", connected)
-        put("windows", windows)
-        put("streamLines", streamLines)
-        put("maxStreamLines", maxStreamLines)
-        put("panelObjects", panelObjects)
-    }
+    internal fun toJson(): JsonObject =
+        buildJsonObject {
+            put("name", name)
+            put("connected", connected)
+            put("windows", windows)
+            put("streamLines", streamLines)
+            put("maxStreamLines", maxStreamLines)
+            put("panelObjects", panelObjects)
+        }
 }
 
-internal class TabGauges(registry: MetricRegistry) {
+internal class TabGauges(
+    registry: MetricRegistry,
+) {
     @Volatile private var tabs: List<TabStat> = emptyList()
 
     init {
@@ -41,14 +44,32 @@ internal class TabGauges(registry: MetricRegistry) {
 }
 
 /** Reads only public StateFlow values; call on the UI thread. */
-internal fun tabStatOf(name: String, connected: Boolean, windows: List<WindowUiState>): TabStat {
-    val streamLineCounts = windows.map { (it.data as? StreamWindowData)?.stream?.lines?.value?.size ?: 0 }
+internal fun tabStatOf(
+    name: String,
+    connected: Boolean,
+    windows: List<WindowUiState>,
+): TabStat {
+    val streamLineCounts =
+        windows.map {
+            (it.data as? StreamWindowData)
+                ?.stream
+                ?.lines
+                ?.value
+                ?.size ?: 0
+        }
     return TabStat(
         name = name,
         connected = connected,
         windows = windows.size,
         streamLines = streamLineCounts.sum(),
         maxStreamLines = streamLineCounts.maxOrNull() ?: 0,
-        panelObjects = windows.sumOf { (it.data as? PanelWindowData)?.panelData?.objects?.value?.size ?: 0 },
+        panelObjects =
+            windows.sumOf {
+                (it.data as? PanelWindowData)
+                    ?.panelData
+                    ?.objects
+                    ?.value
+                    ?.size ?: 0
+            },
     )
 }

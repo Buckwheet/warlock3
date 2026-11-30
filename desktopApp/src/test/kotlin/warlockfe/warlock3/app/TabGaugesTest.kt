@@ -6,23 +6,24 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
-import kotlin.test.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertTrue
 import warlockfe.warlock3.compose.ui.window.ComposePanelState
 import warlockfe.warlock3.compose.ui.window.PanelWindowData
 import warlockfe.warlock3.compose.ui.window.WindowUiState
-import warlockfe.warlock3.core.client.PanelObject
 import warlockfe.warlock3.core.client.PanelJustify
+import warlockfe.warlock3.core.client.PanelObject
 import warlockfe.warlock3.core.text.StyleDefinition
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 class TabGaugesTest {
-    private fun window(data: warlockfe.warlock3.compose.ui.window.WindowData?) = WindowUiState(
-        name = "w",
-        windowInfo = mutableStateOf(null),
-        style = StyleDefinition(),
-        data = data,
-    )
+    private fun window(data: warlockfe.warlock3.compose.ui.window.WindowData?) =
+        WindowUiState(
+            name = "w",
+            windowInfo = mutableStateOf(null),
+            style = StyleDefinition(),
+            data = data,
+        )
 
     @Test
     fun `no tabs reads as an empty array, not null`() {
@@ -36,10 +37,12 @@ class TabGaugesTest {
     fun `update replaces the list`() {
         val reg = MetricRegistry()
         val gauges = TabGauges(reg)
-        gauges.update(listOf(
-            TabStat("a", true, 1, 2, 2, 3),
-            TabStat("b", true, 2, 4, 3, 5),
-        ))
+        gauges.update(
+            listOf(
+                TabStat("a", true, 1, 2, 2, 3),
+                TabStat("b", true, 2, 4, 3, 5),
+            ),
+        )
         gauges.update(listOf(TabStat("c", false, 3, 6, 6, 9)))
         val arr = reg.snapshotJson()["tabs"]!!.jsonArray
         assertEquals(1, arr.size)
@@ -64,7 +67,13 @@ class TabGaugesTest {
     fun `the tabGauges capability is true`() {
         val reg = MetricRegistry()
         TabGauges(reg)
-        assertEquals(true, reg.capabilitiesJson()["tabGauges"]!!.jsonPrimitive.content.toBoolean())
+        assertEquals(
+            true,
+            reg
+                .capabilitiesJson()["tabGauges"]!!
+                .jsonPrimitive.content
+                .toBoolean(),
+        )
     }
 
     @Test
@@ -75,10 +84,11 @@ class TabGaugesTest {
             panel.setObject(PanelObject.Label("l2", null, null, null, null, null, null, null, null, "v2", PanelJustify.Left))
             panel.updateState()
         }
-        val windows = listOf(
-            window(PanelWindowData(panel)),
-            window(PanelWindowData(panel)),
-        )
+        val windows =
+            listOf(
+                window(PanelWindowData(panel)),
+                window(PanelWindowData(panel)),
+            )
         val stat = tabStatOf("bob", true, windows)
         assertEquals(2, stat.windows)
         assertEquals(4, stat.panelObjects)
