@@ -400,6 +400,38 @@ class PerformanceMonitorTest {
     }
 
     @Test
+    fun `formatReport lists the frame stall with the top frames of both threads`() {
+        val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
+        val runId = monitor.state.value.runId
+        monitor.recordFrameStall(
+            FrameStallEvent(
+                gapMs = 300.0,
+                focusedBefore = true,
+                focusedAfter = false,
+                stack = listOf("uiA", "uiB"),
+                stackThreadName = "frame",
+                mainStack = listOf("mainA"),
+                mainStackThreadName = "main",
+            ),
+            runId,
+        )
+        val report = monitor.formatReport()
+        assertTrue(report.contains("Frame stalls (1):"))
+        assertTrue(report.contains("gap=300.0ms"))
+        assertTrue(report.contains("[frame] uiA < uiB"))
+        assertTrue(report.contains("[main] mainA"))
+    }
+
+    @Test
+    fun `formatReport shows no frame stall lines when there are none`() {
+        val monitor = PerformanceMonitor()
+        val report = monitor.formatReport()
+        assertTrue(report.contains("Frame stalls (0):"))
+        assertFalse(report.contains("gap="))
+    }
+
+    @Test
     fun `reset clears every bounded buffer but keeps the enabled flag`() {
         val monitor = PerformanceMonitor()
         monitor.setEnabled(true)
