@@ -110,7 +110,9 @@ class PerformanceMonitorTest {
 
     private fun frameStall(gapMs: Double = 300.0) = FrameStallEvent(gapMs = gapMs, focusedBefore = true, focusedAfter = false)
 
-    private class FakeMainThread(private val onSample: () -> Unit) : Thread("main") {
+    private class FakeMainThread(
+        private val onSample: () -> Unit,
+    ) : Thread("main") {
         override fun getStackTrace(): Array<StackTraceElement> {
             onSample()
             return arrayOf(StackTraceElement("fake.Main", "loop", null, -1))
@@ -1200,8 +1202,16 @@ class PerformanceMonitorTest {
             mainClock.advanceTimeByFrame()
             waitForIdle()
             assertEquals(1, monitor.state.value.frameStalls.size)
-            assertEquals(listOf("fake.Main.loop"), monitor.state.value.frameStalls[0].mainStack)
-            assertEquals("main", monitor.state.value.frameStalls[0].mainStackThreadName)
+            assertEquals(
+                listOf("fake.Main.loop"),
+                monitor.state.value.frameStalls[0]
+                    .mainStack,
+            )
+            assertEquals(
+                "main",
+                monitor.state.value.frameStalls[0]
+                    .mainStackThreadName,
+            )
         }
 
     @OptIn(ExperimentalTestApi::class)
@@ -1222,8 +1232,15 @@ class PerformanceMonitorTest {
             mainClock.advanceTimeByFrame()
             waitForIdle()
             assertEquals(1, monitor.state.value.frameStalls.size)
-            assertTrue(monitor.state.value.frameStalls[0].mainStack.isEmpty())
-            assertNull(monitor.state.value.frameStalls[0].mainStackThreadName)
+            assertTrue(
+                monitor.state.value.frameStalls[0]
+                    .mainStack
+                    .isEmpty(),
+            )
+            assertNull(
+                monitor.state.value.frameStalls[0]
+                    .mainStackThreadName,
+            )
         }
 
     @OptIn(ExperimentalTestApi::class)
