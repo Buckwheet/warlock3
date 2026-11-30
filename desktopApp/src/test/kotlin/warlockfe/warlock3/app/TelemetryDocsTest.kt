@@ -23,8 +23,12 @@ class TelemetryDocsTest {
         return if (end >= 0) rest.substring(0, end) else rest
     }
 
-    private fun guideCells(section: String, pattern: Regex): Set<String> =
-        section.lineSequence()
+    private fun guideCells(
+        section: String,
+        pattern: Regex,
+    ): Set<String> =
+        section
+            .lineSequence()
             .filter { it.trimStart().startsWith("|") }
             .map { it.split("|").getOrNull(1)?.trim() ?: "" }
             .filter { it.startsWith("`") && it.endsWith("`") }
