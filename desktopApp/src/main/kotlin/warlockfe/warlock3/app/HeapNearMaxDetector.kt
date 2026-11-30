@@ -12,7 +12,7 @@ internal class HeapNearMaxDetector : Detector {
         val fraction = live / max
         val severity = if (fraction > AlertThresholds.HEAP_CRITICAL_FRACTION) AlertSeverity.CRITICAL else AlertSeverity.WARN
         return Verdict(
-            bad = fraction >= AlertThresholds.HEAP_NEAR_MAX_FRACTION,
+            bad = fraction > AlertThresholds.HEAP_NEAR_MAX_FRACTION,
             severity = severity,
             evidence =
                 buildJsonObject {

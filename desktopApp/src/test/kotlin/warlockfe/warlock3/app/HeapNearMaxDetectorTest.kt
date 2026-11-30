@@ -44,7 +44,7 @@ private fun runSeries(
 class HeapNearMaxDetectorTest {
     @Test
     fun `a live set above the fraction raises HEAP_NEAR_MAX as warn`() {
-        val verdict = HeapNearMaxDetector().judge(input(1, 5000, 900.0))
+        val verdict = HeapNearMaxDetector().judge(input(1, 5000, 910.0))
         assertNotNull(verdict)
         assertTrue(verdict.bad)
         assertEquals(AlertSeverity.WARN, verdict.severity)
@@ -79,7 +79,7 @@ class HeapNearMaxDetectorTest {
 
     @Test
     fun `raises once and clears once through the engine`() {
-        val values = listOf(900.0, 950.0) + List(5) { 500.0 }
+        val values = listOf(910.0, 940.0) + List(5) { 500.0 }
         val events = runSeries(HeapNearMaxDetector(), values)
         assertEquals(1, events.count { it.state == AlertState.RAISED })
         assertEquals(1, events.count { it.state == AlertState.CLEARED })
