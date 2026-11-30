@@ -332,10 +332,13 @@ private class WarlockCommand : CliktCommand() {
         registerDefaultCollectors(metricRegistry)
         val uiLag = UiLagProbe(metricRegistry)
         val tabGauges = TabGauges(metricRegistry)
+        val groupMirror = GroupMirrorGauges(metricRegistry)
+        groupMirror.attachHooks(cleanups)
         val performanceMonitor =
             PerformanceMonitor(
                 initialEnabled = profile,
                 telemetry = telemetryForProcess(File(appDirs.getUserDataDir()), ProcessHandle.current().pid(), metricRegistry),
+                groupMirror = groupMirror::report,
             )
         registerPerformanceMonitor(performanceMonitor, cleanups)
         val perfLogFile = File(appDirs.getUserDataDir(), "perf-${ProcessHandle.current().pid()}.csv")
@@ -443,6 +446,7 @@ private class WarlockCommand : CliktCommand() {
                                     ?: TabStat("tab", false, 0, 0, 0, 0)
                             },
                         )
+                        groupMirror.update(windowGroups.map { it.mirrorStat() })
                         val tabs = tabsSnapshot.size
                         val connected = tabsSnapshot.count { it.screen is GameScreen.ConnectedGameState }
                         val probeStart = uiLag.started()

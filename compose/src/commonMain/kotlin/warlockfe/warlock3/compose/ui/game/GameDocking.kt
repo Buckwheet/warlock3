@@ -80,6 +80,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import org.jetbrains.compose.resources.painterResource
 import warlockfe.warlock3.compose.generated.resources.Res
 import warlockfe.warlock3.compose.generated.resources.circle_filled
+import warlockfe.warlock3.compose.ui.window.PanelWindowData
 import warlockfe.warlock3.compose.ui.window.StreamWindowData
 import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.compose.ui.window.WindowView
@@ -1285,6 +1286,9 @@ internal fun MirroredWindowContent(
 ) {
     val defaultStyle = LocalBaseStyle.current.toStyleDefinition()
     val menuData by source.menuData.collectAsState()
+    SideEffect { GroupMirrorProfiling.recomposed() }
+    val panel = (window.uiState.data as? PanelWindowData)?.panelData
+    LaunchedEffect(window) { GroupMirrorProfiling.watchPanel(panel?.objects) { source.characterName.value } }
     WindowView(
         modifier = Modifier.fillMaxSize(),
         uiState = window.uiState,
