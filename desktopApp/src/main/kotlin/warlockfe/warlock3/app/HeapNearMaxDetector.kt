@@ -14,11 +14,12 @@ internal class HeapNearMaxDetector : Detector {
         return Verdict(
             bad = fraction >= AlertThresholds.HEAP_NEAR_MAX_FRACTION,
             severity = severity,
-            evidence = buildJsonObject {
-                put("postGcLiveMb", live)
-                put("heapMaxMb", max)
-                put("fraction", fraction)
-            },
+            evidence =
+                buildJsonObject {
+                    put("postGcLiveMb", live)
+                    put("heapMaxMb", max)
+                    put("fraction", fraction)
+                },
             suggestion = "capture a class histogram and a thread dump (diagnostics, issue #16 P4)",
         )
     }

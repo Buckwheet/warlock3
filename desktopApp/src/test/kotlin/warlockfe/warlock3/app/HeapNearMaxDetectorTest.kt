@@ -20,9 +20,10 @@ private fun input(
     ts = ts,
     intervalMs = 5000,
     body = buildJsonObject { put("heapMaxMb", max) },
-    metrics = buildJsonObject {
-        if (live == null) put("heap.postGcLiveMb", JsonNull) else put("heap.postGcLiveMb", live)
-    },
+    metrics =
+        buildJsonObject {
+            if (live == null) put("heap.postGcLiveMb", JsonNull) else put("heap.postGcLiveMb", live)
+        },
 )
 
 private fun runSeries(
