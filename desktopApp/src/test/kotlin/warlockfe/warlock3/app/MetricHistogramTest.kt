@@ -37,6 +37,17 @@ class MetricHistogramTest {
     }
 
     @Test
+    fun `a drained interval leaves no bucket counts behind for the next one`() {
+        val h = MetricHistogram()
+        h.record(1.0)
+        h.drain()
+        h.record(100.0)
+        val s = h.drain()
+        assertEquals(1, s.count)
+        assertEquals(100.0, s.p50!!, 1e-9)
+    }
+
+    @Test
     fun `NaN negative and infinite values are ignored`() {
         val h = MetricHistogram()
         h.record(Double.NaN)
