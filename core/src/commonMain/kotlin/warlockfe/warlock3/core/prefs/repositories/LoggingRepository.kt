@@ -19,6 +19,9 @@ class LoggingRepository(
 ) {
     private val mutex = Mutex()
 
+    // Read without the mutex: a monitoring estimate, and the sampler must not block on a lock.
+    val openLoggerCount: Int get() = loggers.count { it.value != null }
+
     // Declared before [loggingSettings]: the sharing coroutine that flow starts touches this map,
     // and it runs on another thread, so anything it reads has to be assigned before it is launched.
     private val loggers = mutableMapOf<String, FileLogger?>()

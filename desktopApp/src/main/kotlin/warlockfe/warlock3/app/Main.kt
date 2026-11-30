@@ -389,6 +389,7 @@ private class WarlockCommand : CliktCommand() {
                 reportUnreadableSettingsAndExit(e.problem, logger)
             }
         cleanups += { runBlocking { appContainer.close() } }
+        registerAppGauges(metricRegistry, openLoggers = { appContainer.loggingRepository.openLoggerCount })
         val simuCert = runBlocking { Res.readBytes("files/simu.pem") }
 
         val clientSettings = appContainer.clientSettings
