@@ -150,6 +150,9 @@ internal fun FrameStallEvent.toTelemetryBody(): JsonObject =
         put("focusedAfter", focusedAfter.toTelemetryJson())
         putJsonArray("stack") { stack.forEach { add(it) } }
         put("stackAtMs", stackAtMs.toTelemetryJson())
+        putJsonArray("mainStack") { mainStack.forEach { add(it) } }
+        put("stackThreadName", stackThreadName?.let { JsonPrimitive(it) } ?: JsonNull)
+        put("mainStackThreadName", mainStackThreadName?.let { JsonPrimitive(it) } ?: JsonNull)
     }
 
 private fun Boolean?.toTelemetryJson(): JsonElement = this?.let { JsonPrimitive(it) } ?: JsonNull
