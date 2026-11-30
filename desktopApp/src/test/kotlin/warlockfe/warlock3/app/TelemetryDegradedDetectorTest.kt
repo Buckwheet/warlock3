@@ -18,11 +18,12 @@ private fun telemetryInput(
     seq = seq,
     ts = seq * intervalMs,
     intervalMs = intervalMs,
-    counters = buildJsonObject {
-        put("telemetryDropped", dropped)
-        put("telemetryErrors", errors)
-        put("telemetryOverheadMs", overheadMs)
-    },
+    counters =
+        buildJsonObject {
+            put("telemetryDropped", dropped)
+            put("telemetryErrors", errors)
+            put("telemetryOverheadMs", overheadMs)
+        },
 )
 
 class TelemetryDegradedDetectorTest {

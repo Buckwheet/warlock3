@@ -27,12 +27,13 @@ internal class TelemetryDegradedDetector : Detector {
         return Verdict(
             bad = bad,
             severity = AlertSeverity.WARN,
-            evidence = buildJsonObject {
-                put("droppedDelta", droppedDelta)
-                put("errorDelta", errorDelta)
-                put("overheadMs", overheadMs)
-                put("budgetMs", budgetMs)
-            },
+            evidence =
+                buildJsonObject {
+                    put("droppedDelta", droppedDelta)
+                    put("errorDelta", errorDelta)
+                    put("overheadMs", overheadMs)
+                    put("budgetMs", budgetMs)
+                },
             suggestion = "check telemetry writer health: queue depth, writer errors, disk latency",
         )
     }
