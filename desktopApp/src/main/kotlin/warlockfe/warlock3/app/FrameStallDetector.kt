@@ -16,6 +16,8 @@ internal data class FrameStallEvent(
     val stack: List<String> = emptyList(),
     val stackAtMs: Double? = null,
     val mainStack: List<String> = emptyList(),
+    val stackThreadName: String? = null,
+    val mainStackThreadName: String? = null,
 )
 
 /** Pure gap tracker: no threads, no Compose. [clock] is nanoTime. Guarded by [lock] because slice 6 calls it from a second thread. */
@@ -31,6 +33,8 @@ internal class FrameStallDetector(
     private var capturedAtNanos: Long? = null
     private var stack: List<String> = emptyList()
     private var mainStack: List<String> = emptyList()
+    private var stackThreadName: String? = null
+    private var mainStackThreadName: String? = null
 
     /** Called by the watchdog. Captures the UI thread's stack at most once per gap, and only once the gap is at least the threshold. */
     fun poll() {
@@ -39,8 +43,11 @@ internal class FrameStallDetector(
             val thread = uiThread ?: return
             val now = clock()
             if (capturedAtNanos != null || now - last < FRAME_STALL_NANOS) return
+            val main = mainThread()
             stack = framesOf(thread)
-            mainStack = mainThread()?.let { framesOf(it) } ?: emptyList()
+            stackThreadName = thread.name
+            mainStack = main?.let { framesOf(it) } ?: emptyList()
+            mainStackThreadName = main?.name
             capturedAtNanos = now
         }
     }
@@ -66,6 +73,8 @@ internal class FrameStallDetector(
                         stack,
                         capturedAt?.let { (it - last) / 1_000_000.0 },
                         mainStack = mainStack,
+                        stackThreadName = stackThreadName,
+                        mainStackThreadName = mainStackThreadName,
                     )
                 } else {
                     null
@@ -76,6 +85,8 @@ internal class FrameStallDetector(
             capturedAtNanos = null
             stack = emptyList()
             mainStack = emptyList()
+            stackThreadName = null
+            mainStackThreadName = null
             event
         }
 }
