@@ -65,7 +65,7 @@ internal fun FrameTimingEffect(
     val stallClock = rememberUpdatedState(stallClockNanos)
     LaunchedEffect(monitor, runId) {
         var last = frame.value()
-        val detector = FrameStallDetector({ stallClock.value() })
+        val detector = FrameStallDetector(clock = { stallClock.value() })
         // The baseline frame goes to the detector too, so it sees the same frame sequence as recordFrameNanos.
         detector.onFrame(Thread.currentThread(), focused.value)
         // The one watchdog. It only reads the clock and the UI stack; it never awaits a frame, so the frame clock is untouched.

@@ -176,4 +176,61 @@ class FrameStallDetectorTest {
         assertEquals(emptyList(), second.stack)
         assertNull(second.stackAtMs)
     }
+
+    @Test
+    fun `poll at the threshold captures the main thread stack too`() {
+        var now = 0L
+        val detector = FrameStallDetector(mainThread = { FakeThread("main", 3) }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(listOf("fake.Main.frame0", "fake.Main.frame1", "fake.Main.frame2"), event.mainStack)
+        assertTrue(event.stack.isNotEmpty())
+    }
+
+    @Test
+    fun `no main stack is taken before the threshold`() {
+        var now = 0L
+        var calls = 0
+        val detector = FrameStallDetector(mainThread = { calls++; FakeThread("main", 3) }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 249_000_000L
+        detector.poll()
+        assertEquals(0, calls)
+        now = 300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(emptyList(), event.mainStack)
+    }
+
+    @Test
+    fun `polling many times in one gap calls the main provider once`() {
+        var now = 0L
+        var calls = 0
+        val detector = FrameStallDetector(mainThread = { calls++; FakeThread("main", 3) }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        repeat(10) { detector.poll() }
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun `the main stack is capped at 25 frames`() {
+        var now = 0L
+        val detector = FrameStallDetector(mainThread = { FakeThread("main", 40) }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(25, event.mainStack.size)
+    }
+
+    private class FakeThread(name: String, private val frameCount: Int) : Thread(name) {
+        override fun getStackTrace(): Array<StackTraceElement> = Array(frameCount) { StackTraceElement("fake.Main", "frame$it", null, -1) }
+    }
 }
