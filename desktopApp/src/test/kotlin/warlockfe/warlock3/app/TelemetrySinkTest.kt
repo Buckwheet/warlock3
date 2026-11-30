@@ -445,7 +445,7 @@ class TelemetrySinkTest {
             val frameStalls = lines.filter { (it["kind"] as JsonPrimitive).content == "frame_stall" }
             assertEquals(1, frameStalls.size)
             val line = frameStalls[0]
-            val FRAME_STALL_KEYS =
+            val frameStallKeys =
                 listOf(
                     "gapMs",
                     "focusedBefore",
@@ -456,8 +456,8 @@ class TelemetrySinkTest {
                     "stackThreadName",
                     "mainStackThreadName",
                 )
-            val keys = line.keys.filter { it in FRAME_STALL_KEYS }
-            assertEquals(FRAME_STALL_KEYS, keys)
+            val keys = line.keys.filter { it in frameStallKeys }
+            assertEquals(frameStallKeys, keys)
         } finally {
             dir.deleteRecursively()
         }
