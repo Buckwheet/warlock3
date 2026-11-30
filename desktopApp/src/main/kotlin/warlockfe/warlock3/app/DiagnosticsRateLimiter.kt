@@ -11,7 +11,10 @@ internal class DiagnosticsRateLimiter(
     private val lastByCode = HashMap<String, Long>()
     private var count = 0
 
-    fun check(code: String, manual: Boolean): DiagRefusal {
+    fun check(
+        code: String,
+        manual: Boolean,
+    ): DiagRefusal {
         if (count >= perSession) return DiagRefusal.SESSION_CAP
         val now = clock()
         val last = lastByCode[code]
