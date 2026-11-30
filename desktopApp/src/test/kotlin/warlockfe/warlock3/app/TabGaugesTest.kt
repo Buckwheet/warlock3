@@ -26,9 +26,9 @@ import warlockfe.warlock3.core.text.StyleDefinition
 import warlockfe.warlock3.core.text.StyledString
 import warlockfe.warlock3.core.util.SoundPlayer
 import kotlin.test.Test
-import kotlin.time.Duration.Companion.seconds
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 class TabGaugesTest {
     private fun window(data: warlockfe.warlock3.compose.ui.window.WindowData?) =
@@ -117,27 +117,29 @@ class TabGaugesTest {
         assertEquals(0, stat.panelObjects)
     }
 
-    private fun newStream(id: String, scope: CoroutineScope) =
-        ComposeTextStream(
-            id = id,
-            maxLines = 100,
-            markLinks = false,
-            showImages = false,
-            showTimestamps = false,
-            suppressPrompts = false,
-            highlights = MutableStateFlow(HighlightIndex(emptyList())),
-            names = MutableStateFlow(emptyList()),
-            ignores = MutableStateFlow(emptyList()),
-            alterations = MutableStateFlow(emptyList()),
-            presets = MutableStateFlow(emptyMap()),
-            monoFont = MutableStateFlow(null),
-            soundPlayer =
-                object : SoundPlayer {
-                    override suspend fun playSound(filename: String): String? = null
-                },
-            workQueue = StreamWorkQueue(scope),
-            scope = scope,
-        )
+    private fun newStream(
+        id: String,
+        scope: CoroutineScope,
+    ) = ComposeTextStream(
+        id = id,
+        maxLines = 100,
+        markLinks = false,
+        showImages = false,
+        showTimestamps = false,
+        suppressPrompts = false,
+        highlights = MutableStateFlow(HighlightIndex(emptyList())),
+        names = MutableStateFlow(emptyList()),
+        ignores = MutableStateFlow(emptyList()),
+        alterations = MutableStateFlow(emptyList()),
+        presets = MutableStateFlow(emptyMap()),
+        monoFont = MutableStateFlow(null),
+        soundPlayer =
+            object : SoundPlayer {
+                override suspend fun playSound(filename: String): String? = null
+            },
+        workQueue = StreamWorkQueue(scope),
+        scope = scope,
+    )
 
     @Test
     fun `tabStatOf sums and maximizes stream lines from real streams`() =
