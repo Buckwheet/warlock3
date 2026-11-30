@@ -1,10 +1,17 @@
 package warlockfe.warlock3.app
 
 internal const val MS_PER_HOUR = 3_600_000.0
-internal data class Fit(val slope: Double, val rSquared: Double)
+
+internal data class Fit(
+    val slope: Double,
+    val rSquared: Double,
+)
 
 /** Null when fewer than two points or all x are equal. R-squared is 0.0 for a constant y (no trend). */
-internal fun leastSquares(xs: DoubleArray, ys: DoubleArray): Fit? {
+internal fun leastSquares(
+    xs: DoubleArray,
+    ys: DoubleArray,
+): Fit? {
     // Centre on the means first: epoch-ms x values are about 1.7e12, and raw sums lose precision.
     val n = xs.size
     if (n < 2 || ys.size != n) return null
@@ -25,13 +32,18 @@ internal fun leastSquares(xs: DoubleArray, ys: DoubleArray): Fit? {
     return Fit(sxy / sxx, r2)
 }
 
-internal class TrendWindow(private val capacity: Int = AlertThresholds.GROWTH_WINDOW) {
+internal class TrendWindow(
+    private val capacity: Int = AlertThresholds.GROWTH_WINDOW,
+) {
     private val xs = ArrayDeque<Double>()
     private val ys = ArrayDeque<Double>()
 
     val size: Int get() = xs.size
 
-    fun add(x: Double, y: Double) {
+    fun add(
+        x: Double,
+        y: Double,
+    ) {
         xs.addLast(x)
         ys.addLast(y)
         while (xs.size > capacity) {
