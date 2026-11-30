@@ -54,29 +54,64 @@ internal class TelemetryRecorder(
     private val session: TelemetrySession = currentTelemetrySession(),
     private val registry: MetricRegistry = MetricRegistry(),
     private val alertEngine: AlertEngine = AlertEngine(defaultDetectors()),
+    private val diagnosticsFactory: (
+        (
+            onCaptured: (Long, String, String) -> Unit,
+            onFailure: (Throwable) -> Unit,
+        ) -> DiagnosticsCapture
+    )? = null,
 ) {
     private val samples = TelemetryJsonlStream(File(dir, "samples.jsonl"), maxStreamBytes)
     private val events = TelemetryJsonlStream(File(dir, "events.jsonl"), maxStreamBytes)
     private val snapshotFile = File(dir, "snapshot.json")
     private var snapshotSeq = 0L
 
+    private val diagnostics: DiagnosticsCapture? =
+        diagnosticsFactory?.invoke(
+            {
+                run,
+                file,
+                trigger,
+                ->
+                queue.offer {
+                    writeEvent(
+                        run,
+                        "diag_captured",
+                        buildJsonObject {
+                            put("file", file)
+                            put("trigger", trigger)
+                        },
+                    )
+                }
+            },
+            { queue.errors.incrementAndGet() },
+        )
+
     private fun capabilities(): JsonObject = JsonObject(defaultCapabilities + registry.capabilitiesJson())
 
     // Written on the caller thread (under the monitor lock); read when a record is enqueued.
     private var enqueuedRun = 0L
 
+    private var lastMetrics: JsonElement = JsonObject(emptyMap())
+    private var lastAlerts: List<TelemetryAlert> = emptyList()
+
+    @Volatile private var runActive = false
+
     fun runStarted(runId: Long) {
         enqueuedRun = runId
+        runActive = true
         queue.offer {
             samples.resetSeq()
             events.resetSeq()
             snapshotSeq = 0L
             alertEngine.reset()
+            diagnostics?.resetSession()
         }
         queue.offer { writeEvent(runId, "session", JsonObject(session.toJson() + mapOf("capabilities" to capabilities()))) }
     }
 
     fun runStopped() {
+        runActive = false
         val run = enqueuedRun
         queue.offer { writeEvent(run, "run_stopped", JsonObject(emptyMap())) }
     }
@@ -89,7 +124,16 @@ internal class TelemetryRecorder(
             val bodyWithRun = JsonObject(mapOf("runId" to JsonPrimitive(run)) + body.filterKeys { it != "runId" } + ("metrics" to metrics))
             writeLine(samples, run, JsonObject(bodyWithRun + counters))
             val input = DetectorInput(samples.lastSeq, clock(), session.intervalMs, body, metrics, counters)
-            alertEngine.onSample(input).forEach { writeEvent(run, "alert", it.toJson()) }
+            alertEngine.onSample(input).forEach { alert ->
+                writeEvent(run, "alert", alert.toJson())
+                if (isDiagnosticsTrigger(
+                        alert.code,
+                        alert.state,
+                    )
+                ) {
+                    diagnostics?.request(run, alert.code, false, metrics, alertEngine.activeAlerts())
+                }
+            }
             writeSnapshot(run, bodyWithRun, counters, metrics, alertEngine.activeAlerts())
         }
     }
@@ -103,6 +147,14 @@ internal class TelemetryRecorder(
     }
 
     fun flush(timeoutMs: Long): Boolean = queue.flush(timeoutMs)
+
+    /** Any thread. False when no run is active. True means queued; the limiter may still refuse on the writer thread. */
+    fun requestManualDiagnostics(): Boolean {
+        if (!runActive) return false
+        val run = enqueuedRun
+        queue.offer { diagnostics?.request(run, "manual", true, lastMetrics, lastAlerts) }
+        return true
+    }
 
     private fun writeEvent(
         run: Long,
@@ -136,6 +188,8 @@ internal class TelemetryRecorder(
         metrics: JsonElement,
         alerts: List<TelemetryAlert>,
     ) {
+        lastMetrics = metrics
+        lastAlerts = alerts
         val now = clock()
         snapshotSeq += 1
         val snapshot =

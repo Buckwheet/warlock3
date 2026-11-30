@@ -63,6 +63,10 @@ internal fun PerformanceDialog(
                 WarlockButton({ monitor.setEnabled(!state.enabled) }, if (state.enabled) "Stop profiling" else "Start profiling")
                 WarlockButton({ monitor.sample(windowCount, tabCount, connectedTabCount) }, "Sample now")
                 WarlockButton({ monitor.reset() }, "Reset")
+                WarlockButton({
+                    monitor.captureDiagnostics()
+                    Unit
+                }, "Capture diagnostics")
                 WarlockButton(
                     { clipEntryOf(monitor.formatReport())?.let { entry -> scope.launch { clip.setClipEntry(entry) } } },
                     "Copy report",

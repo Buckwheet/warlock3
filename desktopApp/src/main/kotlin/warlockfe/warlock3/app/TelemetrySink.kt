@@ -33,6 +33,9 @@ internal interface TelemetrySink {
 
     fun flush(timeoutMs: Long): Boolean = true
 
+    /** Help -> Performance -> Capture diagnostics. False when no capture was queued. */
+    fun captureDiagnostics(): Boolean = false
+
     object Off : TelemetrySink
 }
 
@@ -41,11 +44,20 @@ internal fun telemetryForProcess(
     dataDir: File,
     pid: Long,
     registry: MetricRegistry = MetricRegistry(),
-): TelemetrySink =
-    RecorderSink(
-        TelemetryRecorder(File(dataDir, "telemetry-$pid"), pid, registry = registry),
+): TelemetrySink {
+    val dir = File(dataDir, "telemetry-$pid")
+    return RecorderSink(
+        TelemetryRecorder(
+            dir,
+            pid,
+            registry = registry,
+            diagnosticsFactory = { onCaptured, onFailure ->
+                DiagnosticsCapture(File(dir, "diag"), pid, jdkHistogramSource(), jdkThreadDumpSource(), onCaptured, onFailure)
+            },
+        ),
         PipelineHistograms(registry),
     )
+}
 
 internal class RecorderSink(
     private val recorder: TelemetryRecorder,
@@ -80,6 +92,8 @@ internal class RecorderSink(
     override fun frameStall(event: FrameStallEvent) = recorder.recordEvent("frame_stall", event.toTelemetryBody())
 
     override fun flush(timeoutMs: Long): Boolean = recorder.flush(timeoutMs)
+
+    override fun captureDiagnostics(): Boolean = recorder.requestManualDiagnostics()
 }
 
 internal fun PerformanceSample.toTelemetryBody(): JsonObject =
