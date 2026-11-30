@@ -68,6 +68,16 @@ class UiFrozenDetectorTest {
     }
 
     @Test
+    fun `a frame interval exactly equal to the budget counts as over budget`() {
+        val detector = UiFrozenDetector()
+        detector.judge(input(1, null, AlertThresholds.FRAME_BUDGET_MS))
+        detector.judge(input(2, null, AlertThresholds.FRAME_BUDGET_MS))
+        val verdict = detector.judge(input(3, null, AlertThresholds.FRAME_BUDGET_MS))
+        assertNotNull(verdict)
+        assertTrue(verdict.bad)
+    }
+
+    @Test
     fun `frames over budget for two samples are silent`() {
         val detector = UiFrozenDetector()
         detector.judge(input(1, null, 300.0))

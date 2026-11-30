@@ -1,6 +1,7 @@
 package warlockfe.warlock3.app
 
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.Test
@@ -56,6 +57,24 @@ class ParseSlowDetectorTest {
         val verdict = ParseSlowDetector().judge(parseSlowInput(1, 5000, 5.0, 5.0))
         assertNotNull(verdict)
         assertEquals(false, verdict.bad)
+    }
+
+    @Test
+    fun `a parse p95 exactly at the limit is not bad`() {
+        val verdict = ParseSlowDetector().judge(parseSlowInput(1, 5000, AlertThresholds.PARSE_SLOW_P95_MS, 2.0))!!
+        assertEquals(false, verdict.bad)
+    }
+
+    @Test
+    fun `a dispatch p95 exactly at the limit is not bad`() {
+        val verdict = ParseSlowDetector().judge(parseSlowInput(1, 5000, 2.0, AlertThresholds.PARSE_SLOW_P95_MS))!!
+        assertEquals(false, verdict.bad)
+    }
+
+    @Test
+    fun `evidence contains parseP95Ms`() {
+        val verdict = ParseSlowDetector().judge(parseSlowInput(1, 5000, 30.0, 2.0))!!
+        assertEquals(30.0, (verdict.evidence["parseP95Ms"] as JsonPrimitive).content.toDouble())
     }
 
     @Test

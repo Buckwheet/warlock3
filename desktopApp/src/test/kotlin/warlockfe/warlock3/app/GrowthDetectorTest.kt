@@ -7,6 +7,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
 
@@ -109,6 +110,25 @@ class GrowthDetectorTest {
             assertTrue(e.containsKey(key), "evidence missing $key")
         }
         assertEquals("mb", (e["unit"] as JsonPrimitive).content)
+    }
+
+    @Test
+    fun `a repeated final value does not grow the window`() {
+        val detector = leakSuspectDetector()
+        var verdict: Verdict? = null
+        for (i in 0 until AlertThresholds.GROWTH_MIN_POINTS) verdict = detector.judge(input((i + 1).toLong(), (i + 1) * 5000L, 100.0 + i))
+        for (i in 0 until 3) verdict = detector.judge(input((i + 11).toLong(), (i + 11) * 5000L, 109.0))
+        assertNotNull(verdict)
+        assertEquals(AlertThresholds.GROWTH_MIN_POINTS.toDouble(), (verdict!!.evidence["window"] as JsonPrimitive).content.toDouble())
+    }
+
+    @Test
+    fun `exactly GROWTH_MIN_POINTS points on a rising series is judged`() {
+        val detector = leakSuspectDetector()
+        var verdict: Verdict? = null
+        repeat(AlertThresholds.GROWTH_MIN_POINTS) { i -> verdict = detector.judge(input((i + 1).toLong(), (i + 1) * 5000L, 100.0 + i)) }
+        assertNotNull(verdict)
+        assertTrue(verdict!!.bad)
     }
 
     @Test

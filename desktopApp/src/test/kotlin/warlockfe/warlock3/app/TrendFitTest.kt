@@ -48,6 +48,12 @@ class TrendFitTest {
     }
 
     @Test
+    fun `a fit with exactly two points returns the line's slope`() {
+        val fit = leastSquares(doubleArrayOf(0.0, 1.0), doubleArrayOf(0.0, 2.0))!!
+        assertEquals(2.0, fit.slope, 1e-9)
+    }
+
+    @Test
     fun `the window keeps only its capacity, oldest dropped`() {
         val window = TrendWindow(3)
         val ys = listOf(1.0, 2.0, 3.0, 4.0, 5.0)

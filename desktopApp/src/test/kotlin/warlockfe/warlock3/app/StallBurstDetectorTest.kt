@@ -45,6 +45,14 @@ class StallBurstDetectorTest {
     }
 
     @Test
+    fun `a delta exactly equal to the limit is not bad`() {
+        val d = StallBurstDetector()
+        d.judge(stallInput(1, 5000, 0.0, 0.0))
+        val verdict = d.judge(stallInput(2, 10000, AlertThresholds.STALL_BURST_PER_INTERVAL.toDouble(), 0.0))!!
+        assertEquals(false, verdict.bad)
+    }
+
+    @Test
     fun `the first sample is silent (baseline)`() {
         val d = StallBurstDetector()
         assertNull(d.judge(stallInput(1, 5000, 10.0, 10.0)))

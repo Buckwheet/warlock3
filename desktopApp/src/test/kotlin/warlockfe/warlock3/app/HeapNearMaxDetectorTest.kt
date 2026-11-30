@@ -51,6 +51,18 @@ class HeapNearMaxDetectorTest {
     }
 
     @Test
+    fun `a fraction exactly at the critical fraction is warn, not critical`() {
+        val verdict = HeapNearMaxDetector().judge(input(1, 5000, AlertThresholds.HEAP_CRITICAL_FRACTION * 1000.0))!!
+        assertEquals(AlertSeverity.WARN, verdict.severity)
+    }
+
+    @Test
+    fun `a fraction exactly at the near-max fraction is not bad`() {
+        val verdict = HeapNearMaxDetector().judge(input(1, 5000, AlertThresholds.HEAP_NEAR_MAX_FRACTION * 1000.0))!!
+        assertEquals(false, verdict.bad)
+    }
+
+    @Test
     fun `a live set above the critical fraction is critical`() {
         val verdict = HeapNearMaxDetector().judge(input(1, 5000, 960.0))
         assertNotNull(verdict)

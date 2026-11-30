@@ -1,6 +1,7 @@
 package warlockfe.warlock3.app
 
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.Test
@@ -55,6 +56,18 @@ class GcThrashDetectorTest {
     fun `a first read with no percentage (JSON null) is silent`() {
         val verdict = GcThrashDetector().judge(gcInput(1, 5000, null))
         assertNull(verdict)
+    }
+
+    @Test
+    fun `evidence contains percentOfInterval with the sampled value`() {
+        val verdict = GcThrashDetector().judge(gcInput(1, 5000, 15.0))!!
+        assertEquals(15.0, (verdict.evidence["percentOfInterval"] as JsonPrimitive).content.toDouble())
+    }
+
+    @Test
+    fun `evidence contains thresholdPercent`() {
+        val verdict = GcThrashDetector().judge(gcInput(1, 5000, 15.0))!!
+        assertEquals(AlertThresholds.GC_THRASH_PERCENT, (verdict.evidence["thresholdPercent"] as JsonPrimitive).content.toDouble())
     }
 
     @Test

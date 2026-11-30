@@ -3,6 +3,7 @@ package warlockfe.warlock3.app
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.Test
@@ -69,6 +70,12 @@ class CpuSustainedDetectorTest {
         val verdict = detector.judge(input(2, 0.90))
         assertNotNull(verdict)
         assertEquals(false, verdict.bad)
+    }
+
+    @Test
+    fun `evidence contains cpuLoad`() {
+        val verdict = CpuSustainedDetector().judge(input(1, 0.90))!!
+        assertEquals(0.90, (verdict.evidence["cpuLoad"] as JsonPrimitive).content.toDouble())
     }
 
     @Test
