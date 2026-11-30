@@ -9,12 +9,13 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
-private fun byGroupMetrics(counts: Map<String, Double?>): JsonObject = buildJsonObject {
-    put(
-        "threads.byGroup",
-        JsonObject(counts.mapValues { (_, v) -> if (v == null) JsonNull else JsonPrimitive(v) }),
-    )
-}
+private fun byGroupMetrics(counts: Map<String, Double?>): JsonObject =
+    buildJsonObject {
+        put(
+            "threads.byGroup",
+            JsonObject(counts.mapValues { (_, v) -> if (v == null) JsonNull else JsonPrimitive(v) }),
+        )
+    }
 
 private fun threadsInput(
     seq: Long,
@@ -47,10 +48,11 @@ class ThreadsGrowingDetectorTest {
 
     @Test
     fun `a flat thread count is silent`() {
-        val events = runThreadsSeries(
-            ThreadsGrowingDetector(),
-            (0 until 20).map { mapOf("coroutine" to (100.0 + 2 * it + if (it % 2 == 0) 30.0 else -30.0)) },
-        )
+        val events =
+            runThreadsSeries(
+                ThreadsGrowingDetector(),
+                (0 until 20).map { mapOf("coroutine" to (100.0 + 2 * it + if (it % 2 == 0) 30.0 else -30.0)) },
+            )
         assertTrue(events.none { it.state == AlertState.RAISED })
     }
 

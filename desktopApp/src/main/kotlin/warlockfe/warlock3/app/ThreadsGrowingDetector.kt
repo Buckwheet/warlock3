@@ -31,19 +31,20 @@ internal class ThreadsGrowingDetector : Detector {
         }
         if (!judged) return null
         val perHour = worst?.second?.slope?.let { it * MS_PER_HOUR }
-        val evidence = buildJsonObject {
-            if (worst != null) {
-                put("group", worst.first)
-                put("slopePerHour", perHour!!)
-                put("rSquared", worst.second.rSquared)
-                put("window", worstWindow)
-            } else {
-                put("group", JsonNull)
-                put("slopePerHour", JsonNull)
-                put("rSquared", JsonNull)
-                put("window", 0)
+        val evidence =
+            buildJsonObject {
+                if (worst != null) {
+                    put("group", worst.first)
+                    put("slopePerHour", perHour!!)
+                    put("rSquared", worst.second.rSquared)
+                    put("window", worstWindow)
+                } else {
+                    put("group", JsonNull)
+                    put("slopePerHour", JsonNull)
+                    put("rSquared", JsonNull)
+                    put("window", 0)
+                }
             }
-        }
         return Verdict(
             bad = worst != null,
             AlertSeverity.WARN,
