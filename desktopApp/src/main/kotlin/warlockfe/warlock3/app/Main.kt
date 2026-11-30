@@ -332,6 +332,7 @@ private class WarlockCommand : CliktCommand() {
         registerDefaultCollectors(metricRegistry)
         val uiLag = UiLagProbe(metricRegistry)
         val tabGauges = TabGauges(metricRegistry)
+        val groupMirror = GroupMirrorGauges(metricRegistry)
         val performanceMonitor =
             PerformanceMonitor(
                 initialEnabled = profile,
@@ -443,6 +444,7 @@ private class WarlockCommand : CliktCommand() {
                                     ?: TabStat("tab", false, 0, 0, 0, 0)
                             },
                         )
+                        groupMirror.update(windowGroups.map { it.mirrorStat() })
                         val tabs = tabsSnapshot.size
                         val connected = tabsSnapshot.count { it.screen is GameScreen.ConnectedGameState }
                         val probeStart = uiLag.started()
