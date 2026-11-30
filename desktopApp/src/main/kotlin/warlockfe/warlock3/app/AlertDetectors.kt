@@ -13,4 +13,5 @@ internal fun defaultDetectors(): List<Detector> =
         ParseSlowDetector(),
         StallBurstDetector(),
         UiFrozenDetector(),
+        TelemetryDegradedDetector(),
     )
