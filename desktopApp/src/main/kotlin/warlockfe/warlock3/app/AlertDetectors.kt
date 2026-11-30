@@ -12,4 +12,5 @@ internal fun defaultDetectors(): List<Detector> =
         GcThrashDetector(),
         ParseSlowDetector(),
         StallBurstDetector(),
+        UiFrozenDetector(),
     )
