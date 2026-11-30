@@ -1576,12 +1576,16 @@ class PerformanceMonitorTest {
     fun `reset clears recorded frame stalls`() {
         val monitor = PerformanceMonitor()
         monitor.setEnabled(true)
-        monitor.recordFrameStall(frameStall())
+        monitor.recordFrameStall(frameStall(300.0))
+        monitor.recordFrameStall(frameStall(400.0))
         monitor.reset()
         assertTrue(
             monitor.state.value.frameStalls
                 .isEmpty(),
         )
+        monitor.recordFrameStall(frameStall(500.0))
+        assertEquals(1, monitor.state.value.frameStalls.size)
+        assertEquals(500.0, monitor.state.value.frameStalls.single().gapMs)
     }
 }
 
