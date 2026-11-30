@@ -67,7 +67,6 @@ private fun runSeries(
     return events
 }
 
-
 private fun metricsWithHandles(value: Double?): JsonObject =
     buildJsonObject {
         if (value == null) put("process.openHandles", JsonNull) else put("process.openHandles", value)

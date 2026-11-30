@@ -69,10 +69,11 @@ internal fun offHeapGrowthDetector(): Detector =
         onlyOnChange = false,
     ) { input -> input.metrics.number("process.offHeapGapMb") }
 
-internal fun handlesGrowingDetector(): Detector = GrowthDetector(
-    code = "HANDLES_GROWING",
-    suggestion = "compare process.openHandles with threads.byGroup and buffers.*; capture a thread dump",
-    unit = "count",
-    minPerHour = AlertThresholds.HANDLES_MIN_PER_HOUR,
-    onlyOnChange = false,
-) { input -> input.metrics.number("process.openHandles") }
+internal fun handlesGrowingDetector(): Detector =
+    GrowthDetector(
+        code = "HANDLES_GROWING",
+        suggestion = "compare process.openHandles with threads.byGroup and buffers.*; capture a thread dump",
+        unit = "count",
+        minPerHour = AlertThresholds.HANDLES_MIN_PER_HOUR,
+        onlyOnChange = false,
+    ) { input -> input.metrics.number("process.openHandles") }
