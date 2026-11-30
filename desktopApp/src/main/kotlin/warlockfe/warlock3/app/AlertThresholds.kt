@@ -61,4 +61,16 @@ internal object AlertThresholds {
 
     /** ASSUMED (issue #16 decision 7) */
     const val TELEMETRY_OVERHEAD_FRACTION = 0.01
+
+    /** ASSUMED (issue #16 decision 9): one capture per alert code per 30 minutes */
+    const val DIAG_COOLDOWN_MS = 30L * 60 * 1000
+
+    /** ASSUMED (issue #16 decision 9): captures per session (per run) */
+    const val DIAG_PER_SESSION = 12
+
+    /** ASSUMED (issue #16 decision 3): diag/ size cap */
+    const val DIAG_DIR_MAX_BYTES = 64L * 1024 * 1024
+
+    /** ASSUMED (issue #16 decision 9): classes kept from the histogram */
+    const val DIAG_CLASS_TOP = 60
 }
