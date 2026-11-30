@@ -1,10 +1,10 @@
 package warlockfe.warlock3.app
 
 import kotlinx.serialization.json.JsonPrimitive
-import warlockfe.warlock3.compose.ui.game.GroupMirrorProfiling
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import warlockfe.warlock3.compose.ui.game.GroupMirrorProfiling
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -46,10 +46,13 @@ internal class MirrorTally {
 
     @Volatile var lastRecompositions: Long = 0
         private set
+
     @Volatile var lastPanelUpdates: Map<String, Long> = emptyMap()
         private set
 
-    fun recomposed() { recompositions.incrementAndGet() }
+    fun recomposed() {
+        recompositions.incrementAndGet()
+    }
 
     fun panelUpdated(character: String) {
         val key = if (panelUpdates.containsKey(character) || panelUpdates.size < MAX_MIRROR_NAMES) character else OTHER_NAME
@@ -65,12 +68,13 @@ internal class MirrorTally {
 
     /** Sampler thread only: each name's count since its previous read. */
     fun panelUpdatesSinceLastRead(): Map<String, Long> {
-        val out = panelUpdates.mapValues { (name, count) ->
-            val now = count.get()
-            val delta = now - (panelBase[name] ?: 0L)
-            panelBase[name] = now
-            delta
-        }
+        val out =
+            panelUpdates.mapValues { (name, count) ->
+                val now = count.get()
+                val delta = now - (panelBase[name] ?: 0L)
+                panelBase[name] = now
+                delta
+            }
         lastPanelUpdates = out
         return out
     }
@@ -110,6 +114,9 @@ internal class GroupMirrorGauges(
     fun attachHooks(cleanups: MutableList<() -> Unit>) {
         GroupMirrorProfiling.onRecomposed = { tally.recomposed() }
         GroupMirrorProfiling.onPanelUpdate = { tally.panelUpdated(it) }
-        cleanups += { GroupMirrorProfiling.onRecomposed = null; GroupMirrorProfiling.onPanelUpdate = null }
+        cleanups += {
+            GroupMirrorProfiling.onRecomposed = null
+            GroupMirrorProfiling.onPanelUpdate = null
+        }
     }
 }
