@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
+import java.io.File
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.game.GroupMirrorProfiling
 import warlockfe.warlock3.compose.ui.window.ComposePanelState
@@ -302,5 +303,11 @@ class GroupMirrorGaugesTest {
         } finally {
             cleanups.forEach { it() }
         }
+    }
+
+    @Test
+    fun `Main wires the hooks up`() {
+        val src = File("src/main/kotlin/warlockfe/warlock3/app/Main.kt").readText()
+        assertTrue(src.contains("groupMirror.attachHooks(cleanups)"))
     }
 }
