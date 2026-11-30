@@ -1199,8 +1199,14 @@ class PerformanceMonitorTest {
                 FrameTimingEffect(
                     monitor,
                     true,
-                    awaitFrameNanos = { requests.incrementAndGet(); withFrameNanos { it } },
-                    stallClockNanos = { clockReads.incrementAndGet(); stallNanos.get() },
+                    awaitFrameNanos = {
+                        requests.incrementAndGet()
+                        withFrameNanos { it }
+                    },
+                    stallClockNanos = {
+                        clockReads.incrementAndGet()
+                        stallNanos.get()
+                    },
                 )
             }
             repeat(2) { mainClock.advanceTimeByFrame() }
@@ -1236,8 +1242,14 @@ class PerformanceMonitorTest {
                 FrameTimingEffect(
                     monitor,
                     true,
-                    awaitFrameNanos = { requests.incrementAndGet(); withFrameNanos { it } },
-                    stallClockNanos = { clockReads.incrementAndGet(); stallNanos.get() },
+                    awaitFrameNanos = {
+                        requests.incrementAndGet()
+                        withFrameNanos { it }
+                    },
+                    stallClockNanos = {
+                        clockReads.incrementAndGet()
+                        stallNanos.get()
+                    },
                 )
             }
             repeat(2) { mainClock.advanceTimeByFrame() }
@@ -1265,7 +1277,10 @@ class PerformanceMonitorTest {
                 FrameTimingEffect(
                     monitor,
                     true,
-                    stallClockNanos = { clockReads.incrementAndGet(); stallNanos.get() },
+                    stallClockNanos = {
+                        clockReads.incrementAndGet()
+                        stallNanos.get()
+                    },
                 )
             }
             repeat(2) { mainClock.advanceTimeByFrame() }
@@ -1298,7 +1313,10 @@ class PerformanceMonitorTest {
                 FrameTimingEffect(
                     monitor,
                     true,
-                    stallClockNanos = { clockReads.incrementAndGet(); stallNanos.get() },
+                    stallClockNanos = {
+                        clockReads.incrementAndGet()
+                        stallNanos.get()
+                    },
                 )
             }
             repeat(2) { mainClock.advanceTimeByFrame() }
@@ -1312,7 +1330,8 @@ class PerformanceMonitorTest {
             mainClock.advanceTimeByFrame()
             waitForIdle()
             assertTrue(
-                monitor.state.value.frameStalls.isEmpty(),
+                monitor.state.value.frameStalls
+                    .isEmpty(),
                 "a gap below the threshold recorded a stall with no stack",
             )
         }
