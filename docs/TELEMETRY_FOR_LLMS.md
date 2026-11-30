@@ -118,8 +118,8 @@ Each alert code in section 6 mapped to the next step and the matching section of
 | `THREADS_GROWING` | capture a thread dump; compare threads.byGroup with process.openHandles | Section 5 (Diagnostic Triage Table, thread dump) and Section 3 (Live Deep-Dive Commands) |
 | `CPU_SUSTAINED` | capture diagnostics: thread dump with CPU per thread (issue #16 P4) | Section 3 (Live Deep-Dive Commands) |
 | `GC_THRASH` | check gc.pauseMs and gc.rate, then the allocation sources in a class histogram (issue #16 P4) | Section 5 (Diagnostic Triage Table) |
-| `PARSE_SLOW` | check feed.parseMaxMs and stream.execMaxMs; capture a thread dump on the parse thread (issue #16 P4) | Section 4 (Stream & Feed Profiler Internals) |
-| `STALL_BURST` | check stream and feed stalls, then the sources of stalls (issue #16 P4) | Section 4 (Stream & Feed Profiler Internals) |
+| `PARSE_SLOW` | check feed.parseMaxMs and stream.execMaxMs; capture a thread dump on the parse thread (issue #16 P4) | Section 4 (Stream & Feed Profiler Internals) and `### C` (Frame stalls) |
+| `STALL_BURST` | check stream and feed stalls, then the sources of stalls (issue #16 P4) | Section 4 (Stream & Feed Profiler Internals) and `### C` (Frame stalls) |
 | `UI_FROZEN` | capture a thread dump, then check the UI thread in it (issue #16 P4) | Section 1, `### C` (Frame stalls) |
 | `TELEMETRY_DEGRADED` | check telemetry writer health: queue depth, writer errors, disk latency | Section 1, `### A` (Live CSV Log) |
 
