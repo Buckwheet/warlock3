@@ -7,7 +7,11 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class DiagnosticsSizeCapTest {
-    private fun makeBundle(dir: java.io.File, name: String, bytes: Int): java.io.File {
+    private fun makeBundle(
+        dir: java.io.File,
+        name: String,
+        bytes: Int,
+    ): java.io.File {
         val bundle = java.io.File(dir, name)
         bundle.mkdirs()
         java.io.File(bundle, "file.bin").writeBytes(ByteArray(bytes))
