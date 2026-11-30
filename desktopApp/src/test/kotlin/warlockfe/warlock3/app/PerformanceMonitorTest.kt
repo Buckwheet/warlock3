@@ -3,6 +3,7 @@ package warlockfe.warlock3.app
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.runComposeUiTest
 import co.touchlab.kermit.LogWriter
@@ -32,6 +33,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.coroutines.CoroutineContext
@@ -105,6 +107,16 @@ class PerformanceMonitorTest {
         timestamp = "2026-11-26T00:00:02Z",
         runId = runId,
     )
+
+    private fun frameStall(gapMs: Double = 300.0) = FrameStallEvent(gapMs = gapMs, focusedBefore = true, focusedAfter = false)
+
+    private class FrameStallSink : TelemetrySink {
+        val events = mutableListOf<FrameStallEvent>()
+
+        override fun frameStall(event: FrameStallEvent) {
+            events += event
+        }
+    }
 
     private fun stall(
         label: String = "say",
@@ -1078,10 +1090,10 @@ class PerformanceMonitorTest {
             monitor.setEnabled(true)
             val frameRequests = AtomicInteger()
             setContent {
-                FrameTimingEffect(monitor, true) {
+                FrameTimingEffect(monitor, true, awaitFrameNanos = {
                     frameRequests.incrementAndGet()
                     withFrameNanos { it }
-                }
+                })
             }
             repeat(3) { mainClock.advanceTimeByFrame() }
             waitForIdle()
@@ -1102,6 +1114,226 @@ class PerformanceMonitorTest {
             repeat(3) { mainClock.advanceTimeByFrame() }
             waitForIdle()
             assertEquals(settledRequests, frameRequests.get(), "the stopped effect kept requesting frames")
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `a frame gap of 300 ms becomes one frame stall for the run`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            val stallNanos = AtomicLong(0L)
+            var focusedSeen: Boolean? = null
+            setContent {
+                focusedSeen = LocalWindowInfo.current.isWindowFocused
+                FrameTimingEffect(monitor, true, stallClockNanos = { stallNanos.get() })
+            }
+            repeat(2) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            stallNanos.set(300_000_000L)
+            mainClock.advanceTimeByFrame()
+            waitForIdle()
+            assertEquals(1, monitor.state.value.frameStalls.size)
+            val stall = monitor.state.value.frameStalls[0]
+            assertEquals(300.0, stall.gapMs, 0.01)
+            assertEquals(focusedSeen, stall.focusedBefore)
+            assertEquals(focusedSeen, stall.focusedAfter)
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `a frame gap of 249 ms produces no frame stall`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            val stallNanos = AtomicLong(0L)
+            setContent {
+                FrameTimingEffect(monitor, true, stallClockNanos = { stallNanos.get() })
+            }
+            repeat(2) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            stallNanos.set(249_000_000L)
+            mainClock.advanceTimeByFrame()
+            waitForIdle()
+            assertTrue(
+                monitor.state.value.frameStalls
+                    .isEmpty(),
+            )
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `frame timing with a frame gap still records the frame interval`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            val stallNanos = AtomicLong(0L)
+            setContent {
+                FrameTimingEffect(monitor, true, awaitFrameNanos = {
+                    withFrameNanos { }
+                    stallNanos.get()
+                }, stallClockNanos = { stallNanos.get() })
+            }
+            repeat(2) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            stallNanos.set(300_000_000L)
+            mainClock.advanceTimeByFrame()
+            waitForIdle()
+            assertEquals(300.0, monitor.state.value.frameMaxMs, 0.01)
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `the watchdog captures the UI stack during a long gap`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            val stallNanos = AtomicLong(0L)
+            val clockReads = AtomicInteger()
+            val requests = AtomicInteger()
+            setContent {
+                FrameTimingEffect(
+                    monitor,
+                    true,
+                    awaitFrameNanos = {
+                        requests.incrementAndGet()
+                        withFrameNanos { it }
+                    },
+                    stallClockNanos = {
+                        clockReads.incrementAndGet()
+                        stallNanos.get()
+                    },
+                )
+            }
+            repeat(2) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            stallNanos.set(300_000_000L)
+            val readsBefore = clockReads.get()
+            val requestsBefore = requests.get()
+            val deadline = System.currentTimeMillis() + 5_000
+            while (clockReads.get() < readsBefore + 2 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10)
+            }
+            // The watchdog never requests a frame: it only reads the clock and the UI stack.
+            assertEquals(requestsBefore, requests.get())
+            mainClock.advanceTimeByFrame()
+            waitForIdle()
+            assertEquals(1, monitor.state.value.frameStalls.size)
+            val stall = monitor.state.value.frameStalls[0]
+            assertTrue(stall.stack.isNotEmpty(), "the watchdog captured no UI stack")
+            assertNotNull(stall.stackAtMs, "the watchdog captured no stack timestamp")
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `the watchdog never requests a frame`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            val stallNanos = AtomicLong(0L)
+            val clockReads = AtomicInteger()
+            val requests = AtomicInteger()
+            setContent {
+                FrameTimingEffect(
+                    monitor,
+                    true,
+                    awaitFrameNanos = {
+                        requests.incrementAndGet()
+                        withFrameNanos { it }
+                    },
+                    stallClockNanos = {
+                        clockReads.incrementAndGet()
+                        stallNanos.get()
+                    },
+                )
+            }
+            repeat(2) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            stallNanos.set(300_000_000L)
+            val readsBefore = clockReads.get()
+            val requestsBefore = requests.get()
+            val deadline = System.currentTimeMillis() + 5_000
+            while (clockReads.get() < readsBefore + 2 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10)
+            }
+            assertEquals(requestsBefore, requests.get())
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `the watchdog stops once profiling is off`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            val stallNanos = AtomicLong(0L)
+            val clockReads = AtomicInteger()
+            setContent {
+                FrameTimingEffect(
+                    monitor,
+                    true,
+                    stallClockNanos = {
+                        clockReads.incrementAndGet()
+                        stallNanos.get()
+                    },
+                )
+            }
+            repeat(2) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            stallNanos.set(300_000_000L)
+            val deadline = System.currentTimeMillis() + 5_000
+            val readsAtSetup = clockReads.get()
+            while (clockReads.get() < readsAtSetup + 2 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10)
+            }
+
+            monitor.setEnabled(false)
+            mainClock.advanceTimeBy(16)
+            waitForIdle()
+            val reads = clockReads.get()
+            Thread.sleep(300)
+            assertEquals(reads, clockReads.get(), "the watchdog kept polling after profiling stopped")
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `a gap below the threshold captures no stack`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            val stallNanos = AtomicLong(0L)
+            val clockReads = AtomicInteger()
+            setContent {
+                FrameTimingEffect(
+                    monitor,
+                    true,
+                    stallClockNanos = {
+                        clockReads.incrementAndGet()
+                        stallNanos.get()
+                    },
+                )
+            }
+            repeat(2) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            stallNanos.set(249_000_000L)
+            val deadline = System.currentTimeMillis() + 5_000
+            val readsAtSetup = clockReads.get()
+            while (clockReads.get() < readsAtSetup + 2 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10)
+            }
+            mainClock.advanceTimeByFrame()
+            waitForIdle()
+            assertTrue(
+                monitor.state.value.frameStalls
+                    .isEmpty(),
+                "a gap below the threshold recorded a stall with no stack",
+            )
         }
 
     @Test
@@ -1284,6 +1516,81 @@ class PerformanceMonitorTest {
             Logger.setLogWriters(savedWriters)
             dir.toFile().deleteRecursively()
         }
+    }
+
+    @Test
+    fun `recordFrameStall keeps the event for the current run`() {
+        val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
+        val event = frameStall()
+        monitor.recordFrameStall(event)
+        assertEquals(listOf(event), monitor.state.value.frameStalls)
+    }
+
+    @Test
+    fun `recordFrameStall forwards the kept event to telemetry`() {
+        val sink = FrameStallSink()
+        val monitor = PerformanceMonitor(telemetry = sink)
+        monitor.setEnabled(true)
+        monitor.recordFrameStall(frameStall())
+        assertEquals(1, sink.events.size)
+    }
+
+    @Test
+    fun `recordFrameStall drops an event from a stopped run`() {
+        val sink = FrameStallSink()
+        val monitor = PerformanceMonitor(telemetry = sink)
+        monitor.setEnabled(true)
+        val old = monitor.state.value.runId
+        monitor.setEnabled(false)
+        monitor.setEnabled(true)
+        monitor.recordFrameStall(frameStall(), old)
+        assertTrue(
+            monitor.state.value.frameStalls
+                .isEmpty(),
+        )
+        assertTrue(sink.events.isEmpty())
+    }
+
+    @Test
+    fun `recordFrameStall drops an event while profiling is off`() {
+        val monitor = PerformanceMonitor()
+        monitor.recordFrameStall(frameStall())
+        assertTrue(
+            monitor.state.value.frameStalls
+                .isEmpty(),
+        )
+    }
+
+    @Test
+    fun `recordFrameStall keeps at most 50 events and drops the oldest`() {
+        val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
+        repeat(51) { monitor.recordFrameStall(frameStall(gapMs = it + 1.0)) }
+        val stalls = monitor.state.value.frameStalls
+        assertEquals(50, stalls.size)
+        assertEquals(2.0, stalls.first().gapMs)
+    }
+
+    @Test
+    fun `reset clears recorded frame stalls`() {
+        val monitor = PerformanceMonitor()
+        monitor.setEnabled(true)
+        monitor.recordFrameStall(frameStall(300.0))
+        monitor.recordFrameStall(frameStall(400.0))
+        monitor.reset()
+        assertTrue(
+            monitor.state.value.frameStalls
+                .isEmpty(),
+        )
+        monitor.recordFrameStall(frameStall(500.0))
+        assertEquals(1, monitor.state.value.frameStalls.size)
+        assertEquals(
+            500.0,
+            monitor.state.value.frameStalls
+                .single()
+                .gapMs,
+        )
     }
 }
 

@@ -1,6 +1,8 @@
 package warlockfe.warlock3.app
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import warlockfe.warlock3.compose.ui.window.StreamProfileSnapshot
@@ -225,6 +227,126 @@ class TelemetrySinkTest {
 
             val events = readLines(File(File(dir, "telemetry-1"), "events.jsonl"))
             assertEquals("run_stopped", (events.last()["kind"] as JsonPrimitive).content)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a frame stall becomes one frame_stall line with its fields`() {
+        val dir = Files.createTempDirectory("telemetry-sink-test").toFile()
+        try {
+            val telemetry = telemetryForProcess(dir, 1)
+            val monitor = PerformanceMonitor(telemetry = telemetry)
+            monitor.setEnabled(true)
+            val runId = monitor.state.value.runId
+            monitor.recordFrameStall(
+                FrameStallEvent(
+                    gapMs = 300.0,
+                    focusedBefore = true,
+                    focusedAfter = false,
+                    stack = listOf("frameA", "frameB"),
+                    stackAtMs = 250.0,
+                ),
+                runId,
+            )
+            assertTrue(telemetry.flush(5000))
+
+            val lines = readLines(File(File(dir, "telemetry-1"), "events.jsonl"))
+            val frameStalls = lines.filter { (it["kind"] as JsonPrimitive).content == "frame_stall" }
+            assertEquals(1, frameStalls.size)
+            val line = frameStalls[0]
+            assertEquals(300.0, (line["gapMs"] as JsonPrimitive).content.toDouble())
+            assertEquals("true", (line["focusedBefore"] as JsonPrimitive).content)
+            assertEquals("false", (line["focusedAfter"] as JsonPrimitive).content)
+            val stack = line["stack"] as JsonArray
+            assertEquals(2, stack.size)
+            assertEquals(250.0, (line["stackAtMs"] as JsonPrimitive).content.toDouble())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `an unknown focus is written as JSON null, not false`() {
+        val dir = Files.createTempDirectory("telemetry-sink-test").toFile()
+        try {
+            val telemetry = telemetryForProcess(dir, 1)
+            val monitor = PerformanceMonitor(telemetry = telemetry)
+            monitor.setEnabled(true)
+            val runId = monitor.state.value.runId
+            monitor.recordFrameStall(
+                FrameStallEvent(
+                    gapMs = 300.0,
+                    focusedBefore = null,
+                    focusedAfter = null,
+                ),
+                runId,
+            )
+            assertTrue(telemetry.flush(5000))
+
+            val lines = readLines(File(File(dir, "telemetry-1"), "events.jsonl"))
+            val frameStalls = lines.filter { (it["kind"] as JsonPrimitive).content == "frame_stall" }
+            assertEquals(1, frameStalls.size)
+            val line = frameStalls[0]
+            assertEquals(JsonNull, line["focusedBefore"])
+            assertFalse(line["focusedBefore"] is JsonPrimitive && (line["focusedBefore"] as JsonPrimitive).content == "false")
+            assertEquals(JsonNull, line["focusedAfter"])
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a gap that was never captured writes an empty stack and null stackAtMs`() {
+        val dir = Files.createTempDirectory("telemetry-sink-test").toFile()
+        try {
+            val telemetry = telemetryForProcess(dir, 1)
+            val monitor = PerformanceMonitor(telemetry = telemetry)
+            monitor.setEnabled(true)
+            val runId = monitor.state.value.runId
+            monitor.recordFrameStall(
+                FrameStallEvent(
+                    gapMs = 300.0,
+                    focusedBefore = true,
+                    focusedAfter = true,
+                ),
+                runId,
+            )
+            assertTrue(telemetry.flush(5000))
+
+            val lines = readLines(File(File(dir, "telemetry-1"), "events.jsonl"))
+            val frameStalls = lines.filter { (it["kind"] as JsonPrimitive).content == "frame_stall" }
+            assertEquals(1, frameStalls.size)
+            val line = frameStalls[0]
+            assertEquals(0, (line["stack"] as JsonArray).size)
+            assertEquals(JsonNull, line["stackAtMs"])
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a frame stall for a stopped run writes no frame_stall line`() {
+        val dir = Files.createTempDirectory("telemetry-sink-test").toFile()
+        try {
+            val telemetry = telemetryForProcess(dir, 1)
+            val monitor = PerformanceMonitor(telemetry = telemetry)
+            monitor.setEnabled(true)
+            val runId = monitor.state.value.runId
+            monitor.recordFrameStall(
+                FrameStallEvent(
+                    gapMs = 300.0,
+                    focusedBefore = true,
+                    focusedAfter = true,
+                ),
+                runId + 1,
+            )
+            assertTrue(telemetry.flush(5000))
+
+            val events = File(File(dir, "telemetry-1"), "events.jsonl")
+            val kinds = if (events.exists()) readLines(events).map { (it["kind"] as JsonPrimitive).content } else emptyList()
+            assertFalse(kinds.contains("frame_stall"))
         } finally {
             dir.deleteRecursively()
         }

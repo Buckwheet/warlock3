@@ -1,0 +1,66 @@
+package warlockfe.warlock3.app
+
+// A gap at or above this is a stall; a shorter gap is a slow frame clock, not a stall.
+internal const val FRAME_STALL_NANOS = 250_000_000L
+
+// Watchdog period while profiling is on: a handful of wakeups per second, measured in the live run.
+internal const val FRAME_STALL_POLL_MS = 50L
+
+private const val MAX_STACK_FRAMES = 25
+
+/** One long gap between two frames. [stack] is empty when the gap ended before a capture. */
+internal data class FrameStallEvent(
+    val gapMs: Double,
+    val focusedBefore: Boolean?,
+    val focusedAfter: Boolean?,
+    val stack: List<String> = emptyList(),
+    val stackAtMs: Double? = null,
+)
+
+/** Pure gap tracker: no threads, no Compose. [clock] is nanoTime. Guarded by [lock] because slice 6 calls it from a second thread. */
+internal class FrameStallDetector(
+    private val clock: () -> Long,
+) {
+    private val lock = Any()
+    private var lastFrameNanos: Long? = null
+    private var lastFocused: Boolean? = null
+    private var uiThread: Thread? = null
+    private var capturedAtNanos: Long? = null
+    private var stack: List<String> = emptyList()
+
+    /** Called by the watchdog. Captures the UI thread's stack at most once per gap, and only once the gap is at least the threshold. */
+    fun poll() {
+        synchronized(lock) {
+            val last = lastFrameNanos ?: return
+            val thread = uiThread ?: return
+            val now = clock()
+            if (capturedAtNanos != null || now - last < FRAME_STALL_NANOS) return
+            stack = thread.stackTrace.take(MAX_STACK_FRAMES).map { "${it.className}.${it.methodName}" }
+            capturedAtNanos = now
+        }
+    }
+
+    /** Closes the open gap, returns one event when it was at least [FRAME_STALL_NANOS], then starts the next gap. */
+    fun onFrame(
+        uiThread: Thread,
+        focused: Boolean?,
+    ): FrameStallEvent? =
+        synchronized(lock) {
+            val now = clock()
+            val last = lastFrameNanos
+            val gap = if (last == null) 0L else now - last
+            val event =
+                if (last != null && gap >= FRAME_STALL_NANOS) {
+                    val capturedAt = capturedAtNanos
+                    FrameStallEvent(gap / 1_000_000.0, lastFocused, focused, stack, capturedAt?.let { (it - last) / 1_000_000.0 })
+                } else {
+                    null
+                }
+            this.uiThread = uiThread
+            lastFrameNanos = now
+            lastFocused = focused
+            capturedAtNanos = null
+            stack = emptyList()
+            event
+        }
+}

@@ -19,6 +19,7 @@ private const val MAX_STREAM_REPORTS = 20
 private const val MAX_STALLS = 20
 private const val MAX_FEED_REPORTS = 20
 private const val MAX_FEED_STALLS = 20
+private const val MAX_FRAME_STALLS = 50
 private const val MAX_SAMPLES = 60
 private const val MB = 1024L * 1024L
 
@@ -50,6 +51,7 @@ internal data class PerformanceUiState(
     val stalls: List<StreamStallEvent> = emptyList(),
     val feedReports: List<FeedProfileSnapshot> = emptyList(),
     val feedStalls: List<FeedStallEvent> = emptyList(),
+    val frameStalls: List<FrameStallEvent> = emptyList(),
     val samples: List<PerformanceSample> = emptyList(),
 )
 
@@ -84,6 +86,7 @@ internal class PerformanceMonitor(
     private val stallEvents = ArrayDeque<StreamStallEvent>()
     private val feedReports = ArrayDeque<FeedProfileSnapshot>()
     private val feedStallEvents = ArrayDeque<FeedStallEvent>()
+    private val frameStallEvents = ArrayDeque<FrameStallEvent>()
     private val sampleHistory = ArrayDeque<PerformanceSample>()
     private val _state = MutableStateFlow(PerformanceUiState(enabled = initialEnabled))
     val state: StateFlow<PerformanceUiState> = _state.asStateFlow()
@@ -183,6 +186,20 @@ internal class PerformanceMonitor(
             telemetry.feedStall(event)
         }
 
+    fun recordFrameStall(
+        event: FrameStallEvent,
+        runId: Long = _state.value.runId,
+    ) {
+        synchronized(lock) {
+            val state = _state.value
+            if (!state.enabled || runId != state.runId) return
+            frameStallEvents.addLast(event)
+            while (frameStallEvents.size > MAX_FRAME_STALLS) frameStallEvents.removeFirst()
+            _state.value = state.copy(frameStalls = frameStallEvents.toList())
+            telemetry.frameStall(event)
+        }
+    }
+
     // Only the CSV sampler advances [gcBaseline]; a manual sample advances its own interval, so it
     // neither re-reports work nor consumes the next row's interval.
     fun sample(
@@ -243,6 +260,7 @@ internal class PerformanceMonitor(
             stallEvents.clear()
             feedReports.clear()
             feedStallEvents.clear()
+            frameStallEvents.clear()
             sampleHistory.clear()
             val current = _state.value
             manualGcBaseline = readGcTotals().also { gcBaseline = it }
