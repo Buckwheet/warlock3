@@ -11,6 +11,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.lifecycle.viewmodel.ViewModelStoreProvider
 import dev.nucleusframework.window.DecoratedWindowScope
 import io.github.vinceglb.filekit.PlatformFile
@@ -43,6 +44,8 @@ internal fun FrameTimingEffect(
     enabled: Boolean,
     // The frame clock is injectable so a test can count the requests the effect actually makes.
     awaitFrameNanos: suspend () -> Long = { withFrameNanos { it } },
+    // The stall detector's clock; injectable so a test can open a gap without waiting in real time.
+    stallClockNanos: () -> Long = System::nanoTime,
 ) {
     // Window-owned, never per-tab: switching tabs must not interrupt it; profiling off runs nothing.
     if (!enabled) return
@@ -56,12 +59,17 @@ internal fun FrameTimingEffect(
     // Restart with the run: a frame that straddles a Stop/Start must not be credited to either run.
     val runId = profile.second
     val frame = rememberUpdatedState(awaitFrameNanos)
+    val focused = rememberUpdatedState(LocalWindowInfo.current.isWindowFocused)
     LaunchedEffect(monitor, runId) {
         var last = frame.value()
+        val detector = FrameStallDetector(stallClockNanos)
+        // The baseline frame goes to the detector too, so it sees the same frame sequence as recordFrameNanos.
+        detector.onFrame(Thread.currentThread(), focused.value)
         while (true) {
             val now = frame.value()
             monitor.recordFrameNanos(now - last, runId)
             last = now
+            detector.onFrame(Thread.currentThread(), focused.value)?.let { monitor.recordFrameStall(it, runId) }
         }
     }
 }

@@ -3,6 +3,7 @@ package warlockfe.warlock3.app
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.runComposeUiTest
 import co.touchlab.kermit.LogWriter
@@ -32,6 +33,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.coroutines.CoroutineContext
@@ -1088,10 +1090,10 @@ class PerformanceMonitorTest {
             monitor.setEnabled(true)
             val frameRequests = AtomicInteger()
             setContent {
-                FrameTimingEffect(monitor, true) {
+                FrameTimingEffect(monitor, true, awaitFrameNanos = {
                     frameRequests.incrementAndGet()
                     withFrameNanos { it }
-                }
+                })
             }
             repeat(3) { mainClock.advanceTimeByFrame() }
             waitForIdle()
@@ -1112,6 +1114,69 @@ class PerformanceMonitorTest {
             repeat(3) { mainClock.advanceTimeByFrame() }
             waitForIdle()
             assertEquals(settledRequests, frameRequests.get(), "the stopped effect kept requesting frames")
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `a frame gap of 300 ms becomes one frame stall for the run`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            val stallNanos = AtomicLong(0L)
+            var focusedSeen: Boolean? = null
+            setContent {
+                focusedSeen = LocalWindowInfo.current.isWindowFocused
+                FrameTimingEffect(monitor, true, stallClockNanos = { stallNanos.get() })
+            }
+            repeat(2) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            stallNanos.set(300_000_000L)
+            mainClock.advanceTimeByFrame()
+            waitForIdle()
+            assertEquals(1, monitor.state.value.frameStalls.size)
+            val stall = monitor.state.value.frameStalls[0]
+            assertEquals(300.0, stall.gapMs, 0.01)
+            assertEquals(focusedSeen, stall.focusedBefore)
+            assertEquals(focusedSeen, stall.focusedAfter)
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `a frame gap of 249 ms produces no frame stall`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            val stallNanos = AtomicLong(0L)
+            setContent {
+                FrameTimingEffect(monitor, true, stallClockNanos = { stallNanos.get() })
+            }
+            repeat(2) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            stallNanos.set(249_000_000L)
+            mainClock.advanceTimeByFrame()
+            waitForIdle()
+            assertTrue(monitor.state.value.frameStalls.isEmpty())
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `frame timing with a frame gap still records the frame interval`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val monitor = PerformanceMonitor()
+            monitor.setEnabled(true)
+            val stallNanos = AtomicLong(0L)
+            setContent {
+                FrameTimingEffect(monitor, true, awaitFrameNanos = { stallNanos.get() }, stallClockNanos = { stallNanos.get() })
+            }
+            repeat(2) { mainClock.advanceTimeByFrame() }
+            waitForIdle()
+            stallNanos.set(300_000_000L)
+            mainClock.advanceTimeByFrame()
+            waitForIdle()
+            assertEquals(300.0, monitor.state.value.frameMaxMs, 0.01)
         }
 
     @Test
