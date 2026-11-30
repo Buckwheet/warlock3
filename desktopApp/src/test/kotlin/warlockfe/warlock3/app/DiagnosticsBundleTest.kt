@@ -133,6 +133,22 @@ class DiagnosticsBundleTest {
         }
     }
 
+    @Test
+    fun `the manifest records schema version, pid, run id, trigger and timestamp`() {
+        val tmp = createTempDir()
+        try {
+            val name = writeDiagnosticsBundle(tmp, input(trigger = "LEAK_SUSPECT", ts = 1000L), histogram(histogramText), threads(emptyList()))
+            val manifest = Json.parseToJsonElement(File(File(tmp, name), "manifest.json").readText()).jsonObject
+            assertEquals(1, manifest["schemaVersion"]!!.jsonPrimitive.content.toInt())
+            assertEquals(42, manifest["pid"]!!.jsonPrimitive.content.toLong())
+            assertEquals(7, manifest["runId"]!!.jsonPrimitive.content.toLong())
+            assertEquals("LEAK_SUSPECT", manifest["trigger"]!!.jsonPrimitive.content)
+            assertEquals(1000L, manifest["tsEpochMs"]!!.jsonPrimitive.content.toLong())
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
     private fun createTempDir(): File =
         File(
             System.getProperty("java.io.tmpdir"),
