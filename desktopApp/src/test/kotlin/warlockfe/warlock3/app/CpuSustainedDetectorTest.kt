@@ -11,12 +11,19 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-private val topThreads = JsonArray(
-    listOf(
-        buildJsonObject { put("name", "main"); put("cpuMs", 12.5) },
-        buildJsonObject { put("name", "worker"); put("cpuMs", 8.0) },
+private val topThreads =
+    JsonArray(
+        listOf(
+            buildJsonObject {
+                put("name", "main")
+                put("cpuMs", 12.5)
+            },
+            buildJsonObject {
+                put("name", "worker")
+                put("cpuMs", 8.0)
+            },
+        ),
     )
-)
 
 private fun input(
     seq: Long,
@@ -26,10 +33,11 @@ private fun input(
     seq = seq,
     ts = seq * 5000,
     intervalMs = 5000,
-    metrics = buildJsonObject {
-        if (load == null) put("process.cpuLoad", JsonNull) else put("process.cpuLoad", load)
-        if (threads != null) put("threads.topCpu", threads) else put("threads.topCpu", JsonNull)
-    },
+    metrics =
+        buildJsonObject {
+            if (load == null) put("process.cpuLoad", JsonNull) else put("process.cpuLoad", load)
+            if (threads != null) put("threads.topCpu", threads) else put("threads.topCpu", JsonNull)
+        },
 )
 
 private fun runSeries(

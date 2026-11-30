@@ -14,14 +14,17 @@ internal class CpuSustainedDetector : Detector {
         return Verdict(
             bad = run >= AlertThresholds.SUSTAINED_INTERVALS,
             severity = AlertSeverity.WARN,
-            evidence = buildJsonObject {
-                put("cpuLoad", load)
-                put("intervals", run)
-                put("topThreads", input.metrics["threads.topCpu"] ?: JsonNull)
-            },
+            evidence =
+                buildJsonObject {
+                    put("cpuLoad", load)
+                    put("intervals", run)
+                    put("topThreads", input.metrics["threads.topCpu"] ?: JsonNull)
+                },
             suggestion = "capture diagnostics: thread dump with CPU per thread (issue #16 P4)",
         )
     }
 
-    override fun reset() { run = 0 }
+    override fun reset() {
+        run = 0
+    }
 }
