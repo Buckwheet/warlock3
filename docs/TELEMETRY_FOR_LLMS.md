@@ -36,3 +36,31 @@ To read a stream from where you left off:
 2. Parse each line; skip a torn final line (an incomplete trailing line is ignored).
 3. If the object's `runId` differs from your stored `runId`, it is a new session: seq restarts at 1. Nothing is renumbered — do not rewrite old files.
 4. Advance `(runId, lastSeq)` to the newest object you have consumed.
+
+## 4. Snapshot top-level fields
+
+The snapshot writer emits exactly these top-level keys:
+
+| field | type | meaning |
+| --- | --- | --- |
+| `schemaVersion` | number | Schema version of the telemetry format (always 1 today). |
+| `pid` | number | Process pid that wrote the snapshot. |
+| `runId` | number | Run id of the active run. |
+| `seq` | number | Per-stream sequence number of this snapshot (the snapshot's own counter). |
+| `tsEpochMs` | number | Epoch milliseconds of the write. |
+| `tsIso` | string | Same timestamp as an ISO-8601 string. |
+| `writtenAtEpochMs` | number | Epoch milliseconds at which the snapshot was written. |
+| `intervalMs` | number | Sample interval in milliseconds (`TELEMETRY_INTERVAL_MS = 5_000L`). |
+| `lastSeq` | object | `{ "samples": <seq>, "events": <seq> }` — the newest seq each stream has written. |
+| `latestSample` | object | The last sample body, carrying `runId` and `metrics`. |
+| `session` | object | Session info: `build`, `jvm` (`jvm` or `native`), `maxHeapMb`, `os`, `intervalMs`. |
+| `metrics` | object | Latest metrics snapshot from the metric registry. |
+| `capabilities` | object | Declared capabilities: defaults `heapMemory`, `nonHeapMemory`, `threadCount`, `gc`, plus the registry's declared capabilities. |
+| `activeAlerts` | array | Currently active alerts. |
+| `telemetryOverheadMs` | number | Writer time accumulated since the previous sample record was written. |
+| `telemetryDropped` | number | Number of records the writer queue dropped. |
+| `telemetryErrors` | number | Number of write errors the writer queue recorded. |
+
+### Hung-app rule
+
+A poller computes `now - writtenAtEpochMs > 3 * intervalMs`: that means the app is hung or gone.
