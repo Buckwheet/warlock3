@@ -15,7 +15,8 @@ internal fun parseClassHistogram(
     text: String,
     top: Int = AlertThresholds.DIAG_CLASS_TOP,
 ): List<String> =
-    text.lineSequence()
+    text
+        .lineSequence()
         .mapNotNull { HISTOGRAM_ROW.matchEntire(it)?.destructured }
         .take(top)
         .map { (instances, bytes, name) -> "$instances $bytes $name" }
