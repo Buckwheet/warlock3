@@ -333,6 +333,7 @@ private class WarlockCommand : CliktCommand() {
         val uiLag = UiLagProbe(metricRegistry)
         val tabGauges = TabGauges(metricRegistry)
         val groupMirror = GroupMirrorGauges(metricRegistry)
+        groupMirror.attachHooks(cleanups)
         val performanceMonitor =
             PerformanceMonitor(
                 initialEnabled = profile,

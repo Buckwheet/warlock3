@@ -6,9 +6,11 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import warlockfe.warlock3.compose.model.GameState
+import warlockfe.warlock3.compose.ui.game.GroupMirrorProfiling
 import warlockfe.warlock3.compose.ui.window.ComposePanelState
 import warlockfe.warlock3.compose.ui.window.PanelWindowData
 import warlockfe.warlock3.compose.ui.window.WindowUiState
@@ -16,6 +18,8 @@ import warlockfe.warlock3.core.text.StyleDefinition
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -191,4 +195,112 @@ class GroupMirrorGaugesTest {
             assertEquals(2, stat.trackedSiblings)
             assertEquals(1, stat.liveSiblings)
         }
+
+    private fun readPanel(reg: MetricRegistry) = reg.snapshotJson()["groupMirror.panelUpdates"]!!.jsonObject
+
+    @Test
+    fun `a panel update is attributed to the sibling that emitted it`() {
+        val reg = MetricRegistry()
+        val gauges = GroupMirrorGauges(reg)
+        val cleanups = mutableListOf<() -> Unit>()
+        try {
+            gauges.attachHooks(cleanups)
+            GroupMirrorProfiling.onPanelUpdate?.invoke("Bob")
+            GroupMirrorProfiling.onPanelUpdate?.invoke("Bob")
+            GroupMirrorProfiling.onPanelUpdate?.invoke("Ann")
+            val panel = readPanel(reg)
+            assertEquals(3, panel["total"]!!.jsonPrimitive.long)
+            assertEquals(2, panel["bySibling"]!!.jsonObject["Bob"]!!.jsonPrimitive.long)
+            assertEquals(1, panel["bySibling"]!!.jsonObject["Ann"]!!.jsonPrimitive.long)
+        } finally {
+            cleanups.forEach { it() }
+        }
+    }
+
+    @Test
+    fun `a sibling that did not update is absent from bySibling`() {
+        val reg = MetricRegistry()
+        val gauges = GroupMirrorGauges(reg)
+        val cleanups = mutableListOf<() -> Unit>()
+        try {
+            gauges.attachHooks(cleanups)
+            GroupMirrorProfiling.onPanelUpdate?.invoke("Bob")
+            val panel = readPanel(reg)
+            assertFalse(panel["bySibling"]!!.jsonObject.containsKey("Carl"))
+        } finally {
+            cleanups.forEach { it() }
+        }
+    }
+
+    @Test
+    fun `a second read with no new updates reads zero`() {
+        val reg = MetricRegistry()
+        val gauges = GroupMirrorGauges(reg)
+        val cleanups = mutableListOf<() -> Unit>()
+        try {
+            gauges.attachHooks(cleanups)
+            GroupMirrorProfiling.onRecomposed?.invoke()
+            GroupMirrorProfiling.onPanelUpdate?.invoke("Bob")
+            val snap1 = reg.snapshotJson()
+            assertEquals(1, snap1["groupMirror.mirrorRecompositions"]!!.jsonPrimitive.long)
+            assertEquals(1, snap1["groupMirror.panelUpdates"]!!.jsonObject["total"]!!.jsonPrimitive.long)
+            val snap2 = reg.snapshotJson()
+            assertEquals(0, snap2["groupMirror.mirrorRecompositions"]!!.jsonPrimitive.long)
+            assertEquals(0, snap2["groupMirror.panelUpdates"]!!.jsonObject["total"]!!.jsonPrimitive.long)
+        } finally {
+            cleanups.forEach { it() }
+        }
+    }
+
+    @Test
+    fun `recompositions are counted through the hook`() {
+        val reg = MetricRegistry()
+        val gauges = GroupMirrorGauges(reg)
+        val cleanups = mutableListOf<() -> Unit>()
+        try {
+            gauges.attachHooks(cleanups)
+            repeat(4) { GroupMirrorProfiling.onRecomposed?.invoke() }
+            assertEquals(4, reg.snapshotJson()["groupMirror.mirrorRecompositions"]!!.jsonPrimitive.long)
+        } finally {
+            cleanups.forEach { it() }
+        }
+    }
+
+    @Test
+    fun `no hook means no count`() {
+        val reg = MetricRegistry()
+        GroupMirrorGauges(reg)
+        assertNull(GroupMirrorProfiling.onRecomposed)
+        assertNull(GroupMirrorProfiling.onPanelUpdate)
+        assertEquals(0, reg.snapshotJson()["groupMirror.mirrorRecompositions"]!!.jsonPrimitive.long)
+    }
+
+    @Test
+    fun `cleanup clears the hooks`() {
+        val reg = MetricRegistry()
+        val gauges = GroupMirrorGauges(reg)
+        val cleanups = mutableListOf<() -> Unit>()
+        gauges.attachHooks(cleanups)
+        assertNotNull(GroupMirrorProfiling.onRecomposed)
+        cleanups.forEach { it() }
+        assertNull(GroupMirrorProfiling.onRecomposed)
+        assertNull(GroupMirrorProfiling.onPanelUpdate)
+    }
+
+    @Test
+    fun `names beyond the cap are counted under other`() {
+        val reg = MetricRegistry()
+        val gauges = GroupMirrorGauges(reg)
+        val cleanups = mutableListOf<() -> Unit>()
+        try {
+            gauges.attachHooks(cleanups)
+            repeat(33) { i -> GroupMirrorProfiling.onPanelUpdate?.invoke("Sibling$i") }
+            val panel = readPanel(reg)
+            val by = panel["bySibling"]!!.jsonObject
+            assertTrue(by.size <= 33)
+            assertNotNull(by["other"])
+        } finally {
+            cleanups.forEach { it() }
+        }
+    }
 }
