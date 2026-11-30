@@ -269,6 +269,9 @@ internal class PerformanceMonitor(
         }
     }
 
+    /** Ask the telemetry sink for a manual capture; only while profiling is on. */
+    fun captureDiagnostics(): Boolean = state.value.enabled && telemetry.captureDiagnostics()
+
     fun formatSummary(sample: PerformanceSample): String =
         "heap=${sample.heapUsedMb}/${sample.heapCommittedMb}/${sample.heapMaxMb}MB nonHeap=${sample.nonHeapUsedMb}MB" +
             " gc=${sample.gcCount} (+${sample.gcDeltaCount}/${sample.gcDeltaTimeMs}ms) threads=${sample.threads}" +

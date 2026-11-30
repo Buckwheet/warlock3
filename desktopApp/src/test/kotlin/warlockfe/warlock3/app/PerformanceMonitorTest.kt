@@ -118,6 +118,15 @@ class PerformanceMonitorTest {
         }
     }
 
+    private class FakeCaptureSink(val captureResult: Boolean) : TelemetrySink {
+        var captureCalls = 0
+
+        override fun captureDiagnostics(): Boolean {
+            captureCalls++
+            return captureResult
+        }
+    }
+
     private fun stall(
         label: String = "say",
         runId: Long,
@@ -1592,8 +1601,43 @@ class PerformanceMonitorTest {
                 .gapMs,
         )
     }
-}
+    @Test
+    fun `captureDiagnostics asks the sink when profiling is on`() {
+        val sink = FakeCaptureSink(true)
+        val monitor = PerformanceMonitor(telemetry = sink)
+        monitor.setEnabled(true)
+        assertTrue(monitor.captureDiagnostics())
+        assertEquals(1, sink.captureCalls)
+    }
 
+    @Test
+    fun `captureDiagnostics does nothing when profiling is off`() {
+        val sink = FakeCaptureSink(true)
+        val monitor = PerformanceMonitor(telemetry = sink)
+        assertFalse(monitor.captureDiagnostics())
+        assertEquals(0, sink.captureCalls)
+    }
+
+    @Test
+    fun `captureDiagnostics returns false when the sink does not capture`() {
+        val sink = FakeCaptureSink(false)
+        val monitor = PerformanceMonitor(telemetry = sink)
+        monitor.setEnabled(true)
+        assertFalse(monitor.captureDiagnostics())
+        assertEquals(1, sink.captureCalls)
+    }
+
+    @Test
+    fun `dialog wires Capture diagnostics to the monitor hook`() {
+        // Whitespace-tolerant so both the multi-line and one-line button forms match.
+        val source = File("src/main/kotlin/warlockfe/warlock3/app/PerformanceDialog.kt").readText()
+        val wiring = Regex("""WarlockButton\(\{\s*monitor\.captureDiagnostics\(\)\s*(;\s*)?Unit\s*\},\s*"Capture diagnostics"\)""")
+        assertTrue(
+            wiring.containsMatchIn(source),
+            "PerformanceDialog must wire the Capture diagnostics button to monitor.captureDiagnostics()",
+        )
+    }
+}
 /**
  * Runs only the work it is handed when the test pumps it, so a resumption can be parked between a
  * child dispatcher finishing and the caller continuing.
@@ -1612,4 +1656,5 @@ private class ManualDispatcher : CoroutineDispatcher() {
         val next = queue.poll(5, TimeUnit.SECONDS) ?: error("nothing was dispatched")
         next.run()
     }
+
 }
