@@ -60,9 +60,10 @@ internal fun FrameTimingEffect(
     val runId = profile.second
     val frame = rememberUpdatedState(awaitFrameNanos)
     val focused = rememberUpdatedState(LocalWindowInfo.current.isWindowFocused)
+    val stallClock = rememberUpdatedState(stallClockNanos)
     LaunchedEffect(monitor, runId) {
         var last = frame.value()
-        val detector = FrameStallDetector(stallClockNanos)
+        val detector = FrameStallDetector({ stallClock.value() })
         // The baseline frame goes to the detector too, so it sees the same frame sequence as recordFrameNanos.
         detector.onFrame(Thread.currentThread(), focused.value)
         while (true) {
