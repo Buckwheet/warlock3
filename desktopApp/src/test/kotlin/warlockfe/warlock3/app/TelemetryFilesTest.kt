@@ -38,6 +38,29 @@ class TelemetryFilesTest {
     }
 
     @Test
+    fun `writeAtomically retries while a reader holds the target open`() {
+        val dir = Files.createTempDirectory("telemetry-files-test").toFile()
+        try {
+            val target = java.io.File(dir, "snapshot.json")
+            writeAtomically(target, "old")
+            val reader = thread(isDaemon = true) {
+                val input = java.io.FileInputStream(target)
+                try {
+                    Thread.sleep(100)
+                } finally {
+                    input.close()
+                }
+            }
+            Thread.sleep(20)
+            writeAtomically(target, "new")
+            reader.join(10_000)
+            assertEquals("new", target.readText())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `a reader never sees a partial file`() {
         val dir = Files.createTempDirectory("telemetry-files-test").toFile()
         try {

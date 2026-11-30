@@ -15,7 +15,17 @@ internal fun writeAtomically(
     val tmp = File(dir, "${target.name}.${UUID.randomUUID()}.tmp")
     try {
         tmp.writeText(text)
-        Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        var attempt = 0
+        while (true) {
+            try {
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                break
+            } catch (e: java.nio.file.AccessDeniedException) {
+                attempt++
+                if (attempt >= 200) throw e
+                Thread.sleep(5)
+            }
+        }
     } finally {
         tmp.delete()
     }
