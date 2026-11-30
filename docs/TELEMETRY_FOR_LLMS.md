@@ -64,3 +64,19 @@ The snapshot writer emits exactly these top-level keys:
 ### Hung-app rule
 
 A poller computes `now - writtenAtEpochMs > 3 * intervalMs`: that means the app is hung or gone.
+
+## 5. Event kinds
+
+`events.jsonl` carries one JSON object per line. Each object's body is the event's payload; the header fields (`schemaVersion`, `pid`, `runId`, `seq`, `tsEpochMs`, `tsIso`) come from the standard header. Every `kind` the code writes:
+
+- `session` — `TelemetryRecorder.kt:110`. Written once at the start of a run; body is the session info plus `capabilities`.
+- `run_stopped` — `TelemetryRecorder.kt:116`. Written once when the run stops; body is empty.
+- `diag_captured` — `TelemetryRecorder.kt:79`. Written when a diagnostics capture is requested; body carries `file` and `trigger`.
+- `alert` — `TelemetryRecorder.kt:128`. One line per alert raised or cleared; body carries `code`, `severity`, `state`, `evidence`, `suggestion` (see `TelemetryAlert.toJson()`).
+- `stream_report` — `TelemetrySink.kt:74`. Written on each stream profile report; body keys from `toTelemetryBody()` (see `TelemetrySink.kt:117` onward).
+- `stream_stall` — `TelemetrySink.kt:79`. Written on a stream stall; body keys from `toTelemetryBody()`.
+- `feed_report` — `TelemetrySink.kt:84`. Written on each feed profile report; body keys from `toTelemetryBody()`.
+- `feed_stall` — `TelemetrySink.kt:89`. Written on a feed stall; body keys from `toTelemetryBody()`.
+- `frame_stall` — `TelemetrySink.kt:92`. Written on a frame stall; body keys from `toTelemetryBody()`.
+
+`samples.jsonl` is a separate stream; its records are not events and are not listed here.
