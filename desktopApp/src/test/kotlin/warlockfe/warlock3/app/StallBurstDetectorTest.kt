@@ -8,7 +8,12 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-private fun stallInput(seq: Long, ts: Long, stream: Double?, feed: Double?) = testDetectorInput(
+private fun stallInput(
+    seq: Long,
+    ts: Long,
+    stream: Double?,
+    feed: Double?,
+) = testDetectorInput(
     seq = seq,
     ts = ts,
     intervalMs = 5000,
