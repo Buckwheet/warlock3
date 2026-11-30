@@ -1,8 +1,13 @@
 package warlockfe.warlock3.app
 
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import warlockfe.warlock3.compose.ui.window.StreamProfileSnapshot
 import warlockfe.warlock3.compose.ui.window.StreamStallEvent
 import warlockfe.warlock3.wrayth.network.FeedProfileSnapshot
@@ -53,6 +58,8 @@ internal class RecorderSink(
     override fun feedReport(report: FeedProfileSnapshot) = recorder.recordEvent("feed_report", report.toTelemetryBody())
 
     override fun feedStall(event: FeedStallEvent) = recorder.recordEvent("feed_stall", event.toTelemetryBody())
+
+    override fun frameStall(event: FrameStallEvent) = recorder.recordEvent("frame_stall", event.toTelemetryBody())
 
     override fun flush(timeoutMs: Long): Boolean = recorder.flush(timeoutMs)
 }
@@ -117,3 +124,14 @@ internal fun FeedStallEvent.toTelemetryBody(): JsonObject =
         put("stage", stage)
         put("durationMs", durationMs.toTelemetryJson())
     }
+
+internal fun FrameStallEvent.toTelemetryBody(): JsonObject =
+    buildJsonObject {
+        put("gapMs", gapMs.toTelemetryJson())
+        put("focusedBefore", focusedBefore.toTelemetryJson())
+        put("focusedAfter", focusedAfter.toTelemetryJson())
+        putJsonArray("stack") { stack.forEach { add(it) } }
+        put("stackAtMs", stackAtMs.toTelemetryJson())
+    }
+
+private fun Boolean?.toTelemetryJson(): JsonElement = this?.let { JsonPrimitive(it) } ?: JsonNull
