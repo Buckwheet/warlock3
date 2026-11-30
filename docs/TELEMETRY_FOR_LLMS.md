@@ -104,3 +104,14 @@ Eleven alert codes. Five are growth-family codes. All are raised and cleared thr
 Thresholds: growth codes require a window of 20 samples, at least 10 points, `rSquared >= 0.8`, and a slope of at least 50 MB/hour (`LEAK_SUSPECT`, `OFFHEAP_GROWTH`), 60 handles/hour (`HANDLES_GROWING`), or 60 threads/hour (`THREADS_GROWING`). `HEAP_NEAR_MAX` triggers when `fraction > 0.9` (`postGcLiveMb / heapMaxMb`).
 
 Hysteresis: an alert is raised once on a bad sample and cleared once, after 2 good samples in a row.
+
+## 8. Poll loop
+
+A cheap read-compare-react loop an LLM can run using `tools/telemetry_poll.py`.
+
+1. Run the poller with a persistent cursor file: `python3 tools/telemetry_poll.py <telemetry-root> --cursor <cursor-file>` (keep the cursor file across polls; it tracks the last consumed position).
+2. Exit code 2: an active critical alert is present — read the printed critical alert and follow its `suggestion`.
+3. Exit code 1: the app is hung or gone (the snapshot is stale or missing) — do not keep polling; report the stall.
+4. Exit code 0: read the digest, then sleep ~5 s (matching the 5 s sample interval) before the next poll.
+
+Escalation: take a diagnostic capture only when an alert code in section 6 asks for one — the manual route is Help -> Performance -> Capture diagnostics (`TelemetrySink.kt:36`). Otherwise do not capture.
