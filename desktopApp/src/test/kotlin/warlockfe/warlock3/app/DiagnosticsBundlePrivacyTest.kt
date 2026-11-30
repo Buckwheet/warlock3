@@ -25,7 +25,11 @@ class DiagnosticsBundlePrivacyTest {
                     File(dir, "diag"),
                     4242,
                     { null },
-                    { listOf(DumpThread("java -Dtoken=PLANTED-SECRET-7731 -jar /Users/me/x.jar", "RUNNABLE", 1_000_000L, listOf("Foo.bar"))) },
+                    {
+                        listOf(
+                            DumpThread("java -Dtoken=PLANTED-SECRET-7731 -jar /Users/me/x.jar", "RUNNABLE", 1_000_000L, listOf("Foo.bar")),
+                        )
+                    },
                     onCaptured,
                     onFailure,
                 )
