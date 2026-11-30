@@ -7,8 +7,7 @@ import coil3.annotation.DelicateCoilApi
 private const val BYTES_PER_MEGABYTE = 1048576.0
 
 @OptIn(DelicateCoilApi::class)
-internal fun readCoilCacheBytes(): Long? =
-    runCatching { SingletonImageLoader.get(PlatformContext.INSTANCE).memoryCache?.size }.getOrNull()
+internal fun readCoilCacheBytes(): Long? = runCatching { SingletonImageLoader.get(PlatformContext.INSTANCE).memoryCache?.size }.getOrNull()
 
 internal fun registerAppGauges(
     registry: MetricRegistry,
