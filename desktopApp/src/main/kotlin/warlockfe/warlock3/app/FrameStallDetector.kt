@@ -59,7 +59,14 @@ internal class FrameStallDetector(
             val event =
                 if (last != null && gap >= FRAME_STALL_NANOS) {
                     val capturedAt = capturedAtNanos
-                    FrameStallEvent(gap / 1_000_000.0, lastFocused, focused, stack, capturedAt?.let { (it - last) / 1_000_000.0 }, mainStack = mainStack)
+                    FrameStallEvent(
+                        gap / 1_000_000.0,
+                        lastFocused,
+                        focused,
+                        stack,
+                        capturedAt?.let { (it - last) / 1_000_000.0 },
+                        mainStack = mainStack,
+                    )
                 } else {
                     null
                 }

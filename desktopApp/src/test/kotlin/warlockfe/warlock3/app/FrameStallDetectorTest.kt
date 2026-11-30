@@ -195,7 +195,11 @@ class FrameStallDetectorTest {
     fun `no main stack is taken before the threshold`() {
         var now = 0L
         var calls = 0
-        val detector = FrameStallDetector(mainThread = { calls++; FakeThread("main", 3) }) { now }
+        val detector =
+            FrameStallDetector(mainThread = {
+                calls++
+                FakeThread("main", 3)
+            }) { now }
         detector.onFrame(Thread.currentThread(), null)
         now = 249_000_000L
         detector.poll()
@@ -210,7 +214,11 @@ class FrameStallDetectorTest {
     fun `polling many times in one gap calls the main provider once`() {
         var now = 0L
         var calls = 0
-        val detector = FrameStallDetector(mainThread = { calls++; FakeThread("main", 3) }) { now }
+        val detector =
+            FrameStallDetector(mainThread = {
+                calls++
+                FakeThread("main", 3)
+            }) { now }
         detector.onFrame(Thread.currentThread(), null)
         now = 250_000_000L
         repeat(10) { detector.poll() }
@@ -230,7 +238,10 @@ class FrameStallDetectorTest {
         assertEquals(25, event.mainStack.size)
     }
 
-    private class FakeThread(name: String, private val frameCount: Int) : Thread(name) {
+    private class FakeThread(
+        name: String,
+        private val frameCount: Int,
+    ) : Thread(name) {
         override fun getStackTrace(): Array<StackTraceElement> = Array(frameCount) { StackTraceElement("fake.Main", "frame$it", null, -1) }
     }
 }
