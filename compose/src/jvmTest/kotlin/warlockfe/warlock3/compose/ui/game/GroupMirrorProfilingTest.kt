@@ -157,7 +157,10 @@ class GroupMirrorProfilingTest {
             }
         }
 
-    private fun label(id: String, value: String): PanelObject =
+    private fun label(
+        id: String,
+        value: String,
+    ): PanelObject =
         PanelObject.Label(
             id = id,
             value = value,
