@@ -220,4 +220,29 @@ class DiagnosticsManualTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `the sink default captureDiagnostics is false`() {
+        assertFalse(TelemetrySink.Off.captureDiagnostics())
+    }
+
+    @Test
+    fun `the manual bundle carries the latest alerts snapshot`() {
+        val dir = createTempDir()
+        try {
+            val detector = ScriptedDetector("THREADS_GROWING", bad = true)
+            val recorder = buildRecorder(dir, detector = detector)
+            recorder.runStarted(1)
+            recorder.recordSample(buildJsonObject { put("fps", 60) })
+            assertTrue(recorder.flush(5000))
+            assertTrue(recorder.requestManualDiagnostics())
+            assertTrue(recorder.flush(5000))
+            val captured = awaitDiagCaptured(dir)
+            assertEquals(1, captured.size)
+            val alerts = Json.parseToJsonElement(File(bundleDirs(dir).single(), "alerts.json").readText())
+            assertTrue(alerts.toString().contains("THREADS_GROWING"), "alerts.json should contain THREADS_GROWING: $alerts")
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
