@@ -133,3 +133,23 @@ A cheap read-compare-react loop an LLM can run using `tools/telemetry_poll.py`.
 4. Exit code 0: read the digest, then sleep ~5 s (matching the 5 s sample interval) before the next poll.
 
 Escalation: take a diagnostic capture only when an alert code in section 6 asks for one — the manual route is Help -> Performance -> Capture diagnostics (`TelemetrySink.kt:36`). Otherwise do not capture.
+
+## 9. Diag bundle
+
+A bundle is a directory written under `diag/` inside the `telemetry-<pid>/` tree when a diagnostic capture fires. The directory name is `<tsEpochMs as 13 digits>-<trigger>` (e.g. `1764556800000-LEAK_SUSPECT`); a same-millisecond capture gets `-2`, `-3`, ... appended. The bundle is announced by a `diag_captured` event carrying `file` (the bundle directory name) and `trigger`.
+
+Files inside the bundle:
+
+| File | Contents |
+| --- | --- |
+| `classes.txt` | Class histogram, top 60 classes (`DIAG_CLASS_TOP`), one per line. On a runtime where the DiagnosticCommand MBean is unavailable (e.g. native image) this contains only the unavailable marker line (`HISTOGRAM_UNAVAILABLE`). |
+| `threads.json` | Thread dump with CPU per thread. Empty array if unavailable. |
+| `metrics.json` | Full metric snapshot at capture time. |
+| `alerts.json` | The active alerts at capture time. |
+| `manifest.json` | Small JSON manifest; see below. |
+
+`manifest.json` keys: `schemaVersion`, `pid`, `runId`, `trigger`, `tsEpochMs`, `classHistogram` (`ok` or `unavailable`), `threads` (`ok` or `unavailable`).
+
+Trigger codes that capture automatically (on a RAISED event only): `LEAK_SUSPECT`, `OFFHEAP_GROWTH`, `HEAP_NEAR_MAX`, `CPU_SUSTAINED`. The manual trigger is `manual` (Help -> Performance -> Capture diagnostics). No heap dump is ever taken.
+
+Limits: per-code cooldown `DIAG_COOLDOWN_MS` = 30 minutes; `DIAG_PER_SESSION` = 12 bundles per session; `DIAG_DIR_MAX_BYTES` = 64 MiB for the whole `diag/` directory (oldest bundle deleted first); `DIAG_CLASS_TOP` = 60 classes in `classes.txt`.
