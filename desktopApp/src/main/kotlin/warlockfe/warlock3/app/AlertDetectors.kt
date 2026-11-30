@@ -11,4 +11,5 @@ internal fun defaultDetectors(): List<Detector> =
         CpuSustainedDetector(),
         GcThrashDetector(),
         ParseSlowDetector(),
+        StallBurstDetector(),
     )
