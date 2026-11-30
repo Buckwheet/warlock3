@@ -9,15 +9,23 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-private fun gcInput(seq: Long, ts: Long, percent: Double?) = testDetectorInput(
+private fun gcInput(
+    seq: Long,
+    ts: Long,
+    percent: Double?,
+) = testDetectorInput(
     seq = seq,
     ts = ts,
     intervalMs = 5000,
-    metrics = buildJsonObject {
-        put("gc.rate", buildJsonObject {
-            if (percent == null) put("percentOfInterval", JsonNull) else put("percentOfInterval", percent)
-        })
-    },
+    metrics =
+        buildJsonObject {
+            put(
+                "gc.rate",
+                buildJsonObject {
+                    if (percent == null) put("percentOfInterval", JsonNull) else put("percentOfInterval", percent)
+                },
+            )
+        },
 )
 
 class GcThrashDetectorTest {

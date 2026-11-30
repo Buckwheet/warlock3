@@ -12,10 +12,11 @@ internal class GcThrashDetector : Detector {
         return Verdict(
             bad = percent > AlertThresholds.GC_THRASH_PERCENT,
             severity = AlertSeverity.WARN,
-            evidence = buildJsonObject {
-                put("percentOfInterval", percent)
-                put("thresholdPercent", AlertThresholds.GC_THRASH_PERCENT)
-            },
+            evidence =
+                buildJsonObject {
+                    put("percentOfInterval", percent)
+                    put("thresholdPercent", AlertThresholds.GC_THRASH_PERCENT)
+                },
             suggestion = "check gc.pauseMs and gc.rate, then the allocation sources in a class histogram (issue #16 P4)",
         )
     }
