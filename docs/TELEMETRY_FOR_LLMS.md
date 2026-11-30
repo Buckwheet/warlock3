@@ -80,3 +80,19 @@ A poller computes `now - writtenAtEpochMs > 3 * intervalMs`: that means the app 
 - `frame_stall` — `TelemetrySink.kt:92`. Written on a frame stall; body keys from `toTelemetryBody()`.
 
 `samples.jsonl` is a separate stream; its records are not events and are not listed here.
+
+## 6. Alert codes
+
+Five growth-family codes. All are raised and cleared through the same gate; severity and evidence keys vary per code.
+
+| Code | Severity | Evidence keys | Next step (suggestion) |
+| --- | --- | --- | --- |
+| `LEAK_SUSPECT` | `WARN` | `unit`, `slopePerHour`, `rSquared`, `window`, `first`, `last` | capture a class histogram (diagnostics, issue #16 P4) |
+| `OFFHEAP_GROWTH` | `WARN` | `unit`, `slopePerHour`, `rSquared`, `window`, `first`, `last` | compare process.committedMb with heap and non-heap; check buffers.* and threads.byGroup |
+| `HANDLES_GROWING` | `WARN` | `unit`, `slopePerHour`, `rSquared`, `window`, `first`, `last` | compare process.openHandles with threads.byGroup and buffers.*; capture a thread dump |
+| `THREADS_GROWING` | `WARN` | `group`, `slopePerHour`, `rSquared`, `window` | capture a thread dump; compare threads.byGroup with process.openHandles |
+| `HEAP_NEAR_MAX` | `WARN`, or `CRITICAL` when `fraction > 0.95` | `postGcLiveMb`, `heapMaxMb`, `fraction` | capture a class histogram and a thread dump (diagnostics, issue #16 P4) |
+
+Thresholds: growth codes require a window of 20 samples, at least 10 points, `rSquared >= 0.8`, and a slope of at least 50 MB/hour (`LEAK_SUSPECT`, `OFFHEAP_GROWTH`), 60 handles/hour (`HANDLES_GROWING`), or 60 threads/hour (`THREADS_GROWING`). `HEAP_NEAR_MAX` triggers when `fraction > 0.9` (`postGcLiveMb / heapMaxMb`).
+
+Hysteresis: an alert is raised once on a bad sample and cleared once, after 2 good samples in a row.
