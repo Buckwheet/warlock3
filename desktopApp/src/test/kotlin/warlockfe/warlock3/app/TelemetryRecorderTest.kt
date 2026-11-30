@@ -461,7 +461,9 @@ class TelemetryRecorderTest {
         }
     }
 
-    private class FakeDetector(override val code: String = "fake") : Detector {
+    private class FakeDetector(
+        override val code: String = "fake",
+    ) : Detector {
         override fun judge(input: DetectorInput): Verdict =
             Verdict(true, AlertSeverity.WARN, buildJsonObject { put("evidence", 1) }, "do something")
     }
