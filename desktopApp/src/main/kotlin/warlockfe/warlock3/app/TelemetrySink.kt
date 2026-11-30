@@ -41,11 +41,20 @@ internal fun telemetryForProcess(
     dataDir: File,
     pid: Long,
     registry: MetricRegistry = MetricRegistry(),
-): TelemetrySink =
-    RecorderSink(
-        TelemetryRecorder(File(dataDir, "telemetry-$pid"), pid, registry = registry),
+): TelemetrySink {
+    val dir = File(dataDir, "telemetry-$pid")
+    return RecorderSink(
+        TelemetryRecorder(
+            dir,
+            pid,
+            registry = registry,
+            diagnosticsFactory = { onCaptured, onFailure ->
+                DiagnosticsCapture(File(dir, "diag"), pid, jdkHistogramSource(), jdkThreadDumpSource(), onCaptured, onFailure)
+            },
+        ),
         PipelineHistograms(registry),
     )
+}
 
 internal class RecorderSink(
     private val recorder: TelemetryRecorder,

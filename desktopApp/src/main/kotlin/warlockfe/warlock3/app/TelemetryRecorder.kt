@@ -54,11 +54,18 @@ internal class TelemetryRecorder(
     private val session: TelemetrySession = currentTelemetrySession(),
     private val registry: MetricRegistry = MetricRegistry(),
     private val alertEngine: AlertEngine = AlertEngine(defaultDetectors()),
+    private val diagnosticsFactory: ((onCaptured: (Long, String, String) -> Unit, onFailure: (Throwable) -> Unit) -> DiagnosticsCapture)? = null,
 ) {
     private val samples = TelemetryJsonlStream(File(dir, "samples.jsonl"), maxStreamBytes)
     private val events = TelemetryJsonlStream(File(dir, "events.jsonl"), maxStreamBytes)
     private val snapshotFile = File(dir, "snapshot.json")
     private var snapshotSeq = 0L
+
+    private val diagnostics: DiagnosticsCapture? =
+        diagnosticsFactory?.invoke(
+            { run, file, trigger -> queue.offer { writeEvent(run, "diag_captured", buildJsonObject { put("file", file); put("trigger", trigger) }) } },
+            { queue.errors.incrementAndGet() },
+        )
 
     private fun capabilities(): JsonObject = JsonObject(defaultCapabilities + registry.capabilitiesJson())
 
@@ -72,6 +79,7 @@ internal class TelemetryRecorder(
             events.resetSeq()
             snapshotSeq = 0L
             alertEngine.reset()
+            diagnostics?.resetSession()
         }
         queue.offer { writeEvent(runId, "session", JsonObject(session.toJson() + mapOf("capabilities" to capabilities()))) }
     }
@@ -89,7 +97,10 @@ internal class TelemetryRecorder(
             val bodyWithRun = JsonObject(mapOf("runId" to JsonPrimitive(run)) + body.filterKeys { it != "runId" } + ("metrics" to metrics))
             writeLine(samples, run, JsonObject(bodyWithRun + counters))
             val input = DetectorInput(samples.lastSeq, clock(), session.intervalMs, body, metrics, counters)
-            alertEngine.onSample(input).forEach { writeEvent(run, "alert", it.toJson()) }
+            alertEngine.onSample(input).forEach { alert ->
+                writeEvent(run, "alert", alert.toJson())
+                if (isDiagnosticsTrigger(alert.code, alert.state)) diagnostics?.request(run, alert.code, false, metrics, alertEngine.activeAlerts())
+            }
             writeSnapshot(run, bodyWithRun, counters, metrics, alertEngine.activeAlerts())
         }
     }
