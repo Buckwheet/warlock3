@@ -67,6 +67,37 @@ private fun runSeries(
     return events
 }
 
+
+private fun metricsWithHandles(value: Double?): JsonObject =
+    buildJsonObject {
+        if (value == null) put("process.openHandles", JsonNull) else put("process.openHandles", value)
+    }
+
+private fun handlesInput(
+    seq: Long,
+    ts: Long,
+    value: Double?,
+) = testDetectorInput(
+    seq = seq,
+    ts = ts,
+    intervalMs = 5000,
+    metrics = metricsWithHandles(value),
+)
+
+private fun runHandlesSeries(
+    detector: Detector,
+    values: List<Double?>,
+    startSeq: Long = 1,
+    tsStepMs: Long = 5000,
+): List<TelemetryAlert> {
+    val engine = AlertEngine(listOf(detector))
+    val events = mutableListOf<TelemetryAlert>()
+    values.forEachIndexed { i, v ->
+        events += engine.onSample(handlesInput(startSeq + i, (startSeq + i) * tsStepMs, v))
+    }
+    return events
+}
+
 class GrowthDetectorTest {
     @Test
     fun `a rising post-GC live set raises LEAK_SUSPECT with slope, R-squared, window, first and last`() {
@@ -157,5 +188,34 @@ class GrowthDetectorTest {
     fun `the leak detector is registered in defaultDetectors`() {
         val codes = defaultDetectors().map { it.code }
         assertTrue(codes.contains("LEAK_SUSPECT"))
+    }
+
+    @Test
+    fun `a steadily rising handle count raises HANDLES_GROWING with unit count`() {
+        val detector = handlesGrowingDetector()
+        val events = runHandlesSeries(detector, (100..112).toList().map { it.toDouble() })
+        val raised = events.filter { it.state == AlertState.RAISED }
+        assertTrue(raised.isNotEmpty(), "expected HANDLES_GROWING to raise")
+        assertTrue(raised.any { it.code == "HANDLES_GROWING" })
+        val e = raised.first { it.code == "HANDLES_GROWING" }.evidence
+        assertEquals("count", (e["unit"] as JsonPrimitive).content)
+    }
+
+    @Test
+    fun `a null handle count (Windows) is silent`() {
+        val events = runHandlesSeries(handlesGrowingDetector(), List(30) { null })
+        assertTrue(events.none { it.state == AlertState.RAISED })
+    }
+
+    @Test
+    fun `a flat handle count is silent`() {
+        val events = runHandlesSeries(handlesGrowingDetector(), List(30) { 100.0 })
+        assertTrue(events.none { it.state == AlertState.RAISED })
+    }
+
+    @Test
+    fun `the handles detector is registered in defaultDetectors`() {
+        val codes = defaultDetectors().map { it.code }
+        assertTrue(codes.contains("HANDLES_GROWING"))
     }
 }
