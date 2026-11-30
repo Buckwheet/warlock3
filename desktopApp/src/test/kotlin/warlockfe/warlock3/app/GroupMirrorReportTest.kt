@@ -7,11 +7,12 @@ import kotlin.test.assertFalse
 class GroupMirrorReportTest {
     @Test
     fun theReportHasAGroupMirrorSectionWithTheNumbers() {
-        val report = PerformanceMonitor(
-            groupMirror = {
-                GroupMirrorReport(GroupMirrorStat(true, 2, 1, 2), 5, mapOf("Bob" to 3L))
-            },
-        ).formatReport()
+        val report =
+            PerformanceMonitor(
+                groupMirror = {
+                    GroupMirrorReport(GroupMirrorStat(true, 2, 1, 2), 5, mapOf("Bob" to 3L))
+                },
+            ).formatReport()
         assertContains(report, "Group mirror:")
         assertContains(report, "liveSiblings=2")
         assertContains(report, "mirrorRecompositions=5")
@@ -27,11 +28,12 @@ class GroupMirrorReportTest {
 
     @Test
     fun noLeaderPrintsZerosAndFalseNotBlanks() {
-        val report = PerformanceMonitor(
-            groupMirror = {
-                GroupMirrorReport(GroupMirrorStat(false, 0, 0, 0), 0, emptyMap())
-            },
-        ).formatReport()
+        val report =
+            PerformanceMonitor(
+                groupMirror = {
+                    GroupMirrorReport(GroupMirrorStat(false, 0, 0, 0), 0, emptyMap())
+                },
+            ).formatReport()
         assertContains(report, "leaderPresent=false")
         assertContains(report, "liveSiblings=0")
     }

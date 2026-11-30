@@ -391,7 +391,9 @@ internal class PerformanceMonitor(
                 appendLine("  no data yet")
             } else {
                 val s = mirror.stat!!
-                appendLine("  leaderPresent=${s.leaderPresent} liveSiblings=${s.liveSiblings} mirrorWindows=${s.mirrorWindows} trackedSiblings=${s.trackedSiblings}")
+                appendLine(
+                    "  leaderPresent=${s.leaderPresent} liveSiblings=${s.liveSiblings} mirrorWindows=${s.mirrorWindows} trackedSiblings=${s.trackedSiblings}",
+                )
                 appendLine("  mirrorRecompositions=${mirror.recompositions} (last interval)")
                 appendLine("  panelUpdates=${mirror.panelUpdates.values.sum()} ${mirror.panelUpdates}")
             }
