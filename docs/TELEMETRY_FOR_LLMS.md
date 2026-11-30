@@ -83,7 +83,7 @@ A poller computes `now - writtenAtEpochMs > 3 * intervalMs`: that means the app 
 
 ## 6. Alert codes
 
-Five growth-family codes. All are raised and cleared through the same gate; severity and evidence keys vary per code.
+Eleven alert codes. Five are growth-family codes. All are raised and cleared through the same gate; severity and evidence keys vary per code.
 
 | Code | Severity | Evidence keys | Next step (suggestion) |
 | --- | --- | --- | --- |
@@ -92,6 +92,14 @@ Five growth-family codes. All are raised and cleared through the same gate; seve
 | `HANDLES_GROWING` | `WARN` | `unit`, `slopePerHour`, `rSquared`, `window`, `first`, `last` | compare process.openHandles with threads.byGroup and buffers.*; capture a thread dump |
 | `THREADS_GROWING` | `WARN` | `group`, `slopePerHour`, `rSquared`, `window` | capture a thread dump; compare threads.byGroup with process.openHandles |
 | `HEAP_NEAR_MAX` | `WARN`, or `CRITICAL` when `fraction > 0.95` | `postGcLiveMb`, `heapMaxMb`, `fraction` | capture a class histogram and a thread dump (diagnostics, issue #16 P4) |
+| `CPU_SUSTAINED` | `WARN` | `cpuLoad`, `intervals`, `topThreads` | capture diagnostics: thread dump with CPU per thread (issue #16 P4) |
+| `GC_THRASH` | `WARN` | `percentOfInterval`, `thresholdPercent` | check gc.pauseMs and gc.rate, then the allocation sources in a class histogram (issue #16 P4) |
+| `PARSE_SLOW` | `WARN` | `parseP95Ms`, `dispatchP95Ms`, `limitMs` | check feed.parseMaxMs and stream.execMaxMs; capture a thread dump on the parse thread (issue #16 P4) |
+| `STALL_BURST` | `WARN` | `streamStalls`, `feedStalls`, `intervalDelta`, `limit` | check stream and feed stalls, then the sources of stalls (issue #16 P4) |
+| `UI_FROZEN` | `CRITICAL` when `uiLagMs` over `UI_LAG_MS`, else `WARN` | `uiLagMs`, `frameMaxMs`, `framesOverBudgetIntervals` | capture a thread dump, then check the UI thread in it (issue #16 P4) |
+| `TELEMETRY_DEGRADED` | `WARN` | `droppedDelta`, `errorDelta`, `overheadMs`, `budgetMs` | check telemetry writer health: queue depth, writer errors, disk latency |
+
+`UI_FROZEN` is `CRITICAL` when the UI lag is over `UI_LAG_MS`, and `WARN` for frames over budget.
 
 Thresholds: growth codes require a window of 20 samples, at least 10 points, `rSquared >= 0.8`, and a slope of at least 50 MB/hour (`LEAK_SUSPECT`, `OFFHEAP_GROWTH`), 60 handles/hour (`HANDLES_GROWING`), or 60 threads/hour (`THREADS_GROWING`). `HEAP_NEAR_MAX` triggers when `fraction > 0.9` (`postGcLiveMb / heapMaxMb`).
 
