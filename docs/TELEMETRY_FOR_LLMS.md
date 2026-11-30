@@ -105,6 +105,24 @@ Thresholds: growth codes require a window of 20 samples, at least 10 points, `rS
 
 Hysteresis: an alert is raised once on a bad sample and cleared once, after 2 good samples in a row.
 
+## 7. Triage playbook
+
+Each alert code in section 6 mapped to the next step and the matching section of `docs/PERFORMANCE_MONITORING.md`.
+
+| Code | Next step | Section of `PERFORMANCE_MONITORING.md` |
+| --- | --- | --- |
+| `LEAK_SUSPECT` | capture a class histogram (diagnostics, issue #16 P4) | Section 2 (memory accounting) and Section 5 (Diagnostic Triage Table) |
+| `OFFHEAP_GROWTH` | compare process.committedMb with heap and non-heap; check buffers.* and threads.byGroup | Section 2 (memory accounting) and Section 5 (Diagnostic Triage Table) |
+| `HEAP_NEAR_MAX` | capture a class histogram and a thread dump (diagnostics, issue #16 P4) | Section 2 (memory accounting) and Section 5 (Diagnostic Triage Table) |
+| `HANDLES_GROWING` | compare process.openHandles with threads.byGroup and buffers.*; capture a thread dump | Section 5 (Diagnostic Triage Table, thread dump) and Section 3 (Live Deep-Dive Commands) |
+| `THREADS_GROWING` | capture a thread dump; compare threads.byGroup with process.openHandles | Section 5 (Diagnostic Triage Table, thread dump) and Section 3 (Live Deep-Dive Commands) |
+| `CPU_SUSTAINED` | capture diagnostics: thread dump with CPU per thread (issue #16 P4) | Section 3 (Live Deep-Dive Commands) |
+| `GC_THRASH` | check gc.pauseMs and gc.rate, then the allocation sources in a class histogram (issue #16 P4) | Section 5 (Diagnostic Triage Table) |
+| `PARSE_SLOW` | check feed.parseMaxMs and stream.execMaxMs; capture a thread dump on the parse thread (issue #16 P4) | Section 4 (Stream & Feed Profiler Internals) |
+| `STALL_BURST` | check stream and feed stalls, then the sources of stalls (issue #16 P4) | Section 4 (Stream & Feed Profiler Internals) |
+| `UI_FROZEN` | capture a thread dump, then check the UI thread in it (issue #16 P4) | Section 1, `### C` (Frame stalls) |
+| `TELEMETRY_DEGRADED` | check telemetry writer health: queue depth, writer errors, disk latency | Section 1, `### A` (Live CSV Log) |
+
 ## 8. Poll loop
 
 A cheap read-compare-react loop an LLM can run using `tools/telemetry_poll.py`.
