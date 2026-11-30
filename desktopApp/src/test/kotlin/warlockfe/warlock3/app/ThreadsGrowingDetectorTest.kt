@@ -48,7 +48,13 @@ class ThreadsGrowingDetectorTest {
 
     @Test
     fun `exactly GROWTH_MIN_POINTS points on a rising group is judged`() {
-        val events = runThreadsSeries(ThreadsGrowingDetector(), (0 until AlertThresholds.GROWTH_MIN_POINTS).map { mapOf("coroutine" to (100.0 + it)) })
+        val events =
+            runThreadsSeries(
+                ThreadsGrowingDetector(),
+                (0 until AlertThresholds.GROWTH_MIN_POINTS).map {
+                    mapOf("coroutine" to (100.0 + it))
+                },
+            )
         assertTrue(events.any { it.state == AlertState.RAISED })
     }
 
