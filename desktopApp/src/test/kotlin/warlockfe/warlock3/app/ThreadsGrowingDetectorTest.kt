@@ -24,7 +24,10 @@ private fun threadsInput(
     metrics: JsonObject,
 ) = testDetectorInput(seq = seq, ts = ts, intervalMs = 5000, metrics = metrics)
 
-private fun judgeAt(detector: Detector, points: List<Pair<Long, Map<String, Double?>>>): Verdict? {
+private fun judgeAt(
+    detector: Detector,
+    points: List<Pair<Long, Map<String, Double?>>>,
+): Verdict? {
     var verdict: Verdict? = null
     points.forEachIndexed { i, (ts, counts) -> verdict = detector.judge(threadsInput(i + 1L, ts, byGroupMetrics(counts))) }
     return verdict
@@ -122,13 +125,19 @@ class ThreadsGrowingDetectorTest {
 
     @Test
     fun `a span of exactly THREADS_MIN_SPAN_MS with a rise of THREADS_MIN_RISE is judged bad`() {
-        val points = (0..9).map { Pair(it * 60_000L, mapOf("coroutine" to 100.0 + 2.0 * it)) } + Pair(AlertThresholds.THREADS_MIN_SPAN_MS, mapOf("coroutine" to 120.0))
+        val points =
+            (0..9).map { Pair(it * 60_000L, mapOf("coroutine" to 100.0 + 2.0 * it)) } +
+                Pair(AlertThresholds.THREADS_MIN_SPAN_MS, mapOf("coroutine" to 120.0))
         assertTrue(judgeAt(ThreadsGrowingDetector(), points)?.bad == true)
     }
 
     @Test
     fun `15 threads that appear in 70 s then stay flat for 2 minutes is silent (the burst case)`() {
-        val events = runThreadsSeries(ThreadsGrowingDetector(), (0 until 15).map { mapOf("coroutine" to 100.0 + it) } + List(24) { mapOf("coroutine" to 114.0) })
+        val events =
+            runThreadsSeries(
+                ThreadsGrowingDetector(),
+                (0 until 15).map { mapOf("coroutine" to 100.0 + it) } + List(24) { mapOf("coroutine" to 114.0) },
+            )
         assertTrue(events.none { it.state == AlertState.RAISED })
     }
 
@@ -158,7 +167,9 @@ class ThreadsGrowingDetectorTest {
 
     @Test
     fun `a span of THREADS_MIN_SPAN_MS minus 1 ms with a rise of THREADS_MIN_RISE is silent`() {
-        val points = (0..9).map { Pair(it * 60_000L, mapOf("coroutine" to 100.0 + 2.0 * it)) } + Pair(AlertThresholds.THREADS_MIN_SPAN_MS - 1, mapOf("coroutine" to 120.0))
+        val points =
+            (0..9).map { Pair(it * 60_000L, mapOf("coroutine" to 100.0 + 2.0 * it)) } +
+                Pair(AlertThresholds.THREADS_MIN_SPAN_MS - 1, mapOf("coroutine" to 120.0))
         assertFalse(judgeAt(ThreadsGrowingDetector(), points)?.bad == true)
     }
 }
