@@ -29,11 +29,13 @@ internal fun a11yFlag(active: Any?): Int =
     }
 
 /** Reflection, so no compile-time dependency on the library's member visibility. Runs on the sampler thread only. */
-internal fun readNativeA11yActive(): Int =
-    readStaticBoolean("dev.nucleusframework.window.tao.ffi.NativeTaoBridge", "nativeA11yIsActive")
+internal fun readNativeA11yActive(): Int = readStaticBoolean("dev.nucleusframework.window.tao.ffi.NativeTaoBridge", "nativeA11yIsActive")
 
 /** Invokes a static boolean method by name, non-public included. Any failure reads as -1. */
-internal fun readStaticBoolean(className: String, methodName: String): Int =
+internal fun readStaticBoolean(
+    className: String,
+    methodName: String,
+): Int =
     try {
         val method = Class.forName(className).getDeclaredMethod(methodName)
         method.isAccessible = true
