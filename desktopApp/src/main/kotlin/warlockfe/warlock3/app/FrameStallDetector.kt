@@ -42,13 +42,13 @@ internal class FrameStallDetector(
     private var stackThreadName: String? = null
     private var mainStackThreadName: String? = null
 
-    /** Called by the watchdog. Captures the UI thread's stack at most once per gap, and only once the gap is at least the threshold. */
+    /** Called by the watchdog. Captures the UI thread's stack at most once per gap, and only once the gap is at least the early capture threshold. */
     fun poll() {
         synchronized(lock) {
             val last = lastFrameNanos ?: return
             val thread = uiThread ?: return
             val now = clock()
-            if (capturedAtNanos != null || now - last < FRAME_STALL_NANOS) return
+            if (capturedAtNanos != null || now - last < AlertThresholds.FRAME_STALL_EARLY_CAPTURE_MS * 1_000_000L) return
             val main = mainThread()
             stack = framesOf(thread)
             stackThreadName = thread.name

@@ -92,11 +92,11 @@ class FrameStallDetectorTest {
     }
 
     @Test
-    fun `poll below the threshold captures nothing`() {
+    fun `poll below the early capture threshold captures nothing`() {
         var now = 0L
         val detector = FrameStallDetector { now }
         detector.onFrame(Thread.currentThread(), null)
-        now = 249_000_000L
+        now = 149_000_000L
         detector.poll()
         now = 300_000_000L
         val event = detector.onFrame(Thread.currentThread(), null)
@@ -201,7 +201,7 @@ class FrameStallDetectorTest {
                 FakeThread("main", 3)
             }) { now }
         detector.onFrame(Thread.currentThread(), null)
-        now = 249_000_000L
+        now = 149_000_000L
         detector.poll()
         assertEquals(0, calls)
         now = 300_000_000L
@@ -500,6 +500,78 @@ class FrameStallDetectorTest {
         val event = detector.onFrame(Thread.currentThread(), null)
         assertNull(event)
         assertEquals(1, idle)
+    }
+
+    @Test
+    fun `a poll at the early threshold gives a later stall its stack`() {
+        var now = 0L
+        val detector = FrameStallDetector { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 150_000_000L
+        detector.poll()
+        now = 260_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(260.0, event.gapMs, 0.001)
+        assertEquals(150.0, event.stackAtMs!!, 0.001)
+        assertTrue(event.stack.isNotEmpty())
+    }
+
+    @Test
+    fun `a poll at 149 ms captures nothing`() {
+        var now = 0L
+        val detector = FrameStallDetector { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 149_000_000L
+        detector.poll()
+        now = 300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(emptyList(), event.stack)
+        assertNull(event.stackAtMs)
+    }
+
+    @Test
+    fun `a poll at exactly 150 ms captures`() {
+        var now = 0L
+        val detector = FrameStallDetector { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 150_000_000L
+        detector.poll()
+        now = 300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(150.0, event.stackAtMs!!, 0.001)
+    }
+
+    @Test
+    fun `a 100 ms gap captures nothing and reports nothing`() {
+        var now = 0L
+        var calls = 0
+        val detector =
+            FrameStallDetector(mainThread = {
+                calls++
+                FakeThread("main", 3)
+            }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 100_000_000L
+        detector.poll()
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNull(event)
+        assertEquals(0, calls)
+    }
+
+    @Test
+    fun `a 260 ms gap polled only at 200 ms gets the stack at 200 ms`() {
+        var now = 0L
+        val detector = FrameStallDetector { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 200_000_000L
+        detector.poll()
+        now = 260_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(200.0, event.stackAtMs!!, 0.001)
     }
 
     private class IdleLoopThread : Thread("main") {
