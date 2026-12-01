@@ -246,9 +246,9 @@ internal class GameWindowGroup(
             leaderTab to tabs.toList().map { Triple(it, it.closing, panelSourceOf(it)) }
         }.flatMapLatest { (leader, rows) ->
             val sources =
-                rows
-                    .filter { (tab, closing, source) -> leader != null && tab !== leader && !closing && source != null }
-                    .map { it.third!! }
+                rows.mapNotNull { (tab, closing, source) ->
+                    source?.takeIf { leader != null && tab !== leader && !closing && mirrorShown(mirrorNameOf(tab, it)) }
+                }
             if (sources.isEmpty()) {
                 flowOf<List<OpenGameWindow>>(emptyList())
             } else {

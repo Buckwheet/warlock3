@@ -1,7 +1,10 @@
 package warlockfe.warlock3.app
 
 import androidx.compose.runtime.mutableStateOf
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -28,6 +31,15 @@ private fun FakePanelSource.withUberBar(): FakePanelSource =
                 ),
             )
     }
+
+
+private suspend fun awaitTrue(cond: () -> Boolean) {
+    repeat(500) {
+        if (cond()) return
+        delay(10)
+    }
+    throw AssertionError("condition not met")
+}
 
 class MirrorShownTest {
     @Test
@@ -272,5 +284,112 @@ class MirrorShownTest {
             group.setMirrorShown("B", false)
             withTimeout(5.seconds) { group.mirrors.first { it.isEmpty() } }
             Unit
+        }
+
+    @Test
+    fun `a shown sibling is tracked by the mirror flow`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B").withUberBar()
+            val group =
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { true }).apply {
+                    addTab(b, select = false)
+                }
+            group.setLeader(a)
+            val job = launch(Dispatchers.Default) { group.mirrorsFlow().collect { } }
+            awaitTrue { group.trackedSiblingCount.get() == 1 }
+            job.cancel()
+        }
+
+    @Test
+    fun `a hidden sibling is not tracked by the mirror flow`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B").withUberBar()
+            val group =
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { true }).apply {
+                    addTab(b, select = false)
+                }
+            group.setLeader(a)
+            group.setMirrorShown("B", false)
+            val job = launch(Dispatchers.Default) { group.mirrorsFlow().collect { } }
+            delay(200)
+            assertEquals(0, group.trackedSiblingCount.get())
+            job.cancel()
+        }
+
+    @Test
+    fun `hiding a sibling drops it from the live mirrors`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B").withUberBar()
+            val group =
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { true }).apply {
+                    addTab(b, select = false)
+                }
+            group.setLeader(a)
+            withTimeout(5.seconds) { group.mirrors.first { it.size == 1 } }
+            group.setMirrorShown("B", false)
+            awaitTrue { group.mirrors.value.isEmpty() }
+            awaitTrue { group.trackedSiblingCount.get() == 0 }
+        }
+
+    @Test
+    fun `a hidden sibling's re-emitted window does not bring its mirror back`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            val sourceB = FakePanelSource("B").withUberBar()
+            sources[b] = sourceB
+            val group =
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { true }).apply {
+                    addTab(b, select = false)
+                }
+            group.setLeader(a)
+            withTimeout(5.seconds) { group.mirrors.first { it.size == 1 } }
+            group.setMirrorShown("B", false)
+            awaitTrue { group.mirrors.value.isEmpty() }
+            sourceB.windows.value = listOf(
+                WindowUiState(
+                    "UberBar",
+                    mutableStateOf(null),
+                    StyleDefinition(),
+                    data = PanelWindowData(ComposePanelState("UberBar")),
+                ),
+            )
+            delay(200)
+            assertTrue(group.mirrors.value.isEmpty())
+        }
+
+    @Test
+    fun `showing a sibling again tracks it and restores its mirror`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B").withUberBar()
+            val group =
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { true }).apply {
+                    addTab(b, select = false)
+                }
+            group.setLeader(a)
+            withTimeout(5.seconds) { group.mirrors.first { it.size == 1 } }
+            group.setMirrorShown("B", false)
+            awaitTrue { group.mirrors.value.isEmpty() }
+            group.setMirrorShown("B", true)
+            withTimeout(5.seconds) { group.mirrors.first { it.size == 1 } }
+            awaitTrue { group.trackedSiblingCount.get() == 1 }
         }
 }
