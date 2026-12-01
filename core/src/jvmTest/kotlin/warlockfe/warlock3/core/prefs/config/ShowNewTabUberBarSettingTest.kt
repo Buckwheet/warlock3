@@ -31,63 +31,76 @@ class ShowNewTabUberBarSettingTest {
     @OptIn(kotlin.io.path.ExperimentalPathApi::class)
     @AfterTest
     fun tearDown() {
-        java.nio.file.Path.of(dir.toString()).deleteRecursively()
+        java.nio.file.Path
+            .of(dir.toString())
+            .deleteRecursively()
     }
 
     private suspend fun store() = ClientConfigStore(dir.toString(), SystemFileSystem).also { it.load() }
 
     @Test
-    fun aNewConfigHasTheSettingOff() = runBlocking {
-        assertFalse(ClientConfig().showNewTabUberBar)
-        assertFalse(store().currentClient().showNewTabUberBar)
-    }
+    fun aNewConfigHasTheSettingOff() =
+        runBlocking {
+            assertFalse(ClientConfig().showNewTabUberBar)
+            assertFalse(store().currentClient().showNewTabUberBar)
+        }
 
     @Test
-    fun turningTheSettingOnIsKeptAcrossAReload() = runBlocking {
-        repository().putShowNewTabUberBar(true)
-        assertTrue(store().currentClient().showNewTabUberBar)
-    }
+    fun turningTheSettingOnIsKeptAcrossAReload() =
+        runBlocking {
+            repository().putShowNewTabUberBar(true)
+            assertTrue(store().currentClient().showNewTabUberBar)
+        }
 
     @Test
-    fun turningTheSettingBackOffIsKeptAcrossAReload() = runBlocking {
-        store().mutateClient { it.copy(showNewTabUberBar = true) }
-        store().mutateClient { it.copy(showNewTabUberBar = false) }
-        assertFalse(store().currentClient().showNewTabUberBar)
-    }
+    fun turningTheSettingBackOffIsKeptAcrossAReload() =
+        runBlocking {
+            store().mutateClient { it.copy(showNewTabUberBar = true) }
+            store().mutateClient { it.copy(showNewTabUberBar = false) }
+            assertFalse(store().currentClient().showNewTabUberBar)
+        }
 
     @Test
-    fun theObservedFlowEmitsTheStoredValue() = runBlocking {
-        val repository = repository()
-        assertFalse(repository.observeShowNewTabUberBar().first())
-        repository.putShowNewTabUberBar(true)
-        assertTrue(repository.observeShowNewTabUberBar().first())
-    }
+    fun theObservedFlowEmitsTheStoredValue() =
+        runBlocking {
+            val repository = repository()
+            assertFalse(repository.observeShowNewTabUberBar().first())
+            repository.putShowNewTabUberBar(true)
+            assertTrue(repository.observeShowNewTabUberBar().first())
+        }
 
     @Test
-    fun repositoryPutAndReadWork() = runBlocking {
-        val repository = repository()
-        repository.putShowNewTabUberBar(true)
-        assertTrue(repository.currentShowNewTabUberBar())
-        assertTrue(repository.observeShowNewTabUberBar().first())
-    }
+    fun repositoryPutAndReadWork() =
+        runBlocking {
+            val repository = repository()
+            repository.putShowNewTabUberBar(true)
+            assertTrue(repository.currentShowNewTabUberBar())
+            assertTrue(repository.observeShowNewTabUberBar().first())
+        }
 
-    private suspend fun repository() = ClientSettingRepository(
-        clientSettingDao = NoopClientSettingDao,
-        clientConfigStore = store(),
-        warlockDirs = WarlockDirs(
-            homeDir = dir.toString(),
-            dataDir = dir.toString(),
-            configDir = dir.toString(),
-            logDir = dir.toString(),
-        ),
-        settingsProblems = SettingsProblems(dir.toString()),
-    )
+    private suspend fun repository() =
+        ClientSettingRepository(
+            clientSettingDao = NoopClientSettingDao,
+            clientConfigStore = store(),
+            warlockDirs =
+                WarlockDirs(
+                    homeDir = dir.toString(),
+                    dataDir = dir.toString(),
+                    configDir = dir.toString(),
+                    logDir = dir.toString(),
+                ),
+            settingsProblems = SettingsProblems(dir.toString()),
+        )
 }
 
 private object NoopClientSettingDao : ClientSettingDao {
     override suspend fun getAll(): List<ClientSettingEntity> = emptyList()
+
     override suspend fun getByKey(key: String): String? = null
+
     override fun observeByKey(key: String): Flow<String?> = kotlinx.coroutines.flow.flowOf(null)
+
     override suspend fun removeByKey(key: String) = Unit
+
     override suspend fun save(entity: ClientSettingEntity) = Unit
 }
