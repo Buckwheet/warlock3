@@ -887,4 +887,34 @@ class TabbedWindowStateTest {
             assertEquals(newer, saved["A"])
             assertEquals(g, saved["B"])
         }
+
+    @Test
+    fun `a sample already saved is not written again`() =
+        runBlocking {
+            val first = GameState()
+            val writes = mutableListOf<Pair<String, MainWindowBounds>>()
+            val bounds = TabWindowBounds { id, value -> writes += id to value }
+            bounds.restore(first, "A") { null }
+            bounds.resume(first, "A")
+            val g = MainWindowBounds(10, 10, 900, 700)
+            bounds.sample((first to "A") to g)
+            bounds.flush((first to "A") to g)
+            bounds.flush((first to "A") to g)
+            assertEquals(1, writes.count { it.first == "A" })
+        }
+
+    @Test
+    fun `a cold read on one character never writes another character's pending sample`() =
+        runBlocking {
+            val (first, second, third) = List(3) { GameState() }
+            val saved = mutableMapOf<String, MainWindowBounds>()
+            val bounds = TabWindowBounds { id, value -> saved[id] = value }
+            bounds.restore(first, "A") { null }
+            bounds.resume(first, "A")
+            val g = MainWindowBounds(10, 10, 900, 700)
+            bounds.sample((first to "A") to g)
+            bounds.resume(second, "B") // first's sample stays pending while second takes over
+            bounds.restore(third, "B") { null }
+            assertTrue(saved.isEmpty()) // first's sample belongs to A, not B
+        }
 }
