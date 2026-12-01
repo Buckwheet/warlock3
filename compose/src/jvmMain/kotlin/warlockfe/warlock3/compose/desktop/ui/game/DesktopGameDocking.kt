@@ -33,6 +33,16 @@ import warlockfe.warlock3.core.window.WindowType
 data class LeaderItem(
     val checked: Boolean,
     val onToggle: () -> Unit,
+    // The group's sibling mirrors for the Windows list; empty when there is no leader.
+    val mirrors: List<MirrorEntry> = emptyList(),
+    // Shows or hides one sibling's mirror by its name. Never opens or closes a window.
+    val onSetMirrorShown: (String, Boolean) -> Unit = { _, _ -> },
+)
+
+/** One sibling's UberBar mirror in the Windows list: [name] is its character name (or `Tab <n>`), [shown] its current choice. */
+data class MirrorEntry(
+    val name: String,
+    val shown: Boolean,
 )
 
 /** Whether [window] has its own settings to edit: mirror windows are siblings' copies, so they offer none. */

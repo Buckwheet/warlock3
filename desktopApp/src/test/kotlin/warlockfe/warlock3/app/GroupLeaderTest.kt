@@ -49,7 +49,7 @@ internal fun groupOf(
     vararg tabs: GameState,
     sources: MutableMap<GameState, FakePanelSource>,
 ): GameWindowGroup =
-    GameWindowGroup(1, tabs.first(), panelSourceOf = { sources[it] }).apply {
+    GameWindowGroup(1, tabs.first(), panelSourceOf = { sources[it] }, defaultMirrorShown = { true }).apply {
         tabs.drop(1).forEach { addTab(it, select = false) }
     }
 

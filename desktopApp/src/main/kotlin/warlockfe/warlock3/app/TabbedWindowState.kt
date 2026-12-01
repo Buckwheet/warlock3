@@ -2,6 +2,7 @@ package warlockfe.warlock3.app
 
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -32,6 +33,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import warlockfe.warlock3.compose.clearLeftDestinations
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
+import warlockfe.warlock3.compose.desktop.ui.game.LeaderItem
+import warlockfe.warlock3.compose.desktop.ui.game.MirrorEntry
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.WindowBounds
@@ -64,6 +67,8 @@ internal class GameWindowGroup(
     initialTab: GameState,
     val bounds: TabWindowBounds = TabWindowBounds { _, _ -> },
     internal val panelSourceOf: (GameState) -> PanelSource? = ::defaultPanelSource,
+    // The choice for a sibling with no explicit one. False keeps a new tab's UberBar out of the leader.
+    internal val defaultMirrorShown: () -> Boolean = { false },
 ) {
     val tabs = mutableStateListOf(initialTab)
     var activeTab by mutableStateOf(initialTab)
@@ -75,10 +80,13 @@ internal class GameWindowGroup(
     // [mirrorsCollector], which must stop when the group empties (it captures the group).
     internal val mirrors = MutableStateFlow<List<OpenGameWindow>>(emptyList())
     internal val trackedSiblingCount = AtomicInteger(0)
+
+    // Per-sibling show/hide choices keyed by mirror name (see mirrorNameOf). In memory only; reset on restart.
+    private val mirrorOverrides = mutableStateMapOf<String, Boolean>()
     private var mirrorsCollector: Job? = null
     private val mirrorScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
-    private fun clearMirrorsCollector() {
+    internal fun clearMirrorsCollector() {
         mirrorsCollector?.cancel()
         mirrorsCollector = null
     }
@@ -202,11 +210,40 @@ internal class GameWindowGroup(
         }
     }
 
+    /** The name a sibling's mirror is shown and keyed under: its character name, or `Tab <n>` (1-based) when blank or null. */
+    private fun mirrorNameOf(
+        tab: GameState,
+        source: PanelSource,
+    ): String = source.characterName.value?.takeIf { it.isNotBlank() } ?: "Tab ${tabs.indexOf(tab) + 1}"
+
+    /** The sibling's explicit choice, or the default rule when it has none. */
+    private fun mirrorShown(name: String): Boolean = mirrorOverrides[name] ?: defaultMirrorShown()
+
+    /** One entry per live sibling with a panel source, in tab order. Empty without a leader. Lists a sibling whether or not its UberBar is open. */
+    internal fun mirrorEntries(): List<MirrorEntry> {
+        val leader = leaderTab ?: return emptyList()
+        return tabs.filter { it !== leader && !it.closing }.mapNotNull { tab ->
+            val source = panelSourceOf(tab) ?: return@mapNotNull null
+            val name = mirrorNameOf(tab, source)
+            MirrorEntry(name, mirrorShown(name))
+        }
+    }
+
+    /** Shows or hides the mirror of the sibling named [characterName] and re-publishes. Touches no setting and opens or closes no window. */
+    fun setMirrorShown(
+        characterName: String,
+        shown: Boolean,
+    ) {
+        mirrorOverrides[characterName] = shown
+        publishMirrors()
+    }
+
     /** Each live sibling's own UberBar window, copied under a mirror name keyed by its position in [tabs], in tab order. Empty without a leader. */
     internal fun siblingUberBars(): List<OpenGameWindow> {
         val leader = leaderTab ?: return emptyList()
         return tabs.filter { it !== leader && !it.closing }.mapNotNull { tab ->
             val source = panelSourceOf(tab) ?: return@mapNotNull null
+            if (!mirrorShown(mirrorNameOf(tab, source))) return@mapNotNull null
             val bar =
                 source.windowUiStates.value
                     .firstOrNull { it.name == "UberBar" && it.data is PanelWindowData }
@@ -221,9 +258,9 @@ internal class GameWindowGroup(
             leaderTab to tabs.toList().map { Triple(it, it.closing, panelSourceOf(it)) }
         }.flatMapLatest { (leader, rows) ->
             val sources =
-                rows
-                    .filter { (tab, closing, source) -> leader != null && tab !== leader && !closing && source != null }
-                    .map { it.third!! }
+                rows.mapNotNull { (tab, closing, source) ->
+                    source?.takeIf { leader != null && tab !== leader && !closing && mirrorShown(mirrorNameOf(tab, it)) }
+                }
             if (sources.isEmpty()) {
                 flowOf<List<OpenGameWindow>>(emptyList())
             } else {
@@ -298,6 +335,15 @@ internal fun GameWindowGroup.isLeaderChecked(tab: GameState): Boolean = leaderTa
 
 /** Choosing the item: makes [tab] the leader, or clears the leader when it already is. */
 internal fun GameWindowGroup.toggleLeader(tab: GameState) = setLeader(if (isLeaderChecked(tab)) null else tab)
+
+/** The Windows-list wiring for [tab]'s "Group leader" item and the group's sibling mirrors. Built where the group is in scope. */
+internal fun GameWindowGroup.leaderItemFor(tab: GameState): LeaderItem =
+    LeaderItem(
+        checked = isLeaderChecked(tab),
+        onToggle = { toggleLeader(tab) },
+        mirrors = mirrorEntries(),
+        onSetMirrorShown = { name, shown -> setMirrorShown(name, shown) },
+    )
 
 internal class WindowGroupCloser(
     private val groups: MutableList<GameWindowGroup>,

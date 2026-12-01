@@ -1714,7 +1714,7 @@ class WindowGroupTabsTest {
                 val siblingRegistry = container.windowRegistryFactory.create()
                 val leaderTab = GameState()
                 val siblingTab = GameState()
-                val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
                 val leaderClient =
                     ConnectedClient(container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)))
                 val lossy = LossyClient(container.warlockClientFactory.createClient(siblingRegistry, NetworkSocket(Dispatchers.Default)))
@@ -1824,7 +1824,7 @@ class WindowGroupTabsTest {
                 val siblingRegistry = container.windowRegistryFactory.create()
                 val leaderTab = GameState()
                 val siblingTab = GameState()
-                val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
                 val leaderClient =
                     ConnectedClient(container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)))
                 val siblingClient =
@@ -1862,7 +1862,7 @@ class WindowGroupTabsTest {
                 val siblingRegistry = container.windowRegistryFactory.create()
                 val leaderTab = GameState()
                 val siblingTab = GameState()
-                val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
                 val leaderClient =
                     ConnectedClient(container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)))
                 val siblingClient =
@@ -1900,7 +1900,7 @@ class WindowGroupTabsTest {
                 val siblingRegistry = container.windowRegistryFactory.create()
                 val leaderTab = GameState()
                 val siblingTab = GameState()
-                val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
                 val leaderClient =
                     ConnectedClient(container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)))
                 val siblingClient =
@@ -2017,7 +2017,7 @@ class WindowGroupTabsTest {
                 try {
                     val leaderModel = connectTab(container, leaderTab, leaderRegistry, leaderClient)
                     val siblingModel = connectTab(container, siblingTab, siblingRegistry, siblingClient)
-                    val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                    val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
                     group.setLeader(leaderTab)
                     siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
                     waitUntil(timeoutMillis = 5_000) { group.siblingUberBars().isNotEmpty() }
@@ -2048,7 +2048,7 @@ class WindowGroupTabsTest {
                 try {
                     connectTab(container, leaderTab, leaderRegistry, leaderClient)
                     val siblingModel = connectTab(container, siblingTab, siblingRegistry, siblingClient)
-                    val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                    val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
                     group.setLeader(leaderTab)
                     siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
                     waitUntil(timeoutMillis = 5_000) { group.siblingUberBars().isNotEmpty() }
@@ -2082,7 +2082,7 @@ class WindowGroupTabsTest {
                 try {
                     connectTab(container, leaderTab, leaderRegistry, leaderClient)
                     val siblingModel = connectTab(container, siblingTab, siblingRegistry, siblingClient)
-                    val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                    val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
                     group.setLeader(leaderTab)
                     siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
                     waitUntil(timeoutMillis = 5_000) { group.siblingUberBars().isNotEmpty() }
@@ -2118,7 +2118,7 @@ class WindowGroupTabsTest {
                     connectTab(container, sibling1Tab, sibling1Registry, sibling1Client)
                     connectTab(container, sibling2Tab, sibling2Registry, sibling2Client)
                     val group =
-                        GameWindowGroup(1, leaderTab).apply {
+                        GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply {
                             addTab(sibling1Tab, select = false)
                             addTab(sibling2Tab, select = false)
                         }
@@ -2166,7 +2166,7 @@ class WindowGroupTabsTest {
                 try {
                     connectTab(container, leaderTab, leaderRegistry, leaderClient)
                     connectTab(container, siblingTab, siblingRegistry, siblingClient)
-                    val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                    val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
                     group.setLeader(leaderTab)
                     leaderClient.events.emit(ClientOpenWindowEvent("UberBar"))
                     siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
@@ -2202,7 +2202,7 @@ class WindowGroupTabsTest {
                 try {
                     connectTab(container, leaderTab, leaderRegistry, leaderClient)
                     val siblingModel = connectTab(container, siblingTab, siblingRegistry, siblingClient)
-                    val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                    val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
                     group.setLeader(leaderTab)
                     siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
                     waitUntil(timeoutMillis = 5_000) { group.mirrors.value.isNotEmpty() }
@@ -2243,7 +2243,7 @@ class WindowGroupTabsTest {
                 try {
                     connectTab(container, leaderTab, leaderRegistry, leaderClient)
                     connectTab(container, siblingTab, siblingRegistry, siblingClient)
-                    val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                    val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
                     group.setLeader(leaderTab)
                     siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
                     waitUntil(timeoutMillis = 5_000) { group.mirrors.value.isNotEmpty() }
@@ -2287,7 +2287,7 @@ class WindowGroupTabsTest {
                 try {
                     connectTab(container, leaderTab, leaderRegistry, leaderClient)
                     connectTab(container, siblingTab, siblingRegistry, siblingClient)
-                    val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                    val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
                     group.setLeader(leaderTab)
                     siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
                     waitUntil(timeoutMillis = 5_000) { group.mirrors.value.isNotEmpty() }
@@ -2328,7 +2328,7 @@ class WindowGroupTabsTest {
                 try {
                     connectTab(container, leaderTab, leaderRegistry, leaderClient)
                     connectTab(container, siblingTab, siblingRegistry, siblingClient)
-                    val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                    val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
                     group.setLeader(leaderTab)
                     siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
                     waitUntil(timeoutMillis = 5_000) { group.mirrors.value.isNotEmpty() }
@@ -2433,7 +2433,7 @@ class WindowGroupTabsTest {
                 try {
                     connectTab(container, leaderTab, leaderRegistry, leaderClient)
                     connectTab(container, siblingTab, siblingRegistry, siblingClient)
-                    val group = GameWindowGroup(1, leaderTab).apply { addTab(siblingTab, select = false) }
+                    val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
                     group.setLeader(leaderTab)
                     siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
                     waitUntil(timeoutMillis = 5_000) { group.mirrors.value.isNotEmpty() }

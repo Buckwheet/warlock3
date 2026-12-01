@@ -131,13 +131,15 @@ fun DesktopGameView(
                         val panels = remember(windows) { windows.ofType(WindowType.PANEL) }
                         var streamsExpanded by remember { mutableStateOf(true) }
                         var panelsExpanded by remember { mutableStateOf(true) }
+                        var mirrorsExpanded by remember { mutableStateOf(MIRRORS_EXPANDED_BY_DEFAULT) }
+                        val mirrors = leaderItem?.mirrors.orEmpty()
                         val item: @Composable (WindowInfo) -> Unit = { window ->
                             // The main text window is the layout's fixed centerpiece: always
                             // listed as shown, never toggleable.
                             val isMain = window.name == MAIN_WINDOW_NAME
                             DesktopWindowListItem(
                                 color = sidebarTextColor,
-                                windowInfo = window,
+                                title = window.title,
                                 isOpen = isMain || openWindows.contains(window.name),
                                 onClick =
                                     if (isMain) {
@@ -182,6 +184,26 @@ fun DesktopGameView(
                                 onClick = { panelsExpanded = !panelsExpanded },
                             )
                             if (panelsExpanded) panels.forEach { item(it) }
+                        }
+                        if (mirrors.isNotEmpty()) {
+                            DesktopWindowCategoryHeader(
+                                color = sidebarTextColor,
+                                label = "UberBars",
+                                count = mirrors.size,
+                                expanded = mirrorsExpanded,
+                                onClick = { mirrorsExpanded = !mirrorsExpanded },
+                            )
+                            if (mirrorsExpanded) {
+                                mirrors.forEach { entry ->
+                                    DesktopWindowListItem(
+                                        color = sidebarTextColor,
+                                        title = entry.name,
+                                        isOpen = entry.shown,
+                                        onClick = mirrorToggle(leaderItem, entry.name),
+                                        onClear = null,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -313,7 +335,7 @@ private fun DesktopWindowCategoryHeader(
 @Composable
 private fun DesktopWindowListItem(
     color: Color,
-    windowInfo: WindowInfo,
+    title: String,
     isOpen: Boolean,
     // Null makes the row informational: no click toggle and no Hide/Show menu item (the main
     // window, which is always shown).
@@ -348,7 +370,7 @@ private fun DesktopWindowListItem(
         Spacer(Modifier.width(10.dp))
         Text(
             modifier = Modifier.weight(1f),
-            text = windowInfo.title,
+            text = title,
             color = if (isOpen) color else gameChrome.textMuted,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -384,3 +406,11 @@ private fun DesktopWindowListItem(
         }
     }
 }
+
+/** The toggle for one sibling mirror. It reports the new state to the leader item and does nothing else. */
+internal val MIRRORS_EXPANDED_BY_DEFAULT = true
+
+internal fun mirrorToggle(
+    leaderItem: LeaderItem?,
+    name: String,
+): (Boolean) -> Unit = { shown -> leaderItem?.onSetMirrorShown(name, shown) }
