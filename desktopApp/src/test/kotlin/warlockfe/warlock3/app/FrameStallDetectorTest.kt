@@ -433,6 +433,78 @@ class FrameStallDetectorTest {
         assertEquals(1, idle)
     }
 
+    @Test
+    fun `a 260 ms gap with the native loop on top is idle`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(mainThread = { IdleLoopThread() }, onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 260_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNull(event)
+        assertEquals(1, idle)
+    }
+
+    @Test
+    fun `a 260 ms gap with the native loop only deeper in the stack is a stall`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(mainThread = { DeepLoopThread() }, onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 260_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(0, idle)
+    }
+
+    @Test
+    fun `a 260 ms gap with a non-idle main stack is a stall`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(mainThread = { FakeThread("main", 3) }, onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 260_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(0, idle)
+    }
+
+    @Test
+    fun `a native loop top frame under 250 ms is not counted here`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(mainThread = { IdleLoopThread() }, onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 249_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNull(event)
+        assertEquals(0, idle)
+    }
+
+    private class IdleLoopThread : Thread("main") {
+        override fun getStackTrace(): Array<StackTraceElement> =
+            arrayOf(
+                StackTraceElement("org.example.NativeTaoBridge", "nativeRunBlocking", null, -1),
+                StackTraceElement("fake.Main", "run", null, -1),
+            )
+    }
+
+    private class DeepLoopThread : Thread("main") {
+        override fun getStackTrace(): Array<StackTraceElement> =
+            arrayOf(
+                StackTraceElement("fake.Main", "frame0", null, -1),
+                StackTraceElement("org.example.NativeTaoBridge", "nativeRunBlocking", null, -1),
+            )
+    }
+
     private class FakeThread(
         name: String,
         private val frameCount: Int,

@@ -8,6 +8,10 @@ internal const val FRAME_STALL_POLL_MS = 50L
 
 private const val MAX_STACK_FRAMES = 25
 
+// The innermost main-thread frame while the process sits in the native event loop (issue #14). A suffix match,
+// because framesOf gives package-qualified class names and the package is not verified in this repo.
+private const val IDLE_LOOP_FRAME = "NativeTaoBridge.nativeRunBlocking"
+
 /** One long gap between two frames. [stack] is empty when the gap ended before a capture. */
 internal data class FrameStallEvent(
     val gapMs: Double,
@@ -67,8 +71,9 @@ internal class FrameStallDetector(
                 val now = clock()
                 val last = lastFrameNanos
                 val gap = if (last == null) 0L else now - last
+                val mainIdle = mainStack.firstOrNull()?.endsWith(IDLE_LOOP_FRAME) == true
                 val event =
-                    if (last != null && gap > AlertThresholds.FRAME_IDLE_GAP_MS * 1_000_000L) {
+                    if (last != null && (gap > AlertThresholds.FRAME_IDLE_GAP_MS * 1_000_000L || (gap >= FRAME_STALL_NANOS && mainIdle))) {
                         idle = true
                         null
                     } else if (last != null && gap >= FRAME_STALL_NANOS) {
