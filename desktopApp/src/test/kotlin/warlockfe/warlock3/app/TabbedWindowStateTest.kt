@@ -267,14 +267,32 @@ class TabbedWindowStateTest {
             val bounds = TabWindowBounds { _, _ -> }
             val a = MainWindowBounds(10, 10, 900, 700)
             val b = MainWindowBounds(20, 20, 500, 400)
-            assertEquals(a, bounds.restore(first, "A") { id -> loaded += id; a }.bounds) // the first record seeds the window
+            assertEquals(
+                a,
+                bounds
+                    .restore(first, "A") { id ->
+                        loaded += id
+                        a
+                    }.bounds,
+            ) // the first record seeds the window
             bounds.resume(first, "A")
             bounds.sample((first to "A") to a)
-            val restored = bounds.restore(second, "B") { id -> loaded += id; b }
+            val restored =
+                bounds.restore(second, "B") { id ->
+                    loaded += id
+                    b
+                }
             assertEquals(a, restored.bounds) // the group's geometry, not B's record
             assertEquals(900, restoredWindowSize(null, restored.bounds, DpSize(640.dp, 480.dp)).width.value.toInt())
             assertEquals(listOf("A"), loaded) // B's record was never read
-            assertEquals(a, bounds.restore(first, "A") { id -> loaded += id; a }.bounds) // the first tab's record does not replace a sample of the group
+            assertEquals(
+                a,
+                bounds
+                    .restore(first, "A") { id ->
+                        loaded += id
+                        a
+                    }.bounds,
+            ) // the first tab's record does not replace a sample of the group
             assertEquals(listOf("A"), loaded)
         }
 
