@@ -209,7 +209,10 @@ class TabbedWindowStateTest {
                 apply()
                 assertEquals(a, saved["A"])
                 geometry = b
-                assertEquals(a, bounds.restore(second, "A") { b }.bounds) // the group's last shown geometry, not the second tab's own record
+                assertEquals(
+                    a,
+                    bounds.restore(second, "A") { b }.bounds,
+                ) // the group's last shown geometry, not the second tab's own record
                 bounds.resume(second, "A")
                 apply()
                 bounds.sample((second to "A") to b)
