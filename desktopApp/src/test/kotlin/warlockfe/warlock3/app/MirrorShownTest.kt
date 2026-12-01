@@ -2,7 +2,9 @@ package warlockfe.warlock3.app
 
 import androidx.compose.runtime.mutableStateOf
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.game.GROUP_MIRROR_PREFIX
 import warlockfe.warlock3.compose.ui.window.ComposePanelState
@@ -12,6 +14,7 @@ import warlockfe.warlock3.core.text.StyleDefinition
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 private fun FakePanelSource.withUberBar(): FakePanelSource =
     apply {
@@ -234,5 +237,40 @@ class MirrorShownTest {
             calls = 0
             group.setMirrorShown("B", true)
             assertEquals(0, calls)
+        }
+
+    @Test
+    fun `the default rule is off with no explicit default`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B").withUberBar()
+            val group =
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }).apply {
+                    addTab(b, select = false)
+                }
+            group.setLeader(a)
+            assertTrue(group.siblingUberBars().isEmpty())
+        }
+
+    @Test
+    fun `setMirrorShown republishes the mirrors`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B").withUberBar()
+            val group =
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { true }).apply {
+                    addTab(b, select = false)
+                }
+            group.setLeader(a)
+            withTimeout(5.seconds) { group.mirrors.first { it.size == 1 } }
+            group.setMirrorShown("B", false)
+            withTimeout(5.seconds) { group.mirrors.first { it.isEmpty() } }
+            Unit
         }
 }
