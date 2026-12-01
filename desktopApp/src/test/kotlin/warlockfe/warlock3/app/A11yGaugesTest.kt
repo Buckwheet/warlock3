@@ -8,6 +8,11 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
+private object FakeBridge {
+    @JvmStatic
+    private fun fakeNativeA11yIsActive(): Boolean = true
+}
+
 class A11yGaugesTest {
     private fun readA11y(read: () -> Int): Long {
         val reg = MetricRegistry()
@@ -72,5 +77,10 @@ class A11yGaugesTest {
     fun `Main wires the a11y gauge up`() {
         val src = File("src/main/kotlin/warlockfe/warlock3/app/Main.kt").readText()
         assertTrue(src.contains("A11yGauges(metricRegistry)"))
+    }
+
+    @Test
+    fun `a non-public native method is readable via reflection`() {
+        assertEquals(1, readStaticBoolean("warlockfe.warlock3.app.FakeBridge", "fakeNativeA11yIsActive"))
     }
 }
