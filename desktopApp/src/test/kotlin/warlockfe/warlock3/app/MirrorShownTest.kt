@@ -4,8 +4,8 @@ import androidx.compose.runtime.mutableStateOf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import warlockfe.warlock3.compose.model.GameState
@@ -31,7 +31,6 @@ private fun FakePanelSource.withUberBar(): FakePanelSource =
                 ),
             )
     }
-
 
 private suspend fun awaitTrue(cond: () -> Boolean) {
     repeat(500) {
@@ -360,14 +359,15 @@ class MirrorShownTest {
             withTimeout(5.seconds) { group.mirrors.first { it.size == 1 } }
             group.setMirrorShown("B", false)
             awaitTrue { group.mirrors.value.isEmpty() }
-            sourceB.windows.value = listOf(
-                WindowUiState(
-                    "UberBar",
-                    mutableStateOf(null),
-                    StyleDefinition(),
-                    data = PanelWindowData(ComposePanelState("UberBar")),
-                ),
-            )
+            sourceB.windows.value =
+                listOf(
+                    WindowUiState(
+                        "UberBar",
+                        mutableStateOf(null),
+                        StyleDefinition(),
+                        data = PanelWindowData(ComposePanelState("UberBar")),
+                    ),
+                )
             delay(200)
             assertTrue(group.mirrors.value.isEmpty())
         }
