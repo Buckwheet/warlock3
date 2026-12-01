@@ -83,6 +83,30 @@ def fmt_value(v):
         return str(round(v, 2))
     return str(v)
 
+NAMED_KINDS = ("alert", "frame_stall", "diag_captured")
+
+def named_line(kind, e):
+    """One event named with its code, state, trigger and file when present."""
+    detail = [str(e[k]) for k in ("code", "state", "trigger", "file") if e.get(k) is not None]
+    return " ".join([kind] + detail)
+
+def event_lines(events):
+    """Named kinds get one line each, in file order. Every other kind gets one count line, placed at its first occurrence."""
+    lines = []
+    slot = {}
+    for e in events:
+        kind = e.get("kind", e.get("type", "?"))
+        if kind in NAMED_KINDS:
+            lines.append(named_line(kind, e))
+        elif kind in slot:
+            slot[kind][1] += 1
+        else:
+            slot[kind] = [len(lines), 1]
+            lines.append(None)
+    for kind, (idx, n) in slot.items():
+        lines[idx] = "%s x%d" % (kind, n)
+    return lines
+
 def digest(snapshot, samples, events):
     if snapshot is None:
         return "no snapshot"
@@ -112,14 +136,9 @@ def digest(snapshot, samples, events):
         len(samples),
         samples[0].get("seq") if samples else None,
         samples[-1].get("seq") if samples else None))
-    if events:
-        parts.append("new events: " + "; ".join(
-            "%s" % (e.get("kind", e.get("type", "?")),) + (
-                " (%s %s)" % (e.get("code"), e.get("state")) if e.get("code") else "")
-            for e in events))
-    else:
-        parts.append("new events: 0")
-    return " | ".join(parts)
+    parts.append("new events: %d" % len(events))
+    lines = ["  " + line for line in event_lines(events)]
+    return "\n".join([" | ".join(parts)] + lines)
 
 def main(argv):
     import argparse

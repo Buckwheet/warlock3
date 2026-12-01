@@ -217,5 +217,77 @@ class MainTest(unittest.TestCase):
             self.assertIn("new samples: 1", second)
             self.assertNotIn("(seq range 1-2)", second)
 
+class EventDigestTest(unittest.TestCase):
+    def test_repeated_kinds_collapse_to_one_count_line(self):
+        events = [event("feed_report", seq=i) for i in range(1, 4)] + [event("stream_report", seq=i) for i in range(4, 6)]
+        text = telemetry_poll.digest(make_snapshot(), [sample(1)], events)
+        self.assertIn("feed_report x3", text)
+        self.assertIn("stream_report x2", text)
+        self.assertEqual(text.count("feed_report"), 1)
+        self.assertNotIn("stream_report x3", text)
+
+    def test_alerts_stay_individually_named(self):
+        events = [event("alert", code="PARSE_SLOW", state="raised", seq=1),
+                  event("alert", code="PARSE_SLOW", state="cleared", seq=2)]
+        text = telemetry_poll.digest(make_snapshot(), [sample(1)], events)
+        self.assertIn("alert PARSE_SLOW raised", text)
+        self.assertIn("alert PARSE_SLOW cleared", text)
+        self.assertEqual(text.count("alert PARSE_SLOW"), 2)
+        self.assertNotIn("alert PARSE_SLOW x", text)
+
+    def test_frame_stall_and_diag_captured_are_named(self):
+        events = [event("frame_stall", code="STALL", state="raised", seq=1),
+                  {"runId": 1, "seq": 2, "kind": "diag_captured", "trigger": "LEAK_SUSPECT", "file": "1764556800000-LEAK_SUSPECT"}]
+        text = telemetry_poll.digest(make_snapshot(), [sample(1)], events)
+        self.assertIn("frame_stall STALL raised", text)
+        self.assertIn("diag_captured LEAK_SUSPECT 1764556800000-LEAK_SUSPECT", text)
+        self.assertNotIn("frame_stall x", text)
+        self.assertNotIn("diag_captured x", text)
+
+    def test_named_lines_keep_file_order(self):
+        events = [event("feed_report", seq=1),
+                  event("alert", code="A", state="raised", seq=2),
+                  event("feed_report", seq=3),
+                  event("frame_stall", code="S", state="raised", seq=4),
+                  event("alert", code="B", state="raised", seq=5)]
+        text = telemetry_poll.digest(make_snapshot(), [sample(1)], events)
+        self.assertLess(text.index("alert A"), text.index("frame_stall"))
+        self.assertLess(text.index("frame_stall"), text.index("alert B"))
+        self.assertEqual(text.count("alert A"), 1)
+        self.assertLess(text.index("feed_report x2"), text.index("alert A"))
+
+    def test_no_events_prints_zero(self):
+        text = telemetry_poll.digest(make_snapshot(), [sample(1)], [])
+        self.assertIn("new events: 0", text)
+        self.assertNotIn("feed_report", text)
+
+    def test_cursorless_hour_digest_under_4kb(self):
+        import time
+        with tempfile.TemporaryDirectory() as root:
+            d = os.path.join(root, "telemetry-1")
+            os.mkdir(d)
+            snap = make_snapshot(written=int(time.time() * 1000))
+            with open(os.path.join(d, "snapshot.json"), "w") as f:
+                json.dump(snap, f)
+            events = []
+            seq = 1
+            for _ in range(912):
+                events.append(event("feed_report", seq=seq)); seq += 1
+            for _ in range(86):
+                events.append(event("stream_report", seq=seq)); seq += 1
+            events.append(event("alert", code="A", state="raised", seq=seq)); seq += 1
+            events.append(event("frame_stall", code="S", state="raised", seq=seq)); seq += 1
+            with open(os.path.join(d, "events.jsonl"), "w") as f:
+                for e in events:
+                    f.write(json.dumps(e) + "\n")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                telemetry_poll.main([root])
+            out = buf.getvalue()
+            self.assertIn("feed_report x912", out)
+            self.assertIn("stream_report x86", out)
+            self.assertLess(len(out.encode("utf-8")), 4096)
+            self.assertEqual(out.count("feed_report"), 1)
+
 if __name__ == "__main__":
     unittest.main()
