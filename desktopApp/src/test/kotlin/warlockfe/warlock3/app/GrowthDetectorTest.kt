@@ -7,6 +7,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
@@ -98,11 +99,20 @@ private fun runHandlesSeries(
     return events
 }
 
+private fun judgeAt(
+    detector: Detector,
+    points: List<Pair<Long, Double>>,
+): Verdict? {
+    var verdict: Verdict? = null
+    points.forEachIndexed { i, (ts, v) -> verdict = detector.judge(input(i + 1L, ts, v)) }
+    return verdict
+}
+
 class GrowthDetectorTest {
     @Test
     fun `a rising post-GC live set raises LEAK_SUSPECT with slope, R-squared, window, first and last`() {
         val detector = leakSuspectDetector()
-        val events = runSeries(detector, (100..112).toList().map { it.toDouble() })
+        val events = runSeries(detector, (0..15).map { 100.0 + 2.0 * it }, tsStepMs = 60_000L)
         val raised = events.filter { it.state == AlertState.RAISED }
         assertEquals(1, raised.size)
         val e = raised[0].evidence
@@ -126,7 +136,7 @@ class GrowthDetectorTest {
     fun `exactly GROWTH_MIN_POINTS points on a rising series is judged`() {
         val detector = leakSuspectDetector()
         var verdict: Verdict? = null
-        repeat(AlertThresholds.GROWTH_MIN_POINTS) { i -> verdict = detector.judge(input((i + 1).toLong(), (i + 1) * 5000L, 100.0 + i)) }
+        repeat(AlertThresholds.GROWTH_MIN_POINTS) { i -> verdict = detector.judge(input((i + 1).toLong(), i * 70_000L, 100.0 + 3.0 * i)) }
         assertNotNull(verdict)
         assertTrue(verdict!!.bad)
     }
@@ -236,5 +246,122 @@ class GrowthDetectorTest {
     fun `the handles detector is registered in defaultDetectors`() {
         val codes = defaultDetectors().map { it.code }
         assertTrue(codes.contains("HANDLES_GROWING"))
+    }
+
+    @Test
+    fun `a steady 100 MB rise over 15 minutes at 5 s samples raises LEAK_SUSPECT once`() {
+        val events = runSeries(leakSuspectDetector(), (0..180).map { 100.0 + 100.0 * it / 180 })
+        assertEquals(1, events.count { it.state == AlertState.RAISED })
+    }
+
+    @Test
+    fun `a rise of exactly LEAK_MIN_RISE_MB over exactly LEAK_MIN_SPAN_MS is judged bad`() {
+        val points = (0..9).map { it * 60_000L } + AlertThresholds.LEAK_MIN_SPAN_MS
+        val verdict =
+            judgeAt(
+                leakSuspectDetector(),
+                points.mapIndexed {
+                    i,
+                    ts,
+                    ->
+                    ts to (100.0 + AlertThresholds.LEAK_MIN_RISE_MB * i / 10)
+                },
+            )
+        assertTrue(verdict!!.bad)
+    }
+
+    @Test
+    fun `a span of exactly LEAK_MIN_SPAN_MS with a rise of LEAK_MIN_RISE_MB raises`() {
+        val points = (0..9).map { it * 60_000L } + AlertThresholds.LEAK_MIN_SPAN_MS
+        val verdict = judgeAt(leakSuspectDetector(), points.mapIndexed { i, ts -> ts to (100.0 + 2.0 * i) })
+        assertTrue(verdict!!.bad)
+    }
+
+    @Test
+    fun `a 6 MB sawtooth over 100 s is silent`() {
+        val events = runSeries(leakSuspectDetector(), (0 until 20).map { if (it % 2 == 0) 33.4 else 39.2 })
+        assertTrue(events.none { it.state == AlertState.RAISED })
+    }
+
+    @Test
+    fun `100 MB in 100 s is silent (span rule)`() {
+        val events = runSeries(leakSuspectDetector(), (0..20).map { 100.0 + 5.0 * it })
+        assertTrue(events.none { it.state == AlertState.RAISED })
+    }
+
+    @Test
+    fun `a 15 MB ramp over 15 minutes is silent (rise rule)`() {
+        val events = runSeries(leakSuspectDetector(), (0..180).map { 100.0 + 15.0 * it / 180 })
+        assertTrue(events.none { it.state == AlertState.RAISED })
+    }
+
+    @Test
+    fun `a rise of LEAK_MIN_RISE_MB minus zero point zero one over LEAK_MIN_SPAN_MS is silent`() {
+        val points = (0..9).map { it * 60_000L } + AlertThresholds.LEAK_MIN_SPAN_MS
+        val verdict =
+            judgeAt(
+                leakSuspectDetector(),
+                points.mapIndexed { i, ts ->
+                    ts to
+                        (100.0 + (AlertThresholds.LEAK_MIN_RISE_MB - 0.01) * i / 10)
+                },
+            )
+        assertFalse(verdict!!.bad)
+    }
+
+    @Test
+    fun `a span of LEAK_MIN_SPAN_MS minus one ms with a rise of LEAK_MIN_RISE_MB is silent`() {
+        val points = (0..9).map { it * 60_000L } + (AlertThresholds.LEAK_MIN_SPAN_MS - 1)
+        val verdict = judgeAt(leakSuspectDetector(), points.mapIndexed { i, ts -> ts to (100.0 + 2.0 * i) })
+        assertFalse(verdict!!.bad)
+    }
+
+    @Test
+    fun `a flat series over 15 minutes is silent for a rise-and-span detector`() {
+        val detector =
+            GrowthDetector(
+                code = "GROWTH",
+                suggestion = "x",
+                unit = "mb",
+                minPerHour = AlertThresholds.LEAK_MIN_MB_PER_HOUR,
+                onlyOnChange = false,
+                minRise = AlertThresholds.LEAK_MIN_RISE_MB,
+                minSpanMs = AlertThresholds.LEAK_MIN_SPAN_MS,
+                capacity = AlertThresholds.LEAK_WINDOW_SAMPLES,
+            ) { input -> input.metrics.number("heap.postGcLiveMb") }
+        val events = runSeries(detector, List(181) { 100.0 })
+        assertTrue(events.none { it.state == AlertState.RAISED })
+    }
+
+    @Test
+    fun `rSquared of exactly GROWTH_MIN_R2 is judged bad`() {
+        val detector =
+            GrowthDetector(
+                code = "GROWTH",
+                suggestion = "x",
+                unit = "mb",
+                minPerHour = 100.0,
+                onlyOnChange = false,
+            ) { input -> input.metrics.number("heap.postGcLiveMb") }
+        val values = listOf(99.0, 99.0, 99.25, 100.0, 100.0, 100.5, 100.75, 100.5, 100.5, 100.5)
+        val verdict = judgeAt(detector, values.mapIndexed { i, v -> (i * 5000L) to v })
+        assertNotNull(verdict)
+        assertTrue(verdict!!.bad)
+    }
+
+    @Test
+    fun `perHour of exactly minPerHour is judged bad`() {
+        val detector =
+            GrowthDetector(
+                code = "GROWTH",
+                suggestion = "x",
+                unit = "mb",
+                minPerHour = 60.0,
+                onlyOnChange = false,
+            ) { input -> input.metrics.number("heap.postGcLiveMb") }
+        val values = (0..9).map { 100.0 + 0.5 * it }
+        val verdict = judgeAt(detector, values.mapIndexed { i, v -> (i * 30_000L) to v })
+        assertNotNull(verdict)
+        assertTrue(verdict!!.bad)
     }
 }

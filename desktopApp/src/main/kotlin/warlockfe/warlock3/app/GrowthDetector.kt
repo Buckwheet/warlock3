@@ -16,9 +16,12 @@ internal open class GrowthDetector(
     private val unit: String,
     private val minPerHour: Double,
     private val onlyOnChange: Boolean,
+    private val minRise: Double? = null,
+    private val minSpanMs: Long? = null,
+    capacity: Int = AlertThresholds.GROWTH_WINDOW,
     private val read: (DetectorInput) -> Double?,
 ) : Detector {
-    private val window = TrendWindow()
+    private val window = TrendWindow(capacity)
     private var last: Double? = null
 
     override fun judge(input: DetectorInput): Verdict? {
@@ -28,7 +31,12 @@ internal open class GrowthDetector(
         if (window.size < AlertThresholds.GROWTH_MIN_POINTS) return null
         val fit = window.fit() ?: return null
         val perHour = fit.slope * MS_PER_HOUR
-        val bad = fit.rSquared >= AlertThresholds.GROWTH_MIN_R2 && perHour >= minPerHour
+        val rise = (window.last() ?: 0.0) - (window.first() ?: 0.0)
+        val bad =
+            fit.rSquared >= AlertThresholds.GROWTH_MIN_R2 &&
+                perHour >= minPerHour &&
+                (minRise == null || rise >= minRise) &&
+                (minSpanMs == null || window.spanMs() >= minSpanMs.toDouble())
         return Verdict(bad, AlertSeverity.WARN, evidence(fit, perHour), suggestion)
     }
 
@@ -58,6 +66,9 @@ internal fun leakSuspectDetector(): Detector =
         unit = "mb",
         minPerHour = AlertThresholds.LEAK_MIN_MB_PER_HOUR,
         onlyOnChange = true,
+        minRise = AlertThresholds.LEAK_MIN_RISE_MB,
+        minSpanMs = AlertThresholds.LEAK_MIN_SPAN_MS,
+        capacity = AlertThresholds.LEAK_WINDOW_SAMPLES,
     ) { input -> input.metrics.number("heap.postGcLiveMb") }
 
 internal fun offHeapGrowthDetector(): Detector =

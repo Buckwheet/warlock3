@@ -56,6 +56,9 @@ internal class TrendWindow(
 
     fun last(): Double? = ys.lastOrNull()
 
+    /** Epoch-ms span from the oldest retained point to the newest. 0.0 with fewer than two points. */
+    fun spanMs(): Double = if (xs.size < 2) 0.0 else xs.last() - xs.first()
+
     fun fit(): Fit? = leastSquares(xs.toDoubleArray(), ys.toDoubleArray())
 
     fun clear() {
