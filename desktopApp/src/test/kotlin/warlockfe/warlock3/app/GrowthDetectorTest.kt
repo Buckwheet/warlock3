@@ -332,4 +332,36 @@ class GrowthDetectorTest {
         val events = runSeries(detector, List(181) { 100.0 })
         assertTrue(events.none { it.state == AlertState.RAISED })
     }
+
+    @Test
+    fun `rSquared of exactly GROWTH_MIN_R2 is judged bad`() {
+        val detector =
+            GrowthDetector(
+                code = "GROWTH",
+                suggestion = "x",
+                unit = "mb",
+                minPerHour = 100.0,
+                onlyOnChange = false,
+            ) { input -> input.metrics.number("heap.postGcLiveMb") }
+        val values = listOf(99.0, 99.0, 99.25, 100.0, 100.0, 100.5, 100.75, 100.5, 100.5, 100.5)
+        val verdict = judgeAt(detector, values.mapIndexed { i, v -> (i * 5000L) to v })
+        assertNotNull(verdict)
+        assertTrue(verdict!!.bad)
+    }
+
+    @Test
+    fun `perHour of exactly minPerHour is judged bad`() {
+        val detector =
+            GrowthDetector(
+                code = "GROWTH",
+                suggestion = "x",
+                unit = "mb",
+                minPerHour = 60.0,
+                onlyOnChange = false,
+            ) { input -> input.metrics.number("heap.postGcLiveMb") }
+        val values = (0..9).map { 100.0 + 0.5 * it }
+        val verdict = judgeAt(detector, values.mapIndexed { i, v -> (i * 30_000L) to v })
+        assertNotNull(verdict)
+        assertTrue(verdict!!.bad)
+    }
 }
