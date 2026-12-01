@@ -172,4 +172,20 @@ class ThreadsGrowingDetectorTest {
                 Pair(AlertThresholds.THREADS_MIN_SPAN_MS - 1, mapOf("coroutine" to 120.0))
         assertFalse(judgeAt(ThreadsGrowingDetector(), points)?.bad == true)
     }
+
+    @Test
+    fun `a slope of exactly THREADS_MIN_PER_HOUR is judged bad`() {
+        val points = (0..20).map { Pair(it * 60_000L, mapOf("coroutine" to 100.0 + it)) }
+        assertTrue(judgeAt(ThreadsGrowingDetector(), points)?.bad == true)
+    }
+
+    @Test
+    fun `a fit with rSquared of exactly GROWTH_MIN_R2 is judged bad`() {
+        val t0 = 1_700_000_000_000L
+        val counts = listOf(79.99825610967154, 136.23625610967153, 83.76548778065693) + List(7) { 100.0 }
+        val points =
+            listOf(t0 - 900_000L to counts[0], t0 + 900_000L to counts[1]) +
+                List(8) { i -> t0 to counts[2 + i] }
+        assertTrue(judgeAt(ThreadsGrowingDetector(), points.map { (ts, c) -> ts to mapOf("coroutine" to c) })?.bad == true)
+    }
 }
