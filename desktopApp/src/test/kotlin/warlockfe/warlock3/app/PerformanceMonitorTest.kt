@@ -127,6 +127,14 @@ class PerformanceMonitorTest {
         }
     }
 
+    private class IdleGapSink : TelemetrySink {
+        var idle = 0
+
+        override fun frameGapIdle() {
+            idle++
+        }
+    }
+
     private class FakeCaptureSink(
         val captureResult: Boolean,
     ) : TelemetrySink {
@@ -1673,6 +1681,39 @@ class PerformanceMonitorTest {
             monitor.state.value.frameStalls
                 .isEmpty(),
         )
+    }
+
+    @Test
+    fun `an idle gap reaches telemetry while profiling is on`() {
+        val sink = IdleGapSink()
+        val monitor = PerformanceMonitor(initialEnabled = true, telemetry = sink)
+        monitor.recordIdleGap()
+        assertEquals(1, sink.idle)
+    }
+
+    @Test
+    fun `an idle gap is dropped while profiling is off`() {
+        val sink = IdleGapSink()
+        val monitor = PerformanceMonitor(initialEnabled = false, telemetry = sink)
+        monitor.recordIdleGap()
+        assertEquals(0, sink.idle)
+    }
+
+    @Test
+    fun `an idle gap from an earlier run is dropped`() {
+        val sink = IdleGapSink()
+        val monitor = PerformanceMonitor(initialEnabled = true, telemetry = sink)
+        monitor.recordIdleGap(monitor.state.value.runId + 1)
+        assertEquals(0, sink.idle)
+    }
+
+    @Test
+    fun `two idle gaps reach telemetry twice`() {
+        val sink = IdleGapSink()
+        val monitor = PerformanceMonitor(initialEnabled = true, telemetry = sink)
+        monitor.recordIdleGap()
+        monitor.recordIdleGap()
+        assertEquals(2, sink.idle)
     }
 
     @Test
