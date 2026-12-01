@@ -209,14 +209,19 @@ internal class GameWindowGroup(
     }
 
     /** The name a sibling's mirror is shown and keyed under: its character name, or `Tab <n>` (1-based) when blank or null. */
-    private fun mirrorNameOf(tab: GameState, source: PanelSource): String =
-        source.characterName.value?.takeIf { it.isNotBlank() } ?: "Tab ${tabs.indexOf(tab) + 1}"
+    private fun mirrorNameOf(
+        tab: GameState,
+        source: PanelSource,
+    ): String = source.characterName.value?.takeIf { it.isNotBlank() } ?: "Tab ${tabs.indexOf(tab) + 1}"
 
     /** The sibling's explicit choice, or the default rule when it has none. */
     private fun mirrorShown(name: String): Boolean = mirrorOverrides[name] ?: defaultMirrorShown()
 
     /** Shows or hides the mirror of the sibling named [characterName] and re-publishes. Touches no setting and opens or closes no window. */
-    fun setMirrorShown(characterName: String, shown: Boolean) {
+    fun setMirrorShown(
+        characterName: String,
+        shown: Boolean,
+    ) {
         mirrorOverrides[characterName] = shown
         publishMirrors()
     }

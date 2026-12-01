@@ -13,17 +13,18 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
-private fun FakePanelSource.withUberBar(): FakePanelSource = apply {
-    windows.value =
-        listOf(
-            WindowUiState(
-                "UberBar",
-                mutableStateOf(null),
-                StyleDefinition(),
-                data = PanelWindowData(ComposePanelState("UberBar")),
-            ),
-        )
-}
+private fun FakePanelSource.withUberBar(): FakePanelSource =
+    apply {
+        windows.value =
+            listOf(
+                WindowUiState(
+                    "UberBar",
+                    mutableStateOf(null),
+                    StyleDefinition(),
+                    data = PanelWindowData(ComposePanelState("UberBar")),
+                ),
+            )
+    }
 
 class MirrorShownTest {
     @Test
@@ -223,7 +224,10 @@ class MirrorShownTest {
             sources[b] = FakePanelSource("B").withUberBar()
             var calls = 0
             val group =
-                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { calls++; false }).apply {
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = {
+                    calls++
+                    false
+                }).apply {
                     addTab(b, select = false)
                 }
             group.setLeader(a)
