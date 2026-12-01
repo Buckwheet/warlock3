@@ -334,6 +334,7 @@ private class WarlockCommand : CliktCommand() {
         val tabGauges = TabGauges(metricRegistry)
         val groupMirror = GroupMirrorGauges(metricRegistry)
         groupMirror.attachHooks(cleanups)
+        A11yGauges(metricRegistry)
         val performanceMonitor =
             PerformanceMonitor(
                 initialEnabled = profile,
