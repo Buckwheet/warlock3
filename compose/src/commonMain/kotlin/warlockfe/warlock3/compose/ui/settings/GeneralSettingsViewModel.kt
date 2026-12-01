@@ -44,6 +44,9 @@ class GeneralSettingsViewModel(
     val suppressPrompts: StateFlow<Boolean> =
         clientSettingRepository.observeSuppressPrompts().stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
+    val showNewTabUberBar: StateFlow<Boolean> =
+        clientSettingRepository.observeShowNewTabUberBar().stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
     val autoConnectLastConnection: StateFlow<Boolean> =
         clientSettingRepository
             .observeAutoConnectLastConnection()
@@ -134,6 +137,10 @@ class GeneralSettingsViewModel(
 
     fun putSuppressPrompts(value: Boolean) {
         viewModelScope.launch { clientSettingRepository.putSuppressPrompts(value) }
+    }
+
+    fun putShowNewTabUberBar(value: Boolean) {
+        viewModelScope.launch { clientSettingRepository.putShowNewTabUberBar(value) }
     }
 
     fun putAutoConnectLastConnection(value: Boolean) {

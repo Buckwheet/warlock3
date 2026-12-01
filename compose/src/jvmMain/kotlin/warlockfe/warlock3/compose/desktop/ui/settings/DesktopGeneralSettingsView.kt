@@ -130,6 +130,15 @@ fun DesktopGeneralSettingsView(
 
             Spacer(Modifier.height(16.dp))
 
+            val showNewTabUberBar by viewModel.showNewTabUberBar.collectAsState()
+            CheckboxRow(
+                checked = showNewTabUberBar,
+                onCheckedChange = viewModel::putShowNewTabUberBar,
+                text = "Show new tabs' UberBar in the group leader",
+            )
+
+            Spacer(Modifier.height(16.dp))
+
             val autoConnectLastConnection by viewModel.autoConnectLastConnection.collectAsState()
             CheckboxRow(
                 checked = autoConnectLastConnection,
