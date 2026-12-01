@@ -33,7 +33,10 @@ class A11yGaugesTest {
     @Test
     fun `registering the gauge does not call the supplier`() {
         var calls = 0
-        A11yGauges(MetricRegistry()) { calls += 1; 1 }
+        A11yGauges(MetricRegistry()) {
+            calls += 1
+            1
+        }
         assertEquals(0, calls)
     }
 
