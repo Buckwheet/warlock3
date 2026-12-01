@@ -101,7 +101,7 @@ Eleven alert codes. Five are growth-family codes. All are raised and cleared thr
 
 `UI_FROZEN` is `CRITICAL` when the UI lag is over `UI_LAG_MS`, and `WARN` for frames over budget.
 
-Thresholds: growth codes require a window of 20 samples, at least 10 points, `rSquared >= 0.8`, and a slope of at least 50 MB/hour (`LEAK_SUSPECT`, `OFFHEAP_GROWTH`), 60 handles/hour (`HANDLES_GROWING`), or 60 threads/hour (`THREADS_GROWING`). `HEAP_NEAR_MAX` triggers when `fraction > 0.9` (`postGcLiveMb / heapMaxMb`).
+Thresholds: growth codes require at least 10 points, `rSquared >= 0.8`, and a slope of at least 50 MB/hour (`LEAK_SUSPECT`, `OFFHEAP_GROWTH`), 60 handles/hour (`HANDLES_GROWING`), or 60 threads/hour (`THREADS_GROWING`). `LEAK_SUSPECT` and `THREADS_GROWING` use a 15-minute window (180 samples at the 5 s interval) and also need at least 10 minutes of span (`last` timestamp minus `first`), plus a rise of at least 20 MB (`LEAK_SUSPECT`) or at least 20 threads (`THREADS_GROWING`), last point minus first point. `OFFHEAP_GROWTH` and `HANDLES_GROWING` keep the 20-sample window and have no rise or span rule. An alert clears only after the old part of the ramp leaves the 15-minute window, so a `LEAK_SUSPECT` or `THREADS_GROWING` alert can stay raised for up to 15 minutes after growth stops. `HEAP_NEAR_MAX` triggers when `fraction > 0.9` (`postGcLiveMb / heapMaxMb`).
 
 Hysteresis: an alert is raised once on a bad sample and cleared once, after 2 good samples in a row.
 
