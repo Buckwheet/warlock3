@@ -65,6 +65,10 @@ The snapshot writer emits exactly these top-level keys:
 
 A poller computes `now - writtenAtEpochMs > 3 * intervalMs`: that means the app is hung or gone.
 
+### E. Accessibility gauge (telemetry snapshot)
+
+Implemented in `A11yGauges.kt` (`desktopApp/src/main/kotlin/warlockfe/warlock3/app/`). `metrics["a11y.active"]` is 1 when an accessibility (UI Automation) client has switched the Nucleus/Tao accessibility tree walk on, 0 when it has not, and -1 when the switch cannot be read (the library class or method is missing, or the native library did not load). Use it to tell whether a CPU measurement run had the walk switched on.
+
 ## 5. Event kinds
 
 `events.jsonl` carries one JSON object per line. Each object's body is the event's payload; the header fields (`schemaVersion`, `pid`, `runId`, `seq`, `tsEpochMs`, `tsIso`) come from the standard header. Every `kind` the code writes:
