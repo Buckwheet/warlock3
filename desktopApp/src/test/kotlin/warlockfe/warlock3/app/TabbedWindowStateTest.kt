@@ -260,6 +260,25 @@ class TabbedWindowStateTest {
         }
 
     @Test
+    fun `two records with different sizes seed the group from the first tab only`() =
+        runBlocking {
+            val (first, second) = List(2) { GameState() }
+            val loaded = mutableListOf<String>()
+            val bounds = TabWindowBounds { _, _ -> }
+            val a = MainWindowBounds(10, 10, 900, 700)
+            val b = MainWindowBounds(20, 20, 500, 400)
+            assertEquals(a, bounds.restore(first, "A") { id -> loaded += id; a }.bounds) // the first record seeds the window
+            bounds.resume(first, "A")
+            bounds.sample((first to "A") to a)
+            val restored = bounds.restore(second, "B") { id -> loaded += id; b }
+            assertEquals(a, restored.bounds) // the group's geometry, not B's record
+            assertEquals(900, restoredWindowSize(null, restored.bounds, DpSize(640.dp, 480.dp)).width.value.toInt())
+            assertEquals(listOf("A"), loaded) // B's record was never read
+            assertEquals(a, bounds.restore(first, "A") { id -> loaded += id; a }.bounds) // the first tab's record does not replace a sample of the group
+            assertEquals(listOf("A"), loaded)
+        }
+
+    @Test
     fun `a resize while the outgoing tab's save is held stays with the incoming tab`() =
         runBlocking {
             val (first, second) = List(2) { GameState() }
