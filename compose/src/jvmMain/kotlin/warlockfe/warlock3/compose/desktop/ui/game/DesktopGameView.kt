@@ -131,7 +131,7 @@ fun DesktopGameView(
                         val panels = remember(windows) { windows.ofType(WindowType.PANEL) }
                         var streamsExpanded by remember { mutableStateOf(true) }
                         var panelsExpanded by remember { mutableStateOf(true) }
-                        var mirrorsExpanded by remember { mutableStateOf(true) }
+                        var mirrorsExpanded by remember { mutableStateOf(MIRRORS_EXPANDED_BY_DEFAULT) }
                         val mirrors = leaderItem?.mirrors.orEmpty()
                         val item: @Composable (WindowInfo) -> Unit = { window ->
                             // The main text window is the layout's fixed centerpiece: always
@@ -408,6 +408,8 @@ private fun DesktopWindowListItem(
 }
 
 /** The toggle for one sibling mirror. It reports the new state to the leader item and does nothing else. */
+internal val MIRRORS_EXPANDED_BY_DEFAULT = true
+
 internal fun mirrorToggle(
     leaderItem: LeaderItem?,
     name: String,

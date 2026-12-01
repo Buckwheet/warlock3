@@ -45,4 +45,9 @@ class MirrorToggleTest {
         val entries = listOf(MirrorEntry("A", true), MirrorEntry("B", false))
         assertEquals(entries, LeaderItem(checked = false, onToggle = {}, mirrors = entries).mirrors)
     }
+
+    @Test
+    fun `the UberBars category starts expanded`() {
+        assertTrue(MIRRORS_EXPANDED_BY_DEFAULT)
+    }
 }
