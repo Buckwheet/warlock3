@@ -5,15 +5,15 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class MirrorToggleTest {
-
     @Test
     fun `the toggle reports the named mirror's new state to the leader item`() {
         val recorded = mutableListOf<Pair<String, Boolean>>()
-        val leader = LeaderItem(
-            checked = false,
-            onToggle = {},
-            onSetMirrorShown = { name, shown -> recorded.add(name to shown) },
-        )
+        val leader =
+            LeaderItem(
+                checked = false,
+                onToggle = {},
+                onSetMirrorShown = { name, shown -> recorded.add(name to shown) },
+            )
         mirrorToggle(leader, "B")(false)
         assertEquals(listOf("B" to false), recorded)
     }
@@ -21,11 +21,12 @@ class MirrorToggleTest {
     @Test
     fun `the toggle reports only its own mirror`() {
         val recorded = mutableListOf<Pair<String, Boolean>>()
-        val leader = LeaderItem(
-            checked = false,
-            onToggle = {},
-            onSetMirrorShown = { name, shown -> recorded.add(name to shown) },
-        )
+        val leader =
+            LeaderItem(
+                checked = false,
+                onToggle = {},
+                onSetMirrorShown = { name, shown -> recorded.add(name to shown) },
+            )
         mirrorToggle(leader, "B")(true)
         assertEquals(listOf("B" to true), recorded)
         assertTrue(recorded.none { it.first == "C" })
