@@ -546,7 +546,13 @@ internal class TabWindowBounds(
         currentCoroutineContext().ensureActive()
         if (token != restoring) return RestoredBounds(null, token, null)
         // Its launch geometry is offered with the restore; only the caller's commit consumes it.
-        return RestoredBounds(restored, token, launchBoundsFor(tab), characterId?.let { appliedLaunch[tab] }, liveBounds[tab])
+        return RestoredBounds(
+            restored,
+            token,
+            launchBoundsFor(tab),
+            characterId?.let { appliedLaunch[tab] },
+            displaying?.let { liveBounds[it] },
+        )
     }
 
     /** True while [restored] is the restore the window is still waiting for, and its tab still may take it. */

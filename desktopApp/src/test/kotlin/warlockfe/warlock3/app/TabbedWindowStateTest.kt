@@ -744,7 +744,7 @@ class TabbedWindowStateTest {
         }
 
     @Test
-    fun `a tab identifying in the background returns to its own width, not the tab that replaced it`() =
+    fun `a tab identifying in the background returns to the width the window last showed, not its own`() =
         runBlocking {
             val first = GameState().apply { initialBounds = WindowBounds(width = 1000) }
             val second = GameState().apply { initialBounds = WindowBounds(width = 700) }
@@ -769,11 +769,11 @@ class TabbedWindowStateTest {
                 windowState.size.width.value
                     .toInt(),
             )
-            // Selecting the first tab returns to its own captured width, not the second's.
+            // Selecting the first tab shows the width the window last showed, the second's, not its own
             active = first
             placeTabWindow(bounds, windowState, first, "char-1", { null }, { active === first }, { null })
             assertEquals(
-                1100,
+                700,
                 windowState.size.width.value
                     .toInt(),
             )
