@@ -201,6 +201,15 @@ internal class PerformanceMonitor(
         }
     }
 
+    /** A frame gap that was not drawing. Counted in telemetry only; it is not a stall event. */
+    fun recordIdleGap(runId: Long = _state.value.runId) {
+        synchronized(lock) {
+            val state = _state.value
+            if (!state.enabled || runId != state.runId) return
+            telemetry.frameGapIdle()
+        }
+    }
+
     // Only the CSV sampler advances [gcBaseline]; a manual sample advances its own interval, so it
     // neither re-reports work nor consumes the next row's interval.
     fun sample(

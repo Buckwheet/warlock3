@@ -77,6 +77,12 @@ internal object AlertThresholds {
     /** ASSUMED (issue #16 decision 7) */
     const val FRAME_BUDGET_MS = 250.0
 
+    /** ASSUMED (issue #14): a frame gap longer than this means the window was not drawing, so it is idle, not a stall */
+    const val FRAME_IDLE_GAP_MS = 30_000L
+
+    /** ASSUMED (issue #16): a frame gap this long gets its stack captured, before it is known to be a stall */
+    const val FRAME_STALL_EARLY_CAPTURE_MS = 150L
+
     /** ASSUMED (issue #16 decision 7) */
     const val TELEMETRY_OVERHEAD_FRACTION = 0.01
 

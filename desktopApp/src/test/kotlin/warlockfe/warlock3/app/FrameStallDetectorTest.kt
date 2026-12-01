@@ -92,11 +92,11 @@ class FrameStallDetectorTest {
     }
 
     @Test
-    fun `poll below the threshold captures nothing`() {
+    fun `poll below the early capture threshold captures nothing`() {
         var now = 0L
         val detector = FrameStallDetector { now }
         detector.onFrame(Thread.currentThread(), null)
-        now = 249_000_000L
+        now = 149_000_000L
         detector.poll()
         now = 300_000_000L
         val event = detector.onFrame(Thread.currentThread(), null)
@@ -201,7 +201,7 @@ class FrameStallDetectorTest {
                 FakeThread("main", 3)
             }) { now }
         detector.onFrame(Thread.currentThread(), null)
-        now = 249_000_000L
+        now = 149_000_000L
         detector.poll()
         assertEquals(0, calls)
         now = 300_000_000L
@@ -356,6 +356,238 @@ class FrameStallDetectorTest {
         val second = detector.onFrame(Thread.currentThread(), null)
         assertNotNull(second)
         assertNull(second.mainStackThreadName)
+    }
+
+    @Test
+    fun `a 250 ms gap still emits and is not idle`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(0, idle)
+    }
+
+    @Test
+    fun `a three-minute gap emits nothing and calls onIdleGap once`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 180_000_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNull(event)
+        assertEquals(1, idle)
+    }
+
+    @Test
+    fun `a gap of exactly 30 s is a stall, not idle`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 30_000_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(0, idle)
+    }
+
+    @Test
+    fun `a gap of 30 s plus 1 ns is idle`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 30_000_000_001L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNull(event)
+        assertEquals(1, idle)
+    }
+
+    @Test
+    fun `a short gap never calls onIdleGap`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 249_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNull(event)
+        assertEquals(0, idle)
+    }
+
+    @Test
+    fun `an idle gap does not carry into the next gap`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 180_000_000_000L
+        assertNull(detector.onFrame(Thread.currentThread(), null))
+        now = 180_300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(300.0, event.gapMs, 0.001)
+        assertEquals(1, idle)
+    }
+
+    @Test
+    fun `a 260 ms gap with the native loop on top is idle`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(mainThread = { IdleLoopThread() }, onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 260_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNull(event)
+        assertEquals(1, idle)
+    }
+
+    @Test
+    fun `a 260 ms gap with the native loop only deeper in the stack is a stall`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(mainThread = { DeepLoopThread() }, onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 260_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(0, idle)
+    }
+
+    @Test
+    fun `a 260 ms gap with a non-idle main stack is a stall`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(mainThread = { FakeThread("main", 3) }, onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 260_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(0, idle)
+    }
+
+    @Test
+    fun `a native loop top frame under 250 ms is not counted here`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(mainThread = { IdleLoopThread() }, onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 249_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNull(event)
+        assertEquals(0, idle)
+    }
+
+    @Test
+    fun `a native loop top frame at exactly 250 ms is idle`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(mainThread = { IdleLoopThread() }, onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNull(event)
+        assertEquals(1, idle)
+    }
+
+    @Test
+    fun `a poll at the early threshold gives a later stall its stack`() {
+        var now = 0L
+        val detector = FrameStallDetector { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 150_000_000L
+        detector.poll()
+        now = 260_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(260.0, event.gapMs, 0.001)
+        assertEquals(150.0, event.stackAtMs!!, 0.001)
+        assertTrue(event.stack.isNotEmpty())
+    }
+
+    @Test
+    fun `a poll at 149 ms captures nothing`() {
+        var now = 0L
+        val detector = FrameStallDetector { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 149_000_000L
+        detector.poll()
+        now = 300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(emptyList(), event.stack)
+        assertNull(event.stackAtMs)
+    }
+
+    @Test
+    fun `a poll at exactly 150 ms captures`() {
+        var now = 0L
+        val detector = FrameStallDetector { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 150_000_000L
+        detector.poll()
+        now = 300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(150.0, event.stackAtMs!!, 0.001)
+    }
+
+    @Test
+    fun `a 100 ms gap captures nothing and reports nothing`() {
+        var now = 0L
+        var calls = 0
+        val detector =
+            FrameStallDetector(mainThread = {
+                calls++
+                FakeThread("main", 3)
+            }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 100_000_000L
+        detector.poll()
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNull(event)
+        assertEquals(0, calls)
+    }
+
+    @Test
+    fun `a 260 ms gap polled only at 200 ms gets the stack at 200 ms`() {
+        var now = 0L
+        val detector = FrameStallDetector { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 200_000_000L
+        detector.poll()
+        now = 260_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(200.0, event.stackAtMs!!, 0.001)
+    }
+
+    private class IdleLoopThread : Thread("main") {
+        override fun getStackTrace(): Array<StackTraceElement> =
+            arrayOf(
+                StackTraceElement("org.example.NativeTaoBridge", "nativeRunBlocking", null, -1),
+                StackTraceElement("fake.Main", "run", null, -1),
+            )
+    }
+
+    private class DeepLoopThread : Thread("main") {
+        override fun getStackTrace(): Array<StackTraceElement> =
+            arrayOf(
+                StackTraceElement("fake.Main", "frame0", null, -1),
+                StackTraceElement("org.example.NativeTaoBridge", "nativeRunBlocking", null, -1),
+            )
     }
 
     private class FakeThread(

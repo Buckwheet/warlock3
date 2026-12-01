@@ -31,6 +31,9 @@ internal interface TelemetrySink {
 
     fun frameStall(event: FrameStallEvent) {}
 
+    /** A frame gap longer than the idle cap: the window was not drawing. Counted, never emitted as an event. */
+    fun frameGapIdle() {}
+
     fun flush(timeoutMs: Long): Boolean = true
 
     /** Help -> Performance -> Capture diagnostics. False when no capture was queued. */
@@ -90,6 +93,10 @@ internal class RecorderSink(
     }
 
     override fun frameStall(event: FrameStallEvent) = recorder.recordEvent("frame_stall", event.toTelemetryBody())
+
+    override fun frameGapIdle() {
+        pipeline?.onFrameGapIdle()
+    }
 
     override fun flush(timeoutMs: Long): Boolean = recorder.flush(timeoutMs)
 
