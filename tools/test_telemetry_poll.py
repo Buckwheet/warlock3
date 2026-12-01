@@ -289,5 +289,31 @@ class EventDigestTest(unittest.TestCase):
             self.assertLess(len(out.encode("utf-8")), 4096)
             self.assertEqual(out.count("feed_report"), 1)
 
+
+    def test_forty_entries_have_no_tail(self):
+        events = [event("alert", code="CODE_%02d" % i, state="raised", seq=i+1) for i in range(40)]
+        text = telemetry_poll.digest(make_snapshot(), [sample(1)], events)
+        self.assertIn("alert CODE_39 raised", text)
+        self.assertNotIn("... ", text)
+
+    def test_forty_one_entries_show_one_more_tail(self):
+        events = [event("alert", code="CODE_%02d" % i, state="raised", seq=i+1) for i in range(41)]
+        text = telemetry_poll.digest(make_snapshot(), [sample(1)], events)
+        self.assertIn("alert CODE_39 raised", text)
+        self.assertIn("... 1 more", text)
+        self.assertNotIn("CODE_40", text)
+
+    def test_hundred_entries_tail_counts_the_rest(self):
+        events = [event("alert", code="CODE_%03d" % i, state="raised", seq=i+1) for i in range(100)]
+        text = telemetry_poll.digest(make_snapshot(), [sample(1)], events)
+        self.assertIn("... 60 more", text)
+        self.assertNotIn("CODE_40", text)
+
+    def test_capped_digest_under_4kb_with_a_thousand_alerts(self):
+        events = [event("alert", code="CODE_%04d" % i, state="raised", seq=i+1) for i in range(1000)]
+        text = telemetry_poll.digest(make_snapshot(), [sample(1)], events)
+        self.assertIn("... 960 more", text)
+        self.assertLess(len(text.encode("utf-8")), 4096)
+
 if __name__ == "__main__":
     unittest.main()

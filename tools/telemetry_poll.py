@@ -4,6 +4,7 @@ import os
 import re
 
 ROTATIONS = 3
+DIGEST_MAX_LINES = 40  # ASSUMED (issue #15): event entry lines before the '... N more' tail
 DIR_PATTERN = re.compile(r"^telemetry-(\d+)$")
 
 def find_newest(root):
@@ -105,6 +106,9 @@ def event_lines(events):
             lines.append(None)
     for kind, (idx, n) in slot.items():
         lines[idx] = "%s x%d" % (kind, n)
+    if len(lines) > DIGEST_MAX_LINES:
+        extra = len(lines) - DIGEST_MAX_LINES
+        lines = lines[:DIGEST_MAX_LINES] + ["... %d more" % extra]
     return lines
 
 def digest(snapshot, samples, events):
