@@ -22,6 +22,7 @@ internal class PipelineHistograms(
     private val feedEvents = registry.counter("feed.events")
     private val streamStalls = registry.counter("stream.stalls")
     private val feedStalls = registry.counter("feed.stalls")
+    private val frameGapIdle = registry.counter("frame_gap_idle")
 
     fun onFeedReport(r: FeedProfileSnapshot) {
         parseAvg.record(r.avgParseUs / 1000.0)
@@ -46,4 +47,6 @@ internal class PipelineHistograms(
     fun onStreamStall() = streamStalls.incrementAndGet()
 
     fun onFeedStall() = feedStalls.incrementAndGet()
+
+    fun onFrameGapIdle() = frameGapIdle.incrementAndGet()
 }

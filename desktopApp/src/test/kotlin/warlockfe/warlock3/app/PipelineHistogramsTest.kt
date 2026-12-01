@@ -6,6 +6,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import java.nio.file.Files
 
 class PipelineHistogramsTest {
     private fun feed(
@@ -97,5 +98,53 @@ class PipelineHistogramsTest {
         assertNull(s.p50)
         assertNull(s.p95)
         assertNull(s.p99)
+    }
+
+    @Test
+    fun `an idle frame gap increments frame_gap_idle`() {
+        val reg = MetricRegistry()
+        val p = PipelineHistograms(reg)
+        p.onFrameGapIdle()
+        p.onFrameGapIdle()
+        assertEquals(2L, reg.counter("frame_gap_idle").get())
+    }
+
+    @Test
+    fun `the sink forwards an idle gap to the registry`() {
+        val reg = MetricRegistry()
+        val dir = Files.createTempDirectory("idle-gap-test").toFile()
+        try {
+            RecorderSink(TelemetryRecorder(dir, pid = 1, registry = reg), PipelineHistograms(reg)).frameGapIdle()
+            assertEquals(1L, reg.counter("frame_gap_idle").get())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `an idle frame gap touches no stall counter`() {
+        val reg = MetricRegistry()
+        val p = PipelineHistograms(reg)
+        p.onFrameGapIdle()
+        assertEquals(0L, reg.counter("stream.stalls").get())
+        assertEquals(0L, reg.counter("feed.stalls").get())
+    }
+
+    @Test
+    fun `a fresh registry has no idle gaps`() {
+        val reg = MetricRegistry()
+        assertEquals(0L, reg.counter("frame_gap_idle").get())
+    }
+
+    @Test
+    fun `a sink without a pipeline ignores an idle gap`() {
+        val reg = MetricRegistry()
+        val dir = Files.createTempDirectory("idle-gap-test").toFile()
+        try {
+            RecorderSink(TelemetryRecorder(dir, pid = 1, registry = reg), null).frameGapIdle()
+            assertEquals(0L, reg.counter("frame_gap_idle").get())
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }
