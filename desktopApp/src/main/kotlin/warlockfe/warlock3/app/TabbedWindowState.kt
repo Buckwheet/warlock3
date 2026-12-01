@@ -653,7 +653,7 @@ internal class TabWindowBounds(
      * Writes any sample still owed to [characterId] before a cold read of its record: a neighbour on the same character must see a closing
      * tab's captured resize, not the record it predates.
      */
-    private suspend fun flushCharacterLocked(characterId: String) {
+    internal suspend fun flushCharacterLocked(characterId: String) {
         latest.keys.filter { it.second == characterId }.forEach { saveLatestLocked(it, characterId) }
     }
 }

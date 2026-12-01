@@ -917,4 +917,21 @@ class TabbedWindowStateTest {
             bounds.restore(third, "B") { null }
             assertTrue(saved.isEmpty()) // first's sample belongs to A, not B
         }
+
+    @Test
+    fun `a flush for one character never writes another character's pending sample`() =
+        runBlocking {
+            val (first, second) = List(2) { GameState() }
+            val saved = mutableMapOf<String, MainWindowBounds>()
+            val bounds = TabWindowBounds { id, value -> saved[id] = value }
+            bounds.resume(first, "A")
+            val a = MainWindowBounds(10, 10, 900, 700)
+            bounds.sample((first to "A") to a)
+            bounds.resume(second, "B")
+            val b = MainWindowBounds(20, 20, 900, 700)
+            bounds.sample((second to "B") to b)
+            bounds.flushCharacterLocked("A")
+            assertEquals(a, saved["A"])
+            assertFalse(saved.containsKey("B"))
+        }
 }
