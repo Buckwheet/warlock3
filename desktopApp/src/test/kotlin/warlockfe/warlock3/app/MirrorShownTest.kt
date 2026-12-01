@@ -16,6 +16,7 @@ import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.core.text.StyleDefinition
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -392,4 +393,110 @@ class MirrorShownTest {
             withTimeout(5.seconds) { group.mirrors.first { it.size == 1 } }
             awaitTrue { group.trackedSiblingCount.get() == 1 }
         }
+
+    @Test
+    fun `each sibling gets an entry named by its character name, in tab order`() {
+        val a = GameState(); val b = GameState(); val c = GameState()
+        val sources = mutableMapOf<GameState, FakePanelSource>()
+        sources[a] = FakePanelSource("A"); sources[b] = FakePanelSource("B"); sources[c] = FakePanelSource("C")
+        val group = groupOf(a, b, c, sources = sources)
+        group.setLeader(a)
+        assertEquals(listOf("B", "C"), group.mirrorEntries().map { it.name })
+    }
+
+    @Test
+    fun `the leader has no entry`() {
+        val a = GameState(); val b = GameState()
+        val sources = mutableMapOf<GameState, FakePanelSource>()
+        sources[a] = FakePanelSource("A"); sources[b] = FakePanelSource("B")
+        val group = groupOf(a, b, sources = sources)
+        group.setLeader(a)
+        assertFalse(group.mirrorEntries().any { it.name == "A" })
+    }
+
+    @Test
+    fun `no leader means no entries`() {
+        val a = GameState(); val b = GameState()
+        val sources = mutableMapOf<GameState, FakePanelSource>()
+        sources[a] = FakePanelSource("A"); sources[b] = FakePanelSource("B")
+        val group = groupOf(a, b, sources = sources)
+        assertTrue(group.mirrorEntries().isEmpty())
+    }
+
+    @Test
+    fun `a sibling without a panel source has no entry`() {
+        val a = GameState(); val b = GameState(); val c = GameState()
+        val sources = mutableMapOf<GameState, FakePanelSource>()
+        sources[a] = FakePanelSource("A"); sources[c] = FakePanelSource("C")
+        val group = groupOf(a, b, c, sources = sources)
+        group.setLeader(a)
+        assertEquals(listOf("C"), group.mirrorEntries().map { it.name })
+    }
+
+    @Test
+    fun `a blank character name is listed as Tab n`() {
+        val a = GameState(); val b = GameState()
+        val sources = mutableMapOf<GameState, FakePanelSource>()
+        sources[a] = FakePanelSource("A"); sources[b] = FakePanelSource("")
+        val group = groupOf(a, b, sources = sources)
+        group.setLeader(a)
+        assertEquals("Tab 2", group.mirrorEntries().single().name)
+    }
+
+    @Test
+    fun `a hidden sibling entry says shown false and a shown one says true`() {
+        val a = GameState(); val b = GameState(); val c = GameState()
+        val sources = mutableMapOf<GameState, FakePanelSource>()
+        sources[a] = FakePanelSource("A"); sources[b] = FakePanelSource("B"); sources[c] = FakePanelSource("C")
+        val group = groupOf(a, b, c, sources = sources)
+        group.setLeader(a)
+        group.setMirrorShown("B", false)
+        assertEquals(listOf("B" to false, "C" to true), group.mirrorEntries().map { it.name to it.shown })
+    }
+
+    @Test
+    fun `the default rule sets the shown flag for a sibling with no choice`() {
+        val a = GameState(); val b = GameState()
+        val sources = mutableMapOf<GameState, FakePanelSource>()
+        sources[a] = FakePanelSource("A"); sources[b] = FakePanelSource("B")
+        val off = GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { false }).apply { addTab(b, select = false) }
+        off.setLeader(a)
+        assertEquals(false, off.mirrorEntries().single().shown)
+        val on = GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { true }).apply { addTab(b, select = false) }
+        on.setLeader(a)
+        assertEquals(true, on.mirrorEntries().single().shown)
+    }
+
+    @Test
+    fun `changing the leader moves the entries`() {
+        val a = GameState(); val b = GameState()
+        val sources = mutableMapOf<GameState, FakePanelSource>()
+        sources[a] = FakePanelSource("A"); sources[b] = FakePanelSource("B")
+        val group = groupOf(a, b, sources = sources)
+        group.setLeader(a)
+        group.setLeader(b)
+        assertEquals(listOf("A"), group.mirrorEntries().map { it.name })
+    }
+
+    @Test
+    fun `a reorder reverses the entries`() {
+        val a = GameState(); val b = GameState(); val c = GameState()
+        val sources = mutableMapOf<GameState, FakePanelSource>()
+        sources[a] = FakePanelSource("A"); sources[b] = FakePanelSource("B"); sources[c] = FakePanelSource("C")
+        val group = groupOf(a, b, c, sources = sources)
+        group.setLeader(a)
+        group.tabs.reverse()
+        assertEquals(listOf("C", "B"), group.mirrorEntries().map { it.name })
+    }
+
+    @Test
+    fun `a closing sibling has no entry`() {
+        val a = GameState(); val b = GameState(); val c = GameState()
+        val sources = mutableMapOf<GameState, FakePanelSource>()
+        sources[a] = FakePanelSource("A"); sources[b] = FakePanelSource("B"); sources[c] = FakePanelSource("C")
+        val group = groupOf(a, b, c, sources = sources)
+        group.setLeader(a)
+        b.beginClose()
+        assertEquals(listOf("C"), group.mirrorEntries().map { it.name })
+    }
 }

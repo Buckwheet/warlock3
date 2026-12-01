@@ -35,6 +35,12 @@ data class LeaderItem(
     val onToggle: () -> Unit,
 )
 
+/** One sibling's UberBar mirror in the Windows list: [name] is its character name (or `Tab <n>`), [shown] its current choice. */
+data class MirrorEntry(
+    val name: String,
+    val shown: Boolean,
+)
+
 /** Whether [window] has its own settings to edit: mirror windows are siblings' copies, so they offer none. */
 fun showsWindowSettings(window: OpenGameWindow): Boolean = !window.name.startsWith(GROUP_MIRROR_PREFIX)
 

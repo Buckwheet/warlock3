@@ -33,6 +33,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import warlockfe.warlock3.compose.clearLeftDestinations
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
+import warlockfe.warlock3.compose.desktop.ui.game.MirrorEntry
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.WindowBounds
@@ -216,6 +217,16 @@ internal class GameWindowGroup(
 
     /** The sibling's explicit choice, or the default rule when it has none. */
     private fun mirrorShown(name: String): Boolean = mirrorOverrides[name] ?: defaultMirrorShown()
+
+    /** One entry per live sibling with a panel source, in tab order. Empty without a leader. Lists a sibling whether or not its UberBar is open. */
+    internal fun mirrorEntries(): List<MirrorEntry> {
+        val leader = leaderTab ?: return emptyList()
+        return tabs.filter { it !== leader && !it.closing }.mapNotNull { tab ->
+            val source = panelSourceOf(tab) ?: return@mapNotNull null
+            val name = mirrorNameOf(tab, source)
+            MirrorEntry(name, mirrorShown(name))
+        }
+    }
 
     /** Shows or hides the mirror of the sibling named [characterName] and re-publishes. Touches no setting and opens or closes no window. */
     fun setMirrorShown(
