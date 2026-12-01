@@ -358,6 +358,81 @@ class FrameStallDetectorTest {
         assertNull(second.mainStackThreadName)
     }
 
+    @Test
+    fun `a 250 ms gap still emits and is not idle`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(0, idle)
+    }
+
+    @Test
+    fun `a three-minute gap emits nothing and calls onIdleGap once`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 180_000_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNull(event)
+        assertEquals(1, idle)
+    }
+
+    @Test
+    fun `a gap of exactly 30 s is a stall, not idle`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 30_000_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(0, idle)
+    }
+
+    @Test
+    fun `a gap of 30 s plus 1 ns is idle`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 30_000_000_001L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNull(event)
+        assertEquals(1, idle)
+    }
+
+    @Test
+    fun `a short gap never calls onIdleGap`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 249_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNull(event)
+        assertEquals(0, idle)
+    }
+
+    @Test
+    fun `an idle gap does not carry into the next gap`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 180_000_000_000L
+        assertNull(detector.onFrame(Thread.currentThread(), null))
+        now = 180_300_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(300.0, event.gapMs, 0.001)
+        assertEquals(1, idle)
+    }
+
     private class FakeThread(
         name: String,
         private val frameCount: Int,

@@ -24,6 +24,8 @@ internal data class FrameStallEvent(
 internal class FrameStallDetector(
     // The process main thread, sampled in the same capture as the frame thread; null when it cannot be found.
     private val mainThread: () -> Thread? = { null },
+    // Called once, outside the lock, for a gap longer than AlertThresholds.FRAME_IDLE_GAP_MS. No event is emitted for it.
+    private val onIdleGap: () -> Unit = {},
     private val clock: () -> Long,
 ) {
     private val lock = Any()
@@ -58,35 +60,43 @@ internal class FrameStallDetector(
     fun onFrame(
         uiThread: Thread,
         focused: Boolean?,
-    ): FrameStallEvent? =
-        synchronized(lock) {
-            val now = clock()
-            val last = lastFrameNanos
-            val gap = if (last == null) 0L else now - last
-            val event =
-                if (last != null && gap >= FRAME_STALL_NANOS) {
-                    val capturedAt = capturedAtNanos
-                    FrameStallEvent(
-                        gap / 1_000_000.0,
-                        lastFocused,
-                        focused,
-                        stack,
-                        capturedAt?.let { (it - last) / 1_000_000.0 },
-                        mainStack = mainStack,
-                        stackThreadName = stackThreadName,
-                        mainStackThreadName = mainStackThreadName,
-                    )
-                } else {
-                    null
-                }
-            this.uiThread = uiThread
-            lastFrameNanos = now
-            lastFocused = focused
-            capturedAtNanos = null
-            stack = emptyList()
-            mainStack = emptyList()
-            stackThreadName = null
-            mainStackThreadName = null
-            event
-        }
+    ): FrameStallEvent? {
+        var idle = false
+        val event =
+            synchronized(lock) {
+                val now = clock()
+                val last = lastFrameNanos
+                val gap = if (last == null) 0L else now - last
+                val event =
+                    if (last != null && gap > AlertThresholds.FRAME_IDLE_GAP_MS * 1_000_000L) {
+                        idle = true
+                        null
+                    } else if (last != null && gap >= FRAME_STALL_NANOS) {
+                        val capturedAt = capturedAtNanos
+                        FrameStallEvent(
+                            gap / 1_000_000.0,
+                            lastFocused,
+                            focused,
+                            stack,
+                            capturedAt?.let { (it - last) / 1_000_000.0 },
+                            mainStack = mainStack,
+                            stackThreadName = stackThreadName,
+                            mainStackThreadName = mainStackThreadName,
+                        )
+                    } else {
+                        null
+                    }
+                this.uiThread = uiThread
+                lastFrameNanos = now
+                lastFocused = focused
+                capturedAtNanos = null
+                stack = emptyList()
+                mainStack = emptyList()
+                stackThreadName = null
+                mainStackThreadName = null
+                event
+            }
+        if (idle) onIdleGap()
+        return event
+    }
 }
