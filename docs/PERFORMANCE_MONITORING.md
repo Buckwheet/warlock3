@@ -86,6 +86,7 @@ Implemented in `GroupMirrorGauges.kt` (`desktopApp/src/main/kotlin/warlockfe/war
 - `groupMirror.mirrorRecompositions` (int): mirror recompositions since the last sample.
 - `groupMirror.panelUpdates` (`{"total": n, "bySibling": {name: n}}`): panel updates since the last sample.
 - `groupMirror` (capability): true once the mirror has published; `null` values with `groupMirror` false mean the mirror is not measured yet.
+- `a11y.active` (int): 1 when an accessibility client has switched the Tao accessibility walk on, 0 when not, -1 when it cannot be read.
 
 A short poller recipe: read `metrics` from `telemetry-<pid>/snapshot.json` each sample; compare `trackedSiblings` with `liveSiblings` over two consecutive samples, since the async release can lag one sample after a close.
 
