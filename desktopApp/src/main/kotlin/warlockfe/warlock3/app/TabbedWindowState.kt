@@ -429,6 +429,7 @@ internal class TabWindowBounds(
 
     /** The newest geometry any tab of this group showed: one window has one geometry, so a tab takes it over its own record. */
     private fun sharedLatest(): MainWindowBounds? = latest.values.maxByOrNull { it.second }?.first
+
     private val saveLocks = mutableMapOf<String, Mutex>()
     private val lastSaved = mutableMapOf<String, Long>()
 

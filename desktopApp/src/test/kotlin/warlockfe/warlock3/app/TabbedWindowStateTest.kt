@@ -232,7 +232,11 @@ class TabbedWindowStateTest {
             var loadCalled = false
             bounds.resume(first, "A")
             bounds.sample((first to "A") to a) // the drag on A
-            val restored = bounds.restore(second, "B") { loadCalled = true; b } // B's own record is saved as b
+            val restored =
+                bounds.restore(second, "B") {
+                    loadCalled = true
+                    b
+                } // B's own record is saved as b
             assertEquals(a, restored.bounds)
             assertFalse(loadCalled)
         }
