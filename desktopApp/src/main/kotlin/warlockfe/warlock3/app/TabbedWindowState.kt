@@ -637,7 +637,10 @@ internal class TabWindowBounds(
     }
 
     /** Writes [owner]'s sample with its character's save lock already held. */
-    private suspend fun saveLatestLocked(owner: BoundsOwner, id: String) {
+    private suspend fun saveLatestLocked(
+        owner: BoundsOwner,
+        id: String,
+    ) {
         val (bounds, seq) = latest[owner] ?: return
         if (seq <= (lastSaved[id] ?: 0L)) return
         if (bounds.width >= 240 && bounds.height >= 240) {
