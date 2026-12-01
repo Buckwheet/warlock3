@@ -149,6 +149,11 @@ class ClientSettingRepository(
 
     fun observeSuppressPrompts(): Flow<Boolean> = clientConfigStore.observeClient().map { it.suppressPrompts }
 
+    fun observeShowNewTabUberBar(): Flow<Boolean> = clientConfigStore.observeClient().map { it.showNewTabUberBar }
+
+    /** The current value without observing; the group reads it when it publishes mirrors. */
+    fun currentShowNewTabUberBar(): Boolean = clientConfigStore.currentClient().showNewTabUberBar
+
     suspend fun putLoggingPath(value: String) {
         clientConfigStore.mutateClient { it.copy(logPath = value) }
     }
@@ -195,6 +200,10 @@ class ClientSettingRepository(
 
     suspend fun putSuppressPrompts(value: Boolean) {
         clientConfigStore.mutateClient { it.copy(suppressPrompts = value) }
+    }
+
+    suspend fun putShowNewTabUberBar(value: Boolean) {
+        clientConfigStore.mutateClient { it.copy(showNewTabUberBar = value) }
     }
 
     // --- SQLite helpers ---

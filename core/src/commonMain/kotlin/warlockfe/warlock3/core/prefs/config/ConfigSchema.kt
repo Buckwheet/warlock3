@@ -360,6 +360,8 @@ data class ClientConfig(
     val showImages: Boolean = true,
     @TomlComment("When true, prompt lines are hidden from the game windows.")
     val suppressPrompts: Boolean = false,
+    @TomlComment("When true, a sibling tab's UberBar is mirrored into the group leader by default.")
+    val showNewTabUberBar: Boolean = false,
     val logPath: String? = null,
     val logType: String? = null,
     val logTimestamps: Boolean = true,
