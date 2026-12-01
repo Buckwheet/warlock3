@@ -426,6 +426,9 @@ internal class TabWindowBounds(
     private var restoring = 0L
     private var restoringTab: GameState? = null
     private val latest = mutableMapOf<BoundsOwner, Pair<MainWindowBounds, Long>>()
+
+    /** The newest geometry any tab of this group showed: one window has one geometry, so a tab takes it over its own record. */
+    private fun sharedLatest(): MainWindowBounds? = latest.values.maxByOrNull { it.second }?.first
     private val saveLocks = mutableMapOf<String, Mutex>()
     private val lastSaved = mutableMapOf<String, Long>()
 
@@ -534,7 +537,7 @@ internal class TabWindowBounds(
         // A retired tab's save may still be writing this character's record; read behind that lock.
         val restored =
             characterId?.let { id ->
-                latest[tab to id]?.first ?: saveLock(id).withLock {
+                sharedLatest() ?: saveLock(id).withLock {
                     flushCharacterLocked(id)
                     load(id)
                 }
