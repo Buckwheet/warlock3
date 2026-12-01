@@ -33,6 +33,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import warlockfe.warlock3.compose.clearLeftDestinations
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
+import warlockfe.warlock3.compose.desktop.ui.game.LeaderItem
 import warlockfe.warlock3.compose.desktop.ui.game.MirrorEntry
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
@@ -334,6 +335,15 @@ internal fun GameWindowGroup.isLeaderChecked(tab: GameState): Boolean = leaderTa
 
 /** Choosing the item: makes [tab] the leader, or clears the leader when it already is. */
 internal fun GameWindowGroup.toggleLeader(tab: GameState) = setLeader(if (isLeaderChecked(tab)) null else tab)
+
+/** The Windows-list wiring for [tab]'s "Group leader" item and the group's sibling mirrors. Built where the group is in scope. */
+internal fun GameWindowGroup.leaderItemFor(tab: GameState): LeaderItem =
+    LeaderItem(
+        checked = isLeaderChecked(tab),
+        onToggle = { toggleLeader(tab) },
+        mirrors = mirrorEntries(),
+        onSetMirrorShown = { name, shown -> setMirrorShown(name, shown) },
+    )
 
 internal class WindowGroupCloser(
     private val groups: MutableList<GameWindowGroup>,

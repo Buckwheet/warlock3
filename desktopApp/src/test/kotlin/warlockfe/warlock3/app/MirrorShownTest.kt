@@ -17,6 +17,7 @@ import warlockfe.warlock3.core.text.StyleDefinition
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -528,5 +529,62 @@ class MirrorShownTest {
         group.setLeader(a)
         b.beginClose()
         assertEquals(listOf("C"), group.mirrorEntries().map { it.name })
+    }
+
+    @Test
+    fun `the leader item marks the leader checked and a sibling not checked`() {
+        val a = GameState()
+        val b = GameState()
+        val sources = mutableMapOf<GameState, FakePanelSource>()
+        sources[a] = FakePanelSource("A")
+        sources[b] = FakePanelSource("B")
+        val group = groupOf(a, b, sources = sources)
+        group.setLeader(a)
+        assertTrue(group.leaderItemFor(a).checked)
+        assertFalse(group.leaderItemFor(b).checked)
+    }
+
+    @Test
+    fun `the leader item lists the group's mirror entries`() {
+        val a = GameState()
+        val b = GameState()
+        val sources = mutableMapOf<GameState, FakePanelSource>()
+        sources[a] = FakePanelSource("A")
+        sources[b] = FakePanelSource("B")
+        val group = groupOf(a, b, sources = sources)
+        group.setLeader(a)
+        assertEquals(group.mirrorEntries(), group.leaderItemFor(a).mirrors)
+        val noLeader = groupOf(a, b, sources = sources)
+        assertTrue(noLeader.leaderItemFor(a).mirrors.isEmpty())
+    }
+
+    @Test
+    fun `the leader item's setter hides and shows that sibling's mirror`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B").withUberBar()
+            val group = groupOf(a, b, sources = sources)
+            group.setLeader(a)
+            group.leaderItemFor(a).onSetMirrorShown("B", false)
+            assertTrue(group.siblingUberBars().isEmpty())
+            group.leaderItemFor(a).onSetMirrorShown("B", true)
+            assertEquals(1, group.siblingUberBars().size)
+        }
+
+    @Test
+    fun `the leader item's toggle moves the leader to the tab and back`() {
+        val a = GameState()
+        val b = GameState()
+        val sources = mutableMapOf<GameState, FakePanelSource>()
+        sources[a] = FakePanelSource("A")
+        sources[b] = FakePanelSource("B")
+        val group = groupOf(a, b, sources = sources)
+        group.leaderItemFor(b).onToggle()
+        assertEquals(b, group.leaderTab)
+        group.leaderItemFor(b).onToggle()
+        assertNull(group.leaderTab)
     }
 }
