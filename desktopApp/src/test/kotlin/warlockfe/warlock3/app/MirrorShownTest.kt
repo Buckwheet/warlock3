@@ -299,6 +299,7 @@ class MirrorShownTest {
                     addTab(b, select = false)
                 }
             group.setLeader(a)
+            group.clearMirrorsCollector()
             val job = launch(Dispatchers.Default) { group.mirrorsFlow().collect { } }
             awaitTrue { group.trackedSiblingCount.get() == 1 }
             job.cancel()

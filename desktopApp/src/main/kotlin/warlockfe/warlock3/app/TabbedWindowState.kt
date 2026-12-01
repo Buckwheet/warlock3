@@ -85,7 +85,7 @@ internal class GameWindowGroup(
     private var mirrorsCollector: Job? = null
     private val mirrorScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
-    private fun clearMirrorsCollector() {
+    internal fun clearMirrorsCollector() {
         mirrorsCollector?.cancel()
         mirrorsCollector = null
     }
