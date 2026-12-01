@@ -77,6 +77,12 @@ def exit_code(snapshot, now_ms):
         return EXIT_STALE_OR_MISSING
     return EXIT_OK
 
+def fmt_value(v):
+    """Floats rounded to 2 decimals for the digest; other values are printed as-is."""
+    if isinstance(v, float):
+        return str(round(v, 2))
+    return str(v)
+
 def digest(snapshot, samples, events):
     if snapshot is None:
         return "no snapshot"
@@ -100,8 +106,8 @@ def digest(snapshot, samples, events):
         parts.append("no active alerts")
     if latest:
         parts.append("heap %s/%s fps %s frameMax %s" % (
-            latest.get("heapUsedMb"), latest.get("heapMaxMb"),
-            latest.get("fps"), latest.get("frameMaxMs")))
+            fmt_value(latest.get("heapUsedMb")), fmt_value(latest.get("heapMaxMb")),
+            fmt_value(latest.get("fps")), fmt_value(latest.get("frameMaxMs"))))
     parts.append("new samples: %d (seq range %s-%s)" % (
         len(samples),
         samples[0].get("seq") if samples else None,
