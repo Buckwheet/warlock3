@@ -71,3 +71,5 @@ versions.properties
 # Isolated checkouts Claude Code makes for agents. The rest of .claude is shared
 # project config and stays tracked.
 .claude/worktrees/
+
+__pycache__/
