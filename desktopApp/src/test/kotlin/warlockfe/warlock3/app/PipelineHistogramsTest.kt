@@ -2,11 +2,11 @@ package warlockfe.warlock3.app
 
 import warlockfe.warlock3.compose.ui.window.StreamProfileSnapshot
 import warlockfe.warlock3.wrayth.network.FeedProfileSnapshot
+import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import java.nio.file.Files
 
 class PipelineHistogramsTest {
     private fun feed(
