@@ -433,6 +433,9 @@ internal class TabWindowBounds(
     private val saveLocks = mutableMapOf<String, Mutex>()
     private val lastSaved = mutableMapOf<String, Long>()
 
+    // Each tab whose character this window has restored or resumed: the group's geometry is saved under every one of them.
+    private val members = mutableMapOf<GameState, String>()
+
     private val placed = mutableSetOf<GameState>()
 
     // A lone CLI axis is applied after the platform places the window; keep it until that write lands.
@@ -496,6 +499,7 @@ internal class TabWindowBounds(
             restoringTab = null // and bounds tracking must not retain the closed tab
         }
         latest.keys.filter { it.first === tab }.forEach { saveLatest(it) }
+        members.remove(tab) // a closed tab's character is no longer written with the group's geometry
         latest.keys.removeAll { it.first === tab }
         placed.remove(tab)
         pendingAxes.remove(tab)
@@ -516,6 +520,7 @@ internal class TabWindowBounds(
         load: suspend (String) -> MainWindowBounds?,
     ): RestoredBounds {
         if (tab.closing) return RestoredBounds(null, restoring, null)
+        characterId?.let { members[tab] = it }
         val token = ++restoring
         restoringTab = tab
         val outgoing = owner
@@ -574,6 +579,7 @@ internal class TabWindowBounds(
     ) {
         if (tab.closing) return // teardown owns the tab, and sampling must not restart for it
         if (restored != null && !isCurrent(restored)) return // a later switch already owns the window
+        characterId?.let { members[tab] = it }
         owner = characterId?.let { tab to it }
     }
 
@@ -624,16 +630,19 @@ internal class TabWindowBounds(
 
     /** Serializes saves per character and drops a sample another tab has superseded. */
     private suspend fun saveLatest(owner: BoundsOwner) {
-        saveLock(owner.second).withLock { saveLatestLocked(owner) }
+        // One character lock at a time, in character order: never hold two, so a cold read cannot deadlock against a save.
+        (members.values + owner.second).distinct().sorted().forEach { id ->
+            saveLock(id).withLock { saveLatestLocked(owner, id) }
+        }
     }
 
     /** Writes [owner]'s sample with its character's save lock already held. */
-    private suspend fun saveLatestLocked(owner: BoundsOwner) {
+    private suspend fun saveLatestLocked(owner: BoundsOwner, id: String) {
         val (bounds, seq) = latest[owner] ?: return
-        if (seq <= (lastSaved[owner.second] ?: 0L)) return
+        if (seq <= (lastSaved[id] ?: 0L)) return
         if (bounds.width >= 240 && bounds.height >= 240) {
-            save(owner.second, bounds)
-            lastSaved[owner.second] = seq
+            save(id, bounds)
+            lastSaved[id] = seq
         }
     }
 
@@ -642,6 +651,6 @@ internal class TabWindowBounds(
      * tab's captured resize, not the record it predates.
      */
     private suspend fun flushCharacterLocked(characterId: String) {
-        latest.keys.filter { it.second == characterId }.forEach { saveLatestLocked(it) }
+        latest.keys.filter { it.second == characterId }.forEach { saveLatestLocked(it, characterId) }
     }
 }

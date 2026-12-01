@@ -278,12 +278,12 @@ class WindowGroupTabsTest {
             val (first, second) = List(2) { GameState() }
             val writing = CompletableDeferred<Unit>()
             val release = CompletableDeferred<Unit>()
-            val saved = mutableListOf<MainWindowBounds>()
+            val saved = mutableMapOf<String, MainWindowBounds>()
             val bounds =
-                TabWindowBounds { _, value ->
+                TabWindowBounds { id, value ->
                     writing.complete(Unit)
                     release.await() // the switch's outgoing write, held across the window's close
-                    saved += value
+                    saved[id] = value
                 }
             val group = GameWindowGroup(1, first, bounds).apply { addTab(second, select = false) }
             val a = MainWindowBounds(10, 10, 900, 700)
@@ -306,7 +306,8 @@ class WindowGroupTabsTest {
             }
             switching.join()
             closing.join()
-            assertEquals(listOf(a), saved)
+            assertEquals(a, saved["A"])
+            assertEquals(a, saved["B"])
             assertTrue(groups.isEmpty())
             assertTrue(exited.get())
         }

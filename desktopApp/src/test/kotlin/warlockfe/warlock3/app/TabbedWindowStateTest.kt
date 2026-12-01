@@ -265,10 +265,10 @@ class TabbedWindowStateTest {
             val (first, second) = List(2) { GameState() }
             val started = CompletableDeferred<Unit>()
             val held = CompletableDeferred<Unit>()
-            val writes = mutableListOf<MainWindowBounds>()
+            val writes = mutableListOf<Pair<String, MainWindowBounds>>()
             val bounds =
-                TabWindowBounds { _, value ->
-                    writes += value
+                TabWindowBounds { id, value ->
+                    writes += id to value
                     started.complete(Unit)
                     held.await()
                 }
@@ -281,7 +281,7 @@ class TabbedWindowStateTest {
             bounds.sample((first to "A") to resized) // a resize while the outgoing tab's write is held
             held.complete(Unit)
             switching.join()
-            assertEquals(listOf(old), writes)
+            assertEquals(listOf("A" to old, "B" to old), writes)
             assertEquals(old, bounds.restore(first, "A") { null }.bounds) // its retained geometry is still its own
         }
 
@@ -829,5 +829,62 @@ class TabbedWindowStateTest {
                     observer.cancelAndJoin()
                 }
             }
+        }
+
+    @Test
+    fun `a drag on the active tab is saved under every member character`() =
+        runBlocking {
+            val (first, second) = List(2) { GameState() }
+            val saved = mutableMapOf<String, MainWindowBounds>()
+            val bounds = TabWindowBounds { id, value -> saved[id] = value }
+            bounds.restore(first, "A") { null }
+            bounds.resume(first, "A")
+            bounds.restore(second, "B") { null }
+            bounds.resume(second, "B")
+            val g = MainWindowBounds(10, 10, 900, 700)
+            bounds.sample((second to "B") to g)
+            bounds.flush((second to "B") to g)
+            assertEquals(g, saved["A"])
+            assertEquals(g, saved["B"])
+            assertFalse(saved.containsKey("C"))
+        }
+
+    @Test
+    fun `two tabs on one character save that character once per sample`() =
+        runBlocking {
+            val (first, second) = List(2) { GameState() }
+            val writes = mutableListOf<Pair<String, MainWindowBounds>>()
+            val bounds = TabWindowBounds { id, value -> writes += id to value }
+            bounds.restore(first, "A") { null }
+            bounds.resume(first, "A")
+            bounds.restore(second, "A") { null }
+            bounds.resume(second, "A")
+            val g = MainWindowBounds(10, 10, 900, 700)
+            bounds.sample((second to "A") to g)
+            bounds.flush((second to "A") to g)
+            assertEquals(1, writes.count { it.first == "A" })
+        }
+
+    @Test
+    fun `a closed tab's character is no longer written`() =
+        runBlocking {
+            val (first, second) = List(2) { GameState() }
+            val saved = mutableMapOf<String, MainWindowBounds>()
+            val bounds = TabWindowBounds { id, value -> saved[id] = value }
+            bounds.restore(first, "A") { null }
+            bounds.resume(first, "A")
+            bounds.restore(second, "B") { null }
+            bounds.resume(second, "B")
+            val g = MainWindowBounds(10, 10, 900, 700)
+            bounds.sample((second to "B") to g)
+            bounds.flush((second to "B") to g)
+            assertEquals(g, saved["B"])
+            bounds.forget(second)
+            bounds.resume(first, "A")
+            val newer = MainWindowBounds(20, 20, 1000, 800)
+            bounds.sample((first to "A") to newer)
+            bounds.flush((first to "A") to newer)
+            assertEquals(newer, saved["A"])
+            assertEquals(g, saved["B"])
         }
 }
