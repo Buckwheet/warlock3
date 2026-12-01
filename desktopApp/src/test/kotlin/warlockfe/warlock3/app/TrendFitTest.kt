@@ -62,4 +62,39 @@ class TrendFitTest {
         assertEquals(3.0, window.first())
         assertEquals(5.0, window.last())
     }
+
+    @Test
+    fun `the span is the newest minus the oldest retained timestamp`() {
+        val window = TrendWindow(3)
+        window.add(0.0, 1.0)
+        window.add(10.0, 2.0)
+        window.add(20.0, 3.0)
+        window.add(30.0, 4.0)
+        assertEquals(20.0, window.spanMs())
+    }
+
+    @Test
+    fun `a window of two points spans their difference`() {
+        val window = TrendWindow(3)
+        window.add(5.0, 1.0)
+        window.add(12.0, 2.0)
+        assertEquals(7.0, window.spanMs())
+    }
+
+    @Test
+    fun `a window of one point has span 0`() {
+        val window = TrendWindow(3)
+        window.add(5.0, 1.0)
+        assertEquals(0.0, window.spanMs())
+    }
+
+    @Test
+    fun `the ticket's ASSUMED floors and window sizes are pinned`() {
+        assertEquals(20.0, AlertThresholds.LEAK_MIN_RISE_MB)
+        assertEquals(600_000L, AlertThresholds.LEAK_MIN_SPAN_MS)
+        assertEquals(180, AlertThresholds.LEAK_WINDOW_SAMPLES)
+        assertEquals(20.0, AlertThresholds.THREADS_MIN_RISE)
+        assertEquals(600_000L, AlertThresholds.THREADS_MIN_SPAN_MS)
+        assertEquals(180, AlertThresholds.THREADS_WINDOW_SAMPLES)
+    }
 }
