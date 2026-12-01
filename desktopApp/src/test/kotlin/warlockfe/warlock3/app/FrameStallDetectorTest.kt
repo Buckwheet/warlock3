@@ -489,6 +489,19 @@ class FrameStallDetectorTest {
         assertEquals(0, idle)
     }
 
+    @Test
+    fun `a native loop top frame at exactly 250 ms is idle`() {
+        var now = 0L
+        var idle = 0
+        val detector = FrameStallDetector(mainThread = { IdleLoopThread() }, onIdleGap = { idle++ }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNull(event)
+        assertEquals(1, idle)
+    }
+
     private class IdleLoopThread : Thread("main") {
         override fun getStackTrace(): Array<StackTraceElement> =
             arrayOf(
