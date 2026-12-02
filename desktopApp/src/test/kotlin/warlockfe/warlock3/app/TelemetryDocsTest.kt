@@ -76,4 +76,29 @@ class TelemetryDocsTest {
     fun `the guide lists no snapshot field the writer does not emit`() {
         assertEquals(emptySet(), guideFields() - writerFields())
     }
+
+    @Test
+    fun `the guide lists uncaught_exception once as an event kind`() {
+        val section = guideSection("## 5. Event kinds")
+        assertEquals(1, Regex("`uncaught_exception`").findAll(section).count())
+    }
+
+    @Test
+    fun `the guide does not list the uncaught_exceptions counter as an event kind`() {
+        val section = guideSection("## 5. Event kinds")
+        assertTrue(!section.contains("- `uncaught_exceptions`"))
+    }
+
+    @Test
+    fun `the guide documents the uncaught_exceptions counter in section 4`() {
+        val section = guideSection("## 4. Snapshot top-level fields")
+        assertTrue(section.contains("### G. Uncaught exception counter"))
+        assertTrue(section.contains("uncaught_exceptions"))
+    }
+
+    @Test
+    fun `the alert-code section does not mention the uncaught counter`() {
+        val section = guideSection("## 6. Alert codes")
+        assertTrue(!section.contains("uncaught_exceptions"))
+    }
 }

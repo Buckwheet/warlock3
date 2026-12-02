@@ -73,6 +73,10 @@ Implemented in `A11yGauges.kt` (`desktopApp/src/main/kotlin/warlockfe/warlock3/a
 
 Written by `PipelineHistograms.kt:25` and `TelemetrySink.kt:97`. `metrics["frame_gap_idle"]` counts frame gaps that were idle rather than stalls: a gap longer than 30 s (`AlertThresholds.FRAME_IDLE_GAP_MS`), or a gap of at least 250 ms whose captured main-thread stack has the native event loop (`NativeTaoBridge.nativeRunBlocking`) as its top frame. Such a gap emits no `frame_stall` event. Read it as "the window was not drawing", not as a stall.
 
+### G. Uncaught exception counter (metric)
+
+`metrics["uncaught_exceptions"]` counts uncaught exceptions past the first 3 in a run (`UNCAUGHT_EVENT_LIMIT`). Those write no event. Counted by `RecorderUncaughtSink` (`TelemetrySink.kt`) through `UncaughtExceptionTelemetry` (`UncaughtExceptionTelemetry.kt`).
+
 ## 5. Event kinds
 
 `events.jsonl` carries one JSON object per line. Each object's body is the event's payload; the header fields (`schemaVersion`, `pid`, `runId`, `seq`, `tsEpochMs`, `tsIso`) come from the standard header. Every `kind` the code writes:
@@ -86,6 +90,7 @@ Written by `PipelineHistograms.kt:25` and `TelemetrySink.kt:97`. `metrics["frame
 - `feed_report` — `TelemetrySink.kt:84`. Written on each feed profile report; body keys from `toTelemetryBody()`.
 - `feed_stall` — `TelemetrySink.kt:89`. Written on a feed stall; body keys from `toTelemetryBody()`.
 - `frame_stall` — `TelemetrySink.kt:95`. Written on a frame stall; body keys from `toTelemetryBody()`. Not written for a gap over 30 s, or a gap whose innermost main-thread frame is the native event loop; those increment `frame_gap_idle` and emit no event.
+- `uncaught_exception` — written by `UncaughtExceptionTelemetry` on an uncaught exception, while telemetry runs (`--profile` or Help -> Performance). Body: `thread`, `exceptionClass`, `message` (at most 300 characters), `stackTop` (at most 25 frames), `causeChain` (at most 5 causes, each with `class` and `firstFrame`), `atMs`, `focusedWindowName` and `activeTab` when known, `selection` (counts and serials only) when a selection controller is reachable. At most 3 events per run; the first also requests one diagnostics bundle (trigger `UNCAUGHT_EXCEPTION`).
 
 `samples.jsonl` is a separate stream; its records are not events and are not listed here.
 
