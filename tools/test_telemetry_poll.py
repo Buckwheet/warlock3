@@ -159,22 +159,23 @@ class DigestTest(unittest.TestCase):
         self.assertIn("no active alerts", text)
         self.assertNotIn("critical", text)
 
-    def test_digest_rounds_float_fps_to_two_decimals(self):
+    def test_digest_rounds_float_fps_to_one_decimal(self):
         snap = make_snapshot(latest={"runId": 1, "pid": 123, "heapUsedMb": 128, "heapMaxMb": 512, "fps": 222.27265341758653, "frameMaxMs": 33})
         text = telemetry_poll.digest(snap, [sample(1)], [])
-        self.assertIn("fps 222.27 frameMax 33", text)
-        self.assertNotIn("222.2726", text)
+        self.assertIn("fps 222.3 frameMax 33", text)
+        self.assertNotIn("222.27", text)
 
-    def test_digest_rounds_float_frame_max_to_two_decimals(self):
+    def test_digest_rounds_float_frame_max_to_one_decimal(self):
         snap = make_snapshot(latest={"runId": 1, "pid": 123, "heapUsedMb": 128, "heapMaxMb": 512, "fps": 60, "frameMaxMs": 33.456})
         text = telemetry_poll.digest(snap, [sample(1)], [])
-        self.assertIn("frameMax 33.46", text)
+        self.assertIn("frameMax 33.5", text)
         self.assertNotIn("33.456", text)
+        self.assertNotIn("33.46", text)
 
-    def test_digest_rounds_at_the_second_decimal_boundary(self):
+    def test_digest_rounds_float_fps_at_one_to_one_decimal(self):
         snap = make_snapshot(latest={"runId": 1, "pid": 123, "heapUsedMb": 128, "heapMaxMb": 512, "fps": 1.239, "frameMaxMs": 33})
         text = telemetry_poll.digest(snap, [sample(1)], [])
-        self.assertIn("fps 1.24 ", text)
+        self.assertIn("fps 1.2 ", text)
         self.assertNotIn("1.239", text)
         snap = make_snapshot(latest={"runId": 1, "pid": 123, "heapUsedMb": 128, "heapMaxMb": 512, "fps": 1.2, "frameMaxMs": 33})
         text = telemetry_poll.digest(snap, [sample(1)], [])
@@ -186,11 +187,23 @@ class DigestTest(unittest.TestCase):
         self.assertIn("fps 60 frameMax 33", text)
         self.assertNotIn("60.0", text)
 
-    def test_digest_rounds_float_heap_to_two_decimals(self):
+    def test_digest_rounds_float_heap_to_one_decimal(self):
         snap = make_snapshot(latest={"runId": 1, "pid": 123, "heapUsedMb": 127.999, "heapMaxMb": 512, "fps": 60, "frameMaxMs": 33})
         text = telemetry_poll.digest(snap, [sample(1)], [])
         self.assertIn("heap 128.0/512", text)
         self.assertNotIn("127.999", text)
+
+    def test_digest_rounds_fps_below_one_to_two_decimals(self):
+        snap = make_snapshot(latest={"runId": 1, "pid": 123, "heapUsedMb": 128, "heapMaxMb": 512, "fps": 0.456, "frameMaxMs": 33})
+        text = telemetry_poll.digest(snap, [sample(1)], [])
+        self.assertIn("fps 0.46 frameMax 33", text)
+        self.assertNotIn("0.456", text)
+
+    def test_digest_rounds_fps_at_one_up_to_one_decimal(self):
+        snap = make_snapshot(latest={"runId": 1, "pid": 123, "heapUsedMb": 128, "heapMaxMb": 512, "fps": 1.04, "frameMaxMs": 33})
+        text = telemetry_poll.digest(snap, [sample(1)], [])
+        self.assertIn("fps 1.0 ", text)
+        self.assertNotIn("1.04", text)
 
 class MainTest(unittest.TestCase):
     def test_main_second_call_prints_only_new_samples(self):

@@ -79,9 +79,9 @@ def exit_code(snapshot, now_ms):
     return EXIT_OK
 
 def fmt_value(v):
-    """Floats rounded to 2 decimals for the digest; other values are printed as-is."""
+    """Floats rounded to 1 decimal, or 2 below 1 so small values keep their digits; other values are printed as-is."""
     if isinstance(v, float):
-        return str(round(v, 2))
+        return str(round(v, 2 if v < 1 else 1))
     return str(v)
 
 NAMED_KINDS = ("alert", "frame_stall", "diag_captured")
