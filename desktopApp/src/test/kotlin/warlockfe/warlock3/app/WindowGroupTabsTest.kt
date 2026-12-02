@@ -2525,4 +2525,18 @@ class WindowGroupTabsTest {
                 }
             }
         }
+
+    @Test
+    fun `tabs added without selecting append in order and leave the first tab active`() =
+        runBlocking {
+            val first = GameState()
+            val group = GameWindowGroup(1, first, TabWindowBounds { _, _ -> })
+            val added = List(3) { newTabGameState() }
+            added.forEach { group.addTab(it, select = false) }
+            assertEquals(listOf(first) + added, group.tabs.toList())
+            assertSame(first, group.activeTab)
+            group.selectTab(added[1])
+            assertSame(added[1], group.activeTab)
+            assertEquals(listOf(first) + added, group.tabs.toList())
+        }
 }
