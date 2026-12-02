@@ -33,10 +33,19 @@ kotlin {
     }
     android {
         namespace = "warlockfe.warlock3.compose"
-        compileSdk =
-            libs.versions.compileSdk
-                .get()
-                .toInt()
+        compileSdk {
+            version =
+                release(
+                    libs.versions.compileSdk
+                        .get()
+                        .toInt(),
+                ) {
+                    minorApiLevel =
+                        libs.versions.compileSdkMinor
+                            .get()
+                            .toInt()
+                }
+        }
         minSdk =
             libs.versions.minSdk
                 .get()
@@ -86,6 +95,11 @@ kotlin {
             implementation(project(":scripting"))
 
             implementation(libs.kotlinx.serialization.json)
+            implementation(libs.kotlinx.datetime)
+            implementation(libs.kermit)
+            // The HTTP client AppContainer builds for the MUD Mobile integration
+            implementation(libs.ktor.client.core)
+            implementation(libs.ktor.client.cio)
 
             // Compose
             api(libs.compose.components.resources)
@@ -128,17 +142,19 @@ kotlin {
         }
 
         jvmTest.dependencies {
-            // The host's Skia/desktop runtime, for the tests that drive a real ImageComposeScene
-            // (the library compilation doesn't bundle the skiko native lib).
-            implementation(compose.desktop.currentOs)
+            // The Skia runtime for the tests that drive a real ImageComposeScene: the desktop ui
+            // artifact brings skiko's native libraries for every OS.
+            implementation(libs.compose.ui)
+            implementation(libs.compose.foundation)
             implementation(libs.compose.ui.test)
         }
 
         getByName("jvmBenchmark").dependencies {
             implementation(libs.kotlinx.benchmark.runtime)
-            // The host's Skia/desktop runtime, so TextMeasurer-based text-layout benchmarks can run
-            // (the library compilation doesn't bundle the skiko native lib).
-            implementation(compose.desktop.currentOs)
+            // The Skia runtime, so TextMeasurer-based text-layout benchmarks can run: the desktop
+            // ui artifact brings skiko's native libraries for every OS.
+            implementation(libs.compose.ui)
+            implementation(libs.compose.foundation)
         }
 
         getByName("commonJvmAndroidMain") {
@@ -158,7 +174,7 @@ kotlin {
             implementation(libs.compose.docking.jewel)
             // Tao-backed windows and dialogs (no AWT), styled from the Jewel theme (WarlockWindowChrome).
             implementation(libs.nucleus.application)
-            implementation(libs.nucleus.decorated.window.tao)
+            implementation(libs.nucleus.window.runtime)
             // Jewel references AllIconsKeys (e.g. ComboBox chevron) but its standalone POM
             // does not pull the platform icons jar, so the SVG resources have to be added
             // explicitly or every IntelliJ-icon-keyed Icon renders as a magenta placeholder.

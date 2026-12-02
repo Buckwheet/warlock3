@@ -445,7 +445,7 @@ internal class WindowGroupActions(
     fun closeGroup(group: GameWindowGroup) = scope.launch { closeMutex.withLock { closer.closeGroup(group, ::closeConnection) } }
 }
 
-internal fun newTabGameState(): GameState = GameState().apply { autoConnectAttempted = true }
+internal fun newTabGameState(): GameState = GameState(startupConnection = null)
 
 /** A window's geometry belongs to one tab of one character: two tabs on the same character are distinct. */
 internal typealias BoundsOwner = Pair<GameState, String>
@@ -454,7 +454,7 @@ internal typealias BoundsOwner = Pair<GameState, String>
  * A restore's outcome and claim on the window: geometry is applied only while [token] is the latest, so a switch or close supersedes an
  * older restore, even one suspended in the outgoing save.
  */
-internal class RestoredBounds internal constructor(
+internal class RestoredTabBounds internal constructor(
     val bounds: MainWindowBounds?,
     internal val token: Long,
     /** The launch overrides this restore offers; null once its tab has taken the window. */
@@ -564,8 +564,8 @@ internal class TabWindowBounds(
         characterId: String?,
         geometry: () -> WindowBounds? = { null },
         load: suspend (String) -> MainWindowBounds?,
-    ): RestoredBounds {
-        if (tab.closing) return RestoredBounds(null, restoring, null)
+    ): RestoredTabBounds {
+        if (tab.closing) return RestoredTabBounds(null, restoring, null)
         characterId?.let { members[tab] = it }
         val token = ++restoring
         restoringTab = tab
@@ -585,7 +585,7 @@ internal class TabWindowBounds(
         owner = null // stop sampling before the write can suspend
         outgoing?.let { withContext(NonCancellable) { saveLatest(it) } }
         currentCoroutineContext().ensureActive()
-        if (token != restoring) return RestoredBounds(null, token, null) // a later restore claimed the window
+        if (token != restoring) return RestoredTabBounds(null, token, null) // a later restore claimed the window
         // A retired tab's save may still be writing this character's record; read behind that lock.
         val restored =
             characterId?.let { id ->
@@ -595,9 +595,9 @@ internal class TabWindowBounds(
                 }
             }
         currentCoroutineContext().ensureActive()
-        if (token != restoring) return RestoredBounds(null, token, null)
+        if (token != restoring) return RestoredTabBounds(null, token, null)
         // Its launch geometry is offered with the restore; only the caller's commit consumes it.
-        return RestoredBounds(
+        return RestoredTabBounds(
             restored,
             token,
             launchBoundsFor(tab),
@@ -607,7 +607,7 @@ internal class TabWindowBounds(
     }
 
     /** True while [restored] is the restore the window is still waiting for, and its tab still may take it. */
-    fun isCurrent(restored: RestoredBounds): Boolean = restored.token == restoring && restoringTab?.closing != true
+    fun isCurrent(restored: RestoredTabBounds): Boolean = restored.token == restoring && restoringTab?.closing != true
 
     /** The record a placed window's capture can form: both position axes known. */
     private fun WindowBounds.asSavedBounds(): MainWindowBounds? {
@@ -621,7 +621,7 @@ internal class TabWindowBounds(
     fun resume(
         tab: GameState,
         characterId: String?,
-        restored: RestoredBounds? = null,
+        restored: RestoredTabBounds? = null,
     ) {
         if (tab.closing) return // teardown owns the tab, and sampling must not restart for it
         if (restored != null && !isCurrent(restored)) return // a later switch already owns the window
@@ -635,7 +635,7 @@ internal class TabWindowBounds(
      */
     fun commit(
         tab: GameState,
-        restored: RestoredBounds,
+        restored: RestoredTabBounds,
         isActive: () -> Boolean,
         characterId: String? = null,
         pendingAxis: WindowBounds? = null,

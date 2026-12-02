@@ -15,10 +15,19 @@ kotlin {
     jvm()
     android {
         namespace = "warlockfe.warlock3.telnet"
-        compileSdk =
-            libs.versions.compileSdk
-                .get()
-                .toInt()
+        compileSdk {
+            version =
+                release(
+                    libs.versions.compileSdk
+                        .get()
+                        .toInt(),
+                ) {
+                    minorApiLevel =
+                        libs.versions.compileSdkMinor
+                            .get()
+                            .toInt()
+                }
+        }
         minSdk =
             libs.versions.minSdk
                 .get()
@@ -58,11 +67,10 @@ kotlin {
     sourceSets {
         commonMain.dependencies {
             implementation(project(":core"))
-            // Only for the plain/TLS socket helpers (openPlainSocket / openTLSSocket), which carry
-            // the per-platform TLS implementations. The Wrayth protocol itself is not used here.
-            implementation(project(":wrayth"))
             implementation(libs.kotlinx.coroutines.core)
             implementation(libs.ktor.network)
+            implementation(libs.kermit)
+            implementation(libs.kotlinx.serialization.json)
         }
 
         commonTest.dependencies {

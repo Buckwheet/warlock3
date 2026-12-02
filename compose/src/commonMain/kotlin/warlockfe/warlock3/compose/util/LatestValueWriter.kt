@@ -2,6 +2,8 @@ package warlockfe.warlock3.compose.util
 
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 /**
  * Writes the latest value it has been given, one write at a time.
@@ -12,33 +14,43 @@ import kotlinx.coroutines.sync.withLock
  * writes that finish out of order leave the older version in the store with nothing to correct it,
  * and the user sees their most recent change quietly reverted.
  *
- * Nothing here replays a value once it has been written: a successful save clears it, so a later
- * flush cannot put an older value back over a newer one another owner stored in the meantime. A
- * failed save leaves it pending, so a flush still stores what the failed write dropped. The save
- * reports whether the value actually reached storage; a returned call is not evidence of a write,
- * because SQLite failures are reported to the user rather than thrown.
+ * A value is dropped once it has been written, unless a newer one was recorded meanwhile, so a
+ * flush with nothing new writes nothing. A failed write keeps it, for the next flush to retry.
+ *
+ * [record] and [flush] may be called from any thread, but [flush] runs [save] on the caller's, so a
+ * value that has to be read on a particular thread has to be flushed there.
  */
+@OptIn(ExperimentalAtomicApi::class)
 internal class LatestValueWriter<T : Any>(
-    private val save: suspend (T) -> Boolean,
+    private val save: suspend (T) -> Unit,
 ) {
+    // Each recorded value gets a box of its own, so a flush clears exactly the value it wrote, even
+    // when the same value is recorded again while it is being written.
+    private class Pending<T>(
+        val value: T,
+    )
+
     private val mutex = Mutex()
-    private var pending: T? = null
+    private val pending = AtomicReference<Pending<T>?>(null)
 
     /** Records [value] as the latest and writes it, waiting for any write already in flight. */
-    suspend fun write(value: T): Boolean {
-        pending = value
-        return flush()
+    suspend fun write(value: T) {
+        record(value)
+        flush()
     }
 
-    /** Writes the latest value, if one has been recorded; true when nothing is left unwritten. */
-    suspend fun flush(): Boolean {
+    /** Records [value] as the latest without writing it, for a later [write] or [flush] to write. */
+    fun record(value: T) {
+        pending.store(Pending(value))
+    }
+
+    /** Writes the latest value, if one has been recorded since the last write. */
+    suspend fun flush() {
         mutex.withLock {
-            val value = pending ?: return true
-            // Keep the value a failure leaves behind: the store holds the older version until a later flush retries.
-            if (!save(value)) return false
-            // Written: keep a newer value a queued write recorded meanwhile, but do not replay this one on a later flush.
-            if (pending === value) pending = null
-            return true
+            val latest = pending.load() ?: return
+            save(latest.value)
+            // Unless a newer value arrived while this one was being written.
+            pending.compareAndSet(latest, null)
         }
     }
 }

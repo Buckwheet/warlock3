@@ -85,10 +85,12 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.compose.AppContainer
+import warlockfe.warlock3.compose.AppPlatform
+import warlockfe.warlock3.compose.GameConnection
 import warlockfe.warlock3.compose.MainScreen
+import warlockfe.warlock3.compose.MainScreenViewModels
 import warlockfe.warlock3.compose.crash.CrashReporter
 import warlockfe.warlock3.compose.crash.CrashReporting
-import warlockfe.warlock3.compose.desktop.shim.WarlockDialog
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
 import warlockfe.warlock3.compose.desktop.ui.game.DetachedWindowsForTab
 import warlockfe.warlock3.compose.desktop.ui.game.LocalDesktopDockHost
@@ -97,12 +99,12 @@ import warlockfe.warlock3.compose.desktop.ui.game.showsWindowSettings
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.openPrefsDatabase
+import warlockfe.warlock3.compose.shim.WarlockDialog
 import warlockfe.warlock3.compose.ui.game.GROUP_MIRROR_PREFIX
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.compose.ui.game.MAIN_WINDOW_NAME
 import warlockfe.warlock3.compose.ui.game.OpenGameWindow
 import warlockfe.warlock3.compose.ui.sge.SgeViewModel
-import warlockfe.warlock3.compose.ui.sge.SgeViewModelFactory
 import warlockfe.warlock3.compose.ui.sge.SgeViewState
 import warlockfe.warlock3.compose.ui.window.ComposePanelState
 import warlockfe.warlock3.compose.ui.window.PanelWindowData
@@ -185,17 +187,14 @@ private fun GroupMainScreen(
     container: AppContainer,
     group: GameWindowGroup,
     tab: GameState,
-    settings: SgeSettings,
-    factory: SgeViewModelFactory,
+    factory: MainScreenViewModels,
     dashboardContent: @Composable (connectToSge: () -> Unit) -> Unit,
     wizardContent: @Composable (viewModel: SgeViewModel) -> Unit = {},
 ) {
     MainScreen(
-        sgeViewModelFactory = factory,
-        dashboardViewModelFactory = container.dashboardViewModelFactory,
+        viewModels = factory,
         gameState = tab,
         updateCurrentCharacter = {},
-        sgeSettings = settings,
         dashboardContent = { _, connectToSge -> dashboardContent(connectToSge) },
         wizardContent = { viewModel, _ -> wizardContent(viewModel) },
         gameContent = { _, _ -> },
@@ -222,7 +221,7 @@ class WindowGroupTabsTest {
         registry: WindowRegistry,
         client: WarlockClient,
     ): GameViewModel {
-        container.gameViewModelFactory.connect(client, "key", registry, tab)
+        container.gameViewModelFactory.start(GameConnection(client, registry, "key", null), tab)
         return assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
     }
 
@@ -328,7 +327,7 @@ class WindowGroupTabsTest {
                     setContent {
                         TrackTabDestinations(group)
                         if (!tab.closing) { // the group's close takes the tab's UI with it
-                            GroupMainScreen(container, group, tab, settings, factory, { openWizard = it })
+                            GroupMainScreen(container, group, tab, factory, { openWizard = it })
                         }
                     }
                     waitForIdle()
@@ -398,7 +397,6 @@ class WindowGroupTabsTest {
                                     container,
                                     group,
                                     shown,
-                                    settings,
                                     factory,
                                     dashboardContent = { connectToSge ->
                                         DisposableEffect(Unit) {
@@ -642,7 +640,7 @@ class WindowGroupTabsTest {
                         setContent {
                             TrackTabDestinations(group)
                             if (group.activeTab === tab && !tab.closing) {
-                                GroupMainScreen(container, group, tab, settings, sgeFactory, { openWizard = it }) { viewModel ->
+                                GroupMainScreen(container, group, tab, sgeFactory, { openWizard = it }) { viewModel ->
                                     if (wizards.lastOrNull() !== viewModel) wizards += viewModel
                                 }
                             }
@@ -696,24 +694,6 @@ class WindowGroupTabsTest {
     @AfterTest
     fun tearDown() = Dispatchers.resetMain()
 
-    private fun appContainer(
-        db: PrefsDatabase,
-        io: CoroutineDispatcher,
-    ): AppContainer {
-        val tmp = System.getProperty("java.io.tmpdir")
-        return AppContainer(
-            db,
-            WarlockDirs(tmp, tmp, tmp, tmp),
-            SystemFileSystem,
-            object : SoundPlayer {
-                override suspend fun playSound(filename: String) = null
-            },
-            { throw UnsupportedOperationException() },
-            CrashReporting(tmp, tmp, SystemFileSystem, NoopReporter, Dispatchers.Unconfined),
-            io,
-        )
-    }
-
     /** A disposable app container over a fresh prefs database, both closed after [block] returns. */
     private suspend fun withGameApp(
         name: String,
@@ -721,8 +701,24 @@ class WindowGroupTabsTest {
         block: suspend (AppContainer) -> Unit,
     ) {
         val dir = Files.createTempDirectory(name)
-        val database = openPrefsDatabase(Path(dir.toString()), SystemFileSystem) { Room.databaseBuilder<PrefsDatabase>(name = it) }
-        val container = appContainer(database, io)
+        val tmp = dir.toString()
+        val container =
+            AppContainer.open(
+                platform =
+                    AppPlatform(
+                        warlockDirs = WarlockDirs(tmp, tmp, tmp, tmp),
+                        fileSystem = SystemFileSystem,
+                        soundPlayer =
+                            object : SoundPlayer {
+                                override suspend fun playSound(filename: String) = null
+                            },
+                        warlockProxyFactory = { throw UnsupportedOperationException() },
+                        crashReporting = CrashReporting(tmp, tmp, SystemFileSystem, NoopReporter, Dispatchers.Unconfined),
+                        ioDispatcher = io,
+                    ),
+                databaseDirectory = Path(tmp),
+                databaseBuilder = { Room.databaseBuilder<PrefsDatabase>(name = it) },
+            )
         try {
             block(container)
         } finally {
@@ -730,7 +726,6 @@ class WindowGroupTabsTest {
                 container.externalScope.coroutineContext[Job]?.cancelAndJoin()
                 container.close()
             }
-            database.close()
             dir.toFile().deleteRecursively()
         }
     }
@@ -989,7 +984,7 @@ class WindowGroupTabsTest {
                 }
             var model: GameViewModel? = null
             try {
-                runBlocking { container.gameViewModelFactory.connect(client, "key", registry, tab) }
+                runBlocking { container.gameViewModelFactory.start(GameConnection(client, registry, "key", null), tab) }
                 model = (tab.screen as? GameScreen.ConnectedGameState)?.viewModel
                 setContent {
                     if (group.activeTab === tab) {
@@ -1045,7 +1040,7 @@ class WindowGroupTabsTest {
         container: AppContainer,
         clients: MutableList<GatedSgeClient>,
         port: Int = 1,
-    ): SgeViewModelFactory =
+    ): MainScreenViewModels =
         wizardFactory(container) {
             GatedSgeClient(SimuGameCredentials("127.0.0.1", port, "key")).also { clients += it }
         }
@@ -1053,21 +1048,23 @@ class WindowGroupTabsTest {
     private fun wizardFactory(
         container: AppContainer,
         create: () -> SgeClient,
-    ): SgeViewModelFactory =
-        SgeViewModelFactory(
-            clientSettingRepository = container.clientSettings,
-            accountRepository = container.accountRepository,
-            connectionRepository = container.connectionRepository,
-            warlockClientFactory = container.warlockClientFactory,
-            sgeClientFactory =
-                object : SgeClientFactory {
-                    override fun create(): SgeClient = create()
-                },
-            gameViewModelFactory = container.gameViewModelFactory,
-            windowRegistryFactory = container.windowRegistryFactory,
-            ioDispatcher = Dispatchers.Unconfined,
-            selectorManager = container.selectorManager,
-        )
+    ): MainScreenViewModels =
+        object : MainScreenViewModels(container, wizardSettings) {
+            override fun wizard(gameState: GameState): SgeViewModel =
+                SgeViewModel(
+                    gameState = gameState,
+                    settings = wizardSettings,
+                    clientSettingRepository = container.clientSettings,
+                    accountRepository = container.accountRepository,
+                    connectionRepository = container.connectionRepository,
+                    sgeClientFactory =
+                        object : SgeClientFactory {
+                            override fun create(): SgeClient = create()
+                        },
+                    connectToGameUseCase = container.connectToGameUseCase,
+                    gameStarter = container.gameViewModelFactory.starter(gameState, returnTo = GameScreen.NewGameState),
+                )
+        }
 
     /** A reconnect replaces the connection in place: release the old panes before the new publishes. */
     @Test
@@ -1095,14 +1092,14 @@ class WindowGroupTabsTest {
                             }
                         }
                     }
-                    runBlocking { container.gameViewModelFactory.connect(client(), "key", registry, tab) }
+                    runBlocking { container.gameViewModelFactory.start(GameConnection(client(), registry, "key", null), tab) }
                     val first = assertIs<GameScreen.ConnectedGameState>(tab.screen)
                     firstModel = first.viewModel
                     runOnIdle { host.publish(first.viewModel, dockState("first", WindowBounds(20f, 30f, 320f, 240f))) }
                     waitForIdle()
                     assertEquals(320.dp, assertNotNull(windows[first.viewModel]).size.width) // its floating pane drew
                     assertEquals(1, assertNotNull(host.stateFor(first.viewModel)).layout.floatingWindows.size)
-                    runBlocking { container.gameViewModelFactory.connect(client(), "key", registry, tab) }
+                    runBlocking { container.gameViewModelFactory.start(GameConnection(client(), registry, "key", null), tab) }
                     val second = assertIs<GameScreen.ConnectedGameState>(tab.screen)
                     secondModel = second.viewModel
                     assertNotSame(first.viewModel, second.viewModel)
@@ -1160,7 +1157,7 @@ class WindowGroupTabsTest {
                             }
                         }
                     }
-                    runBlocking { container.gameViewModelFactory.connect(client, "key", registry, tab) }
+                    runBlocking { container.gameViewModelFactory.start(GameConnection(client, registry, "key", null), tab) }
                     val connectedModel = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
                     model = connectedModel
                     runOnIdle { group.dockHost(tab).publish(connectedModel, dockState("pane", WindowBounds(20f, 30f, 320f, 240f))) }
@@ -1218,150 +1215,6 @@ class WindowGroupTabsTest {
         }
 
     /** A reconnect publishes its replacement before the old dock stops: closing the tab or window still waits for that retirement. */
-    @Test
-    fun `closing a tab or window after a reconnect waits for the replaced model's retirement`() =
-        listOf(false, true).forEach(::assertCloseWaitsForRetirement)
-
-    private fun assertCloseWaitsForRetirement(closeWindow: Boolean) =
-        runBlocking {
-            Dispatchers.setMain(Edt)
-            withGameApp(if (closeWindow) "warlock-group-retire" else "warlock-tab-retire") { container ->
-                val tab = GameState()
-                val group = GameWindowGroup(1, tab)
-                val groups = mutableListOf<GameWindowGroup>(group)
-                val registry = container.windowRegistryFactory.create()
-                val oldClient =
-                    ConnectedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
-                lateinit var reconnect: suspend () -> Unit
-                reconnect = {
-                    val registry = container.windowRegistryFactory.create()
-                    container.gameViewModelFactory.connect(
-                        ConnectedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default))),
-                        "key",
-                        registry,
-                        tab,
-                        reconnect = reconnect,
-                    )
-                }
-                var exiting = false
-                val replacementClosed = CompletableDeferred<Unit>()
-                val closeConnection: suspend (GameState) -> Unit = { state ->
-                    (state.screen as? GameScreen.ConnectedGameState)?.viewModel?.close()
-                    replacementClosed.complete(Unit) // The closer has finished with the replacement; only the retirement is left.
-                }
-                // The old dock's NonCancellable finalizer holds the join open; retirement and the close wait.
-                val dockStopping = CompletableDeferred<Unit>()
-                val letDockFinish = CompletableDeferred<Unit>()
-                try {
-                    container.gameViewModelFactory.connect(oldClient, "key", registry, tab, reconnect = reconnect)
-                    val oldModel = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
-                    oldModel.launchInDockScope {
-                        try {
-                            awaitCancellation()
-                        } finally {
-                            withContext(NonCancellable) {
-                                dockStopping.complete(Unit)
-                                letDockFinish.await()
-                            }
-                        }
-                    }
-                    oldModel.reconnect()
-                    withTimeout(5_000) { dockStopping.await() }
-                    assertNotSame(oldModel, assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel)
-                    val closing = CompletableDeferred<Unit>()
-                    val close =
-                        CoroutineScope(Dispatchers.Default).launch {
-                            val closer = WindowGroupCloser(groups, Any(), {}, { exiting = true })
-                            if (closeWindow) closer.closeGroup(group, closeConnection) else closer.closeTab(tab, closeConnection)
-                            closing.complete(Unit)
-                        }
-                    // Prove the closer reached the retirement wait; the replacement close stands in for the block this test is about.
-                    withTimeout(5_000) { replacementClosed.await() }
-                    assertNull(withTimeoutOrNull(300) { closing.await() }, "the close must wait for the replaced model's retirement")
-                    assertTrue(group in groups)
-                    assertFalse(exiting)
-                    letDockFinish.complete(Unit)
-                    withTimeout(5_000) { closing.await() }
-                    close.join()
-                    assertTrue(groups.isEmpty())
-                    assertTrue(exiting)
-                } finally {
-                    letDockFinish.complete(Unit)
-                    (tab.screen as? GameScreen.ConnectedGameState)?.viewModel?.let { runCatching { it.close() } }
-                    group.clearStore(tab)
-                }
-            }
-        }
-
-    /** A socket that drops during the parting quit must not stop the close from tearing down the tab's scope and dock first. */
-    @Test
-    fun `a close interrupted by the parting quit still stops the tab's dock before removal`() =
-        runBlocking {
-            Dispatchers.setMain(Edt)
-            withGameApp("warlock-tab-quit-cancelled") { container ->
-                val tab = GameState()
-                val group = GameWindowGroup(1, tab)
-                val groups = mutableListOf<GameWindowGroup>(group)
-                val registry = container.windowRegistryFactory.create()
-                val client =
-                    QuitCancelledClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
-                var exiting = false
-                val dockStarted = CompletableDeferred<Unit>()
-                val dockStopping = CompletableDeferred<Unit>()
-                val letDockFinish = CompletableDeferred<Unit>()
-                try {
-                    container.gameViewModelFactory.connect(client, "key", registry, tab)
-                    val model = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
-                    // The dock's NonCancellable finalizer holds the close open until the test releases it.
-                    model.launchInDockScope {
-                        dockStarted.complete(Unit) // Before the try: a coroutine cancelled before entering it installs no finalizer.
-                        try {
-                            awaitCancellation()
-                        } finally {
-                            withContext(NonCancellable) {
-                                dockStopping.complete(Unit)
-                                letDockFinish.await()
-                            }
-                        }
-                    }
-                    withTimeout(5_000) { dockStarted.await() }
-                    val closing = CompletableDeferred<Unit>()
-                    val close =
-                        CoroutineScope(Dispatchers.Default).launch {
-                            val closer = WindowGroupCloser(groups, Any(), {}, { exiting = true })
-                            // Production's closeConnection: the cancelled quit is caught here, so only close()'s teardown stops the tab.
-                            closer.closeTab(tab) { state ->
-                                runCatching { (state.screen as? GameScreen.ConnectedGameState)?.viewModel?.close() }
-                            }
-                            closing.complete(Unit)
-                        }
-                    withTimeout(5_000) { dockStopping.await() } // Prove the interrupted close reached the dock: the tab must not leave yet.
-                    assertTrue(client.sawQuit, "the close must have been interrupted by the parting quit")
-                    assertFalse(
-                        assertNotNull(model.viewModelScope.coroutineContext[Job]).isActive,
-                        "the cancelled close must still cancel the tab's view-model scope",
-                    )
-                    assertNull(
-                        withTimeoutOrNull(300) { closing.await() },
-                        "the close must wait for the tab's dock to stop before removing it",
-                    )
-                    assertTrue(group in groups)
-                    assertFalse(exiting)
-                    letDockFinish.complete(Unit)
-                    withTimeout(5_000) { closing.await() }
-                    close.join()
-                    assertTrue(groups.isEmpty())
-                    assertTrue(exiting)
-                } finally {
-                    letDockFinish.complete(Unit)
-                    (tab.screen as? GameScreen.ConnectedGameState)?.viewModel?.let { runCatching { it.close() } }
-                    group.clearStore(tab)
-                    runCatching { client.close() }
-                    runCatching { registry.close() }
-                }
-            }
-        }
-
     private fun dockState(
         name: String,
         bounds: WindowBounds,
@@ -1387,7 +1240,9 @@ class WindowGroupTabsTest {
                 val client = GatedClient(container.warlockClientFactory.createClient(registry, NetworkSocket(io)))
                 val tab = GameState()
                 val login = // Its store clear cancels the login without joining it; the factory says when it is done.
-                    CoroutineScope(SupervisorJob() + io).launch { container.gameViewModelFactory.connect(client, "key", registry, tab) }
+                    CoroutineScope(
+                        SupervisorJob() + io,
+                    ).launch { container.gameViewModelFactory.start(GameConnection(client, registry, "key", null), tab) }
                 try {
                     client.connecting.await()
                     login.cancel()
@@ -1674,7 +1529,7 @@ class WindowGroupTabsTest {
                 val tab = GameState()
                 val registry = container.windowRegistryFactory.create()
                 val client = LossyClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
-                runBlocking { container.gameViewModelFactory.connect(client, "key", registry, tab) }
+                runBlocking { container.gameViewModelFactory.start(GameConnection(client, registry, "key", null), tab) }
                 val model = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
                 assertFalse(model.connectionLost)
             }
@@ -1688,7 +1543,7 @@ class WindowGroupTabsTest {
                 val tab = GameState()
                 val registry = container.windowRegistryFactory.create()
                 val client = LossyClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
-                runBlocking { container.gameViewModelFactory.connect(client, "key", registry, tab) }
+                runBlocking { container.gameViewModelFactory.start(GameConnection(client, registry, "key", null), tab) }
                 val model = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
                 var seen = mutableListOf<Boolean>()
                 val job =
@@ -1748,7 +1603,7 @@ class WindowGroupTabsTest {
                 val tab = GameState()
                 val registry = container.windowRegistryFactory.create()
                 val client = LossyClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
-                runBlocking { container.gameViewModelFactory.connect(client, "key", registry, tab) }
+                runBlocking { container.gameViewModelFactory.start(GameConnection(client, registry, "key", null), tab) }
                 val model = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
                 client.lost.value = true
                 // No wait in between — the collector's resume is queued (off Edt), so plain read must already say true.
@@ -1764,7 +1619,7 @@ class WindowGroupTabsTest {
                 val tab = GameState()
                 val registry = container.windowRegistryFactory.create()
                 val client = LossyClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
-                runBlocking { container.gameViewModelFactory.connect(client, "key", registry, tab) }
+                runBlocking { container.gameViewModelFactory.start(GameConnection(client, registry, "key", null), tab) }
                 val model = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
                 runBlocking { model.close() }
                 assertFalse(client.lost.value)

@@ -63,10 +63,19 @@ kotlin {
     }
     android {
         namespace = "warlockfe.warlock3.wrayth"
-        compileSdk =
-            libs.versions.compileSdk
-                .get()
-                .toInt()
+        compileSdk {
+            version =
+                release(
+                    libs.versions.compileSdk
+                        .get()
+                        .toInt(),
+                ) {
+                    minorApiLevel =
+                        libs.versions.compileSdkMinor
+                            .get()
+                            .toInt()
+                }
+        }
         minSdk =
             libs.versions.minSdk
                 .get()
@@ -113,10 +122,10 @@ kotlin {
                 implementation(libs.kotlinx.coroutines.core)
                 implementation(libs.kotlinx.serialization.core)
                 implementation(libs.xmlutil.serialization)
+                implementation(libs.kermit)
                 api(libs.antlr.kotlin.runtime)
                 implementation(libs.ktor.client.core)
                 implementation(libs.ktor.network)
-                implementation(libs.ktor.network.tls)
             }
         }
 
@@ -129,6 +138,8 @@ kotlin {
         jvmTest.dependencies {
             implementation(libs.ktor.server.cio)
             implementation(libs.ktor.server.websockets)
+            // The client side of that test (WarlockWebSocketTests)
+            implementation(libs.ktor.client.cio)
         }
 
         getByName("jvmBenchmark").dependencies {

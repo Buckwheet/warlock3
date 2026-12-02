@@ -5,8 +5,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
-import kotlin.test.assertTrue
 
 class LatestValueWriterTest {
     @Test
@@ -24,7 +22,6 @@ class LatestValueWriterTest {
                         releaseFirstWrite.await()
                     }
                     stored += value
-                    true
                 }
 
             val old = launch { writer.write("old") }
@@ -50,7 +47,6 @@ class LatestValueWriterTest {
                         releaseFirstWrite.await()
                     }
                     stored += value
-                    true
                 }
 
             // A save is in flight, the user changes the layout again, and the app is closing: the
@@ -73,53 +69,40 @@ class LatestValueWriterTest {
     fun aFlushWithNothingRecordedWritesNothing() =
         runTest {
             val stored = mutableListOf<String>()
-            assertTrue(
-                LatestValueWriter<String> {
-                    stored += it
-                    true
-                }.flush(),
-            )
+            LatestValueWriter<String> { stored += it }.flush()
             assertEquals(emptyList(), stored)
         }
 
     @Test
-    fun aFlushDoesNotReplayAValueItAlreadyWrote() =
+    fun aRecordedValueIsWrittenByTheNextFlushAndOnlyOnce() =
         runTest {
             val stored = mutableListOf<String>()
-            val writer =
-                LatestValueWriter<String> {
-                    stored += it
-                    true
-                }
-            writer.write("layout")
-            // Another owner saved a newer arrangement for the same record after this write landed.
-            stored += "newer"
+            val writer = LatestValueWriter<String> { stored += it }
+
+            writer.record("first")
+            writer.record("second")
+            assertEquals(emptyList(), stored, "recording alone writes nothing")
+
             writer.flush()
-            assertEquals(listOf("layout", "newer"), stored, "an already-written value must not be replayed")
+            writer.flush()
+            assertEquals(listOf("second"), stored)
         }
 
-    /**
-     * SQLite failures are reported to the user rather than thrown, so a save that returns false is the only sign the store still holds the
-     * older value. Holding the value is what lets the close flush retry it once storage recovers.
-     */
     @Test
-    fun aFailedSaveLeavesTheValueForALaterFlush() =
+    fun theSameValueRecordedAgainDuringAWriteIsWrittenAgain() =
         runTest {
             val stored = mutableListOf<String>()
-            var failing = true
-            val writer =
-                LatestValueWriter<String> { value ->
-                    if (failing) {
-                        false
-                    } else {
-                        stored += value
-                        true
-                    }
+            lateinit var writer: LatestValueWriter<String>
+            writer =
+                LatestValueWriter { value ->
+                    // The same string recorded again mid-write, as an unchanged layout would be.
+                    if (stored.isEmpty()) writer.record(value)
+                    stored += value
                 }
-            assertFalse(writer.write("layout"), "a write that did not land is not a success")
-            assertEquals(emptyList(), stored)
-            failing = false
-            assertTrue(writer.flush(), "the retry stored the value")
-            assertEquals(listOf("layout"), stored)
+
+            writer.write("layout")
+            writer.flush()
+
+            assertEquals(listOf("layout", "layout"), stored, "a recording made during the write must not be dropped")
         }
 }

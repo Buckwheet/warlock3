@@ -17,10 +17,11 @@ dependencies {
     implementation(project(":compose"))
     implementation(libs.coil.compose)
 
-    implementation(compose.desktop.currentOs)
+    implementation(libs.compose.ui)
+    implementation(libs.compose.foundation)
 
     implementation(libs.nucleus.application)
-    implementation(libs.nucleus.decorated.window.tao)
+    implementation(libs.nucleus.window.runtime)
 
     implementation(libs.jewel.standalone)
 
@@ -34,9 +35,12 @@ dependencies {
     implementation(libs.filekit.dialogs)
 
     implementation(libs.kotlinx.serialization.json)
+    // Opens the preferences database (Room.databaseBuilder in Main.kt)
+    implementation(libs.room.runtime)
 
-    // No logging dependency: Kermit comes from :core, which also carries the slf4j provider that
-    // routes slf4j-using libraries into it. Crash reporting comes from :compose (see SentryCrashReporter.kt).
+    // Logging is Kermit. :core carries the slf4j provider that routes slf4j-using libraries into
+    // it. Crash reporting comes from :compose (see SentryCrashReporter.kt).
+    implementation(libs.kermit)
 
     // In-app updates
     implementation(libs.nucleus.updater)
@@ -140,20 +144,14 @@ nucleus.application {
         // Nucleus takes one format list and builds the current OS's share of it. Zip and Tar are
         // current-OS archive formats, so each is added only on the OS that ships it: Zip alongside Dmg
         // so the macOS auto-updater has a non-installer artifact to pull, Tar for Linux.
-        //
-        // Dmg is macOS-only here because of notarization. Nucleus disables packageDmg off macOS but
-        // still registers notarizeDmg, which runs whenever NOTARY_PWD is set, as it is on every
-        // release runner, and fails validation on the dmg directory that was never created.
         val os = System.getProperty("os.name").lowercase()
         targetFormats(
             *buildList {
                 add(TargetFormat.Nsis)
                 add(TargetFormat.Deb)
                 add(TargetFormat.AppImage)
-                if (os.contains("mac")) {
-                    add(TargetFormat.Dmg)
-                    add(TargetFormat.Zip)
-                }
+                add(TargetFormat.Dmg)
+                if (os.contains("mac")) add(TargetFormat.Zip)
                 if (os.contains("linux")) add(TargetFormat.Tar)
             }.toTypedArray(),
         )

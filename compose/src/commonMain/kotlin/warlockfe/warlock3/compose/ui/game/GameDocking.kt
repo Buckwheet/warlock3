@@ -48,14 +48,9 @@ import com.seanproctor.docking.state.DockingEvent
 import com.seanproctor.docking.state.DockingSettings
 import com.seanproctor.docking.state.EmptyAnchorVisibility
 import com.seanproctor.docking.ui.platformDockCapabilities
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -68,10 +63,9 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
-import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -85,10 +79,8 @@ import warlockfe.warlock3.compose.ui.window.StreamWindowData
 import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.compose.ui.window.WindowView
 import warlockfe.warlock3.compose.util.LocalBaseStyle
-import warlockfe.warlock3.core.prefs.repositories.ConditionalWriteResult
 import warlockfe.warlock3.core.text.toStyleDefinition
 import warlockfe.warlock3.core.window.WindowLocation
-import kotlin.concurrent.Volatile
 import kotlin.time.Duration.Companion.seconds
 
 const val MAIN_WINDOW_NAME = "main"
@@ -97,9 +89,6 @@ const val MAIN_WINDOW_NAME = "main"
 internal fun dockableIsClosable(name: String): Boolean = name != MAIN_WINDOW_NAME && !name.startsWith(GROUP_MIRROR_PREFIX)
 
 private val NO_MIRRORS = MutableStateFlow<List<OpenGameWindow>>(emptyList())
-
-// How the docking library spells a floating window in the persisted layout.
-private const val FLOATING_WINDOW_KIND = "floating"
 
 // A side column's share of the window when it opens at the root, and a top/bottom band's share of
 // the main text area: rough ports of the old fixed-dp docks into split proportions. Only the
@@ -216,800 +205,6 @@ data class OpenGameWindow(
                 ?: WindowLocation.CENTER
 }
 
-/** The pane opens and closes the user asked for, kept until [reconcile] handles the window: the change that follows is the user's. */
-internal class DockUserIntent(
-    private val onSpotChanged: () -> Unit,
-) {
-    private val opened = MutableStateFlow<Set<String>>(emptySet())
-    private val closed = MutableStateFlow<Set<String>>(emptySet())
-
-    fun noteOpened(name: String) {
-        closed.update { it - name }
-        opened.update { it + name }
-    }
-
-    fun noteClosed(name: String) {
-        opened.update { it - name }
-        closed.update { it + name }
-    }
-
-    /** The user's closes the dock has not reconciled yet: the panes are still in its tree. */
-    fun pendingClosed(): Set<String> = closed.value
-
-    /** [name]'s close has left the dock: if it recorded a spot, that spot is the user's. */
-    fun consumeClosed(
-        name: String,
-        recorded: Boolean,
-    ) = consume(closed, name, recorded)
-
-    /** [name]'s reopen has spent its remembered spot: that removal is the user's. */
-    fun consumeOpened(
-        name: String,
-        spent: Boolean,
-    ) = consume(opened, name, spent)
-
-    private fun consume(
-        intent: MutableStateFlow<Set<String>>,
-        name: String,
-        changed: Boolean,
-    ) {
-        var claimed = false
-        intent.update {
-            claimed = name in it
-            it - name
-        }
-        if (claimed && changed) onSpotChanged()
-    }
-}
-
-/** One connection's dock state, held outside the composition so a tab switch keeps it and its save. */
-internal class GameDockSession {
-    var state: DockState? = null
-    val spots = DockSpotMemory()
-    val windowsByName = mutableStateMapOf<String, OpenGameWindow>()
-    var trailingActions: @Composable (DockState, OpenGameWindow) -> Unit = { _, _ -> }
-    var windowContent: @Composable (OpenGameWindow) -> Unit = { _ -> }
-    var tabActions: @Composable (OpenGameWindow, Boolean) -> Unit = { _, _ -> }
-    val restoreFinished = CompletableDeferred<Unit>()
-
-    // The restore runs once per connection, not once per composition.
-    var restoreStarted = false
-
-    // True while the dock's UI is on screen, where its own reconcile collector runs; a close catches up when a tab switch disposed it.
-    @Volatile
-    var mounted = false
-
-    var editObserverStarted = false
-
-    // The arrangement a change made, captured before its debounced save: a tab can be moved, left and closed inside that second.
-    @Volatile
-    private var pendingSave: PendingArrangement? = null
-
-    // The user's own pane opens and closes, for reconcile to tell their spot changes apart.
-    internal val userIntent = DockUserIntent(::markUserSpotEdit)
-
-    // Set when reconcile records or spends a user spot: the capture that consumes it replaces, while an automatic one stays conditional.
-    @Volatile
-    private var pendingUserSpotEdit = false
-
-    fun noteUserWindowOpened(name: String) = userIntent.noteOpened(name)
-
-    fun noteUserWindowClosed(name: String) = userIntent.noteClosed(name)
-
-    fun markUserSpotEdit() {
-        pendingUserSpotEdit = true
-    }
-
-    /** Records [name]'s spot and the user's close while the tree still holds it: a handler that removes the pane leaves no placement. */
-    fun recordUserClose(
-        state: DockState,
-        name: String,
-    ) {
-        recordClosed(state, name)
-        removeClosedPanes(state, listOf(name))
-    }
-
-    /** [recordUserClose] for every pane of a floating window that is about to disappear. */
-    fun recordUserCloseOfWindow(
-        state: DockState,
-        windowId: WindowId,
-    ) {
-        val names = dockableNamesOf(state, windowId)
-        names.forEach { recordClosed(state, it) }
-        removeClosedPanes(state, names)
-    }
-
-    private fun recordClosed(
-        state: DockState,
-        name: String,
-    ) {
-        userIntent.noteClosed(name)
-        userIntent.consumeClosed(name, spots.remember(name, rememberedSpotOf(state, name)))
-    }
-
-    /** Removes the panes a close takes out of the tree as the new baseline, latching a prior move; one made afterwards is still an edit. */
-    private fun removeClosedPanes(
-        state: DockState,
-        names: List<String>,
-    ) {
-        // Latched first, so a prior move stays the edit this close saves rather than being folded in.
-        val live = state.captureLayout()
-        if (hasUserEditSinceBaseline(live)) latchUserEdit(live)
-        val windowsBefore = state.layout.windows.mapTo(mutableSetOf()) { it.id.value }
-        names.forEach { state.undock(DockableId(it)) }
-        closeEmptyDetachedWindows(state)
-        setBaseline(state.captureLayout())
-        // A floating window this close emptied no longer waits for the platform to place it.
-        autoDetachedIds = autoDetachedIds - (windowsBefore - state.layout.windows.mapTo(mutableSetOf()) { it.id.value })
-    }
-
-    /** Applies the user's closes the dock has not reconciled: a close flushes the live tree before the mounted collector can. */
-    fun applyPendingPaneCloses(state: DockState) {
-        val pending = userIntent.pendingClosed().filter { state.isOpen(DockableId(it)) }
-        // Read every spot before any pane leaves, as reconcile does: the second of a strip otherwise loses its sibling and tab index.
-        val recorded = pending.associateWith { rememberedSpotOf(state, it) }
-        pending.forEach { name ->
-            userIntent.consumeClosed(name, spots.remember(name, recorded.getValue(name)))
-            state.undock(DockableId(name))
-        }
-    }
-
-    /** The game windows a floating window holds, so a close handler can hide them before removal. */
-    fun dockableNamesOf(
-        state: DockState,
-        windowId: WindowId,
-    ): List<String> =
-        state.layout.windows
-            .firstOrNull { it.id == windowId }
-            ?.allTrees
-            ?.flatMap { it.dockableIds() }
-            ?.map { it.value }
-            .orEmpty()
-
-    // How long a change waits before its save. A test stretches it to prove which path wrote.
-    internal var saveDebounce = 1.seconds
-
-    // How long the restore waits for the character's saved windows. A test shortens it.
-    internal var characterWait = CHARACTER_WAIT
-
-    // The dock's own lifetime, not the connection's: a Disconnect leaves the tab editable, so its restore and save stop only on close.
-    private val sessionJob = SupervisorJob()
-    val scope: CoroutineScope by lazy { CoroutineScope(sessionJob + Dispatchers.Main.immediate) }
-
-    // The arrangement programmatic work last produced. A live layout that differs is the user's move, which a close must save.
-    @Volatile
-    private var lastProgrammaticLayout: PersistedApplicationLayout? = null
-
-    // The arrangement storage holds: the restore, then what this session wrote. A close writes only a difference, never a replay.
-    @Volatile
-    private var storedLayout: String? = null
-
-    /** Records the arrangement storage returned as already stored, the exact value read: re-encoding it can differ from the record. */
-    fun recordStoredLayout(stored: String) {
-        storedLayout = stored
-    }
-
-    // The user's layout edits and the last one storage accepted: an unconfirmed edit is what makes a capture replace.
-    @Volatile
-    private var userEditVersion = 0L
-
-    @Volatile
-    private var confirmedUserEditVersion = 0L
-
-    internal val hasUserEdit: Boolean get() = userEditVersion > confirmedUserEditVersion
-
-    // The edit last numbered: an observer, a capture and a close seeing the same move number it once.
-    @Volatile
-    private var lastLatchedUserLayout: PersistedApplicationLayout? = null
-
-    // Baseline changes: a write that saw none after its capture may fold that capture into the baseline.
-    @Volatile
-    private var programmaticSequence = 0L
-
-    // The revision the last pass or close set the baseline at: a capture at or after it may fold in a later platform placement.
-    @Volatile
-    private var baselineSetSequence = 0L
-
-    private fun latchUserEdit(current: PersistedApplicationLayout?) {
-        if (current == null || (current == lastLatchedUserLayout && hasUserEdit)) return
-        lastLatchedUserLayout = current
-        userEditVersion++
-    }
-
-    // Detached windows programmatic work opened without bounds: their first placement is not an edit, though a structural change is.
-    @Volatile
-    private var autoDetachedIds: Set<String> = emptySet()
-
-    // True for the whole pass, including its baseline: a test waits for this to clear, and an observer never sees a half-recorded pass.
-    @Volatile
-    var inProgrammaticLayout: Boolean = false
-        private set
-
-    /** Records the arrangement the dock is in as programmatic, for the builder's initial layout. */
-    fun markProgrammaticLayout() {
-        setBaseline(state?.captureLayout())
-    }
-
-    /** Sets [layout] as the baseline, so a write confirming a capture taken before it keeps the newer arrangement. */
-    private fun setBaseline(layout: PersistedApplicationLayout?) {
-        lastProgrammaticLayout = layout
-        baselineSetSequence = ++programmaticSequence
-    }
-
-    /** Runs a layout pass and records its result, keeping any user edit made before it as an edit. */
-    fun programmaticLayout(block: () -> Unit) {
-        inProgrammaticLayout = true
-        try {
-            val before = state?.captureLayout()
-            if (hasUserEditSinceBaseline(before)) latchUserEdit(before)
-            block()
-            val after = state?.captureLayout()
-            val autoDetached = autoDetachedIds.toMutableSet()
-            after?.windows?.forEach { window ->
-                // A detached window without bounds waits for the platform's placement, even one an earlier fallback pass knew by id.
-                if (window.kind == FLOATING_WINDOW_KIND && window.bounds == null) {
-                    autoDetached += window.id
-                } else {
-                    // It has bounds now, so the platform has placed it: a later change is an edit.
-                    autoDetached -= window.id
-                }
-            }
-            if (after != null) autoDetached.retainAll(after.windows.map { it.id }.toSet())
-            autoDetachedIds = autoDetached
-            setBaseline(after)
-        } finally {
-            inProgrammaticLayout = false
-        }
-    }
-
-    /**
-     * Reads the character's saved arrangement and spots and applies them as this session's restore.
-     *
-     * A failed layout read costs the layout only; a failed spot read leaves the record unknown, so no save may replace it until a later
-     * read succeeds. Cancellation propagates from both.
-     *
-     * [openWindows] is a lookup rather than a set: a window the view model opens while a read is suspended is open by the time the
-     * restore runs, and reading it earlier would undock the pane from the arrangement storage just put it back in.
-     */
-    internal suspend fun restoreFromStorage(
-        state: DockState,
-        loadLayout: suspend () -> String?,
-        loadSpots: suspend () -> String?,
-        openWindows: () -> Map<String, OpenGameWindow>,
-        registerWindow: (String, AnchorId?) -> Unit,
-    ): Boolean {
-        val saved =
-            try {
-                loadLayout()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                null
-            }
-        // Spots first, so the restore can put a window closed in an earlier session back.
-        var spotsLoaded = true
-        val savedSpots =
-            try {
-                loadSpots()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                spotsLoaded = false
-                null
-            }
-        return restoreArrangement(state, saved, openWindows(), registerWindow, savedSpots, spotsLoaded)
-    }
-
-    /**
-     * Applies [saved] as the session's restore pass, recording storage's copy and the detached panes it opens without bounds, whose first
-     * placement is the platform's. A test calls this without the bridge's fallback reconcile, so what it asserts is this pass's own.
-     */
-    internal fun restoreArrangement(
-        state: DockState,
-        saved: String?,
-        openWindows: Map<String, OpenGameWindow>,
-        registerWindow: (String, AnchorId?) -> Unit,
-        savedSpots: String? = null,
-        spotsLoaded: Boolean = true,
-    ): Boolean {
-        // Recorded before the restore, so an automatic write cannot replace a newer saved set.
-        spots.restore(savedSpots)
-        storedSpots = savedSpots
-        // A failed read still completes the layout restore, but leaves the record unknown with [storedSpots] null.
-        spotsRestored = spotsLoaded
-        var restored = false
-        // As a programmatic pass, so a detached pane the reconcile opens waits for the platform to place it; its bounds are not a move.
-        programmaticLayout {
-            restored = applyRestoredLayout(state, saved, openWindows, registerWindow, spots, userIntent)
-        }
-        // Only an arrangement storage actually returned is already saved; a first session's default is still this session's to write.
-        if (restored && saved != null) recordStoredLayout(saved)
-        return restored
-    }
-
-    /** Latches a user edit when the live arrangement shows one, unless a pass of ours made it. */
-    fun noteLiveLayout(current: PersistedApplicationLayout?) {
-        if (!inProgrammaticLayout && hasUserEditSinceBaseline(current)) latchUserEdit(current)
-    }
-
-    /** Whether [current] differs from the programmatic arrangement in a way only the user could cause. */
-    internal fun hasUserEditSinceBaseline(current: PersistedApplicationLayout?): Boolean {
-        absorbPlatformPlacement(current)
-        val baseline = lastProgrammaticLayout ?: return false
-        if (current == null || current.version != baseline.version) return current != null
-        if (current.windows.size != baseline.windows.size) return true
-        val previous = baseline.windows.associateBy { it.id }
-        return current.windows.any { window ->
-            val was = previous[window.id] ?: return@any true
-            val moved =
-                window.kind != was.kind ||
-                    window.root != was.root ||
-                    window.maximizedDockable != was.maximizedDockable ||
-                    window.maximizedSavedRoot != was.maximizedSavedRoot
-            moved || (window.bounds != was.bounds && window.id !in autoDetachedIds)
-        }
-    }
-
-    /**
-     * Consumes the exemption of detached panes the platform has now placed: folds their first bounds into the baseline so a later move or
-     * resize is an edit, rather than still looking automatic and letting a conditional write drop the user's edit.
-     */
-    private fun absorbPlatformPlacement(current: PersistedApplicationLayout?) {
-        val placed = current ?: return
-        val baseline = lastProgrammaticLayout ?: return
-        if (autoDetachedIds.isEmpty()) return
-        val currentById = placed.windows.associateBy { it.id }
-        val baselineById = baseline.windows.associateBy { it.id }
-        val absorbed =
-            autoDetachedIds.filter { id ->
-                val now = currentById[id]
-                now != null && now.kind == FLOATING_WINDOW_KIND && now.bounds != null && baselineById[id]?.bounds == null
-            }
-        if (absorbed.isEmpty()) return
-        lastLatchedUserLayout = lastLatchedUserLayout?.withPlacedBounds(absorbed.associate { it to currentById[it]?.bounds })
-        lastProgrammaticLayout = baseline.withPlacedBounds(absorbed.associate { it to currentById[it]?.bounds })
-        autoDetachedIds = autoDetachedIds - absorbed
-        // A write in flight captured the layout before this placement: its confirmation must not fold that capture back over it.
-        programmaticSequence++
-    }
-
-    fun release() = sessionJob.cancel()
-
-    suspend fun releaseAndJoin() = sessionJob.cancelAndJoin()
-
-    // Serializes the debounced writer against the final write a close makes, so they cannot interleave.
-    internal val saveMutex = Mutex() // Internal so a regression can hold it and cancel a waiting close.
-
-    // Numbers the captures the debounced writer takes, so a close's number keeps an older capture from replaying over what it wrote.
-    @Volatile
-    private var observedChanges = 0L
-
-    // The change whose layout storage holds: a spots failure leaves them owed, but must not free a queued capture to replay.
-    private var flushedLayoutChanges = 0L
-
-    // Numbers the spot sets this session encodes: a capture during a write can tell whether its set was already stored.
-    @Volatile
-    private var spotsVersion = 0L
-
-    @Volatile
-    private var confirmedSpotsVersion = 0L
-
-    // The last set a capture spent while storage has not acknowledged it: a failed write keeps its payload and policy for the retry.
-    @Volatile
-    private var unconfirmedSpots: PendingSpots? = null
-
-    // The set a capture carries and its policy: the user's close or reopen replaces, an automatic change only while storage holds ours.
-    private data class PendingSpots(
-        val payload: String,
-        val version: Long,
-        val policy: WritePolicy,
-    )
-
-    /**
-     * What a written layout may replace. [Replace] is the user's move; [Conditional] only writes while storage still holds the record this
-     * session last confirmed, so a default or game-opened pane cannot overwrite another tab's copy. The expected value is resolved at write.
-     */
-    private sealed interface WritePolicy {
-        data object Replace : WritePolicy
-
-        data object Conditional : WritePolicy
-    }
-
-    private data class PendingArrangement(
-        val layout: String,
-        val spots: PendingSpots?,
-        val change: Long,
-        // The policy it was captured with: a retry must not turn an untouched default into a replacing write after an observer's edit.
-        val policy: WritePolicy,
-        val edit: LayoutEdit,
-    )
-
-    /** The edit a capture shows: its version, the passes before it, and the capture a replacing write folds into the baseline. */
-    private data class LayoutEdit(
-        val version: Long,
-        val baselineSeq: Long,
-        val captured: PersistedApplicationLayout,
-    )
-
-    // The layout storage last accepted and its policy: a retry owed only its spots skips a layout write that already landed.
-    private var confirmedLayout: ConfirmedLayout? = null
-
-    private data class ConfirmedLayout(
-        val layout: String,
-        val policy: WritePolicy,
-    )
-
-    // The spots record storage held at restore and after every accepted write.
-    @Volatile
-    private var storedSpots: String? = null
-
-    // Whether a read actually returned that record. A failed restore-time read leaves it unknown: no save may replace it until one succeeds.
-    @Volatile
-    private var spotsRestored = false
-
-    /** The policy for a capture: a user move replaces, an automatic change stays conditional. */
-    private fun policyFor(edited: Boolean): WritePolicy = if (edited) WritePolicy.Replace else WritePolicy.Conditional
-
-    /** Whether storage already took [layout] under [policy], so only the spots beside it are owed. */
-    private fun layoutStored(
-        layout: String,
-        policy: WritePolicy,
-    ): Boolean =
-        layout == storedLayout ||
-            confirmedLayout?.let { it.layout == layout && it.policy == policy } == true
-
-    /**
-     * The spots a new capture carries: a dirty set is encoded at a fresh version, otherwise the unconfirmed set carries forward. A confirmed
-     * one is dropped, so a capture taken during its write cannot replay it over a newer set.
-     */
-    private fun capturedSpots(): PendingSpots? {
-        val carried = newerSpots(pendingSave?.spots, unconfirmedSpots)
-        dockSpotsToSave(spots)?.let {
-            // The user's close or reopen replaces; a set unconfirmed from one keeps replacing through later automatic changes.
-            val replace = pendingUserSpotEdit || carried?.policy == WritePolicy.Replace
-            pendingUserSpotEdit = false
-            return PendingSpots(it, ++spotsVersion, policyFor(replace)).also { unconfirmedSpots = it }
-        }
-        return carried
-    }
-
-    /** Whether a captured set is still owed: the map may already be clean while its write has not landed. */
-    private fun hasUnconfirmedSpots(): Boolean = unconfirmedSpots != null
-
-    /** Records that [written] reached storage: its version, and any older set attached to a newer capture, are retired. */
-    private fun confirmSpots(written: PendingSpots) {
-        confirmedSpotsVersion = maxOf(confirmedSpotsVersion, written.version)
-        // A newer capture still owes its set; only the version storage took is retired.
-        unconfirmedSpots = unconfirmedSpots?.takeIf { it.version > written.version }
-        pendingSave =
-            pendingSave?.let { pending ->
-                val spots = pending.spots
-                if (spots != null && spots.version <= confirmedSpotsVersion) pending.copy(spots = null) else pending
-            }
-    }
-
-    /** The higher-versioned of two spot sets, for a capture that raced the close's own capture. */
-    private fun newerSpots(
-        first: PendingSpots?,
-        second: PendingSpots?,
-    ): PendingSpots? {
-        // Only sets storage does not hold yet: a confirmed one is not worth replaying, and its policy must not leak onto a newer set.
-        val a = first?.takeIf { it.version > confirmedSpotsVersion }
-        val b = second?.takeIf { it.version > confirmedSpotsVersion }
-        val newer =
-            when {
-                a == null -> b
-                b == null -> a
-                b.version >= a.version -> b
-                else -> a
-            } ?: return null
-        // encode() snapshots the whole map: the newer capture still carries the user's spot change.
-        return if (a?.policy == WritePolicy.Replace || b?.policy == WritePolicy.Replace) {
-            newer.copy(policy = WritePolicy.Replace)
-        } else {
-            newer
-        }
-    }
-
-    /** Whether a change is waiting out its debounce; a close captures the live state anyway. */
-    internal val hasPendingSave: Boolean get() = pendingSave != null
-
-    @OptIn(FlowPreview::class)
-    suspend fun saveArrangement(
-        saveLayout: suspend (String) -> Boolean,
-        saveSpots: suspend (String) -> Boolean,
-        saveLayoutIfMatches: suspend (String?, String) -> ConditionalWriteResult,
-        saveSpotsIfMatches: suspend (String?, String) -> ConditionalWriteResult =
-            { _, spots -> if (saveSpots(spots)) ConditionalWriteResult.Applied else ConditionalWriteResult.Failed },
-        loadSpots: suspend () -> String? = { null },
-    ) {
-        val state = state ?: return
-        snapshotFlow { state.layout }
-            .drop(1)
-            .map {
-                val captured = state.captureLayout()
-                if (hasUserEditSinceBaseline(captured)) latchUserEdit(captured)
-                PendingArrangement(
-                    DockingPersistence.encode(captured.withoutMirrors()),
-                    capturedSpots(),
-                    ++observedChanges,
-                    // The edit decision now, not what an observer latched: a move replaces, an automatic change stays conditional.
-                    policyFor(hasUserEdit),
-                    LayoutEdit(userEditVersion, programmaticSequence, captured),
-                ).also { pendingSave = it }
-            }.debounce(saveDebounce)
-            .collect { arrangement ->
-                saveMutex.withLock {
-                    // Only what storage still lacks: a conflict leaves [storedLayout] unchanged, so ask [layoutStored].
-                    val policy = policyAtWrite(arrangement.policy, arrangement.edit)
-                    val storedAlready = layoutStored(arrangement.layout, policy)
-                    val writeNeeded = arrangement.change > flushedLayoutChanges && !storedAlready
-                    val retire = storedAlready && arrangement.change > flushedLayoutChanges
-                    if (retire && policy == WritePolicy.Replace) confirmUserEdit(arrangement.edit)
-                    // The newest set still owed, read now: a write that finished meanwhile, or a close, may hold a newer one.
-                    var spotsToSave = newerSpots(pendingSave?.spots, arrangement.spots)?.takeIf { it.version > confirmedSpotsVersion }
-                    if (!writeNeeded && spotsToSave == null) return@collect
-                    // A failed save keeps the change pending, so closing retries it once storage recovers.
-                    if (writeNeeded &&
-                        !storeLayout(arrangement.layout, policy, arrangement.edit, saveLayout, saveLayoutIfMatches)
-                    ) {
-                        return@collect
-                    }
-                    // Recorded before the spots write, so a failed spots write leaves only them pending for the retry.
-                    if (writeNeeded) flushedLayoutChanges = maxOf(flushedLayoutChanges, arrangement.change)
-                    if (spotsToSave != null) {
-                        // A record the restore never read must be read first; the capture predates the merge, so encode it again.
-                        val unread = !spotsRestored
-                        if (!mergeSavedSpotsBeforeFlush(loadSpots)) return@collect
-                        spotsToSave = capturedSpotsAfterMerge(unread) ?: spotsToSave
-                    }
-                    if (spotsToSave != null && !storeSpots(spotsToSave, saveSpots, saveSpotsIfMatches)) return@collect
-                    if (pendingSave === arrangement) pendingSave = null
-                    // After the pending set is cleared, so confirmation only scrubs a newer capture.
-                    if (spotsToSave != null) confirmSpots(spotsToSave)
-                    // A closed session's capture stays pending only for the spots it still owes.
-                    if (pendingSave?.spots == null && (pendingSave?.change ?: 0L) <= flushedLayoutChanges) pendingSave = null
-                }
-            }
-    }
-
-    /**
-     * Writes [layout] with the policy it was captured under, then records the outcome. A user move replaces; anything automatic is written
-     * only while storage still holds the record this session read or last wrote, so a restored default or a game-opened pane cannot replace
-     * a newer arrangement another tab saved. A conflict is a completed write too: storage kept another tab's record, so this session owes
-     * nothing for this layout. False only when storage could not be reached, leaving the change pending for the retry.
-     */
-    private suspend fun storeLayout(
-        layout: String,
-        policy: WritePolicy,
-        edit: LayoutEdit,
-        saveLayout: suspend (String) -> Boolean,
-        saveLayoutIfMatches: suspend (String?, String) -> ConditionalWriteResult,
-    ): Boolean {
-        val outcome =
-            when (policy) {
-                WritePolicy.Replace -> {
-                    if (saveLayout(layout)) ConditionalWriteResult.Applied else ConditionalWriteResult.Failed
-                }
-
-                WritePolicy.Conditional -> {
-                    // Under the save lock, so a capture that waited behind an earlier save compares against the row that save advanced to.
-                    saveLayoutIfMatches(storedLayout, layout)
-                }
-            }
-        when (outcome) {
-            ConditionalWriteResult.Failed -> {
-                return false
-            }
-
-            ConditionalWriteResult.Applied -> {
-                storedLayout = layout
-                // The user's move is in storage, so it no longer authorises anything: the next automatic change compares instead.
-                if (policy == WritePolicy.Replace) confirmUserEdit(edit)
-            }
-
-            ConditionalWriteResult.Conflicted -> {
-                Unit
-            }
-        }
-        confirmedLayout = ConfirmedLayout(layout, policy)
-        return true
-    }
-
-    /** The policy a capture writes under now: an edit storage already accepted may not replace again, only compare. */
-    private fun policyAtWrite(
-        policy: WritePolicy,
-        edit: LayoutEdit,
-    ): WritePolicy = if (policy == WritePolicy.Replace && edit.version <= confirmedUserEditVersion) WritePolicy.Conditional else policy
-
-    /**
-     * Retires the edit a replacing write stored: its version, and - unless a pass or close reset the baseline, or a newer edit is
-     * pending - the capture as the baseline, so a later game change compares against the user's move.
-     */
-    private fun confirmUserEdit(edit: LayoutEdit) {
-        confirmedUserEditVersion = maxOf(confirmedUserEditVersion, edit.version)
-        // A pass or close set the baseline after this capture: folding it back would undo what that set, and re-latch as an edit.
-        if (hasUserEdit || edit.baselineSeq < baselineSetSequence) return
-        lastProgrammaticLayout = edit.captured.withPlacedBounds(lastProgrammaticLayout?.windows.orEmpty().associate { it.id to it.bounds })
-        lastLatchedUserLayout = null
-    }
-
-    private fun PersistedApplicationLayout.withPlacedBounds(placedById: Map<String, WindowBounds?>) =
-        copy(windows = windows.map { it.placedAt(placedById[it.id]) })
-
-    /** Mirror windows never reach the saved layout: a closed mirror must not come back as a placeholder after restart. */
-    private fun PersistedApplicationLayout.withoutMirrors() = copy(windows = windows.mapNotNull { it.withoutMirrors() })
-
-    private fun PersistedWindow.withoutMirrors(): PersistedWindow? {
-        val newRoot = root?.withoutMirrors()
-        if (root != null && newRoot == null) return null
-        val newMaximizedRoot = maximizedSavedRoot?.withoutMirrors()
-        val newMaximizedDockable = maximizedDockable?.takeIf { !it.startsWith(GROUP_MIRROR_PREFIX) }
-        return copy(root = newRoot, maximizedSavedRoot = newMaximizedRoot, maximizedDockable = newMaximizedDockable)
-    }
-
-    private fun PersistedNode.withoutMirrors(): PersistedNode? =
-        when (this) {
-            is PersistedNode.Leaf -> {
-                if (dockableId.startsWith(GROUP_MIRROR_PREFIX)) null else this
-            }
-
-            is PersistedNode.Anchor -> {
-                this
-            }
-
-            is PersistedNode.Tabs -> {
-                val kept = tabs.filterNot { it.dockableId.startsWith(GROUP_MIRROR_PREFIX) }
-                if (kept.isEmpty()) {
-                    null
-                } else {
-                    copy(tabs = kept, selectedIndex = selectedIndex.coerceIn(0, kept.size - 1))
-                }
-            }
-
-            is PersistedNode.Split -> {
-                val newFirst = first.withoutMirrors()
-                val newSecond = second.withoutMirrors()
-                when {
-                    newFirst == null && newSecond == null -> null
-                    newFirst == null -> newSecond
-                    newSecond == null -> newFirst
-                    else -> copy(first = newFirst, second = newSecond)
-                }
-            }
-        }
-
-    private fun PersistedWindow.placedAt(bounds: WindowBounds?) =
-        if (this.bounds == null && kind == FLOATING_WINDOW_KIND) copy(bounds = bounds) else this
-
-    /** Writes a spot set under its capture's policy; false means unreachable, so the set is still owed. */
-    private suspend fun storeSpots(
-        spots: PendingSpots,
-        saveSpots: suspend (String) -> Boolean,
-        saveSpotsIfMatches: suspend (String?, String) -> ConditionalWriteResult,
-    ): Boolean {
-        val outcome =
-            when (spots.policy) {
-                WritePolicy.Replace -> if (saveSpots(spots.payload)) ConditionalWriteResult.Applied else ConditionalWriteResult.Failed
-
-                // Inside the save lock, so it compares against the record the previous write advanced to.
-                WritePolicy.Conditional -> saveSpotsIfMatches(storedSpots, spots.payload)
-            }
-        if (outcome == ConditionalWriteResult.Failed) return false
-        if (outcome == ConditionalWriteResult.Applied) storedSpots = spots.payload
-        return true
-    }
-
-    /**
-     * Merges the spots storage holds behind this tab's pending ones before a write encodes them, while the restore never read that
-     * record - or failed to, which leaves it just as unknown: only a change the user made may replace it. Both write policies need the
-     * read, so a conditional write never compares against an unread [storedSpots] and retires a change storage still holds. False when
-     * the read failed, leaving the record and the change alone.
-     */
-    private suspend fun mergeSavedSpotsBeforeFlush(loadSpots: suspend () -> String?): Boolean {
-        if (spotsRestored) return true
-        val saved =
-            try {
-                loadSpots()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                return false
-            }
-        spots.restore(saved)
-        storedSpots = saved
-        spotsRestored = true
-        return true
-    }
-
-    /** The set to write after [mergeSavedSpotsBeforeFlush] fetched a record this tab never read, encoded again over the merged map. */
-    private fun capturedSpotsAfterMerge(unread: Boolean): PendingSpots? {
-        if (unread && spotsRestored) spots.markDirty()
-        return capturedSpots()
-    }
-
-    /**
-     * Writes the arrangement a close would otherwise take with it: the live dock once the restore has finished or a move shows, else the
-     * recorded change, so the fallback cannot replace the saved arrangement. Only what storage lacks is written; automatic changes compare.
-     */
-    suspend fun flushPendingArrangement(
-        saveLayout: suspend (String) -> Boolean,
-        saveSpots: suspend (String) -> Boolean,
-        saveLayoutIfMatches: suspend (String?, String) -> ConditionalWriteResult,
-        saveSpotsIfMatches: suspend (String?, String) -> ConditionalWriteResult =
-            { _, spots -> if (saveSpots(spots)) ConditionalWriteResult.Applied else ConditionalWriteResult.Failed },
-        loadSpots: suspend () -> String? = { null },
-    ) {
-        saveMutex.withLock {
-            val dock = state
-            // Compare live with programmatic, not what an observer recorded: a move can beat both, and the latch carries an earlier one.
-            val live = dock?.captureLayout()
-            if (hasUserEditSinceBaseline(live)) latchUserEdit(live)
-            val edited = hasUserEdit
-            // Numbered with the capture: a move made during the spot read below must stay a newer edit than this flush's.
-            val editVersion = userEditVersion
-            val baselineSeq = programmaticSequence
-            // The phase this capture belongs to: a restore finishing during the spot read below must not promote its fallback layout.
-            val restorePending = !restoreFinished.isCompleted
-            // Numbered with the capture, before the read below can suspend: a capture queued while it does must outlive this flush.
-            val written = observedChanges
-            val spotsDue = spots.isDirty() || hasUnconfirmedSpots()
-            val unreadSpots = !spotsRestored
-            // Before either path captures spots: an unread record must be read before a write replaces it, and a failed read leaves both alone.
-            val spotsReadable = !spotsDue || mergeSavedSpotsBeforeFlush(loadSpots)
-            if (dock != null && live != null && (!restorePending || edited)) {
-                // Inside the lock, so a started write cannot land after this one; a later change waits for the debounced writer.
-                val layout = DockingPersistence.encode(live.withoutMirrors())
-                val spotsToSave = if (spotsReadable) capturedSpotsAfterMerge(unreadSpots) else null
-                val policy = policyFor(edited)
-                val edit = LayoutEdit(editVersion, baselineSeq, live)
-                // Retained before writing, so a failed write leaves both parts pending: encoding spends the spot change, and a newer
-                // capture keeps its place carrying the higher-versioned set.
-                pendingSave =
-                    pendingSave
-                        ?.takeIf { it.change > written }
-                        ?.let { it.copy(spots = newerSpots(it.spots, spotsToSave)) }
-                        ?: PendingArrangement(layout, spotsToSave ?: pendingSave?.spots, written, policy, edit)
-                val storedAlready = layoutStored(layout, policy)
-                if (!storedAlready && !storeLayout(layout, policy, edit, saveLayout, saveLayoutIfMatches)) return
-                if (storedAlready && policy == WritePolicy.Replace) confirmUserEdit(edit)
-                // Storage holds the layout now, whichever branch wrote it: say so before the spots, so a queued capture cannot replay.
-                flushedLayoutChanges = maxOf(flushedLayoutChanges, written)
-                if (spotsToSave != null && !storeSpots(spotsToSave, saveSpots, saveSpotsIfMatches)) return
-                pendingSave = pendingSave?.takeIf { it.change > written }
-                if (spotsToSave != null) confirmSpots(spotsToSave)
-                return
-            }
-            // The restore has not read the saved spots, so its fallback arrangement must not be written.
-            // The user's close is independent: write its spots alone, merged behind the saved record.
-            if (dock != null && restorePending && !edited && spotsDue) {
-                if (!spotsReadable) return
-                val spotsToSave = capturedSpotsAfterMerge(unreadSpots) ?: return
-                if (!storeSpots(spotsToSave, saveSpots, saveSpotsIfMatches)) {
-                    spots.markDirty()
-                    return
-                }
-                confirmSpots(spotsToSave)
-                return
-            }
-            val arrangement = pendingSave ?: return
-            val policy = policyAtWrite(arrangement.policy, arrangement.edit)
-            val storedAlready = layoutStored(arrangement.layout, policy)
-            if (!storedAlready && !storeLayout(arrangement.layout, policy, arrangement.edit, saveLayout, saveLayoutIfMatches)) return
-            if (storedAlready && policy == WritePolicy.Replace) confirmUserEdit(arrangement.edit)
-            // Recorded before the spots write, so a spots failure cannot let a later undo look already stored and be skipped.
-            flushedLayoutChanges = maxOf(flushedLayoutChanges, arrangement.change)
-            var spotsToSave = arrangement.spots
-            if (spotsToSave != null && !spotsReadable) return
-            if (spotsToSave != null && unreadSpots) spotsToSave = capturedSpotsAfterMerge(true) ?: spotsToSave
-            if (spotsToSave != null && !storeSpots(spotsToSave, saveSpots, saveSpotsIfMatches)) return
-            if (pendingSave === arrangement) pendingSave = null
-            // After the pending set is cleared, so confirmation only scrubs a newer capture.
-            if (spotsToSave != null) confirmSpots(spotsToSave)
-        }
-    }
-}
-
 /**
  * The docking layout for a game connection, bridging [GameViewModel]'s window state into a
  * compose-docking [DockState].
@@ -1029,34 +224,35 @@ internal class GameDockSession {
  * its own); [windowContent] renders the window body, headerless, with the platform's window view.
  */
 @OptIn(FlowPreview::class)
-@Suppress("ktlint:compose:content-slot-reused")
 @Composable
-internal fun rememberGameDockState(
+fun rememberGameDockState(
     viewModel: GameViewModel,
     trailingActions: @Composable (state: DockState, window: OpenGameWindow) -> Unit,
     windowContent: @Composable (window: OpenGameWindow) -> Unit,
     tabActions: @Composable (window: OpenGameWindow, hasUnreadText: Boolean) -> Unit = { _, _ -> },
     mirrors: StateFlow<List<OpenGameWindow>> = NO_MIRRORS,
 ): DockState {
-    val dock = viewModel.dockSession
     val main by viewModel.mainWindowUiState.collectAsState()
     val windows by viewModel.windowUiStates.collectAsState()
-    val mirrorNow by mirrors.collectAsState()
 
+    val mirrorNow by mirrors.collectAsState()
     val openWindows: Map<String, OpenGameWindow> = openGameWindows(main, windows, mirrorNow)
     val currentOpenWindows: State<Map<String, OpenGameWindow>> = rememberUpdatedState(openWindows)
 
-    // The open set now, not as last composed: reconciles can outpace recomposition, and a stale set undocks the restored arrangement.
+    // The open set as the view model has it right now, rather than as of the last composition.
+    // Reconciles run from coroutines that can outpace recomposition - the first one after a restore
+    // reliably does - and reconciling against a stale, still-empty set undocks the whole restored
+    // arrangement. The composition-lagged state above stays as the recomposition trigger only.
     fun liveOpenWindows(): Map<String, OpenGameWindow> =
         openGameWindows(viewModel.mainWindowUiState.value, viewModel.windowUiStates.value, mirrors.value)
 
     // Snapshot-state mirror read by the dockable specs' lambdas (title, actions, content), so a
     // registered dockable keeps rendering the live ui state without re-registration.
-    val windowsByName = dock.windowsByName
+    val windowsByName = remember { mutableStateMapOf<String, OpenGameWindow>() }
 
     // Where windows were when they were closed, so reopening puts them back. Held here rather than
     // inside reconcile so it outlives the pass that filled it.
-    val spots = dock.spots
+    val spots = remember { DockSpotMemory() }
     SideEffect {
         windowsByName.keys.retainAll(openWindows.keys)
         openWindows.forEach { (name, window) ->
@@ -1066,18 +262,13 @@ internal fun rememberGameDockState(
         }
     }
 
-    dock.trailingActions = trailingActions
-    dock.windowContent = windowContent
-    dock.tabActions = tabActions
-
-    DisposableEffect(dock) {
-        dock.mounted = true
-        onDispose { dock.mounted = false }
-    }
+    val currentTrailingActions by rememberUpdatedState(trailingActions)
+    val currentWindowContent by rememberUpdatedState(windowContent)
+    val currentTabActions by rememberUpdatedState(tabActions)
 
     val state =
-        remember(dock) {
-            dock.state ?: DockState(
+        remember {
+            DockState(
                 // An emptied area holds its slot open so the next window lands back in it, but a
                 // game screen should not carry a visible reminder of a column the user just
                 // cleared. Hidden until a drag, the area costs nothing at all; picking up any
@@ -1095,11 +286,7 @@ internal fun rememberGameDockState(
                         defaultTabPreference = TabPreference.Top,
                     ),
                 initialLayout = gameDockLayout(),
-            ).also {
-                // The builder's layout is programmatic: a close while the restore is pending must not save it over the character's.
-                dock.state = it
-                dock.markProgrammaticLayout()
-            }
+            )
         }
 
     // Re-registers when the anchor changes, which is how a window that moved between areas takes its
@@ -1140,30 +327,28 @@ internal fun rememberGameDockState(
                 },
                 canClose = {
                     // The dock close button is the old header close button: remember the window
-                    // hidden so the game cannot reopen it unasked. The library removes the pane as
-                    // soon as this returns, so record its spot while the tree still holds it.
+                    // hidden so the game cannot reopen it unasked.
                     viewModel.closeWindow(name)
-                    dock.recordUserClose(state, name)
                     true
                 },
                 trailingActions = {
-                    windowsByName[name]?.let { dock.trailingActions(state, it) }
+                    windowsByName[name]?.let { currentTrailingActions(state, it) }
                 },
                 // A tabbed window has no title bar to carry them (the strip replaces it), so the
                 // strip carries the same buttons instead - drawn at its trailing edge for whichever
                 // tab is selected, which is the window they would have acted on anyway.
                 tabStripActions = {
-                    windowsByName[name]?.let { dock.trailingActions(state, it) }
+                    windowsByName[name]?.let { currentTrailingActions(state, it) }
                 },
                 // Drawn inside the tab itself, for every tab rather than just the selected one:
                 // this is where a window that is out of sight says it has something to show.
                 tabActions = {
                     windowsByName[name]?.let { window ->
-                        dock.tabActions(window, rememberHasUnreadText(state, window))
+                        currentTabActions(window, rememberHasUnreadText(state, window))
                     }
                 },
                 content = {
-                    windowsByName[name]?.let { dock.windowContent(it) }
+                    windowsByName[name]?.let { currentWindowContent(it) }
                 },
             ),
         )
@@ -1186,54 +371,54 @@ internal fun rememberGameDockState(
             .collect { viewModel.selectWindow(it.value) }
     }
 
-    // The dock's own layout observer, on the dock's scope: a user change is latched so a later reconcile keeps it out of its baseline.
-    LaunchedEffect(state) {
-        launch(dock.scope.coroutineContext) {
-            if (dock.editObserverStarted) return@launch
-            dock.editObserverStarted = true
-            snapshotFlow { state.layout }.collect {
-                dock.noteLiveLayout(state.captureLayout())
-            }
-        }
-    }
-
     LaunchedEffect(state, viewModel) {
-        val restoreFinished = dock.restoreFinished
+        val restoreFinished = CompletableDeferred<Unit>()
         coroutineScope {
-            // On the dock's own scope: a switch must not reload an old arrangement or drop a save, nor a Disconnect cancel the restore.
-            launch(dock.scope.coroutineContext) {
-                if (dock.restoreStarted) return@launch
-                dock.restoreStarted = true
+            // Restore the saved arrangement once the character is known, however long
+            // identification takes, and keep every later change saved. A session that never
+            // identifies a character has nothing to restore from or save under.
+            launch {
                 viewModel.connectedCharacterId.filterNotNull().first()
                 // The view model restores the character's open windows off that same emission, and
                 // nothing orders the two. Wait for its list before reconciling: the reconcile below
                 // undocks every window the saved arrangement names that is not open, so running it
                 // against a list that has not been filled in yet throws the arrangement away and
-                // then saves the wreckage over it a second later. Bounded like the gate below.
-                if (withTimeoutOrNull(dock.characterWait) { viewModel.awaitWindowsRestored() } == null) {
-                    Logger.w { "Window restore still running after ${dock.characterWait}; docking against it" }
+                // then saves the wreckage over it a second later. Bounded like the gate below, so a
+                // restore that never finishes cannot strand the layout unrestored.
+                if (withTimeoutOrNull(CHARACTER_WAIT) { viewModel.awaitWindowsRestored() } == null) {
+                    Logger.w { "Window restore still running after $CHARACTER_WAIT; docking against it" }
                 }
-                // A failed read costs the layout only; a failed spot read leaves the record unknown, so no save may replace it.
-                // As a programmatic pass, so a detached pane the reconcile opens waits for the platform's placement, not a user move.
-                // Only an arrangement storage actually returned is already saved.
-                dock.restoreFromStorage(state, viewModel::loadDockLayout, viewModel::loadDockSpots, { liveOpenWindows() }, ::registerWindow)
+                val saved = runCatching { viewModel.dockLayout.loadLayout() }.getOrNull()
+                // Before the restore, so the reconcile inside it can already put a window the
+                // character closed in an earlier session back where they left it.
+                spots.restore(runCatching { viewModel.dockLayout.loadSpots() }.getOrNull())
+                applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots)
                 restoreFinished.complete(Unit)
-                dock.saveArrangement(
-                    viewModel::saveDockLayout,
-                    viewModel::saveDockSpots,
-                    viewModel::saveDockLayoutIfMatches,
-                    viewModel::saveDockSpotsIfMatches,
-                    viewModel::loadDockSpots,
-                )
+                // Record every change right away and save on a debounce: the view model saves what is
+                // recorded when the game closes, so a change made just before is not lost. Only the
+                // save encodes the layout, not each change.
+                try {
+                    snapshotFlow { state.layout }
+                        .drop(1)
+                        .onEach {
+                            viewModel.dockLayout.recordLayout { DockingPersistence.encode(state.captureLayout().withoutMirrors()) }
+                            viewModel.dockLayout.recordSpots { dockSpotsToSave(spots) }
+                        }.debounce(1.seconds)
+                        .collect { viewModel.dockLayout.flush() }
+                } finally {
+                    // Leaving the composition (a rotation, say) while the game goes on: save a change
+                    // the debounce has not gotten to now, so the view model does not hold this state
+                    // until the game closes. The state replacing this one waits for it when loading.
+                    withContext(NonCancellable) { viewModel.dockLayout.flush() }
+                }
             }
             // Hold the first layout pass for the restore, so early windows do not flash into
             // default spots only to be replaced - but only for a bounded moment, so a session
-            // whose character is identified slowly (or never) still lays out.
+            // whose character is identified slowly (or never) still lays out. A restore landing
+            // after the timeout reconciles again above.
             launch {
-                withTimeoutOrNull(dock.characterWait) { restoreFinished.await() }
-                // A pass here only rearranges what the programmatic code owns; a layout that differs
-                // from it afterwards is the user's own move.
-                dock.programmaticLayout { reconcile(state, liveOpenWindows(), ::registerWindow, spots, dock.userIntent) }
+                withTimeoutOrNull(CHARACTER_WAIT) { restoreFinished.await() }
+                reconcile(state, liveOpenWindows(), ::registerWindow, spots)
                 merge(
                     snapshotFlow { currentOpenWindows.value }.map { },
                     // A drop can re-dock a window the game closed mid-drag; a Docked event is the
@@ -1243,7 +428,7 @@ internal fun rememberGameDockState(
                         .filter { !it.isTemporary }
                         .map { },
                 ).collect {
-                    dock.programmaticLayout { reconcile(state, liveOpenWindows(), ::registerWindow, spots, dock.userIntent) }
+                    reconcile(state, liveOpenWindows(), ::registerWindow, spots)
                 }
             }
             // A detached window's own close button is the OS one, which drops the window's contents
@@ -1277,35 +462,6 @@ internal fun rememberGameDockState(
     }
 
     return state
-}
-
-@Composable
-internal fun MirroredWindowContent(
-    source: PanelSource,
-    window: OpenGameWindow,
-) {
-    val defaultStyle = LocalBaseStyle.current.toStyleDefinition()
-    val menuData by source.menuData.collectAsState()
-    SideEffect { GroupMirrorProfiling.recomposed() }
-    val panel = (window.uiState.data as? PanelWindowData)?.panelData
-    LaunchedEffect(window) { GroupMirrorProfiling.watchPanel(panel?.objects) { source.characterName.value } }
-    WindowView(
-        modifier = Modifier.fillMaxSize(),
-        uiState = window.uiState,
-        canHide = false,
-        defaultStyle = defaultStyle,
-        isSelected = false,
-        openWindows = emptyList(),
-        menuData = menuData,
-        onActionClick = source::onWindowAction,
-        onCloseClick = {},
-        onOpenWindowSettings = {},
-        onSelect = {},
-        scrollEvents = emptyList(),
-        handledScrollEvent = {},
-        showHeader = false,
-        clearStream = {},
-    )
 }
 
 /**
@@ -1357,9 +513,6 @@ internal fun DockedWindow(
  * undocks everything the arrangement names that is not in the set - and the debounced save then
  * writes the wreckage over the arrangement a second later. That is why the caller waits on
  * [GameViewModel.awaitWindowsRestored] before getting here.
- *
- * Returns whether [saved] named an arrangement that was read back, which is when storage already
- * holds the result; a session with no saved layout (or an unreadable one) still owes its default.
  */
 internal fun applyRestoredLayout(
     state: DockState,
@@ -1367,9 +520,7 @@ internal fun applyRestoredLayout(
     openWindows: Map<String, OpenGameWindow>,
     registerWindow: (String, AnchorId?) -> Unit,
     spots: DockSpotMemory,
-    userIntent: DockUserIntent = DockUserIntent {},
-): Boolean {
-    var restored = false
+) {
     if (saved != null) {
         runCatching { DockingPersistence.decode(saved) }
             .onSuccess {
@@ -1381,7 +532,6 @@ internal fun applyRestoredLayout(
                     // which is also how a layout detached on the desktop opens on a phone.
                     mergeFloatingWindows = !platformDockCapabilities.floatingWindows,
                 )
-                restored = true
             }.onFailure { Logger.w(it) { "Discarding unreadable dock layout" } }
     }
     // A restore replaces the layout the builder made, so a character whose JSON was saved before
@@ -1395,8 +545,7 @@ internal fun applyRestoredLayout(
     // closed right now; reconcile immediately so they never render as placeholders. This also
     // re-docks anything a late restore displaced, when the bounded wait in the bridge gave up and
     // laid windows out first.
-    reconcile(state, openWindows, registerWindow, spots, userIntent)
-    return restored
+    reconcile(state, openWindows, registerWindow, spots)
 }
 
 /**
@@ -1415,15 +564,13 @@ internal fun reconcile(
     openWindows: Map<String, OpenGameWindow>,
     registerWindow: (String, AnchorId?) -> Unit,
     spots: DockSpotMemory,
-    userIntent: DockUserIntent = DockUserIntent {},
 ) {
     val leaving = dockedIds(state.layout).filter { it.value != MAIN_WINDOW_NAME && it.value !in openWindows }
     // Every spot is read off the tree as it stands before any of them leaves it. Undocking as we
     // went had the second window of a pair record its neighbours from a tree the first had already
     // been taken out of, so both ended up describing an arrangement that never existed.
     leaving.associate { it.value to rememberedSpotOf(state, it.value) }.forEach { (name, spot) ->
-        // A pane the user closed is their own spot change, so its set replaces; one the game closed stays conditional.
-        userIntent.consumeClosed(name, spots.remember(name, spot))
+        spots.remember(name, spot)
     }
     leaving.forEach { state.undock(it) }
 
@@ -1467,7 +614,6 @@ internal fun reconcile(
             } ?: break
         val (name, placement) = placeable
         val spot = spots.spend(name)
-        userIntent.consumeOpened(name, spot != null)
         if (placement == null) {
             detachWindow(state, name, spot?.bounds)
         } else {
@@ -1492,11 +638,7 @@ internal fun reconcile(
                 )
             state.dock(DockableId(name), placement.target, placement.region, placement.proportion)
         }
-        // Reconcile even when the open spends no spot: a pending intent would let a later game close and reopen spend another tab's.
-        userIntent.consumeOpened(name, false)
     }
-    // Nothing left to place: an open intent still held names a pane already docked, so retire it before a game close spends it.
-    openWindows.keys.forEach { userIntent.consumeOpened(it, false) }
     closeEmptyDetachedWindows(state)
 }
 
@@ -1748,9 +890,6 @@ internal fun dockSpotsToSave(spots: DockSpotMemory): String? = if (spots.isDirty
  */
 internal class DockSpotMemory {
     private val spots = mutableMapOf<String, RememberedSpot>()
-
-    // Spots this session spent or forgot before the restore: a live removal, which the saved copy must not put back underneath it.
-    private val removed = mutableSetOf<String>()
     private var dirty = false
 
     /**
@@ -1761,45 +900,29 @@ internal class DockSpotMemory {
     fun remember(
         name: String,
         spot: RememberedSpot?,
-    ): Boolean {
-        if (spot == null) return false
-        removed.remove(name)
-        val changed = spots[name] != spot
-        if (changed) dirty = true
+    ) {
+        if (spot == null) return
+        if (spots[name] != spot) dirty = true
         // Re-inserted rather than replaced, so the map runs least- to most-recently recorded and
         // [trim] drops whichever nobody has touched in longest.
         spots.remove(name)
         spots[name] = spot
         trim()
-        return changed
     }
 
     /** Drops [name]'s spot outright, for a window that is not coming back. */
     fun forget(name: String) {
-        removed += name
         if (spots.remove(name) != null) dirty = true
     }
 
     /** Whether anything has changed since the last [encode]. */
     fun isDirty(): Boolean = dirty
 
-    /**
-     * Marks the recorded spots as worth writing again, for a caller whose [encode] was handed to a save that did not land: [encode] spent
-     * the change, storage never took it.
-     */
-    fun markDirty() {
-        dirty = true
-    }
-
     /** Looks without spending. A spot survives a pass that could not use it. */
     fun peek(name: String): RememberedSpot? = spots[name]
 
     /** Spends a spot: it is good for the reopen that follows the close it came from, and no more. */
-    fun spend(name: String): RememberedSpot? =
-        spots.remove(name)?.also {
-            removed += name
-            dirty = true
-        }
+    fun spend(name: String): RememberedSpot? = spots.remove(name)?.also { dirty = true }
 
     fun encode(): String {
         dirty = false
@@ -1810,14 +933,6 @@ internal class DockSpotMemory {
      * Reads [saved] in, keeping anything already recorded this session - a window closed while the
      * character was still being identified would otherwise have its spot wiped by the restore that
      * follows. Read entry by entry, so one unreadable spot costs only itself.
-     *
-     * What storage already holds is not a change to write: marking it dirty would make an untouched
-     * tab rewrite its restored spots on close, over newer ones another tab saved for the same
-     * character. A spot recorded before the restore keeps the dirty flag [remember] gave it.
-     *
-     * The saved copy goes behind this session's entries rather than beside them: [trim] drops from
-     * the front, so a full saved record must not evict a spot this session has just recorded, nor
-     * put back one it has already spent.
      */
     fun restore(saved: String?) {
         if (saved.isNullOrBlank()) return
@@ -1825,16 +940,16 @@ internal class DockSpotMemory {
             runCatching { json.decodeFromString<Map<String, JsonElement>>(saved) }
                 .onFailure { Logger.w(it) { "Discarding unreadable dock spots" } }
                 .getOrNull() ?: return
-        val live = spots.toMap()
-        spots.clear()
         entries.forEach { (name, element) ->
-            if (name in live || name in removed) return@forEach
+            if (name in spots) return@forEach
             runCatching { json.decodeFromJsonElement<StoredSpot>(element).toSpot() }
-                .onSuccess { spot -> spot?.let { spots[name] = it } }
-                .onFailure { Logger.w(it) { "Discarding unreadable dock spot for $name" } }
+                .onSuccess { spot ->
+                    spot?.let {
+                        spots[name] = it
+                        dirty = true
+                    }
+                }.onFailure { Logger.w(it) { "Discarding unreadable dock spot for $name" } }
         }
-        spots.putAll(live)
-        trim(markDirty = false)
     }
 
     /**
@@ -1846,11 +961,11 @@ internal class DockSpotMemory {
      * window that had just been closed, on the debounced save a second later - which is every close
      * a user is likely to undo.
      */
-    private fun trim(markDirty: Boolean = true) {
+    private fun trim() {
         while (spots.size > MAX_SPOTS) {
             val oldest = spots.keys.firstOrNull() ?: break
             spots.remove(oldest)
-            if (markDirty) dirty = true
+            dirty = true
         }
     }
 
@@ -2239,3 +1354,74 @@ private fun DockNode.smallestNodeHolding(ids: Set<DockableId>): DockNode? {
     }
     return takeIf { dockableIds().toSet() == ids }
 }
+
+@Composable
+internal fun MirroredWindowContent(
+    source: PanelSource,
+    window: OpenGameWindow,
+) {
+    val defaultStyle = LocalBaseStyle.current.toStyleDefinition()
+    val menuData by source.menuData.collectAsState()
+    SideEffect { GroupMirrorProfiling.recomposed() }
+    val panel = (window.uiState.data as? PanelWindowData)?.panelData
+    LaunchedEffect(window) { GroupMirrorProfiling.watchPanel(panel?.objects) { source.characterName.value } }
+    WindowView(
+        modifier = Modifier.fillMaxSize(),
+        uiState = window.uiState,
+        canHide = false,
+        defaultStyle = defaultStyle,
+        isSelected = false,
+        openWindows = emptyList(),
+        menuData = menuData,
+        onActionClick = source::onWindowAction,
+        onCloseClick = {},
+        onOpenWindowSettings = {},
+        onSelect = {},
+        scrollEvents = emptyList(),
+        handledScrollEvent = {},
+        showHeader = false,
+        clearStream = {},
+    )
+}
+
+/** Mirror windows never reach the saved layout: a closed mirror must not come back as a placeholder after restart. */
+private fun PersistedApplicationLayout.withoutMirrors() = copy(windows = windows.mapNotNull { it.withoutMirrors() })
+
+private fun PersistedWindow.withoutMirrors(): PersistedWindow? {
+    val newRoot = root?.withoutMirrors()
+    if (root != null && newRoot == null) return null
+    val newMaximizedRoot = maximizedSavedRoot?.withoutMirrors()
+    val newMaximizedDockable = maximizedDockable?.takeIf { !it.startsWith(GROUP_MIRROR_PREFIX) }
+    return copy(root = newRoot, maximizedSavedRoot = newMaximizedRoot, maximizedDockable = newMaximizedDockable)
+}
+
+private fun PersistedNode.withoutMirrors(): PersistedNode? =
+    when (this) {
+        is PersistedNode.Leaf -> {
+            if (dockableId.startsWith(GROUP_MIRROR_PREFIX)) null else this
+        }
+
+        is PersistedNode.Anchor -> {
+            this
+        }
+
+        is PersistedNode.Tabs -> {
+            val kept = tabs.filterNot { it.dockableId.startsWith(GROUP_MIRROR_PREFIX) }
+            if (kept.isEmpty()) {
+                null
+            } else {
+                copy(tabs = kept, selectedIndex = selectedIndex.coerceIn(0, kept.size - 1))
+            }
+        }
+
+        is PersistedNode.Split -> {
+            val newFirst = first.withoutMirrors()
+            val newSecond = second.withoutMirrors()
+            when {
+                newFirst == null && newSecond == null -> null
+                newFirst == null -> newSecond
+                newSecond == null -> newFirst
+                else -> copy(first = newFirst, second = newSecond)
+            }
+        }
+    }

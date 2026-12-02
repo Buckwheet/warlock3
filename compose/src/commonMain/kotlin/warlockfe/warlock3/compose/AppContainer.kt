@@ -19,25 +19,26 @@ import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.FileSystem
 import kotlinx.io.files.Path
 import warlockfe.warlock3.compose.crash.CrashReporting
 import warlockfe.warlock3.compose.macros.KeyboardKeyMappings
 import warlockfe.warlock3.compose.model.SkinObject
-import warlockfe.warlock3.compose.ui.dashboard.DashboardViewModelFactory
 import warlockfe.warlock3.compose.ui.game.GameViewModelFactory
 import warlockfe.warlock3.compose.ui.settings.SettingsViewModelFactory
-import warlockfe.warlock3.compose.ui.sge.SgeViewModelFactory
 import warlockfe.warlock3.compose.ui.window.WindowRegistryFactory
 import warlockfe.warlock3.compose.util.seedAndMigrateDefaultMacros
 import warlockfe.warlock3.compose.util.toPresets
@@ -103,24 +104,45 @@ import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * The app-wide dependency graph, shared by every platform. The two genuinely platform-specific
- * pieces -- how sound is played and how a proxy subprocess is launched -- are injected by the
- * platform entry points; everything else is wired identically everywhere.
+ * What a platform's entry point supplies to [AppContainer.open]: where things live, and the few
+ * pieces that genuinely differ by platform -- how sound is played and how a proxy subprocess is
+ * launched.
+ *
+ * @param crashReporting built by the entry point before the container, so the user's
+ *   crash-reporting choice is in effect before anything in the container can fail.
+ * @param parentJob the job the container's background work runs under, for a host that wants to
+ *   stop it; null for work that lasts as long as the app.
  */
-class AppContainer(
-    val database: PrefsDatabase,
-    private val warlockDirs: WarlockDirs,
-    private val fileSystem: FileSystem,
-    private val soundPlayer: SoundPlayer,
-    private val warlockProxyFactory: WarlockProxy.Factory,
-    /**
-     * Built by the platform entry point before this container, so the user's crash-reporting choice
-     * is in effect before anything here can fail; held here so the UI can reach it.
-     */
+class AppPlatform(
+    val warlockDirs: WarlockDirs,
+    val fileSystem: FileSystem,
+    val soundPlayer: SoundPlayer,
+    val warlockProxyFactory: WarlockProxy.Factory,
     val crashReporting: CrashReporting,
-    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    val parentJob: Job? = null,
+)
+
+/**
+ * The app-wide dependency graph, shared by every platform, and wired identically everywhere from
+ * the [AppPlatform] each entry point supplies.
+ *
+ * Made by [open], which hands it out only once its settings are loaded.
+ */
+class AppContainer private constructor(
+    private val database: PrefsDatabase,
+    platform: AppPlatform,
 ) {
-    val externalScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val warlockDirs = platform.warlockDirs
+    private val fileSystem = platform.fileSystem
+    private val soundPlayer = platform.soundPlayer
+    private val warlockProxyFactory = platform.warlockProxyFactory
+
+    /** Held here so the UI can reach it; see [AppPlatform.crashReporting]. */
+    val crashReporting = platform.crashReporting
+    internal val ioDispatcher = platform.ioDispatcher
+
+    val externalScope = CoroutineScope(SupervisorJob(platform.parentJob) + ioDispatcher)
 
     // One selector for every SGE and telnet connection; the job lets close() await its actor.
     private val selectorJob = SupervisorJob()
@@ -200,113 +222,72 @@ class AppContainer(
     val alterationRepository = AlterationRepository(characterConfigStore)
     val commandHistoryRepository = CommandHistoryRepository(characterConfigStore, fileSystem, ioDispatcher)
 
-    private val initializeMutex = Mutex()
-    private var initialized = false
-
-    // Declared above the init block below, not beside [initialize] where it is used: property
-    // initializers and init blocks run in textual order, so a `= null` sitting after the block
-    // would race the coroutine it starts and could erase the very exception that stops the launch.
-    private var unreadable: SettingsUnreadableException? = null
-
-    init {
-        // Kick initialization off eagerly so reactive consumers get data without having to ask;
-        // callers that read config synchronously at startup should still call [initialize] to await
-        // it. Nothing here throws into [externalScope]: a settings store that could not be read is
-        // remembered by [initialize] and handed to whoever calls it next, which is the entry point
-        // that can act on it. Letting it out here would only reach the uncaught handler, which is
-        // the very thing that made DESKTOP-3X and 3Y useless to the people they happened to.
-        externalScope.launch { runCatching { initialize() } }
-    }
-
     /**
-     * Loads the config files, runs the one-time DB->TOML migration, and seeds default macros, in that
-     * order, then starts watching for external edits. Suspends until that's done. Safe to call more
-     * than once (and from multiple places): the work runs exactly once and later calls just await /
-     * return. Callers that read config at startup should call this first so they don't observe empty
-     * stores before the migration has populated them.
+     * Loads the config files, runs the one-time DB->TOML migration and seeds default macros, in that
+     * order, then starts watching for external edits.
      *
-     * Throws [SettingsUnreadableException] -- on this call and every later one -- when the config
-     * files could not be read, so the entry point can tell the user and stop rather than come up
-     * with empty settings and save them over the real ones.
+     * Throws [SettingsUnreadableException] when the config files could not be read, so the entry
+     * point can tell the user and stop rather than come up with empty settings and save them over
+     * the real ones.
      */
-    suspend fun initialize() {
-        initializeMutex.withLock {
-            if (!initialized) {
-                initialized = true
-                // Reading the config files is the fatal step, and *any* failure of it counts, not
-                // only the SettingsUnreadableException the stores raise for a file they could
-                // identify as damaged. Everything downstream reads absent data as "nothing saved
-                // yet", so a load that failed for a reason we did not anticipate would come up empty
-                // and then save that over the real settings -- and kotlinx-io is not always specific
-                // about why a read failed. Stopping is the safe default; guessing is not.
-                try {
-                    characterConfigStore.load()
-                    clientConfigStore.load()
-                } catch (e: CancellationException) {
-                    // Cancellation is not a settings failure and must not be recorded as one, which
-                    // is why this is a try/catch and not a runCatching: the caller went away, the
-                    // files are fine, and reporting "Warlock could not read your settings" would
-                    // close the app over nothing. Undoing the flag matters more than the rethrow --
-                    // left set, the next caller would skip the load it never actually did and come
-                    // up with empty stores and no error at all, which is the one outcome everything
-                    // here exists to prevent.
-                    initialized = false
-                    throw e
-                } catch (e: Throwable) {
-                    unreadable =
-                        e as? SettingsUnreadableException
-                            ?: SettingsUnreadableException(
-                                SettingsProblem.unreadable(
-                                    what = "your settings",
-                                    reason = e.describeForUser(),
-                                    settingsLocation = warlockDirs.configDir,
-                                ),
-                            )
-                    Logger.e(e) { "Failed to read the config files" }
-                }
-                // The rest is best-effort: a migration or a macro seed that fails leaves the user's
-                // settings as they were, so it is logged rather than fatal. Skipped entirely when the
-                // config could not be read, since the app is about to stop anyway and these would be
-                // working from data that is not the user's.
-                if (unreadable == null) {
-                    runCatching {
-                        ConfigMigration(
-                            store = characterConfigStore,
-                            clientConfigStore = clientConfigStore,
-                            characterDao = database.characterDao(),
-                            highlightDao = database.highlightDao(),
-                            nameDao = database.nameDao(),
-                            variableDao = database.variableDao(),
-                            aliasDao = database.aliasDao(),
-                            alterationDao = database.alterationDao(),
-                            presetStyleDao = database.presetStyleDao(),
-                            progressBarSettingDao = database.progressBarSettingDao(),
-                            windowSettingsDao = database.windowSettingsDao(),
-                            characterSettingDao = database.characterSettingDao(),
-                            clientSettingDao = database.clientSettingDao(),
-                            connectionDao = database.connectionDao(),
-                            macroRepository = macroRepository,
-                            fileSystem = fileSystem,
-                            configDirectory = warlockDirs.configDir,
-                        ).migrateIfNeeded()
-                        // Seed default global macros on first run and merge in newly added defaults
-                        // on upgrade, after migration so any migrated macros win.
-                        macroRepository.seedAndMigrateDefaultMacros(clientSettings)
-                    }.onFailure {
-                        // Cancellation is not a migration failure either; it just means the caller
-                        // went away, and logging it as one is noise in the report of a real problem.
-                        if (it is CancellationException) throw it
-                        Logger.e(it) { "Failed to initialize config stores" }
-                    }
-                    // Pick up external edits and writes from other app instances for the app's life.
-                    characterConfigStore.startWatching(externalScope)
-                    clientConfigStore.startWatching(externalScope)
-                }
-            }
-            // Read under the lock the writer above holds, so every caller sees it however they
-            // arrive -- the eager init in the constructor, or the entry point that can act on it.
-            unreadable?.let { throw it }
+    private suspend fun load() {
+        // Reading the config files is the fatal step, and *any* failure of it counts, not only the
+        // SettingsUnreadableException the stores raise for a file they could identify as damaged.
+        // Everything downstream reads absent data as "nothing saved yet", so a load that failed for
+        // a reason we did not anticipate would come up empty and then save that over the real
+        // settings -- and kotlinx-io is not always specific about why a read failed. Stopping is
+        // the safe default; guessing is not.
+        try {
+            characterConfigStore.load()
+            clientConfigStore.load()
+        } catch (e: CancellationException) {
+            // The caller went away; the files are fine.
+            throw e
+        } catch (e: Throwable) {
+            Logger.e(e) { "Failed to read the config files" }
+            throw e as? SettingsUnreadableException
+                ?: SettingsUnreadableException(
+                    SettingsProblem.unreadable(
+                        what = "your settings",
+                        reason = e.describeForUser(),
+                        settingsLocation = warlockDirs.configDir,
+                    ),
+                )
         }
+        // The rest is best-effort: a migration or a macro seed that fails leaves the user's settings
+        // as they were, so it is logged rather than fatal.
+        runCatching {
+            ConfigMigration(
+                store = characterConfigStore,
+                clientConfigStore = clientConfigStore,
+                characterDao = database.characterDao(),
+                highlightDao = database.highlightDao(),
+                nameDao = database.nameDao(),
+                variableDao = database.variableDao(),
+                aliasDao = database.aliasDao(),
+                alterationDao = database.alterationDao(),
+                presetStyleDao = database.presetStyleDao(),
+                progressBarSettingDao = database.progressBarSettingDao(),
+                windowSettingsDao = database.windowSettingsDao(),
+                characterSettingDao = database.characterSettingDao(),
+                clientSettingDao = database.clientSettingDao(),
+                connectionDao = database.connectionDao(),
+                macroRepository = macroRepository,
+                fileSystem = fileSystem,
+                configDirectory = warlockDirs.configDir,
+            ).migrateIfNeeded()
+            // Seed default global macros on first run and merge in newly added defaults on upgrade,
+            // after migration so any migrated macros win.
+            macroRepository.seedAndMigrateDefaultMacros(clientSettings)
+        }.onFailure {
+            // Cancellation is not a migration failure; logging it as one is noise in the report of a
+            // real problem.
+            if (it is CancellationException) throw it
+            Logger.e(it) { "Failed to initialize config stores" }
+        }
+        // Pick up external edits and writes from other app instances for the app's life.
+        characterConfigStore.startWatching(externalScope)
+        clientConfigStore.startWatching(externalScope)
     }
 
     private val scriptEngineRepository =
@@ -320,7 +301,7 @@ class AppContainer(
             fileSystem = fileSystem,
         )
 
-    private val scriptManagerFactory: ScriptManagerFactory =
+    internal val scriptManagerFactory: ScriptManagerFactory =
         ScriptManagerFactoryImpl(
             fileSystem = fileSystem,
             scriptEngineRepository = scriptEngineRepository,
@@ -336,24 +317,7 @@ class AppContainer(
             fileSystem = fileSystem,
         )
 
-    val gameViewModelFactory by lazy {
-        GameViewModelFactory(
-            macroRepository = macroRepository,
-            variableRepository = variableRepository,
-            presetRepository = presetRepository,
-            characterSettingsRepository = characterSettingsRepository,
-            aliasRepository = aliasRepository,
-            actionRepository = actionRepository,
-            scriptManagerFactory = scriptManagerFactory,
-            windowSettingsRepository = windowSettingRepository,
-            progressBarSettingRepository = progressBarSettingRepository,
-            clientSettingRepository = clientSettings,
-            commandHistoryRepository = commandHistoryRepository,
-            connectionRepository = connectionRepository,
-            mudScriptStore = mudScriptStore,
-            ioDispatcher = ioDispatcher,
-        )
-    }
+    val gameViewModelFactory by lazy { GameViewModelFactory(this) }
 
     val sgeClientFactory: SgeClientFactory =
         object : SgeClientFactory {
@@ -396,6 +360,7 @@ class AppContainer(
             windowSettingsRepository = windowSettingRepository,
             skinPresets = skinPresets,
             alterationRepository = alterationRepository,
+            parentJob = externalScope.coroutineContext.job,
         )
     }
 
@@ -460,7 +425,6 @@ class AppContainer(
             sgeClientFactory = sgeClientFactory,
             warlockClientFactory = warlockClientFactory,
             windowRegistryFactory = windowRegistryFactory,
-            gameViewModelFactory = gameViewModelFactory,
             ioDispatcher = ioDispatcher,
         )
     }
@@ -493,41 +457,10 @@ class AppContainer(
         )
     }
 
-    val dashboardViewModelFactory by lazy {
-        DashboardViewModelFactory(
-            connectionRepository = connectionRepository,
-            connectionSettingsRepository = connectionSettingsRepository,
-            sgeClientFactory = sgeClientFactory,
-            connectToGameUseCase = connectToGameUseCase,
-            clientSettingRepository = clientSettings,
-            accountRepository = accountRepository,
-            mudMobileApi = mudMobileApi,
-            mudMobileConnectUseCase = mudMobileConnectUseCase,
-            mudMobileDiscoverUseCase = mudMobileDiscoverUseCase,
-            warlockSettingsSync = warlockSettingsSync,
-            connectToTelnetUseCase = connectToTelnetUseCase,
-        )
-    }
-
     val connectToTelnetUseCase by lazy {
         ConnectToTelnetUseCase(
             windowRegistryFactory = windowRegistryFactory,
             telnetClientFactory = telnetClientFactory,
-            gameViewModelFactory = gameViewModelFactory,
-            ioDispatcher = ioDispatcher,
-            selectorManager = selectorManager,
-        )
-    }
-
-    val sgeViewModelFactory by lazy {
-        SgeViewModelFactory(
-            clientSettingRepository = clientSettings,
-            accountRepository = accountRepository,
-            connectionRepository = connectionRepository,
-            warlockClientFactory = warlockClientFactory,
-            sgeClientFactory = sgeClientFactory,
-            gameViewModelFactory = gameViewModelFactory,
-            windowRegistryFactory = windowRegistryFactory,
             ioDispatcher = ioDispatcher,
             selectorManager = selectorManager,
         )
@@ -538,7 +471,6 @@ class AppContainer(
             warlockProxyFactory = warlockProxyFactory,
             windowRegistryFactory = windowRegistryFactory,
             warlockClientFactory = warlockClientFactory,
-            gameViewModelFactory = gameViewModelFactory,
             dirs = warlockDirs,
             ioDispatcher = ioDispatcher,
             selectorManager = selectorManager,
@@ -578,6 +510,37 @@ class AppContainer(
                 .filterNot { it.isCompleted }
                 .forEach { it.join() }
         }
+    }
+
+    companion object {
+        /**
+         * Opens the settings database in [databaseDirectory] (see [openPrefsDatabase]), builds the
+         * container on it and loads its settings (see [load]) before handing it out, so nothing ever
+         * sees the stores before the user's settings are in them. The work runs on the platform's IO
+         * dispatcher, whatever thread the caller waits on.
+         *
+         * Throws [SettingsUnreadableException] when the settings could not be read: the entry point
+         * tells the user and stops.
+         */
+        suspend fun open(
+            platform: AppPlatform,
+            databaseDirectory: Path,
+            databaseBuilder: (databaseFilePath: String) -> RoomDatabase.Builder<PrefsDatabase>,
+        ): AppContainer =
+            withContext(platform.ioDispatcher) {
+                val database = openPrefsDatabase(databaseDirectory, platform.fileSystem, databaseBuilder)
+                val container = AppContainer(database, platform)
+                try {
+                    container.load()
+                } catch (e: Throwable) {
+                    // Nobody will have this container: stop what its scope already runs, and let go
+                    // of the database.
+                    container.externalScope.cancel()
+                    runCatching { database.close() }
+                    throw e
+                }
+                container
+            }
     }
 }
 

@@ -26,13 +26,14 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import warlockfe.warlock3.compose.AppContainer
-import warlockfe.warlock3.compose.desktop.shim.WarlockAlertDialog
-import warlockfe.warlock3.compose.desktop.shim.WarlockButton
+import warlockfe.warlock3.compose.MainScreenViewModels
 import warlockfe.warlock3.compose.desktop.ui.DesktopMainScreen
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopReconnectingDialog
 import warlockfe.warlock3.compose.desktop.ui.game.LeaderItem
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
+import warlockfe.warlock3.compose.shim.WarlockAlertDialog
+import warlockfe.warlock3.compose.shim.WarlockButton
 import warlockfe.warlock3.compose.ui.settings.SettingsPage
 import warlockfe.warlock3.compose.ui.settings.WindowSettingsLiveContext
 import warlockfe.warlock3.compose.util.createPlatformDialogSettings
@@ -126,6 +127,7 @@ internal fun DecoratedWindowScope.WarlockApp(
     // Mounts the app's wiring with plain content: the navigation host also needs the desktop UI stack.
     content: (@Composable () -> Unit)? = null,
 ) {
+    val mainScreenViewModels = remember(appContainer, sgeSettings) { MainScreenViewModels(appContainer, sgeSettings) }
     var showSettings by remember { mutableStateOf(false) }
     // Which page the settings dialog opens to, plus the window whose editor to focus. Set by a game
     // window's "Window settings" action; reset to the General landing when opened from the app menu.
@@ -380,11 +382,9 @@ internal fun DecoratedWindowScope.WarlockApp(
         content()
     } else {
         DesktopMainScreen(
-            sgeViewModelFactory = appContainer.sgeViewModelFactory,
-            dashboardViewModelFactory = appContainer.dashboardViewModelFactory,
+            viewModels = mainScreenViewModels,
             gameState = gameState,
             updateCurrentCharacter = { currentCharacter = it },
-            sgeSettings = sgeSettings,
             sideBarVisible = sideBarVisible,
             viewModelStoreProvider = viewModelStoreProvider,
             leaderItem = leaderItem,

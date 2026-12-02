@@ -1,6 +1,6 @@
 package warlockfe.warlock3.compose.ui.game
 
-import androidx.room3.Room
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import kotlinx.collections.immutable.persistentHashSetOf
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -15,35 +15,17 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
-import kotlinx.io.files.Path
-import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.compose.AppContainer
-import warlockfe.warlock3.compose.crash.CrashReporter
-import warlockfe.warlock3.compose.crash.CrashReporting
+import warlockfe.warlock3.compose.GameConnection
+import warlockfe.warlock3.compose.deleteTestDir
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
-import warlockfe.warlock3.compose.openPrefsDatabase
+import warlockfe.warlock3.compose.testAppContainer
 import warlockfe.warlock3.core.client.ClientCompassEvent
 import warlockfe.warlock3.core.client.ClientEvent
-import warlockfe.warlock3.core.client.CreatureStatus
-import warlockfe.warlock3.core.client.Objective
-import warlockfe.warlock3.core.client.PulseInfo
-import warlockfe.warlock3.core.client.RoomMeta
-import warlockfe.warlock3.core.client.SendCommandType
-import warlockfe.warlock3.core.client.StreamLineFeed
-import warlockfe.warlock3.core.client.WarlockClient
-import warlockfe.warlock3.core.client.WarlockMenuData
 import warlockfe.warlock3.core.compass.Direction
-import warlockfe.warlock3.core.prefs.PrefsDatabase
-import warlockfe.warlock3.core.text.StyledString
-import warlockfe.warlock3.core.util.SoundPlayer
-import warlockfe.warlock3.core.util.WarlockDirs
-import warlockfe.warlock3.core.window.TextStream
-import warlockfe.warlock3.core.window.WindowInfo
 import warlockfe.warlock3.core.window.WindowRegistry
 import java.nio.file.Files
-import kotlin.io.path.ExperimentalPathApi
-import kotlin.io.path.deleteRecursively
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -52,8 +34,6 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
-import kotlin.time.Clock
-import kotlin.time.Instant
 
 /**
  * The game screen has to hear what the server sends the moment it is connected. The client's
@@ -64,29 +44,20 @@ import kotlin.time.Instant
 @OptIn(ExperimentalCoroutinesApi::class)
 class GameViewModelClientEventsTest {
     private lateinit var dir: java.nio.file.Path
-    private lateinit var database: PrefsDatabase
 
     @BeforeTest
     fun setUp() {
         dir = Files.createTempDirectory("game-view-model-events-test")
     }
 
-    @OptIn(ExperimentalPathApi::class)
     @AfterTest
     fun tearDown() {
         Dispatchers.resetMain()
-        if (::database.isInitialized) database.close()
-        // Windows NTFS can keep Room/SQLite WAL handles mapped briefly after close() returns.
-        val deadline = System.nanoTime() + 2_000_000_000L
-        while (true) {
-            try {
-                dir.deleteRecursively()
-                return
-            } catch (e: java.nio.file.FileSystemException) {
-                if (System.nanoTime() >= deadline) throw e
-                Thread.sleep(25)
-            }
-        }
+        // The database stays open: deleteTestDir waits for the window registries' queries, but other
+        // container work queued on this test's dispatchers never finishes, and a query still running
+        // when the database closes crashes the JVM in native SQLite. Its files can go with it; the
+        // open handles don't mind.
+        deleteTestDir(dir)
     }
 
     /**
@@ -95,119 +66,16 @@ class GameViewModelClientEventsTest {
      */
     private class EagerClient(
         private val firstEvent: ClientEvent,
-        private val windowRegistry: WindowRegistry,
+        windowRegistry: WindowRegistry,
         private val failure: Exception? = null,
-    ) : WarlockClient {
-        override val eventFlow = MutableSharedFlow<ClientEvent>(extraBufferCapacity = 256)
-
-        var closed = false
-
+    ) : FakeWarlockClient(windowRegistry) {
         override suspend fun connect(key: String) {
             failure?.let { throw it }
             eventFlow.emit(firstEvent)
         }
-
-        private val streamLineFeed = StreamLineFeed()
-
-        override fun streamLines(stream: String) = streamLineFeed.linesOf(stream)
-
-        override val roundTimeEnd = MutableStateFlow<Long?>(null)
-        override val castTimeEnd = MutableStateFlow<Long?>(null)
-        override val gameName = MutableStateFlow<String?>(null)
-        override val characterName = MutableStateFlow<String?>(null)
-        override val leftHand = MutableStateFlow<String?>(null)
-        override val rightHand = MutableStateFlow<String?>(null)
-        override val spellHand = MutableStateFlow<String?>(null)
-        override val indicators = MutableStateFlow<Set<String>>(emptySet())
-        override val menuData = MutableStateFlow(WarlockMenuData(0, emptyList()))
-        override val characterId = MutableStateFlow<String?>(null)
-        override val windowInfo = MutableStateFlow<List<WindowInfo>>(emptyList())
-        override val disconnected = MutableStateFlow(false)
-        override val roomId = MutableStateFlow<String?>(null)
-        override val roomMeta = MutableStateFlow<RoomMeta?>(null)
-        override val creatures = MutableStateFlow<Map<String, CreatureStatus>>(emptyMap())
-        override val lastPulse = MutableStateFlow<PulseInfo?>(null)
-        override val objectives = MutableStateFlow<List<Objective>>(emptyList())
-
-        override fun getCurrentTime(): Instant = Clock.System.now()
-
-        override fun disconnect() = Unit
-
-        override suspend fun sendCommand(line: String) = SendCommandType.COMMAND
-
-        override suspend fun sendCommandDirect(command: String) = Unit
-
-        override suspend fun sendWidgetCommand(
-            command: String,
-            echo: String?,
-        ) = Unit
-
-        override fun requestMenu(
-            exist: String,
-            noun: String?,
-        ) = 0
-
-        override suspend fun print(message: StyledString) = Unit
-
-        override suspend fun debug(message: String) = Unit
-
-        override suspend fun scriptDebug(message: String) = Unit
-
-        override suspend fun getStream(name: String): TextStream = windowRegistry.getOrCreateStream(name)
-
-        override fun getComponents(): Map<String, StyledString> = emptyMap()
-
-        override fun getComponent(name: String): StyledString? = null
-
-        override fun setMaxTypeAhead(value: Int) = Unit
-
-        override fun close() {
-            closed = true
-        }
     }
 
-    private suspend fun appContainer(ioDispatcher: CoroutineDispatcher): AppContainer {
-        database =
-            openPrefsDatabase(
-                directory = Path(dir.toString()),
-                fileSystem = SystemFileSystem,
-                builderFactory = { filename ->
-                    Room
-                        .databaseBuilder<PrefsDatabase>(name = filename)
-                        .setQueryCoroutineContext(ioDispatcher)
-                },
-            )
-        return AppContainer(
-            database = database,
-            warlockDirs =
-                WarlockDirs(
-                    homeDir = dir.toString(),
-                    dataDir = dir.resolve("data").toString(),
-                    configDir = dir.toString(),
-                    logDir = dir.resolve("logs").toString(),
-                ),
-            fileSystem = SystemFileSystem,
-            soundPlayer =
-                object : SoundPlayer {
-                    override suspend fun playSound(filename: String): String? = null
-                },
-            warlockProxyFactory = { throw UnsupportedOperationException() },
-            crashReporting =
-                CrashReporting(
-                    configDir = dir.toString(),
-                    dataDir = dir.resolve("data").toString(),
-                    fileSystem = SystemFileSystem,
-                    reporter =
-                        object : CrashReporter {
-                            override fun start(onReport: (eventId: String, json: String) -> Unit) = Unit
-
-                            override fun stop() = Unit
-                        },
-                    background = Dispatchers.Unconfined,
-                ),
-            ioDispatcher = ioDispatcher,
-        )
-    }
+    private suspend fun appContainer(ioDispatcher: CoroutineDispatcher): AppContainer = testAppContainer(dir, ioDispatcher)
 
     private fun runContainerTest(block: suspend TestScope.(AppContainer) -> Unit) =
         runTest {
@@ -225,7 +93,6 @@ class GameViewModelClientEventsTest {
                     if (!job.isCompleted) Thread.sleep(5)
                 }
                 app.close()
-                database.close()
                 advanceUntilIdle()
             }
         }
@@ -242,10 +109,8 @@ class GameViewModelClientEventsTest {
 
             val gameState = GameState()
 
-            container.gameViewModelFactory.connect(
-                client = client,
-                key = "key",
-                windowRegistry = windowRegistry,
+            container.gameViewModelFactory.start(
+                connection = GameConnection(client, windowRegistry, key = "key", reconnect = null),
                 gameState = gameState,
             )
             advanceUntilIdle()
@@ -266,10 +131,8 @@ class GameViewModelClientEventsTest {
 
             val thrown =
                 assertFailsWith<IllegalStateException> {
-                    container.gameViewModelFactory.connect(
-                        client = client,
-                        key = "key",
-                        windowRegistry = windowRegistry,
+                    container.gameViewModelFactory.start(
+                        connection = GameConnection(client, windowRegistry, key = "key", reconnect = null),
                         gameState = gameState,
                     )
                 }
@@ -278,5 +141,30 @@ class GameViewModelClientEventsTest {
             assertSame(failure, thrown)
             assertTrue(client.closed)
             assertEquals(GameScreen.Dashboard, gameState.screen)
+        }
+
+    @Test
+    fun closingSavesACommandSentJustBefore() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = appContainer(StandardTestDispatcher(testScheduler))
+            val windowRegistry = container.windowRegistryFactory.create()
+            val client = EagerClient(ClientCompassEvent(persistentHashSetOf()), windowRegistry)
+            val gameState = GameState()
+            container.gameViewModelFactory.start(
+                connection = GameConnection(client, windowRegistry, key = "key", reconnect = null),
+                gameState = gameState,
+            )
+            client.characterId.value = "char"
+            advanceUntilIdle()
+            val viewModel = assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel
+
+            viewModel.entryTextState.setTextAndPlaceCursorAtEnd("look")
+            viewModel.submit()
+            // Closed before the save that sending launched has run.
+            viewModel.close()
+            advanceUntilIdle()
+
+            assertEquals(listOf("look"), container.commandHistoryRepository.load("char"))
         }
 }

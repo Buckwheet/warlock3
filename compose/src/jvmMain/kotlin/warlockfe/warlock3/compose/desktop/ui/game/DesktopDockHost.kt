@@ -192,13 +192,7 @@ fun NucleusApplicationScope.DetachedGameWindows(
                             windows.firstOrNull { it.name == name }?.requestedWindowSize(titleBarHeight)
                         }
                     remember(model.windowId, requestedSize) { model.applyRequestedSize(requestedSize) }
-                    // The OS window or our own title-bar button removes the panes before the bridge
-                    // sees the close: hide them and record their spots while the tree still holds them.
-                    val close = {
-                        viewModel.dockSession.dockableNamesOf(state, model.windowId).forEach(viewModel::closeWindow)
-                        viewModel.dockSession.recordUserCloseOfWindow(state, model.windowId)
-                        model.onCloseRequest()
-                    }
+                    val close = model.onCloseRequest
                     DecoratedWindow(
                         onCloseRequest = close,
                         state = model.state,

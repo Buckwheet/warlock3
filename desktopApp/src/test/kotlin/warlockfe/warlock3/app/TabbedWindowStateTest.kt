@@ -522,7 +522,7 @@ class TabbedWindowStateTest {
                 val c = MainWindowBounds(30, 30, 600, 500)
                 second.initialBounds = WindowBounds(width = 1000)
                 // B reads its own geometry while the user switches to C; its answer arrives too late.
-                val restoredSecond = CompletableDeferred<RestoredBounds>()
+                val restoredSecond = CompletableDeferred<RestoredTabBounds>()
                 val restoringSecond =
                     launch(Dispatchers.Default) {
                         restoredSecond.complete(

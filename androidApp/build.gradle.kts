@@ -39,10 +39,19 @@ val derivedVersionCode: Int =
 
 android {
     namespace = "warlockfe.warlock3.android"
-    compileSdk =
-        libs.versions.compileSdk
-            .get()
-            .toInt()
+    compileSdk {
+        version =
+            release(
+                libs.versions.compileSdk
+                    .get()
+                    .toInt(),
+            ) {
+                minorApiLevel =
+                    libs.versions.compileSdkMinor
+                        .get()
+                        .toInt()
+            }
+    }
     defaultConfig {
         minSdk =
             libs.versions.minSdk
@@ -114,6 +123,9 @@ dependencies {
     implementation(project(":compose"))
 
     implementation(libs.kotlinx.serialization.json)
+    implementation(libs.kermit)
+    // Opens the preferences database (Room.databaseBuilder in WarlockApplication)
+    implementation(libs.room.runtime)
 
     // Compose dependencies
     implementation(libs.compose.material3)
