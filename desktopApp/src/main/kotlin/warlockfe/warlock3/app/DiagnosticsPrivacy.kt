@@ -20,5 +20,4 @@ internal fun JsonElement.withSafeStrings(): JsonElement =
         is JsonObject -> JsonObject(mapValues { it.value.withSafeStrings() })
         is JsonArray -> JsonArray(map { it.withSafeStrings() })
         is JsonPrimitive -> if (isString) JsonPrimitive(safeName(content)) else this
-        else -> this
     }
