@@ -2223,7 +2223,15 @@ class WindowGroupTabsTest {
                     assertSame(leaderTab, group.activeTab)
                     group.setLeader(leaderTab)
                     waitUntil(timeoutMillis = 5_000) { group.mirrors.value.size == 1 }
-                    assertEquals(GROUP_MIRROR_PREFIX + 1, group.dockHost(leaderTab).mirrors?.value?.single()?.name)
+                    assertEquals(
+                        GROUP_MIRROR_PREFIX + 1,
+                        group
+                            .dockHost(leaderTab)
+                            .mirrors
+                            ?.value
+                            ?.single()
+                            ?.name,
+                    )
                     assertSame(leaderTab, group.activeTab)
                 } finally {
                     runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
@@ -2284,7 +2292,14 @@ class WindowGroupTabsTest {
                     waitUntil(timeoutMillis = 5_000) { group.mirrors.value.size == 1 }
                     siblingTab.beginClose()
                     waitUntil(timeoutMillis = 5_000) { group.mirrors.value.isEmpty() }
-                    assertTrue(group.dockHost(leaderTab).mirrors?.value.orEmpty().isEmpty())
+                    assertTrue(
+                        group
+                            .dockHost(leaderTab)
+                            .mirrors
+                            ?.value
+                            .orEmpty()
+                            .isEmpty(),
+                    )
                 } finally {
                     runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
                     runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
