@@ -57,10 +57,15 @@ class UncaughtExceptionTelemetryTest {
         }
     }
 
-    private class FakePrevious(private val calls: MutableList<String>) : Thread.UncaughtExceptionHandler {
+    private class FakePrevious(
+        private val calls: MutableList<String>,
+    ) : Thread.UncaughtExceptionHandler {
         var count = 0
 
-        override fun uncaughtException(thread: Thread, error: Throwable) {
+        override fun uncaughtException(
+            thread: Thread,
+            error: Throwable,
+        ) {
             count++
             calls.add("previous")
         }

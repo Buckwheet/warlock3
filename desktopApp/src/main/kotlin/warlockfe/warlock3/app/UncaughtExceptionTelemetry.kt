@@ -11,8 +11,11 @@ internal const val UNCAUGHT_TRIGGER = "UNCAUGHT_EXCEPTION"
 /** What the handler needs from the recorder. The real adapter is slice 3's `RecorderUncaughtSink`. */
 internal interface UncaughtSink {
     fun recordUncaught(body: JsonObject)
+
     fun requestDiagnostics(): Boolean
+
     fun flush(timeoutMs: Long): Boolean
+
     fun countUncaught()
 }
 
