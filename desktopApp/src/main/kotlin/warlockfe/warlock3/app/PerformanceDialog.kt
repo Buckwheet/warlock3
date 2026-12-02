@@ -65,7 +65,6 @@ internal fun PerformanceDialog(
                 WarlockButton({ monitor.reset() }, "Reset")
                 WarlockButton({
                     monitor.captureDiagnostics()
-                    Unit
                 }, "Capture diagnostics")
                 WarlockButton(
                     { clipEntryOf(monitor.formatReport())?.let { entry -> scope.launch { clip.setClipEntry(entry) } } },

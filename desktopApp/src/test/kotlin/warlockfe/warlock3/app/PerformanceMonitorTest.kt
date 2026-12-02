@@ -1684,10 +1684,14 @@ class PerformanceMonitorTest {
     fun `dialog wires Capture diagnostics to the monitor hook`() {
         // Whitespace-tolerant so both the multi-line and one-line button forms match.
         val source = File("src/main/kotlin/warlockfe/warlock3/app/PerformanceDialog.kt").readText()
-        val wiring = Regex("""WarlockButton\(\{\s*monitor\.captureDiagnostics\(\)\s*(;\s*)?Unit\s*\},\s*"Capture diagnostics"\)""")
+        val wiring = Regex("""WarlockButton\(\{\s*monitor\.captureDiagnostics\(\)\s*\},\s*"Capture diagnostics"\)""")
         assertTrue(
             wiring.containsMatchIn(source),
             "PerformanceDialog must wire the Capture diagnostics button to monitor.captureDiagnostics()",
+        )
+        assertTrue(
+            !Regex("""captureDiagnostics\(\)\s*;?\s*Unit""").containsMatchIn(source),
+            "The Capture diagnostics lambda must not end in a bare Unit",
         )
     }
 }
