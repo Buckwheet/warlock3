@@ -1,8 +1,8 @@
 package warlockfe.warlock3.compose.util
 
 import androidx.compose.foundation.text.contextmenu.builder.TextContextMenuBuilderScope
-import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.foundation.text.contextmenu.data.TextContextMenuSession
+import androidx.compose.runtime.staticCompositionLocalOf
 
 expect fun TextContextMenuBuilderScope.addItem(
     key: Any,

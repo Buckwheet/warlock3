@@ -66,8 +66,8 @@ import coil3.request.ImageRequest
 import coil3.size.Size
 import kotlinx.coroutines.flow.filterNotNull
 import warlockfe.warlock3.compose.util.ClearContextMenuItemKey
-import warlockfe.warlock3.compose.util.CopyContextMenuItemKey
 import warlockfe.warlock3.compose.util.CloseContextMenuItemKey
+import warlockfe.warlock3.compose.util.CopyContextMenuItemKey
 import warlockfe.warlock3.compose.util.LocalBaseStyle
 import warlockfe.warlock3.compose.util.LocalWindowMenuActions
 import warlockfe.warlock3.compose.util.SelectAllContextMenuItemKey
@@ -568,7 +568,11 @@ private fun WindowViewContent(
 }
 
 /** The story window menu's item keys in order. Copy needs [hasActions] and a selection; Select all needs [hasActions]. */
-internal fun storyWindowMenuItemKeys(hasSelection: Boolean, hasActions: Boolean, canHide: Boolean): List<Any> =
+internal fun storyWindowMenuItemKeys(
+    hasSelection: Boolean,
+    hasActions: Boolean,
+    canHide: Boolean,
+): List<Any> =
     buildList {
         if (hasActions && hasSelection) add(CopyContextMenuItemKey)
         if (hasActions) add(SelectAllContextMenuItemKey)
@@ -588,7 +592,12 @@ internal fun Modifier.addTextContextMenuOptions(
     actions: WindowMenuActions?,
 ): Modifier =
     this.appendTextContextMenuComponents {
-        val hasSelection = selectionController.selectionFor(windowName)?.selectedTexts.orEmpty().isNotEmpty()
+        val hasSelection =
+            selectionController
+                .selectionFor(windowName)
+                ?.selectedTexts
+                .orEmpty()
+                .isNotEmpty()
         val keys = storyWindowMenuItemKeys(hasSelection, actions != null, canHide)
         if (CopyContextMenuItemKey in keys) {
             addItem(key = CopyContextMenuItemKey, label = "Copy") {
