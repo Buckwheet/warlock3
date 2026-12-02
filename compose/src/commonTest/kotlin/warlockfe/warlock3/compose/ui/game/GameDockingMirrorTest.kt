@@ -23,7 +23,9 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-private class FakeMirrorOrder(var names: List<String>) : MirrorOrder {
+private class FakeMirrorOrder(
+    var names: List<String>,
+) : MirrorOrder {
     override fun recorded(): List<String> = names
 
     override fun record(names: List<String>) {
@@ -63,14 +65,15 @@ class GameDockingMirrorTest {
         }
 
     private fun dockedMirrorOrder(state: DockState): List<String> =
-        state.layout.windows.flatMap { window -> window.allTrees.flatMap { it.ids() } }
+        state.layout.windows
+            .flatMap { window -> window.allTrees.flatMap { it.ids() } }
             .filter { it.startsWith(GROUP_MIRROR_PREFIX) }
 
     private fun openWindows(vararg windows: Pair<String, OpenGameWindow>): Map<String, OpenGameWindow> =
         windows.associate { (name, window) -> name to window }
 
-    private fun main(): OpenGameWindow =
-        OpenGameWindow(uiState(MAIN_WINDOW_NAME, WindowLocation.CENTER))
+    private fun main(): OpenGameWindow = OpenGameWindow(uiState(MAIN_WINDOW_NAME, WindowLocation.CENTER))
+
     private fun uiState(
         name: String,
         location: WindowLocation,
