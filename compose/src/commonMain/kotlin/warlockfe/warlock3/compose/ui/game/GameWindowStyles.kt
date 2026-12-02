@@ -30,8 +30,12 @@ import warlockfe.warlock3.compose.util.WindowMenuActions
  * provides is above it. `Main` wraps those, which is what keeps a window's fonts and colours from
  * changing the moment it is torn off.
  */
+
 /** The story window menu's Copy and Select all: the same functions the hot keys reach through MacroCommands. */
-internal fun windowMenuActions(viewModel: GameViewModel, scope: CoroutineScope): WindowMenuActions =
+internal fun windowMenuActions(
+    viewModel: GameViewModel,
+    scope: CoroutineScope,
+): WindowMenuActions =
     WindowMenuActions(
         copy = { scope.launch { viewModel.copySelection() } },
         selectAll = { viewModel.selectAll() },

@@ -1,17 +1,18 @@
 package warlockfe.warlock3.compose.ui.game
 
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.platform.NativeClipboard
-import androidx.compose.ui.unit.Density
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.unit.Density
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -27,17 +28,16 @@ import warlockfe.warlock3.compose.testAppContainer
 import warlockfe.warlock3.compose.util.LocalWindowMenuActions
 import warlockfe.warlock3.compose.util.WindowMenuActions
 import warlockfe.warlock3.compose.util.plainText
-import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import java.nio.file.Files
 import java.util.concurrent.Executors
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlin.test.assertIs
 
 /**
  * The story window's Copy and Select all come from the game's view model, the same functions the
