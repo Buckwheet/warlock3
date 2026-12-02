@@ -166,7 +166,13 @@ private class WarlockCommand : CliktCommand() {
         val performanceMonitor =
             PerformanceMonitor(
                 initialEnabled = profile,
-                telemetry = telemetryForProcess(File(appDirs.getUserDataDir()), ProcessHandle.current().pid(), metricRegistry),
+                telemetry =
+                    telemetryForProcess(
+                        File(appDirs.getUserDataDir()),
+                        ProcessHandle.current().pid(),
+                        metricRegistry,
+                        selectionStats = ::liveSelectionStats,
+                    ),
                 groupMirror = groupMirror::report,
             )
         registerPerformanceMonitor(performanceMonitor, cleanups)

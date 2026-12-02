@@ -1,6 +1,7 @@
 package warlockfe.warlock3.compose.ui.game
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -12,6 +13,7 @@ import warlockfe.warlock3.compose.ui.window.LocalBackgroundFlashes
 import warlockfe.warlock3.compose.ui.window.LocalProgressBarSettings
 import warlockfe.warlock3.compose.ui.window.LocalWindowFindController
 import warlockfe.warlock3.compose.ui.window.LocalWindowSelectionController
+import warlockfe.warlock3.compose.ui.window.WindowSelectionRegistry
 import warlockfe.warlock3.compose.ui.window.ProgressBarSettingsState
 import warlockfe.warlock3.compose.util.LocalBaseStyle
 import warlockfe.warlock3.compose.util.LocalPanelDefaults
@@ -55,6 +57,11 @@ fun GameWindowStyles(
     val backgroundFlashes by viewModel.backgroundFlashes.collectAsState()
     val scope = rememberCoroutineScope()
     val menuActions = remember(viewModel, scope) { windowMenuActions(viewModel, scope) }
+    DisposableEffect(viewModel) {
+        val unregister =
+            WindowSelectionRegistry.register(viewModel.windowSelectionController) { viewModel.selectedWindow.value }
+        onDispose { unregister() }
+    }
     CompositionLocalProvider(
         LocalBackgroundFlashes provides backgroundFlashes,
         LocalProgressBarSettings provides
