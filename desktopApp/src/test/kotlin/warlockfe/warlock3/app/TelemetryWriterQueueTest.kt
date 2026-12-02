@@ -112,4 +112,13 @@ class TelemetryWriterQueueTest {
         assertEquals(listOf(0, 4, 5), executed.toList())
         assertEquals(3, queue.dropped.get())
     }
+
+    @Test
+    fun `flush wakes promptly once the writer drains`() {
+        val queue = TelemetryWriterQueue(capacity = 10)
+        queue.offer { Thread.sleep(50) }
+        val start = System.currentTimeMillis()
+        assertTrue(queue.flush(5000))
+        assertTrue(System.currentTimeMillis() - start < 4000, "flush took too long; idle signal missing?")
+    }
 }
