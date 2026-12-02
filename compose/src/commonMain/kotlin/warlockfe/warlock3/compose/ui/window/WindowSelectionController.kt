@@ -16,6 +16,9 @@ interface WindowSelection {
 
     /** Selects every composed row - which is all a lazy list offers. */
     fun selectAll()
+
+    /** Serials of the rows the selection holds pinned. Empty when the window does not track them. */
+    val pinnedSerials: Set<Long> get() = emptySet()
 }
 
 /**
@@ -48,6 +51,23 @@ class WindowSelectionController {
     }
 
     fun selectionFor(windowName: String?): WindowSelection? = windowName?.let { selections[it] }
+}
+
+/** A selection controller and the name of the window selected in it. */
+class WindowSelectionEntry(val controller: WindowSelectionController, val selectedWindow: () -> String)
+
+/** The open game windows, for telemetry. Register on compose, unregister on dispose. Not thread-safe; callers catch read errors. */
+object WindowSelectionRegistry {
+    private val list = mutableListOf<WindowSelectionEntry>()
+
+    /** Returns the unregister action. */
+    fun register(controller: WindowSelectionController, selectedWindow: () -> String): () -> Unit {
+        val entry = WindowSelectionEntry(controller, selectedWindow)
+        list += entry
+        return { list.remove(entry) }
+    }
+
+    fun entries(): List<WindowSelectionEntry> = list.toList()
 }
 
 /**

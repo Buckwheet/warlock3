@@ -340,6 +340,8 @@ private fun WindowViewContent(
                     override val selectedTexts get() = state.selectedTexts
 
                     override fun selectAll() = rowPins.selectAll()
+
+                    override val pinnedSerials: Set<Long> get() = rowPins.pinnedSerials.toSet()
                 },
             )
             onDispose { selectionController.unregister(windowName) }
