@@ -2460,12 +2460,13 @@ class WindowGroupTabsTest {
                     val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
                     var dock: DockState? = null
                     setContent {
-                        dock = rememberGameDockState(
-                            viewModel = leaderVm,
-                            trailingActions = { _, _ -> },
-                            windowContent = { },
-                            mirrors = group.mirrors,
-                        )
+                        dock =
+                            rememberGameDockState(
+                                viewModel = leaderVm,
+                                trailingActions = { _, _ -> },
+                                windowContent = { },
+                                mirrors = group.mirrors,
+                            )
                     }
                     waitUntil(timeoutMillis = 15_000) { leaderVm.connectedCharacterId.value != null }
                     waitForIdle()
@@ -2503,12 +2504,13 @@ class WindowGroupTabsTest {
                     val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
                     var dock: DockState? = null
                     setContent {
-                        dock = rememberGameDockState(
-                            viewModel = leaderVm,
-                            trailingActions = { _, _ -> },
-                            windowContent = { },
-                            mirrors = group.mirrors,
-                        )
+                        dock =
+                            rememberGameDockState(
+                                viewModel = leaderVm,
+                                trailingActions = { _, _ -> },
+                                windowContent = { },
+                                mirrors = group.mirrors,
+                            )
                     }
                     waitUntil(timeoutMillis = 15_000) { leaderVm.connectedCharacterId.value != null }
                     waitForIdle()
