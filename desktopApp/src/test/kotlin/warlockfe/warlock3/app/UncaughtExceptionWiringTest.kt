@@ -45,8 +45,7 @@ class UncaughtExceptionWiringTest {
                 "uncaught_exception"
         }
 
-    private fun sessionLines(): List<JsonObject> =
-        readLines(eventsFile()).filter { (it["kind"] as? JsonPrimitive)?.content == "session" }
+    private fun sessionLines(): List<JsonObject> = readLines(eventsFile()).filter { (it["kind"] as? JsonPrimitive)?.content == "session" }
 
     @BeforeTest
     fun saveDefault() {
@@ -203,29 +202,31 @@ class UncaughtExceptionWiringTest {
         val d = newDir()
         val reg = MetricRegistry()
         val dir2 = File(d, "telemetry-1")
-        val recorder = TelemetryRecorder(
-            dir2,
-            pid = 1,
-            registry = reg,
-            diagnosticsFactory = { _, _ ->
-                DiagnosticsCapture(
-                    File(dir2, "diag"),
-                    1,
-                    HistogramSource { null },
-                    ThreadDumpSource { emptyList() },
-                    { _, _, _ -> },
-                    { _ -> },
-                    executor = DirectExecutor,
-                )
-            },
-        )
-        val sink = RecorderSink(
-            recorder,
-            null,
-            UncaughtExceptionTelemetry(RecorderUncaughtSink(recorder, reg)) { e, t ->
-                uncaughtExceptionBody(e, t, null, null, null, 0L)
-            },
-        )
+        val recorder =
+            TelemetryRecorder(
+                dir2,
+                pid = 1,
+                registry = reg,
+                diagnosticsFactory = { _, _ ->
+                    DiagnosticsCapture(
+                        File(dir2, "diag"),
+                        1,
+                        HistogramSource { null },
+                        ThreadDumpSource { emptyList() },
+                        { _, _, _ -> },
+                        { _ -> },
+                        executor = DirectExecutor,
+                    )
+                },
+            )
+        val sink =
+            RecorderSink(
+                recorder,
+                null,
+                UncaughtExceptionTelemetry(RecorderUncaughtSink(recorder, reg)) { e, t ->
+                    uncaughtExceptionBody(e, t, null, null, null, 0L)
+                },
+            )
         sink.runStarted(7)
         val adapter = RecorderUncaughtSink(recorder, reg)
         adapter.requestDiagnostics()
@@ -241,22 +242,23 @@ class UncaughtExceptionWiringTest {
         val d = newDir()
         val reg = MetricRegistry()
         val dir2 = File(d, "telemetry-1")
-        val recorder = TelemetryRecorder(
-            dir2,
-            pid = 1,
-            registry = reg,
-            diagnosticsFactory = { _, _ ->
-                DiagnosticsCapture(
-                    File(dir2, "diag"),
-                    1,
-                    HistogramSource { null },
-                    ThreadDumpSource { emptyList() },
-                    { _, _, _ -> },
-                    { _ -> },
-                    executor = DirectExecutor,
-                )
-            },
-        )
+        val recorder =
+            TelemetryRecorder(
+                dir2,
+                pid = 1,
+                registry = reg,
+                diagnosticsFactory = { _, _ ->
+                    DiagnosticsCapture(
+                        File(dir2, "diag"),
+                        1,
+                        HistogramSource { null },
+                        ThreadDumpSource { emptyList() },
+                        { _, _, _ -> },
+                        { _ -> },
+                        executor = DirectExecutor,
+                    )
+                },
+            )
         val sink = RecorderSink(recorder, null, null)
         sink.runStarted(7)
         assertTrue(sink.captureDiagnostics())
@@ -269,29 +271,55 @@ class UncaughtExceptionWiringTest {
 
     private object DirectExecutor : ExecutorService {
         override fun execute(command: Runnable) = command.run()
+
         override fun <T> submit(task: Callable<T>): Future<T> {
             val f = FutureTask(task)
             f.run()
             return f
         }
+
         override fun submit(task: Runnable): Future<*> {
             val f = FutureTask(task, null)
             f.run()
             return f
         }
-        override fun <T> submit(task: Runnable, result: T): Future<T> {
+
+        override fun <T> submit(
+            task: Runnable,
+            result: T,
+        ): Future<T> {
             val f = FutureTask(task, result)
             f.run()
             return f
         }
+
         override fun <T> invokeAll(tasks: Collection<out Callable<T>>): List<Future<T>> = tasks.map { submit(it) }
-        override fun <T> invokeAll(tasks: Collection<out Callable<T>>, timeout: Long, unit: TimeUnit): List<Future<T>> = tasks.map { submit(it) }
+
+        override fun <T> invokeAll(
+            tasks: Collection<out Callable<T>>,
+            timeout: Long,
+            unit: TimeUnit,
+        ): List<Future<T>> = tasks.map { submit(it) }
+
         override fun <T> invokeAny(tasks: Collection<out Callable<T>>): T = tasks.first().call()
-        override fun <T> invokeAny(tasks: Collection<out Callable<T>>, timeout: Long, unit: TimeUnit): T = tasks.first().call()
+
+        override fun <T> invokeAny(
+            tasks: Collection<out Callable<T>>,
+            timeout: Long,
+            unit: TimeUnit,
+        ): T = tasks.first().call()
+
         override fun shutdown() {}
+
         override fun shutdownNow(): List<Runnable> = emptyList()
+
         override fun isShutdown() = false
+
         override fun isTerminated() = false
-        override fun awaitTermination(timeout: Long, unit: TimeUnit) = true
+
+        override fun awaitTermination(
+            timeout: Long,
+            unit: TimeUnit,
+        ) = true
     }
 }
