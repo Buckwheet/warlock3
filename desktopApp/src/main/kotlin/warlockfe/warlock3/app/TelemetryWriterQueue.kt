@@ -1,15 +1,20 @@
 package warlockfe.warlock3.app
 
 import co.touchlab.kermit.Logger
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 internal const val QUEUE_CAPACITY = 1024
 
 internal class TelemetryWriterQueue(
     private val capacity: Int = QUEUE_CAPACITY,
 ) {
-    private val lock = Object()
+    private val lock = ReentrantLock()
+    private val notEmpty = lock.newCondition() // the writer parks here until work arrives
+    private val idle = lock.newCondition() // flush parks here until the writer drains
     private val tasks = ArrayDeque<() -> Unit>()
     private var busy = false
     private val loggedError = AtomicBoolean(false)
@@ -26,24 +31,24 @@ internal class TelemetryWriterQueue(
 
     /** Never blocks. When full, the OLDEST queued task is removed and [dropped] is incremented. */
     fun offer(task: () -> Unit) {
-        synchronized(lock) {
+        lock.withLock {
             if (tasks.size >= capacity) {
                 tasks.removeFirst()
                 dropped.incrementAndGet()
             }
             tasks.addLast(task)
-            lock.notifyAll()
+            notEmpty.signal()
         }
     }
 
     /** Waits until the queue is empty and no task is running. Tests and shutdown only. */
     fun flush(timeoutMs: Long): Boolean =
-        synchronized(lock) {
+        lock.withLock {
             val deadline = System.currentTimeMillis() + timeoutMs
             while (tasks.isNotEmpty() || busy) {
                 val left = deadline - System.currentTimeMillis()
                 if (left <= 0) return false
-                lock.wait(left)
+                idle.await(left, TimeUnit.MILLISECONDS)
             }
             true
         }
@@ -54,8 +59,8 @@ internal class TelemetryWriterQueue(
     private fun runLoop() {
         while (true) {
             val task =
-                synchronized(lock) {
-                    while (tasks.isEmpty()) lock.wait()
+                lock.withLock {
+                    while (tasks.isEmpty()) notEmpty.await()
                     busy = true
                     tasks.removeFirst()
                 }
@@ -69,9 +74,9 @@ internal class TelemetryWriterQueue(
                 }
             } finally {
                 overheadNanos.addAndGet(System.nanoTime() - start)
-                synchronized(lock) {
+                lock.withLock {
                     busy = false
-                    lock.notifyAll()
+                    idle.signalAll()
                 }
             }
         }
