@@ -4,7 +4,10 @@ import warlockfe.warlock3.compose.ui.window.WindowSelection
 import warlockfe.warlock3.compose.ui.window.WindowSelectionController
 import warlockfe.warlock3.compose.ui.window.WindowSelectionRegistry
 
-internal fun selectionStatsOf(windowName: String, selection: WindowSelection): SelectionStats {
+internal fun selectionStatsOf(
+    windowName: String,
+    selection: WindowSelection,
+): SelectionStats {
     val texts = selection.selectedTexts
     val serials = selection.pinnedSerials
     return SelectionStats(

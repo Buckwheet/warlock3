@@ -1,15 +1,15 @@
 package warlockfe.warlock3.app
 
 import androidx.compose.ui.text.AnnotatedString
+import warlockfe.warlock3.compose.ui.window.WindowSelection
+import warlockfe.warlock3.compose.ui.window.WindowSelectionController
+import warlockfe.warlock3.compose.ui.window.WindowSelectionRegistry
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import warlockfe.warlock3.compose.ui.window.WindowSelection
-import warlockfe.warlock3.compose.ui.window.WindowSelectionController
-import warlockfe.warlock3.compose.ui.window.WindowSelectionRegistry
 
 class SelectionStatsSourceTest {
     private val unregisters = mutableListOf<() -> Unit>()
@@ -117,7 +117,9 @@ class SelectionStatsSourceTest {
                 if (throws) throw IllegalStateException("boom")
                 return texts
             }
+
         override fun selectAll() {}
+
         override val pinnedSerials: Set<Long>
             get() {
                 if (throws) throw IllegalStateException("boom")
