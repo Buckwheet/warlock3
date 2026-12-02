@@ -50,14 +50,15 @@ internal fun telemetryForProcess(
     selectionStats: () -> SelectionStats? = { null },
 ): TelemetrySink {
     val dir = File(dataDir, "telemetry-$pid")
-    val recorder = TelemetryRecorder(
-        dir,
-        pid,
-        registry = registry,
-        diagnosticsFactory = { onCaptured, onFailure ->
-            DiagnosticsCapture(File(dir, "diag"), pid, jdkHistogramSource(), jdkThreadDumpSource(), onCaptured, onFailure)
-        },
-    )
+    val recorder =
+        TelemetryRecorder(
+            dir,
+            pid,
+            registry = registry,
+            diagnosticsFactory = { onCaptured, onFailure ->
+                DiagnosticsCapture(File(dir, "diag"), pid, jdkHistogramSource(), jdkThreadDumpSource(), onCaptured, onFailure)
+            },
+        )
     return RecorderSink(
         recorder,
         PipelineHistograms(registry),
@@ -73,9 +74,13 @@ internal class RecorderUncaughtSink(
     registry: MetricRegistry,
 ) : UncaughtSink {
     private val counter = registry.counter(UNCAUGHT_COUNTER)
+
     override fun recordUncaught(body: JsonObject) = recorder.recordEvent("uncaught_exception", body)
+
     override fun requestDiagnostics(): Boolean = recorder.requestDiagnostics(UNCAUGHT_TRIGGER, manual = true)
+
     override fun flush(timeoutMs: Long): Boolean = recorder.flush(timeoutMs)
+
     override fun countUncaught() {
         counter.incrementAndGet()
     }

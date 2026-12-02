@@ -17,20 +17,28 @@ class UncaughtExceptionWiringTest {
     private var previous: Thread.UncaughtExceptionHandler? = null
     private val seenByPrevious = mutableListOf<Boolean>()
 
-    private val fakePrevious = Thread.UncaughtExceptionHandler { thread, error ->
-        val lines = readLines(eventsFile())
-        seenByPrevious.add(lines.any { it["kind"] == JsonPrimitive("uncaught_exception") })
-    }
+    private val fakePrevious =
+        Thread.UncaughtExceptionHandler { thread, error ->
+            val lines = readLines(eventsFile())
+            seenByPrevious.add(lines.any { it["kind"] == JsonPrimitive("uncaught_exception") })
+        }
 
     private var dir: File? = null
 
     private fun eventsFile(): File = File(File(dir!!, "telemetry-1"), "events.jsonl")
 
     private fun readLines(file: File): List<JsonObject> =
-        if (!file.exists()) emptyList()
-        else file.readLines().filter { it.isNotBlank() }.map { Json.parseToJsonElement(it) as JsonObject }
+        if (!file.exists()) {
+            emptyList()
+        } else {
+            file.readLines().filter { it.isNotBlank() }.map { Json.parseToJsonElement(it) as JsonObject }
+        }
 
-    private fun uncaughtLines(): List<JsonObject> = readLines(eventsFile()).filter { (it["kind"] as? JsonPrimitive)?.content == "uncaught_exception" }
+    private fun uncaughtLines(): List<JsonObject> =
+        readLines(eventsFile()).filter {
+            (it["kind"] as? JsonPrimitive)?.content ==
+                "uncaught_exception"
+        }
 
     @BeforeTest
     fun saveDefault() {
@@ -51,11 +59,18 @@ class UncaughtExceptionWiringTest {
         return dir!!
     }
 
-    private fun newSink(d: File, reg: MetricRegistry): RecorderSink {
+    private fun newSink(
+        d: File,
+        reg: MetricRegistry,
+    ): RecorderSink {
         val recorder = TelemetryRecorder(File(d, "telemetry-1"), pid = 1, registry = reg)
-        return RecorderSink(recorder, null, UncaughtExceptionTelemetry(RecorderUncaughtSink(recorder, reg)) { e, t ->
-            uncaughtExceptionBody(e, t, null, null, null, 0L)
-        })
+        return RecorderSink(
+            recorder,
+            null,
+            UncaughtExceptionTelemetry(RecorderUncaughtSink(recorder, reg)) { e, t ->
+                uncaughtExceptionBody(e, t, null, null, null, 0L)
+            },
+        )
     }
 
     private fun invokeUncaught(threadName: String = "test-thread") {

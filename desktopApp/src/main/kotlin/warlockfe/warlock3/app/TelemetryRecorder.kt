@@ -152,7 +152,10 @@ internal class TelemetryRecorder(
     fun requestManualDiagnostics(): Boolean = requestDiagnostics("manual", manual = true)
 
     /** Any thread. False when no run is active. The trigger names the bundle; `manual` skips only the cooldown. */
-    fun requestDiagnostics(trigger: String, manual: Boolean): Boolean {
+    fun requestDiagnostics(
+        trigger: String,
+        manual: Boolean,
+    ): Boolean {
         if (!runActive) return false
         val run = enqueuedRun
         queue.offer { diagnostics?.request(run, trigger, manual, lastMetrics, lastAlerts) }
