@@ -58,6 +58,7 @@ import warlockfe.warlock3.compose.ui.game.DockedWindow
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.compose.ui.game.GameWindowStyles
 import warlockfe.warlock3.compose.ui.game.MAIN_WINDOW_NAME
+import warlockfe.warlock3.compose.ui.game.NoMirrorOrder
 import warlockfe.warlock3.compose.ui.game.OpenGameWindow
 import warlockfe.warlock3.compose.ui.game.TabActivityDot
 import warlockfe.warlock3.compose.ui.game.rememberGameDockState
@@ -247,6 +248,7 @@ fun DesktopGameView(
                         windowContent = windowContent,
                         tabActions = tabActions,
                         mirrors = dockHost?.mirrors ?: EMPTY_MIRRORS,
+                        mirrorOrder = dockHost?.mirrorOrder ?: NoMirrorOrder,
                     )
                 SideEffect { dockHost?.publish(viewModel, dockState) }
                 // The game's own pane frame, over Jewel's chrome for everything else. Provided

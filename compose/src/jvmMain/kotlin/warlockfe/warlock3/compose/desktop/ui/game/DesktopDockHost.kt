@@ -68,6 +68,8 @@ import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.SkinObject
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.compose.ui.game.GameWindowStyles
+import warlockfe.warlock3.compose.ui.game.MirrorOrder
+import warlockfe.warlock3.compose.ui.game.NoMirrorOrder
 import warlockfe.warlock3.compose.ui.game.OpenGameWindow
 import warlockfe.warlock3.compose.ui.game.openGameWindows
 import warlockfe.warlock3.compose.util.LocalSkin
@@ -94,6 +96,10 @@ class DesktopDockHost {
     var mirrors: StateFlow<List<OpenGameWindow>>? by mutableStateOf(null)
         private set
 
+    /** The group's arranged mirror order, read when the dock reconciles the mirrors; [NoMirrorOrder] until one is published. */
+    var mirrorOrder: MirrorOrder = NoMirrorOrder
+        private set
+
     /** Publishes [state] together with the connection it belongs to (state first, so no mix). */
     fun publish(
         owner: GameViewModel,
@@ -110,9 +116,13 @@ class DesktopDockHost {
         this.owner = null
     }
 
-    /** Publishes [mirrors]; null clears it. */
-    fun publishMirrors(mirrors: StateFlow<List<OpenGameWindow>>?) {
+    /** Publishes [mirrors] and its [order]; null mirrors clears it. */
+    fun publishMirrors(
+        mirrors: StateFlow<List<OpenGameWindow>>?,
+        order: MirrorOrder = NoMirrorOrder,
+    ) {
         this.mirrors = mirrors
+        this.mirrorOrder = order
     }
 
     /** Clears the mirrors. */
