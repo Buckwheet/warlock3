@@ -54,6 +54,9 @@ fun showsGroupLeaderItem(
     inTitleBar: Boolean,
 ): Boolean = window.isMain && !inTitleBar
 
+/** The "Group leader" item's text: a check mark leads it while the tab is the leader, so the state shows even where the item's selected highlight does not. */
+internal fun groupLeaderLabel(checked: Boolean): String = if (checked) "\u2713 Group leader" else "Group leader"
+
 /**
  * The dock-header buttons for a game window: the "..." menu (settings, clear, maximize) and a close
  * button. The docking library draws no affordances of its own, so these are the only ones a window
@@ -87,7 +90,7 @@ internal fun DesktopDockWindowActions(
                         leaderItem.onToggle()
                     },
                 ) {
-                    Text("Group leader")
+                    Text(groupLeaderLabel(leaderItem.checked))
                 }
             }
             if (showsWindowSettings(window)) {
