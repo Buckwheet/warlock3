@@ -55,24 +55,24 @@ fun mirrorOf(
     )
 
 class MirrorOrderTest {
-    private fun A() = mirrorOf("group-uberbar-0", "A")
+    private fun a() = mirrorOf("group-uberbar-0", "A")
 
-    private fun B() = mirrorOf("group-uberbar-1", "B")
+    private fun b() = mirrorOf("group-uberbar-1", "B")
 
-    private fun C() = mirrorOf("group-uberbar-2", "C")
+    private fun c() = mirrorOf("group-uberbar-2", "C")
 
     @Test
     fun `applyMirrorOrder puts recorded siblings in their recorded order`() {
-        val a = A()
-        val b = B()
+        val a = a()
+        val b = b()
         assertEquals(listOf("group-uberbar-1", "group-uberbar-0"), applyMirrorOrder(listOf(a, b), listOf("B", "A")).map { it.name })
     }
 
     @Test
     fun `applyMirrorOrder keeps tab order when nothing is recorded`() {
-        val a = A()
-        val b = B()
-        val c = C()
+        val a = a()
+        val b = b()
+        val c = c()
         assertEquals(
             listOf("group-uberbar-0", "group-uberbar-1", "group-uberbar-2"),
             applyMirrorOrder(listOf(a, b, c), emptyList()).map {
@@ -83,9 +83,9 @@ class MirrorOrderTest {
 
     @Test
     fun `applyMirrorOrder places a sibling with no recorded slot after the recorded ones`() {
-        val a = A()
-        val b = B()
-        val c = C()
+        val a = a()
+        val b = b()
+        val c = c()
         assertEquals(
             listOf(
                 "group-uberbar-1",
@@ -100,8 +100,8 @@ class MirrorOrderTest {
 
     @Test
     fun `applyMirrorOrder drops a removed sibling's slot`() {
-        val a = A()
-        val b = B()
+        val a = a()
+        val b = b()
         assertEquals(listOf("group-uberbar-1", "group-uberbar-0"), applyMirrorOrder(listOf(a, b), listOf("B", "D", "A")).map { it.name })
     }
 
@@ -115,7 +115,7 @@ class MirrorOrderTest {
     @Test
     fun `applyMirrorOrder treats a blank character name as unrecorded`() {
         val blank = mirrorOf("group-uberbar-0", " ")
-        val b = B()
+        val b = b()
         assertEquals(listOf("group-uberbar-1", "group-uberbar-0"), applyMirrorOrder(listOf(blank, b), listOf("B")).map { it.name })
     }
 
