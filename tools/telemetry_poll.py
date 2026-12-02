@@ -84,7 +84,7 @@ def fmt_value(v):
         return str(round(v, 2 if v < 1 else 1))
     return str(v)
 
-NAMED_KINDS = ("alert", "frame_stall", "diag_captured")
+NAMED_KINDS = ("alert", "frame_stall", "diag_captured", "uncaught_exception")
 
 def named_line(kind, e):
     """One event named with its code, state, trigger and file when present."""

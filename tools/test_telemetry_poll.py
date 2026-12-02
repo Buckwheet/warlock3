@@ -257,6 +257,14 @@ class EventDigestTest(unittest.TestCase):
         self.assertNotIn("frame_stall x", text)
         self.assertNotIn("diag_captured x", text)
 
+    def test_uncaught_exception_is_named(self):
+        events = [{"runId": 1, "seq": 1, "kind": "uncaught_exception", "exceptionClass": "java.lang.IllegalStateException"},
+                  {"runId": 1, "seq": 2, "kind": "uncaught_exception", "exceptionClass": "java.lang.IllegalStateException"}]
+        text = telemetry_poll.digest(make_snapshot(), [sample(1)], events)
+        self.assertIn("uncaught_exception", text)
+        self.assertNotIn("uncaught_exception x", text)
+        self.assertEqual(sum(1 for line in text.splitlines() if line.strip().startswith("uncaught_exception")), 2)
+
     def test_named_lines_keep_file_order(self):
         events = [event("feed_report", seq=1),
                   event("alert", code="A", state="raised", seq=2),
