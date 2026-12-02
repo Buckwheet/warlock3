@@ -12,15 +12,16 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-private fun conn(id: String) = StoredConnection(
-    id = id,
-    name = id.uppercase(),
-    username = "acct",
-    password = "pw",
-    character = "char-$id",
-    code = "C",
-    proxySettings = ConnectionProxySettings.NONE,
-)
+private fun conn(id: String) =
+    StoredConnection(
+        id = id,
+        name = id.uppercase(),
+        username = "acct",
+        password = "pw",
+        character = "char-$id",
+        code = "C",
+        proxySettings = ConnectionProxySettings.NONE,
+    )
 
 class MultiLaunchRunnerTest {
     private class FakeLaunch(
@@ -50,7 +51,9 @@ class MultiLaunchRunnerTest {
     @Test
     fun `each planned launch runs in plan order and a success is recorded as connected`() =
         runTest {
-            val a = conn("a"); val b = conn("b"); val c = conn("c")
+            val a = conn("a")
+            val b = conn("b")
+            val c = conn("c")
             val fake = FakeLaunch { LaunchOutcome.Connected }
             val record = MultiLaunchRecord()
             val pauses = mutableListOf<Long>()
@@ -66,8 +69,14 @@ class MultiLaunchRunnerTest {
     @Test
     fun `only one launch is in flight at any time`() =
         runTest {
-            val a = conn("a"); val b = conn("b"); val c = conn("c")
-            val fake = FakeLaunch { delay(10); LaunchOutcome.Connected }
+            val a = conn("a")
+            val b = conn("b")
+            val c = conn("c")
+            val fake =
+                FakeLaunch {
+                    delay(10)
+                    LaunchOutcome.Connected
+                }
             val record = MultiLaunchRecord()
             val runner = MultiLaunchRunner(fake::invoke, { })
 
@@ -80,7 +89,9 @@ class MultiLaunchRunnerTest {
     fun `the gap is waited between launches and not after the last`() =
         runTest {
             assertEquals(2000L, MULTI_LAUNCH_GAP_MS)
-            val a = conn("a"); val b = conn("b"); val c = conn("c")
+            val a = conn("a")
+            val b = conn("b")
+            val c = conn("c")
             val fake = FakeLaunch { LaunchOutcome.Connected }
             val record = MultiLaunchRecord()
             val pauses = mutableListOf<Long>()
@@ -99,14 +110,17 @@ class MultiLaunchRunnerTest {
     @Test
     fun `a failing launch does not stop the next`() =
         runTest {
-            val a = conn("a"); val b = conn("b"); val c = conn("c")
-            val fake = FakeLaunch { conn ->
-                when (conn.id) {
-                    "a" -> LaunchOutcome.Failed("wrong password")
-                    "b" -> throw IllegalStateException("boom")
-                    else -> LaunchOutcome.Connected
+            val a = conn("a")
+            val b = conn("b")
+            val c = conn("c")
+            val fake =
+                FakeLaunch { conn ->
+                    when (conn.id) {
+                        "a" -> LaunchOutcome.Failed("wrong password")
+                        "b" -> throw IllegalStateException("boom")
+                        else -> LaunchOutcome.Connected
+                    }
                 }
-            }
             val record = MultiLaunchRecord()
             val runner = MultiLaunchRunner(fake::invoke, { })
 
@@ -120,11 +134,14 @@ class MultiLaunchRunnerTest {
     @Test
     fun `cancelling during a launch stops the rest and keeps the launched ones`() =
         runTest {
-            val a = conn("a"); val b = conn("b"); val c = conn("c")
+            val a = conn("a")
+            val b = conn("b")
+            val c = conn("c")
             val never = CompletableDeferred<LaunchOutcome>()
-            val fake = FakeLaunch { conn ->
-                if (conn.id == "a") LaunchOutcome.Connected else never.await()
-            }
+            val fake =
+                FakeLaunch { conn ->
+                    if (conn.id == "a") LaunchOutcome.Connected else never.await()
+                }
             val record = MultiLaunchRecord()
             val runner = MultiLaunchRunner(fake::invoke, { })
 
@@ -142,7 +159,9 @@ class MultiLaunchRunnerTest {
     @Test
     fun `the summary lists launched, failed and skipped with reasons`() =
         runTest {
-            val a = conn("a"); val b = conn("b"); val c = conn("c")
+            val a = conn("a")
+            val b = conn("b")
+            val c = conn("c")
             val plan = MultiLaunchPlan(listOf(a, c), listOf(SkippedLaunch(b, MultiLaunchSkip.ALREADY_CONNECTED)))
             val record = MultiLaunchRecord()
             record.connected += a
@@ -157,7 +176,9 @@ class MultiLaunchRunnerTest {
     @Test
     fun `a cancelled summary says what was not started`() =
         runTest {
-            val a = conn("a"); val b = conn("b"); val c = conn("c")
+            val a = conn("a")
+            val b = conn("b")
+            val c = conn("c")
             val plan = MultiLaunchPlan(listOf(a, c), listOf(SkippedLaunch(b, MultiLaunchSkip.ALREADY_CONNECTED)))
             val record = MultiLaunchRecord()
             record.connected += a
