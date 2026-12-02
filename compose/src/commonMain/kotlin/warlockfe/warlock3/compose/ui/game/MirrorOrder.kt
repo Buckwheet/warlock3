@@ -3,12 +3,14 @@ package warlockfe.warlock3.compose.ui.game
 /** The arranged order of the sibling mirrors, as sibling character names in dock order. In memory only. */
 interface MirrorOrder {
     fun recorded(): List<String>
+
     fun record(names: List<String>)
 }
 
 /** Keeps no order: every mirror stays in tab order. */
 object NoMirrorOrder : MirrorOrder {
     override fun recorded(): List<String> = emptyList()
+
     override fun record(names: List<String>) {}
 }
 

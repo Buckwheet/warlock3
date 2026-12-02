@@ -16,15 +16,23 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
-internal class NamedPanelSource(name: String?) : PanelSource {
+internal class NamedPanelSource(
+    name: String?,
+) : PanelSource {
     override val characterName = MutableStateFlow<String?>(name)
+
     override fun panelObjects(id: String): StateFlow<List<PanelObject>> = MutableStateFlow(emptyList())
+
     override val windowUiStates: StateFlow<List<WindowUiState>> = MutableStateFlow(emptyList())
     override val menuData: StateFlow<WarlockMenuData?> = MutableStateFlow(null)
+
     override fun onWindowAction(action: WarlockAction): Int? = null
 }
 
-fun mirrorOf(dockName: String, character: String?): OpenGameWindow =
+fun mirrorOf(
+    dockName: String,
+    character: String?,
+): OpenGameWindow =
     OpenGameWindow(
         WindowUiState(
             name = dockName,
@@ -48,30 +56,52 @@ fun mirrorOf(dockName: String, character: String?): OpenGameWindow =
 
 class MirrorOrderTest {
     private fun A() = mirrorOf("group-uberbar-0", "A")
+
     private fun B() = mirrorOf("group-uberbar-1", "B")
+
     private fun C() = mirrorOf("group-uberbar-2", "C")
 
     @Test
     fun `applyMirrorOrder puts recorded siblings in their recorded order`() {
-        val a = A(); val b = B()
+        val a = A()
+        val b = B()
         assertEquals(listOf("group-uberbar-1", "group-uberbar-0"), applyMirrorOrder(listOf(a, b), listOf("B", "A")).map { it.name })
     }
 
     @Test
     fun `applyMirrorOrder keeps tab order when nothing is recorded`() {
-        val a = A(); val b = B(); val c = C()
-        assertEquals(listOf("group-uberbar-0", "group-uberbar-1", "group-uberbar-2"), applyMirrorOrder(listOf(a, b, c), emptyList()).map { it.name })
+        val a = A()
+        val b = B()
+        val c = C()
+        assertEquals(
+            listOf("group-uberbar-0", "group-uberbar-1", "group-uberbar-2"),
+            applyMirrorOrder(listOf(a, b, c), emptyList()).map {
+                it.name
+            },
+        )
     }
 
     @Test
     fun `applyMirrorOrder places a sibling with no recorded slot after the recorded ones`() {
-        val a = A(); val b = B(); val c = C()
-        assertEquals(listOf("group-uberbar-1", "group-uberbar-0", "group-uberbar-2"), applyMirrorOrder(listOf(c, a, b), listOf("B", "A")).map { it.name })
+        val a = A()
+        val b = B()
+        val c = C()
+        assertEquals(
+            listOf(
+                "group-uberbar-1",
+                "group-uberbar-0",
+                "group-uberbar-2",
+            ),
+            applyMirrorOrder(listOf(c, a, b), listOf("B", "A")).map {
+                it.name
+            },
+        )
     }
 
     @Test
     fun `applyMirrorOrder drops a removed sibling's slot`() {
-        val a = A(); val b = B()
+        val a = A()
+        val b = B()
         assertEquals(listOf("group-uberbar-1", "group-uberbar-0"), applyMirrorOrder(listOf(a, b), listOf("B", "D", "A")).map { it.name })
     }
 
