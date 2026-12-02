@@ -24,23 +24,15 @@ jobs:
       # oldest Ubuntu we are willing to support, not on ubuntu-latest.
       #
       # macOS notarizes as part of the build. notarize* depends on the matching package* task.
+      #
+      # This fork builds Windows only: its repository has no Apple notarization or signing secrets,
+      # and a failing macOS job would stop the release from publishing. To ship the other
+      # platforms, restore these rows from upstream (sproctor/warlock3) and add the secrets.
       matrix:
         include:
-          - os: ubuntu-22.04
-            arch: amd64
-            tasks: :desktopApp:packageGraalvmDeb :desktopApp:packageGraalvmAppImage
-          - os: ubuntu-22.04-arm
-            arch: arm64
-            tasks: :desktopApp:packageGraalvmDeb :desktopApp:packageGraalvmAppImage
           - os: windows-latest
             arch: amd64
             tasks: :desktopApp:packageGraalvmNsis
-          - os: macos-latest
-            arch: arm64
-            tasks: :desktopApp:notarizeGraalvmDmg :desktopApp:notarizeGraalvmZip
-          - os: macos-15-intel
-            arch: amd64
-            tasks: :desktopApp:notarizeGraalvmDmg :desktopApp:notarizeGraalvmZip
 
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

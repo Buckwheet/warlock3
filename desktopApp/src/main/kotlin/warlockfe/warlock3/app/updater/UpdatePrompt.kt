@@ -44,7 +44,7 @@ internal fun buildUpdater(
     return ChannelUpdater(
         channelSetting.channelsToCheck(appVersion).map { channelName ->
             NucleusUpdater {
-                provider = GitHubProvider(owner = "sproctor", repo = "warlock3")
+                provider = GitHubProvider(owner = "Buckwheet", repo = "warlock3")
                 channel = channelName
                 currentVersion = appVersion
             }

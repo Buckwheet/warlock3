@@ -182,7 +182,8 @@ nucleus.application {
         publish {
             github {
                 enabled = true
-                owner = "sproctor"
+                // This fork publishes, and its builds update from, its own releases.
+                owner = "Buckwheet"
                 repo = "warlock3"
                 channel =
                     when {
