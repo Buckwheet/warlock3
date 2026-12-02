@@ -258,6 +258,10 @@ val packageDefaultSkin =
     }
 
 compose {
+    // coil 3.6.3 asks for Skiko 0.150.1; this build resolves 0.156.1 on purpose (upstream issue).
+    dependencyCompatibility {
+        exclude("io.coil-kt.coil3")
+    }
     resources {
         publicResClass = true
         // Attach the generated skin directory to each platform leaf source set rather than
