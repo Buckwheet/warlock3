@@ -564,6 +564,7 @@ internal fun reconcile(
     openWindows: Map<String, OpenGameWindow>,
     registerWindow: (String, AnchorId?) -> Unit,
     spots: DockSpotMemory,
+    mirrorOrder: MirrorOrder = NoMirrorOrder,
 ) {
     val leaving = dockedIds(state.layout).filter { it.value != MAIN_WINDOW_NAME && it.value !in openWindows }
     // Every spot is read off the tree as it stands before any of them leaves it. Undocking as we
@@ -625,7 +626,11 @@ internal fun reconcile(
         pending.remove(name)
     }
 
-    pending.forEach { (name, window) ->
+    val arranged =
+        pending.values.filterNot { it.name.startsWith(GROUP_MIRROR_PREFIX) } +
+            applyMirrorOrder(pending.values.filter { it.name.startsWith(GROUP_MIRROR_PREFIX) }, mirrorOrder.recorded())
+    arranged.forEach { window ->
+        val name = window.name
         if (opensDetached(window)) {
             detachWindow(state, name)
         } else {
