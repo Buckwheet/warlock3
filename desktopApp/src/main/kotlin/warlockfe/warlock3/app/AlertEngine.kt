@@ -23,9 +23,7 @@ internal class AlertEngine(
                     out += TelemetryAlert(d.code, prev.severity, AlertState.CLEARED, verdict.evidence, prev.suggestion)
                 }
 
-                null -> {
-                    Unit
-                }
+                null -> {}
             }
         }
         return out

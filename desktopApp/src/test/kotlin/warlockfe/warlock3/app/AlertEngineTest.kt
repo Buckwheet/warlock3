@@ -57,6 +57,16 @@ class AlertEngineTest {
     }
 
     @Test
+    fun `a steady bad run keeps its alert and emits nothing on later ticks`() {
+        val d = FakeDetector("A") { badVerdict() }
+        val engine = AlertEngine(listOf(d))
+        assertEquals(1, engine.onSample(input(1)).size)
+        assertTrue(engine.onSample(input(2)).isEmpty())
+        assertTrue(engine.onSample(input(3)).isEmpty())
+        assertEquals(1, engine.activeAlerts().size)
+    }
+
+    @Test
     fun `a throwing detector is silent and the others still run`() {
         val a = FakeDetector("A") { throw RuntimeException("boom") }
         val b = FakeDetector("B") { badVerdict() }
