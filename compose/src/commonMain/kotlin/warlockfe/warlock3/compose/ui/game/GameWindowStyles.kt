@@ -5,6 +5,9 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 import warlockfe.warlock3.compose.ui.window.LocalBackgroundFlashes
 import warlockfe.warlock3.compose.ui.window.LocalProgressBarSettings
 import warlockfe.warlock3.compose.ui.window.LocalWindowFindController
@@ -13,7 +16,9 @@ import warlockfe.warlock3.compose.ui.window.ProgressBarSettingsState
 import warlockfe.warlock3.compose.util.LocalBaseStyle
 import warlockfe.warlock3.compose.util.LocalPanelDefaults
 import warlockfe.warlock3.compose.util.LocalStyleMap
+import warlockfe.warlock3.compose.util.LocalWindowMenuActions
 import warlockfe.warlock3.compose.util.PanelDefaults
+import warlockfe.warlock3.compose.util.WindowMenuActions
 
 /**
  * The character's presentation - highlight presets, base style, fonts, panel scale, progress bar
@@ -25,6 +30,13 @@ import warlockfe.warlock3.compose.util.PanelDefaults
  * provides is above it. `Main` wraps those, which is what keeps a window's fonts and colours from
  * changing the moment it is torn off.
  */
+/** The story window menu's Copy and Select all: the same functions the hot keys reach through MacroCommands. */
+internal fun windowMenuActions(viewModel: GameViewModel, scope: CoroutineScope): WindowMenuActions =
+    WindowMenuActions(
+        copy = { scope.launch { viewModel.copySelection() } },
+        selectAll = { viewModel.selectAll() },
+    )
+
 @Suppress("ktlint:compose:vm-forwarding-check")
 @Composable
 fun GameWindowStyles(
@@ -38,6 +50,8 @@ fun GameWindowStyles(
     val panelDefaults = remember(panelFont, panelScale) { PanelDefaults(panelFont, panelScale) }
     val progressBarSettings by viewModel.progressBarSettings.collectAsState()
     val backgroundFlashes by viewModel.backgroundFlashes.collectAsState()
+    val scope = rememberCoroutineScope()
+    val menuActions = remember(viewModel, scope) { windowMenuActions(viewModel, scope) }
     CompositionLocalProvider(
         LocalBackgroundFlashes provides backgroundFlashes,
         LocalProgressBarSettings provides
@@ -48,6 +62,7 @@ fun GameWindowStyles(
             ),
         LocalWindowFindController provides viewModel.windowFindController,
         LocalWindowSelectionController provides viewModel.windowSelectionController,
+        LocalWindowMenuActions provides menuActions,
         LocalStyleMap provides presets,
         LocalBaseStyle provides baseStyle,
         LocalPanelDefaults provides panelDefaults,
