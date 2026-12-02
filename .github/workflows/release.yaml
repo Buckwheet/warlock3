@@ -273,13 +273,15 @@ jobs:
       # With exactly one matching artifact the download unpacks straight into artifacts/ instead of
       # artifacts/release-assets-<name>/, and the publish step only looks inside release-assets-*/
       # folders. Upstream always builds several platforms so never sees this; a one-platform fork does.
+      # The folder name matters: generate-update-yml reads the platform (Windows, macOS, Linux) from it.
+      # This fork builds Windows only (see the build matrix), so a lone artifact is the Windows one.
       - name: Keep a lone artifact in its own release-assets folder
         shell: bash
         run: |
           set -euo pipefail
           if ! compgen -G "artifacts/release-assets-*" > /dev/null; then
-            mkdir -p artifacts/release-assets-single
-            find artifacts -mindepth 1 -maxdepth 1 ! -name release-assets-single -exec mv {} artifacts/release-assets-single/ \;
+            mkdir -p artifacts/release-assets-Windows-amd64
+            find artifacts -mindepth 1 -maxdepth 1 ! -name release-assets-Windows-amd64 -exec mv {} artifacts/release-assets-Windows-amd64/ \;
           fi
 
       - name: Determine release type
