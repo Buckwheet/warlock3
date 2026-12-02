@@ -304,7 +304,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cp "artifacts/update-yml/${CHANNEL}-linux.yml" "artifacts/update-yml/${CHANNEL}-linux-arm64.yml"
+          # Only when a Linux build produced the manifest; a fork that builds Windows alone has none to copy.
+          if [ -f "artifacts/update-yml/${CHANNEL}-linux.yml" ]; then
+            cp "artifacts/update-yml/${CHANNEL}-linux.yml" "artifacts/update-yml/${CHANNEL}-linux-arm64.yml"
+          fi
 
       # Uploads installers plus the manifests in artifacts/update-yml/; per-runner manifests in
       # the build artifacts are skipped in favor of those.
