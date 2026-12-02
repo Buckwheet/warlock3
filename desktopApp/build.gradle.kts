@@ -171,6 +171,8 @@ nucleus.application {
             "jdk.accessibility",
             "java.instrument",
             "java.management",
+            // com.sun.management.OperatingSystemMXBean: the telemetry process-CPU collector needs it; a packaged runtime without it dies at startup.
+            "jdk.management",
             "jdk.dynalink",
             "jdk.security.auth",
             "jdk.unsupported",
