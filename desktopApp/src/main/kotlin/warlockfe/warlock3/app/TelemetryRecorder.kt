@@ -149,10 +149,13 @@ internal class TelemetryRecorder(
     fun flush(timeoutMs: Long): Boolean = queue.flush(timeoutMs)
 
     /** Any thread. False when no run is active. True means queued; the limiter may still refuse on the writer thread. */
-    fun requestManualDiagnostics(): Boolean {
+    fun requestManualDiagnostics(): Boolean = requestDiagnostics("manual", manual = true)
+
+    /** Any thread. False when no run is active. The trigger names the bundle; `manual` skips only the cooldown. */
+    fun requestDiagnostics(trigger: String, manual: Boolean): Boolean {
         if (!runActive) return false
         val run = enqueuedRun
-        queue.offer { diagnostics?.request(run, "manual", true, lastMetrics, lastAlerts) }
+        queue.offer { diagnostics?.request(run, trigger, manual, lastMetrics, lastAlerts) }
         return true
     }
 

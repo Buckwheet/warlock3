@@ -47,28 +47,54 @@ internal fun telemetryForProcess(
     dataDir: File,
     pid: Long,
     registry: MetricRegistry = MetricRegistry(),
+    selectionStats: () -> SelectionStats? = { null },
 ): TelemetrySink {
     val dir = File(dataDir, "telemetry-$pid")
-    return RecorderSink(
-        TelemetryRecorder(
-            dir,
-            pid,
-            registry = registry,
-            diagnosticsFactory = { onCaptured, onFailure ->
-                DiagnosticsCapture(File(dir, "diag"), pid, jdkHistogramSource(), jdkThreadDumpSource(), onCaptured, onFailure)
-            },
-        ),
-        PipelineHistograms(registry),
+    val recorder = TelemetryRecorder(
+        dir,
+        pid,
+        registry = registry,
+        diagnosticsFactory = { onCaptured, onFailure ->
+            DiagnosticsCapture(File(dir, "diag"), pid, jdkHistogramSource(), jdkThreadDumpSource(), onCaptured, onFailure)
+        },
     )
+    return RecorderSink(
+        recorder,
+        PipelineHistograms(registry),
+        UncaughtExceptionTelemetry(RecorderUncaughtSink(recorder, registry)) { error, thread ->
+            val stats = runCatching { selectionStats() }.getOrNull() // a failing provider must not lose the event
+            uncaughtExceptionBody(error, thread, stats, stats?.windowName, null, System.currentTimeMillis())
+        },
+    )
+}
+
+internal class RecorderUncaughtSink(
+    private val recorder: TelemetryRecorder,
+    registry: MetricRegistry,
+) : UncaughtSink {
+    private val counter = registry.counter(UNCAUGHT_COUNTER)
+    override fun recordUncaught(body: JsonObject) = recorder.recordEvent("uncaught_exception", body)
+    override fun requestDiagnostics(): Boolean = recorder.requestDiagnostics(UNCAUGHT_TRIGGER, manual = true)
+    override fun flush(timeoutMs: Long): Boolean = recorder.flush(timeoutMs)
+    override fun countUncaught() {
+        counter.incrementAndGet()
+    }
 }
 
 internal class RecorderSink(
     private val recorder: TelemetryRecorder,
     private val pipeline: PipelineHistograms? = null,
+    private val uncaught: UncaughtExceptionTelemetry? = null,
 ) : TelemetrySink {
-    override fun runStarted(runId: Long) = recorder.runStarted(runId)
+    override fun runStarted(runId: Long) {
+        recorder.runStarted(runId)
+        uncaught?.start()
+    }
 
-    override fun runStopped() = recorder.runStopped()
+    override fun runStopped() {
+        uncaught?.stop()
+        recorder.runStopped()
+    }
 
     override fun sample(sample: PerformanceSample) = recorder.recordSample(sample.toTelemetryBody())
 
