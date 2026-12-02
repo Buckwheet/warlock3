@@ -8,7 +8,7 @@ import kotlinx.serialization.json.put
 /** One window per group. Null while no group has enough points; the fastest qualifying group is named in the evidence. */
 internal class ThreadsGrowingDetector(
     private val minRise: Double = AlertThresholds.THREADS_MIN_RISE,
-    private val minSpanMs: Long = AlertThresholds.THREADS_MIN_SPAN_MS,
+    private val minSpanMs: Long = AlertThresholds.GROWTH_MIN_SPAN_MS,
 ) : Detector {
     override val code = "THREADS_GROWING"
     private val windows = HashMap<String, TrendWindow>()

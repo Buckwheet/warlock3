@@ -30,16 +30,13 @@ internal object AlertThresholds {
     const val LEAK_MIN_RISE_MB = 20.0
 
     /** ASSUMED (ticket #12) */
-    const val LEAK_MIN_SPAN_MS = 600_000L
+    const val GROWTH_MIN_SPAN_MS = 600_000L
 
     /** ASSUMED (ticket #12) */
     const val LEAK_WINDOW_SAMPLES = 180 // 15 minutes at TELEMETRY_INTERVAL_MS (5 s)
 
     /** ASSUMED (ticket #12) */
     const val THREADS_MIN_RISE = 20.0
-
-    /** ASSUMED (ticket #12) */
-    const val THREADS_MIN_SPAN_MS = 600_000L
 
     /** ASSUMED (ticket #12) */
     const val THREADS_WINDOW_SAMPLES = 180

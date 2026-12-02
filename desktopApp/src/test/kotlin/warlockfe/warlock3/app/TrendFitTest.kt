@@ -91,10 +91,10 @@ class TrendFitTest {
     @Test
     fun `the ticket's ASSUMED floors and window sizes are pinned`() {
         assertEquals(20.0, AlertThresholds.LEAK_MIN_RISE_MB)
-        assertEquals(600_000L, AlertThresholds.LEAK_MIN_SPAN_MS)
+        assertEquals(600_000L, AlertThresholds.GROWTH_MIN_SPAN_MS)
         assertEquals(180, AlertThresholds.LEAK_WINDOW_SAMPLES)
         assertEquals(20.0, AlertThresholds.THREADS_MIN_RISE)
-        assertEquals(600_000L, AlertThresholds.THREADS_MIN_SPAN_MS)
+        assertEquals(600_000L, AlertThresholds.GROWTH_MIN_SPAN_MS)
         assertEquals(180, AlertThresholds.THREADS_WINDOW_SAMPLES)
     }
 }
