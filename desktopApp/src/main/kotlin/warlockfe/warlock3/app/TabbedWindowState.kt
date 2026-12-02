@@ -13,6 +13,7 @@ import androidx.lifecycle.viewmodel.ViewModelStoreProvider
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -253,6 +254,7 @@ internal class GameWindowGroup(
     }
 
     /** Live mirrors of every live sibling, in tab order; a disconnect or a close re-emits. */
+    @OptIn(ExperimentalCoroutinesApi::class)
     internal fun mirrorsFlow(): Flow<List<OpenGameWindow>> =
         snapshotFlow {
             leaderTab to tabs.toList().map { Triple(it, it.closing, panelSourceOf(it)) }
