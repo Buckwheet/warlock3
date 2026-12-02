@@ -69,6 +69,10 @@ A poller computes `now - writtenAtEpochMs > 3 * intervalMs`: that means the app 
 
 Implemented in `A11yGauges.kt` (`desktopApp/src/main/kotlin/warlockfe/warlock3/app/`). `metrics["a11y.active"]` is 1 when an accessibility (UI Automation) client has switched the Nucleus/Tao accessibility tree walk on, 0 when it has not, and -1 when the switch cannot be read (the library class or method is missing, or the native library did not load). Use it to tell whether a CPU measurement run had the walk switched on.
 
+### F. Frame gap idle counter (metric)
+
+Written by `PipelineHistograms.kt:25` and `TelemetrySink.kt:97`. `metrics["frame_gap_idle"]` counts frame gaps that were idle rather than stalls: a gap longer than 30 s (`AlertThresholds.FRAME_IDLE_GAP_MS`), or a gap of at least 250 ms whose captured main-thread stack has the native event loop (`NativeTaoBridge.nativeRunBlocking`) as its top frame. Such a gap emits no `frame_stall` event. Read it as "the window was not drawing", not as a stall.
+
 ## 5. Event kinds
 
 `events.jsonl` carries one JSON object per line. Each object's body is the event's payload; the header fields (`schemaVersion`, `pid`, `runId`, `seq`, `tsEpochMs`, `tsIso`) come from the standard header. Every `kind` the code writes:
@@ -81,7 +85,7 @@ Implemented in `A11yGauges.kt` (`desktopApp/src/main/kotlin/warlockfe/warlock3/a
 - `stream_stall` — `TelemetrySink.kt:79`. Written on a stream stall; body keys from `toTelemetryBody()`.
 - `feed_report` — `TelemetrySink.kt:84`. Written on each feed profile report; body keys from `toTelemetryBody()`.
 - `feed_stall` — `TelemetrySink.kt:89`. Written on a feed stall; body keys from `toTelemetryBody()`.
-- `frame_stall` — `TelemetrySink.kt:92`. Written on a frame stall; body keys from `toTelemetryBody()`.
+- `frame_stall` — `TelemetrySink.kt:95`. Written on a frame stall; body keys from `toTelemetryBody()`. Not written for a gap over 30 s, or a gap whose innermost main-thread frame is the native event loop; those increment `frame_gap_idle` and emit no event.
 
 `samples.jsonl` is a separate stream; its records are not events and are not listed here.
 
