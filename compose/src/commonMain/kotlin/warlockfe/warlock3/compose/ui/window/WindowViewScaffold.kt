@@ -66,9 +66,13 @@ import coil3.request.ImageRequest
 import coil3.size.Size
 import kotlinx.coroutines.flow.filterNotNull
 import warlockfe.warlock3.compose.util.ClearContextMenuItemKey
+import warlockfe.warlock3.compose.util.CopyContextMenuItemKey
 import warlockfe.warlock3.compose.util.CloseContextMenuItemKey
 import warlockfe.warlock3.compose.util.LocalBaseStyle
+import warlockfe.warlock3.compose.util.LocalWindowMenuActions
+import warlockfe.warlock3.compose.util.SelectAllContextMenuItemKey
 import warlockfe.warlock3.compose.util.SettingsContextMenuItemKey
+import warlockfe.warlock3.compose.util.WindowMenuActions
 import warlockfe.warlock3.compose.util.addItem
 import warlockfe.warlock3.compose.util.createFontFamily
 import warlockfe.warlock3.compose.util.onPress
@@ -154,6 +158,9 @@ internal fun WindowViewScaffold(
                                 showSettingsDialog = onOpenWindowSettings,
                                 onClearClick = clearStream,
                                 onCloseClick = onCloseClick,
+                                selectionController = LocalWindowSelectionController.current,
+                                windowName = uiState.name,
+                                actions = LocalWindowMenuActions.current,
                             ),
                         windowName = uiState.name,
                         stream = data.stream,
@@ -560,14 +567,41 @@ private fun WindowViewContent(
     }
 }
 
+/** The story window menu's item keys in order. Copy needs [hasActions] and a selection; Select all needs [hasActions]. */
+internal fun storyWindowMenuItemKeys(hasSelection: Boolean, hasActions: Boolean, canHide: Boolean): List<Any> =
+    buildList {
+        if (hasActions && hasSelection) add(CopyContextMenuItemKey)
+        if (hasActions) add(SelectAllContextMenuItemKey)
+        add(SettingsContextMenuItemKey)
+        add(ClearContextMenuItemKey)
+        if (canHide) add(CloseContextMenuItemKey)
+    }
+
 @Composable
 internal fun Modifier.addTextContextMenuOptions(
     canHide: Boolean,
     showSettingsDialog: () -> Unit,
     onClearClick: () -> Unit,
     onCloseClick: () -> Unit,
+    selectionController: WindowSelectionController,
+    windowName: String,
+    actions: WindowMenuActions?,
 ): Modifier =
     this.appendTextContextMenuComponents {
+        val hasSelection = selectionController.selectionFor(windowName)?.selectedTexts.orEmpty().isNotEmpty()
+        val keys = storyWindowMenuItemKeys(hasSelection, actions != null, canHide)
+        if (CopyContextMenuItemKey in keys) {
+            addItem(key = CopyContextMenuItemKey, label = "Copy") {
+                actions?.copy()
+                close()
+            }
+        }
+        if (SelectAllContextMenuItemKey in keys) {
+            addItem(key = SelectAllContextMenuItemKey, label = "Select all") {
+                actions?.selectAll()
+                close()
+            }
+        }
         separator()
         addItem(key = SettingsContextMenuItemKey, label = "Window settings ...") {
             showSettingsDialog()
