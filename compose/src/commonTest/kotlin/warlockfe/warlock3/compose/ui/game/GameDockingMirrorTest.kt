@@ -323,4 +323,21 @@ class GameDockingMirrorTest {
         recordMirrorOrder(state.layout, listOf(a), recorder)
         assertEquals(listOf("A"), recorder.recorded())
     }
+
+    @Test
+    fun `restore applies the recorded mirror order`() {
+        val a = mirrorOf("group-uberbar-1", "A")
+        val b = mirrorOf("group-uberbar-2", "B")
+        val state = newState()
+        val order = FakeMirrorOrder(listOf("B", "A"))
+        applyRestoredLayout(
+            state,
+            null,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b),
+            register(state),
+            DockSpotMemory(),
+            order,
+        )
+        assertEquals(listOf("group-uberbar-2", "group-uberbar-1"), dockedMirrorOrder(state))
+    }
 }
