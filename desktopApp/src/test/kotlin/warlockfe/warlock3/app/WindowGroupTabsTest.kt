@@ -2201,6 +2201,99 @@ class WindowGroupTabsTest {
             }
         }
 
+    @Test
+    fun `a leader set after the sibling's UberBar is open reaches the leader's host without a tab switch`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-mirror-leader-late") { container ->
+                val leaderRegistry = container.windowRegistryFactory.create()
+                val siblingRegistry = container.windowRegistryFactory.create()
+                val leaderTab = GameState()
+                val siblingTab = GameState()
+                val leaderClient =
+                    RecordingClient(container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)))
+                val siblingClient = announcingClient(container, siblingRegistry)
+                try {
+                    connectTab(container, leaderTab, leaderRegistry, leaderClient)
+                    val siblingVm = connectTab(container, siblingTab, siblingRegistry, siblingClient)
+                    val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
+                    siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
+                    waitUntil(timeoutMillis = 5_000) { siblingVm.windowUiStates.value.any { it.name == "UberBar" } }
+                    assertTrue(group.mirrors.value.isEmpty())
+                    assertSame(leaderTab, group.activeTab)
+                    group.setLeader(leaderTab)
+                    waitUntil(timeoutMillis = 5_000) { group.mirrors.value.size == 1 }
+                    assertEquals(GROUP_MIRROR_PREFIX + 1, group.dockHost(leaderTab).mirrors?.value?.single()?.name)
+                    assertSame(leaderTab, group.activeTab)
+                } finally {
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
+                    runCatching { siblingClient.close() }
+                    runCatching { leaderClient.close() }
+                }
+            }
+        }
+
+    @Test
+    fun `a group with no leader gives the sibling's host no mirrors`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-mirror-no-leader") { container ->
+                val leaderRegistry = container.windowRegistryFactory.create()
+                val siblingRegistry = container.windowRegistryFactory.create()
+                val leaderTab = GameState()
+                val siblingTab = GameState()
+                val leaderClient =
+                    RecordingClient(container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)))
+                val siblingClient = announcingClient(container, siblingRegistry)
+                try {
+                    connectTab(container, leaderTab, leaderRegistry, leaderClient)
+                    val siblingVm = connectTab(container, siblingTab, siblingRegistry, siblingClient)
+                    val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
+                    siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
+                    waitUntil(timeoutMillis = 5_000) { siblingVm.windowUiStates.value.any { it.name == "UberBar" } }
+                    assertNull(group.dockHost(siblingTab).mirrors)
+                    assertNull(group.dockHost(leaderTab).mirrors)
+                } finally {
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
+                    runCatching { siblingClient.close() }
+                    runCatching { leaderClient.close() }
+                }
+            }
+        }
+
+    @Test
+    fun `a sibling that closes leaves the leader's host with no mirror`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-mirror-sibling-close") { container ->
+                val leaderRegistry = container.windowRegistryFactory.create()
+                val siblingRegistry = container.windowRegistryFactory.create()
+                val leaderTab = GameState()
+                val siblingTab = GameState()
+                val leaderClient =
+                    RecordingClient(container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)))
+                val siblingClient = announcingClient(container, siblingRegistry)
+                try {
+                    connectTab(container, leaderTab, leaderRegistry, leaderClient)
+                    val siblingVm = connectTab(container, siblingTab, siblingRegistry, siblingClient)
+                    val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
+                    group.setLeader(leaderTab)
+                    siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
+                    waitUntil(timeoutMillis = 5_000) { group.mirrors.value.size == 1 }
+                    siblingTab.beginClose()
+                    waitUntil(timeoutMillis = 5_000) { group.mirrors.value.isEmpty() }
+                    assertTrue(group.dockHost(leaderTab).mirrors?.value.orEmpty().isEmpty())
+                } finally {
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
+                    runCatching { siblingClient.close() }
+                    runCatching { leaderClient.close() }
+                }
+            }
+        }
+
     private fun fakeGroup(vararg tabs: GameState): GameWindowGroup {
         val sources = mutableMapOf<GameState, FakePanelSource>()
         tabs.forEach { sources[it] = FakePanelSource("A") }
