@@ -16,8 +16,10 @@ class UncaughtExceptionBodyTest {
         tab: String? = null,
     ) = uncaughtExceptionBody(t, "AWT-EventQueue-0", stats, window, tab, 1234L)
 
-    private fun text(body: kotlinx.serialization.json.JsonObject, key: String) =
-        (body[key] as JsonPrimitive).content
+    private fun text(
+        body: kotlinx.serialization.json.JsonObject,
+        key: String,
+    ) = (body[key] as JsonPrimitive).content
 
     @Test
     fun `the body records the exception class, thread name and atMs`() {
@@ -51,9 +53,10 @@ class UncaughtExceptionBodyTest {
 
     @Test
     fun `the stack keeps its first 25 frames`() {
-        val t = Throwable("m").apply {
-            stackTrace = Array(30) { StackTraceElement("a.B", "m$it", "B.kt", it + 1) }
-        }
+        val t =
+            Throwable("m").apply {
+                stackTrace = Array(30) { StackTraceElement("a.B", "m$it", "B.kt", it + 1) }
+            }
         val stack = body(t)["stackTop"] as JsonArray
         assertEquals(25, stack.size)
         assertEquals("a.B.m0(B.kt:1)", (stack[0] as JsonPrimitive).content)
@@ -62,14 +65,16 @@ class UncaughtExceptionBodyTest {
 
     @Test
     fun `a stack of exactly 25 frames is kept whole`() {
-        val t = Throwable("m").apply {
-            stackTrace = Array(25) { StackTraceElement("a.B", "m$it", "B.kt", it + 1) }
-        }
+        val t =
+            Throwable("m").apply {
+                stackTrace = Array(25) { StackTraceElement("a.B", "m$it", "B.kt", it + 1) }
+            }
         val stack = body(t)["stackTop"] as JsonArray
         assertEquals(25, stack.size)
-        val t26 = Throwable("m").apply {
-            stackTrace = Array(26) { StackTraceElement("a.B", "m$it", "B.kt", it + 1) }
-        }
+        val t26 =
+            Throwable("m").apply {
+                stackTrace = Array(26) { StackTraceElement("a.B", "m$it", "B.kt", it + 1) }
+            }
         assertEquals(25, (body(t26)["stackTop"] as JsonArray).size)
     }
 
@@ -109,14 +114,15 @@ class UncaughtExceptionBodyTest {
 
     @Test
     fun `a selection object is written when stats are given`() {
-        val stats = SelectionStats(
-            windowName = "Main",
-            hasSelection = true,
-            selectedLineCount = 4,
-            pinnedRowCount = 3,
-            oldestSerial = 5L,
-            newestSerial = 9L,
-        )
+        val stats =
+            SelectionStats(
+                windowName = "Main",
+                hasSelection = true,
+                selectedLineCount = 4,
+                pinnedRowCount = 3,
+                oldestSerial = 5L,
+                newestSerial = 9L,
+            )
         val b = body(RuntimeException("x"), stats = stats)
         val sel = b["selection"] as kotlinx.serialization.json.JsonObject
         assertEquals("Main", text(sel, "windowName"))
