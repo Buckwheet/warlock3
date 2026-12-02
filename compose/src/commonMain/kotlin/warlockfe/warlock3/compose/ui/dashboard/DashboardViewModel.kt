@@ -9,6 +9,7 @@ import co.touchlab.kermit.Logger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import warlockfe.warlock3.compose.ConnectToGameUseCase
@@ -269,6 +270,30 @@ class DashboardViewModel(
         connectJob?.cancel()
         connectJob = null
         message = null
+    }
+
+    /** The connections ticked for a multi launch. Held in memory only. */
+    internal val multiLaunch = MultiLaunchSelection()
+
+    /**
+     * Runs [plan] one launch at a time as the dashboard's own connect, so the progress message and Cancel apply.
+     * [dial] runs one launch and returns when that launch's login has finished. When the batch ends, however it
+     * ends, [connectError] holds the summary. Not started while another connect is busy.
+     */
+    internal fun launchPlan(
+        plan: MultiLaunchPlan,
+        dial: suspend (StoredConnection) -> LaunchOutcome,
+    ) {
+        val record = MultiLaunchRecord()
+        var completed = false
+        launchConnect("Launching ${plan.launches.size} connections...") {
+            try {
+                MultiLaunchRunner(launch = dial, pause = { delay(it) }).run(plan, record)
+                completed = true
+            } finally {
+                connectError = multiLaunchSummary(plan, record, cancelled = !completed)
+            }
+        }
     }
 
     private fun connectTelnet(connection: StoredConnection) {
