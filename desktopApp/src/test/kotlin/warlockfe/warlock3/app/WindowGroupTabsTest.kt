@@ -104,6 +104,7 @@ import warlockfe.warlock3.compose.ui.game.GROUP_MIRROR_PREFIX
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.compose.ui.game.MAIN_WINDOW_NAME
 import warlockfe.warlock3.compose.ui.game.OpenGameWindow
+import warlockfe.warlock3.compose.ui.game.rememberGameDockState
 import warlockfe.warlock3.compose.ui.sge.SgeViewModel
 import warlockfe.warlock3.compose.ui.sge.SgeViewState
 import warlockfe.warlock3.compose.ui.window.ComposePanelState
@@ -809,6 +810,16 @@ class WindowGroupTabsTest {
         ) {
             sent += command
         }
+    }
+
+    /** A connected client with a fixed character id, so the dock can gate on the first reconcile. */
+    private class NamedCharacterClient(
+        delegate: WarlockClient,
+        id: String,
+    ) : WarlockClient by delegate {
+        override val characterId = MutableStateFlow<String?>(id)
+
+        override suspend fun connect(key: String) = Unit
     }
 
     /** A connected client whose loss the test raises through [lost] alone: no close, no socket. */
@@ -2419,6 +2430,91 @@ class WindowGroupTabsTest {
                     waitUntil(timeoutMillis = 5_000) { siblingClient.sent.contains("cure leftArm") }
                     assertEquals(listOf("cure leftArm"), siblingClient.sent)
                     assertTrue(leaderClient.sent.isEmpty(), "leader client received: ${leaderClient.sent}")
+                } finally {
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
+                    runCatching { siblingClient.close() }
+                    runCatching { leaderClient.close() }
+                }
+            }
+        }
+
+    @Test
+    fun `a mirror that appears after the dock settles is docked without a tab switch`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-mirror-reconcile") { container ->
+                val leaderRegistry = container.windowRegistryFactory.create()
+                val siblingRegistry = container.windowRegistryFactory.create()
+                val leaderTab = GameState()
+                val siblingTab = GameState()
+                val leaderClient =
+                    NamedCharacterClient(
+                        container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)),
+                        "test-character",
+                    )
+                val siblingClient = announcingClient(container, siblingRegistry)
+                try {
+                    val leaderVm = connectTab(container, leaderTab, leaderRegistry, leaderClient)
+                    connectTab(container, siblingTab, siblingRegistry, siblingClient)
+                    val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
+                    var dock: DockState? = null
+                    setContent {
+                        dock = rememberGameDockState(
+                            viewModel = leaderVm,
+                            trailingActions = { _, _ -> },
+                            windowContent = { },
+                            mirrors = group.mirrors,
+                        )
+                    }
+                    waitUntil(timeoutMillis = 15_000) { leaderVm.connectedCharacterId.value != null }
+                    waitForIdle()
+                    assertFalse(dock!!.isOpen(DockableId(GROUP_MIRROR_PREFIX + 1)))
+                    siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
+                    group.setLeader(leaderTab)
+                    waitUntil(timeoutMillis = 15_000) { dock?.isOpen(DockableId(GROUP_MIRROR_PREFIX + 1)) == true }
+                } finally {
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
+                    runCatching { siblingClient.close() }
+                    runCatching { leaderClient.close() }
+                }
+            }
+        }
+
+    @Test
+    fun `a mirror is not docked when no leader is set`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-mirror-no-leader") { container ->
+                val leaderRegistry = container.windowRegistryFactory.create()
+                val siblingRegistry = container.windowRegistryFactory.create()
+                val leaderTab = GameState()
+                val siblingTab = GameState()
+                val leaderClient =
+                    NamedCharacterClient(
+                        container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)),
+                        "test-character",
+                    )
+                val siblingClient = announcingClient(container, siblingRegistry)
+                try {
+                    val leaderVm = connectTab(container, leaderTab, leaderRegistry, leaderClient)
+                    connectTab(container, siblingTab, siblingRegistry, siblingClient)
+                    val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
+                    var dock: DockState? = null
+                    setContent {
+                        dock = rememberGameDockState(
+                            viewModel = leaderVm,
+                            trailingActions = { _, _ -> },
+                            windowContent = { },
+                            mirrors = group.mirrors,
+                        )
+                    }
+                    waitUntil(timeoutMillis = 15_000) { leaderVm.connectedCharacterId.value != null }
+                    waitForIdle()
+                    siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
+                    waitForIdle()
+                    assertFalse(dock!!.isOpen(DockableId(GROUP_MIRROR_PREFIX + 1)))
                 } finally {
                     runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
                     runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
