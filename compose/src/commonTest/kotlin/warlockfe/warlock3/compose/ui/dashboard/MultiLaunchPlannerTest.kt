@@ -1,13 +1,16 @@
 package warlockfe.warlock3.compose.ui.dashboard
 
+import warlockfe.warlock3.core.sge.ConnectionProxySettings
+import warlockfe.warlock3.core.sge.StoredConnection
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
-import warlockfe.warlock3.core.sge.ConnectionProxySettings
-import warlockfe.warlock3.core.sge.StoredConnection
 
-private fun sge(id: String, password: String? = "pw") = StoredConnection(
+private fun sge(
+    id: String,
+    password: String? = "pw",
+) = StoredConnection(
     id = id,
     name = id.uppercase(),
     username = "acct",
@@ -20,7 +23,9 @@ private fun sge(id: String, password: String? = "pw") = StoredConnection(
 class MultiLaunchPlannerTest {
     @Test
     fun `launches follow the list order, not the order the ids were ticked`() {
-        val a = sge("a"); val b = sge("b"); val c = sge("c")
+        val a = sge("a")
+        val b = sge("b")
+        val c = sge("c")
         val plan = planMultiLaunch(listOf(a, b, c), setOf("c", "a"), emptySet())
         assertEquals(listOf("a", "c"), plan.launches.map { it.id })
         assertFalse(plan.launches.any { it.id == "b" })
@@ -28,7 +33,8 @@ class MultiLaunchPlannerTest {
 
     @Test
     fun `an unticked row never launches and is not listed as skipped`() {
-        val a = sge("a"); val b = sge("b")
+        val a = sge("a")
+        val b = sge("b")
         val plan = planMultiLaunch(listOf(a, b), setOf("a"), emptySet())
         assertEquals(listOf("a"), plan.launches.map { it.id })
         assertTrue(plan.skipped.isEmpty())
@@ -36,7 +42,8 @@ class MultiLaunchPlannerTest {
 
     @Test
     fun `an already connected character is skipped with ALREADY_CONNECTED`() {
-        val a = sge("a"); val b = sge("b")
+        val a = sge("a")
+        val b = sge("b")
         val plan = planMultiLaunch(listOf(a, b), setOf("a", "b"), setOf("a"))
         assertEquals(listOf("b"), plan.launches.map { it.id })
         assertEquals(listOf(SkippedLaunch(a, MultiLaunchSkip.ALREADY_CONNECTED)), plan.skipped)
