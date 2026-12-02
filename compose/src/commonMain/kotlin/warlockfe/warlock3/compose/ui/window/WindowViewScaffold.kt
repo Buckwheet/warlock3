@@ -581,6 +581,53 @@ internal fun storyWindowMenuItemKeys(
         if (canHide) add(CloseContextMenuItemKey)
     }
 
+/** One entry in the story window menu. [onClick] runs the action and then invokes [close]. */
+internal class StoryMenuItem(
+    val key: Any,
+    val label: String,
+    val onClick: (close: () -> Unit) -> Unit,
+)
+
+/** The story window menu's items in order. Copy needs actions and a selection; Select all needs actions. */
+internal fun storyWindowMenuItems(
+    hasSelection: Boolean,
+    actions: WindowMenuActions?,
+    canHide: Boolean,
+    showSettingsDialog: () -> Unit,
+    onClearClick: () -> Unit,
+    onCloseClick: () -> Unit,
+): List<StoryMenuItem> {
+    val keys = storyWindowMenuItemKeys(hasSelection, actions != null, canHide)
+    return buildList {
+        if (CopyContextMenuItemKey in keys) {
+            add(StoryMenuItem(CopyContextMenuItemKey, "Copy") { close ->
+                actions?.copy()
+                close()
+            })
+        }
+        if (SelectAllContextMenuItemKey in keys) {
+            add(StoryMenuItem(SelectAllContextMenuItemKey, "Select all") { close ->
+                actions?.selectAll()
+                close()
+            })
+        }
+        add(StoryMenuItem(SettingsContextMenuItemKey, "Window settings ...") { close ->
+            showSettingsDialog()
+            close()
+        })
+        add(StoryMenuItem(ClearContextMenuItemKey, "Clear window") { close ->
+            onClearClick()
+            close()
+        })
+        if (canHide) {
+            add(StoryMenuItem(CloseContextMenuItemKey, "Hide window") { close ->
+                onCloseClick()
+                close()
+            })
+        }
+    }
+}
+
 @Composable
 internal fun Modifier.addTextContextMenuOptions(
     canHide: Boolean,
@@ -598,32 +645,12 @@ internal fun Modifier.addTextContextMenuOptions(
                 ?.selectedTexts
                 .orEmpty()
                 .isNotEmpty()
-        val keys = storyWindowMenuItemKeys(hasSelection, actions != null, canHide)
-        if (CopyContextMenuItemKey in keys) {
-            addItem(key = CopyContextMenuItemKey, label = "Copy") {
-                actions?.copy()
-                close()
-            }
-        }
-        if (SelectAllContextMenuItemKey in keys) {
-            addItem(key = SelectAllContextMenuItemKey, label = "Select all") {
-                actions?.selectAll()
-                close()
-            }
-        }
-        separator()
-        addItem(key = SettingsContextMenuItemKey, label = "Window settings ...") {
-            showSettingsDialog()
-            close()
-        }
-        addItem(key = ClearContextMenuItemKey, label = "Clear window") {
-            onClearClick()
-            close()
-        }
-        if (canHide) {
-            addItem(key = CloseContextMenuItemKey, label = "Hide window") {
-                onCloseClick()
-                close()
+        for (item in storyWindowMenuItems(
+            hasSelection, actions, canHide, showSettingsDialog, onClearClick, onCloseClick
+        )) {
+            if (item.key == SettingsContextMenuItemKey) separator()
+            addItem(key = item.key, label = item.label) {
+                item.onClick { close() }
             }
         }
     }

@@ -5,6 +5,7 @@ import warlockfe.warlock3.compose.util.CloseContextMenuItemKey
 import warlockfe.warlock3.compose.util.CopyContextMenuItemKey
 import warlockfe.warlock3.compose.util.SelectAllContextMenuItemKey
 import warlockfe.warlock3.compose.util.SettingsContextMenuItemKey
+import warlockfe.warlock3.compose.util.WindowMenuActions
 import kotlin.test.Test
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -51,5 +52,61 @@ class StoryWindowMenuItemKeysTest {
                 assertTrue(ClearContextMenuItemKey in keys)
             }
         }
+    }
+}
+
+class StoryWindowMenuItemsTest {
+    private fun recordingActions(): Pair<WindowMenuActions, BooleanArray> {
+        val called = booleanArrayOf(false, false)
+        val actions = WindowMenuActions(copy = { called[0] = true }, selectAll = { called[1] = true })
+        return actions to called
+    }
+
+    @Test
+    fun copyItemInvokesActionAndCloses() {
+        val (actions, called) = recordingActions()
+        var closed = false
+        val items = storyWindowMenuItems(true, actions, true, {}, {}, {})
+        val copy = items.first { it.key == CopyContextMenuItemKey }
+        copy.onClick { closed = true }
+        kotlin.test.assertTrue(called[0])
+        kotlin.test.assertTrue(closed)
+    }
+
+    @Test
+    fun selectAllItemInvokesActionAndCloses() {
+        val (actions, called) = recordingActions()
+        var closed = false
+        val items = storyWindowMenuItems(false, actions, true, {}, {}, {})
+        val selectAll = items.first { it.key == SelectAllContextMenuItemKey }
+        selectAll.onClick { closed = true }
+        kotlin.test.assertTrue(called[1])
+        kotlin.test.assertTrue(closed)
+    }
+
+    @Test
+    fun copyAndSelectAllAbsentWithoutActions() {
+        val items = storyWindowMenuItems(true, null, true, {}, {}, {})
+        kotlin.test.assertFalse(items.any { it.key == CopyContextMenuItemKey })
+        kotlin.test.assertFalse(items.any { it.key == SelectAllContextMenuItemKey })
+    }
+
+    @Test
+    fun selectAllPresentWithActionsAndNoSelection() {
+        val (actions, _) = recordingActions()
+        val items = storyWindowMenuItems(false, actions, true, {}, {}, {})
+        kotlin.test.assertTrue(items.any { it.key == SelectAllContextMenuItemKey })
+        kotlin.test.assertFalse(items.any { it.key == CopyContextMenuItemKey })
+    }
+
+    @Test
+    fun closeItemInvokesCloseClickAndCloses() {
+        var closed = false
+        var closeClicked = false
+        val items = storyWindowMenuItems(false, null, true, {}, {}, { closeClicked = true })
+        val close = items.first { it.key == CloseContextMenuItemKey }
+        close.onClick { closed = true }
+        kotlin.test.assertTrue(closeClicked)
+        kotlin.test.assertTrue(closed)
     }
 }
