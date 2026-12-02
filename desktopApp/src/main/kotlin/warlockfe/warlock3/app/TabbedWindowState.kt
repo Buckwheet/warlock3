@@ -41,6 +41,7 @@ import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.WindowBounds
 import warlockfe.warlock3.compose.storeKeys
 import warlockfe.warlock3.compose.ui.game.GROUP_MIRROR_PREFIX
+import warlockfe.warlock3.compose.ui.game.MirrorOrder
 import warlockfe.warlock3.compose.ui.game.OpenGameWindow
 import warlockfe.warlock3.compose.ui.game.PanelSource
 import warlockfe.warlock3.compose.ui.window.PanelWindowData
@@ -70,7 +71,16 @@ internal class GameWindowGroup(
     internal val panelSourceOf: (GameState) -> PanelSource? = ::defaultPanelSource,
     // The choice for a sibling with no explicit one. False keeps a new tab's UberBar out of the leader.
     internal val defaultMirrorShown: () -> Boolean = { false },
-) {
+) : MirrorOrder {
+    // The arranged order of the sibling mirrors by character name. In memory only, as the show/hide overrides are (issue #22).
+    private var arrangedMirrors: List<String> = emptyList()
+
+    override fun recorded(): List<String> = arrangedMirrors
+
+    override fun record(names: List<String>) {
+        arrangedMirrors = names
+    }
+
     val tabs = mutableStateListOf(initialTab)
     var activeTab by mutableStateOf(initialTab)
         private set
@@ -283,7 +293,7 @@ internal class GameWindowGroup(
             mirrorScope.launch {
                 mirrorsFlow().collect { mirrors.value = it }
             }
-        dockHost(leader).publishMirrors(mirrors)
+        dockHost(leader).publishMirrors(mirrors, this)
     }
 
     /** Selects the neighbour a close of [game] leaves active, before [game] leaves composition. */
