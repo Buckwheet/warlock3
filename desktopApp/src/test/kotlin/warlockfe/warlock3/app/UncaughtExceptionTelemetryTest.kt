@@ -197,4 +197,17 @@ class UncaughtExceptionTelemetryTest {
         }
         assertTrue(captured.toString().contains("Exception in thread"))
     }
+
+    @Test
+    fun `a stop followed by a start installs the handler again`() {
+        val sink = FakeSink()
+        val telemetry = UncaughtExceptionTelemetry(sink, body)
+        telemetry.start()
+        telemetry.stop()
+        telemetry.start()
+        assertNotSame(previous, Thread.getDefaultUncaughtExceptionHandler())
+        invoke()
+        assertEquals(1, sink.calls.count { it == "record" })
+        telemetry.stop()
+    }
 }
