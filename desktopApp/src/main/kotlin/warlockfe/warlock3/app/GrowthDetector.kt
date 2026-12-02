@@ -67,7 +67,7 @@ internal fun leakSuspectDetector(): Detector =
         minPerHour = AlertThresholds.LEAK_MIN_MB_PER_HOUR,
         onlyOnChange = true,
         minRise = AlertThresholds.LEAK_MIN_RISE_MB,
-        minSpanMs = AlertThresholds.LEAK_MIN_SPAN_MS,
+        minSpanMs = AlertThresholds.GROWTH_MIN_SPAN_MS,
         capacity = AlertThresholds.LEAK_WINDOW_SAMPLES,
     ) { input -> input.metrics.number("heap.postGcLiveMb") }
 

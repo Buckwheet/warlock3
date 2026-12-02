@@ -255,8 +255,8 @@ class GrowthDetectorTest {
     }
 
     @Test
-    fun `a rise of exactly LEAK_MIN_RISE_MB over exactly LEAK_MIN_SPAN_MS is judged bad`() {
-        val points = (0..9).map { it * 60_000L } + AlertThresholds.LEAK_MIN_SPAN_MS
+    fun `a rise of exactly LEAK_MIN_RISE_MB over exactly GROWTH_MIN_SPAN_MS is judged bad`() {
+        val points = (0..9).map { it * 60_000L } + AlertThresholds.GROWTH_MIN_SPAN_MS
         val verdict =
             judgeAt(
                 leakSuspectDetector(),
@@ -271,8 +271,8 @@ class GrowthDetectorTest {
     }
 
     @Test
-    fun `a span of exactly LEAK_MIN_SPAN_MS with a rise of LEAK_MIN_RISE_MB raises`() {
-        val points = (0..9).map { it * 60_000L } + AlertThresholds.LEAK_MIN_SPAN_MS
+    fun `a span of exactly GROWTH_MIN_SPAN_MS with a rise of LEAK_MIN_RISE_MB raises`() {
+        val points = (0..9).map { it * 60_000L } + AlertThresholds.GROWTH_MIN_SPAN_MS
         val verdict = judgeAt(leakSuspectDetector(), points.mapIndexed { i, ts -> ts to (100.0 + 2.0 * i) })
         assertTrue(verdict!!.bad)
     }
@@ -296,8 +296,8 @@ class GrowthDetectorTest {
     }
 
     @Test
-    fun `a rise of LEAK_MIN_RISE_MB minus zero point zero one over LEAK_MIN_SPAN_MS is silent`() {
-        val points = (0..9).map { it * 60_000L } + AlertThresholds.LEAK_MIN_SPAN_MS
+    fun `a rise of LEAK_MIN_RISE_MB minus zero point zero one over GROWTH_MIN_SPAN_MS is silent`() {
+        val points = (0..9).map { it * 60_000L } + AlertThresholds.GROWTH_MIN_SPAN_MS
         val verdict =
             judgeAt(
                 leakSuspectDetector(),
@@ -310,8 +310,8 @@ class GrowthDetectorTest {
     }
 
     @Test
-    fun `a span of LEAK_MIN_SPAN_MS minus one ms with a rise of LEAK_MIN_RISE_MB is silent`() {
-        val points = (0..9).map { it * 60_000L } + (AlertThresholds.LEAK_MIN_SPAN_MS - 1)
+    fun `a span of GROWTH_MIN_SPAN_MS minus one ms with a rise of LEAK_MIN_RISE_MB is silent`() {
+        val points = (0..9).map { it * 60_000L } + (AlertThresholds.GROWTH_MIN_SPAN_MS - 1)
         val verdict = judgeAt(leakSuspectDetector(), points.mapIndexed { i, ts -> ts to (100.0 + 2.0 * i) })
         assertFalse(verdict!!.bad)
     }
@@ -326,7 +326,7 @@ class GrowthDetectorTest {
                 minPerHour = AlertThresholds.LEAK_MIN_MB_PER_HOUR,
                 onlyOnChange = false,
                 minRise = AlertThresholds.LEAK_MIN_RISE_MB,
-                minSpanMs = AlertThresholds.LEAK_MIN_SPAN_MS,
+                minSpanMs = AlertThresholds.GROWTH_MIN_SPAN_MS,
                 capacity = AlertThresholds.LEAK_WINDOW_SAMPLES,
             ) { input -> input.metrics.number("heap.postGcLiveMb") }
         val events = runSeries(detector, List(181) { 100.0 })
