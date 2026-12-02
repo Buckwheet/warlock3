@@ -31,7 +31,6 @@ import warlockfe.warlock3.compose.util.WindowMenuActions
  * changing the moment it is torn off.
  */
 
-/** The story window menu's Copy and Select all: the same functions the hot keys reach through MacroCommands. */
 internal fun windowMenuActions(
     viewModel: GameViewModel,
     scope: CoroutineScope,
