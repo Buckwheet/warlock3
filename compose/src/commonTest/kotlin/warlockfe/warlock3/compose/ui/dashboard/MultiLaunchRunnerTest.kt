@@ -190,6 +190,20 @@ class MultiLaunchRunnerTest {
         }
 
     @Test
+    fun `a non-cancelled summary does not report not started`() =
+        runTest {
+            val a = conn("a")
+            val c = conn("c")
+            val plan = MultiLaunchPlan(listOf(a, c), emptyList())
+            val record = MultiLaunchRecord()
+            record.connected += a
+
+            val text = multiLaunchSummary(plan, record, cancelled = false)
+
+            assertFalse(text.contains("Not started"))
+        }
+
+    @Test
     fun `a batch with nothing to launch reports so`() =
         runTest {
             val plan = MultiLaunchPlan(emptyList(), emptyList())
