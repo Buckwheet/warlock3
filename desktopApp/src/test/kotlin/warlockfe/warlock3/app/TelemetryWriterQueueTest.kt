@@ -81,7 +81,12 @@ class TelemetryWriterQueueTest {
 
     @Test
     fun `the writer thread parks while the queue is empty`() {
-        val before = Thread.getAllStackTraces().keys.filter { it.name == "telemetry-writer" }.toSet()
+        val before =
+            Thread
+                .getAllStackTraces()
+                .keys
+                .filter { it.name == "telemetry-writer" }
+                .toSet()
         val queue = TelemetryWriterQueue(capacity = 10)
         Thread.sleep(200)
         val writer = Thread.getAllStackTraces().keys.single { it.name == "telemetry-writer" && it !in before }
