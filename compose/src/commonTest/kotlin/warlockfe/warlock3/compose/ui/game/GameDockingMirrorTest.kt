@@ -255,4 +255,72 @@ class GameDockingMirrorTest {
         )
         assertEquals(listOf("group-uberbar-2", "group-uberbar-1"), dockedMirrorOrder(state))
     }
+
+    @Test
+    fun `recording the dock keeps the arranged order of the docked mirrors`() {
+        val a = mirrorOf("group-uberbar-1", "A")
+        val b = mirrorOf("group-uberbar-2", "B")
+        val state = newState()
+        val preset = FakeMirrorOrder(listOf("B", "A"))
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b),
+            register(state),
+            DockSpotMemory(),
+            preset,
+        )
+        val recorder = FakeMirrorOrder(emptyList())
+        recordMirrorOrder(state.layout, listOf(a, b), recorder)
+        assertEquals(listOf("B", "A"), recorder.recorded())
+    }
+
+    @Test
+    fun `recording keeps the recorded order when no mirror is docked`() {
+        val state = newState()
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to main()),
+            register(state),
+            DockSpotMemory(),
+            NoMirrorOrder,
+        )
+        val recorder = FakeMirrorOrder(listOf("B", "A"))
+        recordMirrorOrder(state.layout, emptyList(), recorder)
+        assertEquals(listOf("B", "A"), recorder.recorded())
+    }
+
+    @Test
+    fun `recording keeps the recorded order when a docked mirror is not live`() {
+        val a = mirrorOf("group-uberbar-1", "A")
+        val b = mirrorOf("group-uberbar-2", "B")
+        val state = newState()
+        val preset = FakeMirrorOrder(listOf("B", "A"))
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b),
+            register(state),
+            DockSpotMemory(),
+            preset,
+        )
+        val recorder = FakeMirrorOrder(listOf("B", "A"))
+        recordMirrorOrder(state.layout, listOf(a), recorder)
+        assertEquals(listOf("B", "A"), recorder.recorded())
+    }
+
+    @Test
+    fun `recording drops a sibling that is no longer docked`() {
+        val a = mirrorOf("group-uberbar-1", "A")
+        val state = newState()
+        val preset = FakeMirrorOrder(listOf("B", "X", "A"))
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a),
+            register(state),
+            DockSpotMemory(),
+            preset,
+        )
+        val recorder = FakeMirrorOrder(listOf("B", "X", "A"))
+        recordMirrorOrder(state.layout, listOf(a), recorder)
+        assertEquals(listOf("A"), recorder.recorded())
+    }
 }

@@ -231,6 +231,7 @@ fun rememberGameDockState(
     windowContent: @Composable (window: OpenGameWindow) -> Unit,
     tabActions: @Composable (window: OpenGameWindow, hasUnreadText: Boolean) -> Unit = { _, _ -> },
     mirrors: StateFlow<List<OpenGameWindow>> = NO_MIRRORS,
+    mirrorOrder: MirrorOrder = NoMirrorOrder,
 ): DockState {
     val main by viewModel.mainWindowUiState.collectAsState()
     val windows by viewModel.windowUiStates.collectAsState()
@@ -392,7 +393,7 @@ fun rememberGameDockState(
                 // Before the restore, so the reconcile inside it can already put a window the
                 // character closed in an earlier session back where they left it.
                 spots.restore(runCatching { viewModel.dockLayout.loadSpots() }.getOrNull())
-                applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots)
+                applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots, mirrorOrder)
                 restoreFinished.complete(Unit)
                 // Record every change right away and save on a debounce: the view model saves what is
                 // recorded when the game closes, so a change made just before is not lost. Only the
@@ -401,6 +402,7 @@ fun rememberGameDockState(
                     snapshotFlow { state.layout }
                         .drop(1)
                         .onEach {
+                            recordMirrorOrder(it, mirrors.value, mirrorOrder)
                             viewModel.dockLayout.recordLayout { DockingPersistence.encode(state.captureLayout().withoutMirrors()) }
                             viewModel.dockLayout.recordSpots { dockSpotsToSave(spots) }
                         }.debounce(1.seconds)
@@ -418,7 +420,7 @@ fun rememberGameDockState(
             // after the timeout reconciles again above.
             launch {
                 withTimeoutOrNull(CHARACTER_WAIT) { restoreFinished.await() }
-                reconcile(state, liveOpenWindows(), ::registerWindow, spots)
+                reconcile(state, liveOpenWindows(), ::registerWindow, spots, mirrorOrder)
                 merge(
                     snapshotFlow { currentOpenWindows.value }.map { },
                     // A drop can re-dock a window the game closed mid-drag; a Docked event is the
@@ -428,7 +430,7 @@ fun rememberGameDockState(
                         .filter { !it.isTemporary }
                         .map { },
                 ).collect {
-                    reconcile(state, liveOpenWindows(), ::registerWindow, spots)
+                    reconcile(state, liveOpenWindows(), ::registerWindow, spots, mirrorOrder)
                 }
             }
             // A detached window's own close button is the OS one, which drops the window's contents
@@ -504,6 +506,17 @@ internal fun DockedWindow(
     )
 }
 
+/** Records the arranged order of the docked mirrors. Records nothing when no mirror is docked (a restore or a tab switch has not reconciled them yet) or when a docked mirror has no live match. */
+internal fun recordMirrorOrder(
+    layout: DockLayout,
+    mirrors: List<OpenGameWindow>,
+    order: MirrorOrder,
+) {
+    val docked = dockedIds(layout).map { it.value }.filter { it.startsWith(GROUP_MIRROR_PREFIX) }
+    if (docked.isEmpty()) return
+    liveMirrorOrder(docked, mirrors)?.let(order::record)
+}
+
 /**
  * Puts the character's saved arrangement back: decodes [saved] over the layout, restores any area
  * it does not carry, and reconciles the result against [openWindows].
@@ -520,6 +533,7 @@ internal fun applyRestoredLayout(
     openWindows: Map<String, OpenGameWindow>,
     registerWindow: (String, AnchorId?) -> Unit,
     spots: DockSpotMemory,
+    mirrorOrder: MirrorOrder = NoMirrorOrder,
 ) {
     if (saved != null) {
         runCatching { DockingPersistence.decode(saved) }
@@ -545,7 +559,7 @@ internal fun applyRestoredLayout(
     // closed right now; reconcile immediately so they never render as placeholders. This also
     // re-docks anything a late restore displaced, when the bounded wait in the bridge gave up and
     // laid windows out first.
-    reconcile(state, openWindows, registerWindow, spots)
+    reconcile(state, openWindows, registerWindow, spots, mirrorOrder)
 }
 
 /**
