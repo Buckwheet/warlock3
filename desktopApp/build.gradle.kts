@@ -213,7 +213,9 @@ nucleus.application {
             // the code-signing resource, so local builds without Azure access
             // still produce unsigned binaries.
             signing {
-                enabled = true
+                // Only where the service-principal secret exists. Without it the signing tool falls back to an
+                // interactive browser login and a CI build waits on it until the job times out (forks, local builds).
+                enabled = !System.getenv("AZURE_CLIENT_ID").isNullOrBlank()
                 azureTenantId = "dfe2ba9a-411b-4907-b6b0-59fe59aefc2d"
                 azureEndpoint = "https://eus.codesigning.azure.net"
                 azureCodeSigningAccountName = "scrapgolem"
