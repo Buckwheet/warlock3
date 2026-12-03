@@ -3,9 +3,9 @@ package warlockfe.warlock3.compose.ui.game
 import androidx.compose.runtime.mutableStateOf
 import com.seanproctor.docking.model.AnchorId
 import com.seanproctor.docking.model.DockNode
+import com.seanproctor.docking.model.DockRegion
 import com.seanproctor.docking.model.DockableId
 import com.seanproctor.docking.model.DockableOptions
-import com.seanproctor.docking.model.DockRegion
 import com.seanproctor.docking.state.DockState
 import com.seanproctor.docking.state.DockTarget
 import com.seanproctor.docking.state.DockableSpec
@@ -446,7 +446,10 @@ class GameDockingMirrorTest {
         )
     }
 
-    private fun referenceSpot(name: String, char: String): Pair<DockState, RememberedSpot> {
+    private fun referenceSpot(
+        name: String,
+        char: String,
+    ): Pair<DockState, RememberedSpot> {
         val ref = newState()
         reconcile(
             ref,
@@ -460,7 +463,10 @@ class GameDockingMirrorTest {
         return ref to spot
     }
 
-    private fun controlSpot(name: String, char: String): Pair<DockState, RememberedSpot> {
+    private fun controlSpot(
+        name: String,
+        char: String,
+    ): Pair<DockState, RememberedSpot> {
         val control = newState()
         reconcile(
             control,
