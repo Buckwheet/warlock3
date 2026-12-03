@@ -22,6 +22,7 @@ import warlockfe.warlock3.compose.deleteTestDir
 import warlockfe.warlock3.compose.desktop.ui.dashboard.DesktopDashboardView
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.testAppContainer
+import warlockfe.warlock3.compose.ui.dashboard.MultiLaunchTabs
 import warlockfe.warlock3.core.mudmobile.MudMobileCharacter
 import warlockfe.warlock3.core.prefs.models.AccountEntity
 import warlockfe.warlock3.core.sge.AutoConnectResult
