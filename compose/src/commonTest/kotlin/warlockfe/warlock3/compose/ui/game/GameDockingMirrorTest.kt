@@ -3,9 +3,11 @@ package warlockfe.warlock3.compose.ui.game
 import androidx.compose.runtime.mutableStateOf
 import com.seanproctor.docking.model.AnchorId
 import com.seanproctor.docking.model.DockNode
+import com.seanproctor.docking.model.DockRegion
 import com.seanproctor.docking.model.DockableId
 import com.seanproctor.docking.model.DockableOptions
 import com.seanproctor.docking.state.DockState
+import com.seanproctor.docking.state.DockTarget
 import com.seanproctor.docking.state.DockableSpec
 import com.seanproctor.docking.ui.platformDockCapabilities
 import warlockfe.warlock3.compose.ui.window.ComposePanelState
@@ -26,10 +28,21 @@ import kotlin.test.assertTrue
 private class FakeMirrorOrder(
     var names: List<String>,
 ) : MirrorOrder {
+    val spots = mutableMapOf<String, RememberedSpot>()
+
     override fun recorded(): List<String> = names
 
     override fun record(names: List<String>) {
         this.names = names
+    }
+
+    override fun spotOf(characterName: String): RememberedSpot? = spots[characterName]
+
+    override fun recordSpot(
+        characterName: String,
+        spot: RememberedSpot,
+    ) {
+        spots[characterName] = spot
     }
 }
 
@@ -339,5 +352,267 @@ class GameDockingMirrorTest {
             order,
         )
         assertEquals(listOf("group-uberbar-2", "group-uberbar-1"), dockedMirrorOrder(state))
+    }
+
+    @Test
+    fun `recording a dock keeps each docked mirror's spot under its character name`() {
+        val a = mirrorOf("group-uberbar-1", "A")
+        val b = mirrorOf("group-uberbar-2", "B")
+        val state = newState()
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b),
+            register(state),
+            DockSpotMemory(),
+            NoMirrorOrder,
+        )
+        val order = FakeMirrorOrder(emptyList())
+        recordMirrorSpots(state.layout, listOf(a, b), order)
+        assertNotNull(order.spotOf("A"))
+        assertEquals(rememberedSpotOf(state, "group-uberbar-1"), order.spotOf("A"))
+        assertNotNull(order.spotOf("B"))
+        assertEquals(rememberedSpotOf(state, "group-uberbar-2"), order.spotOf("B"))
+        assertNull(order.spotOf("group-uberbar-1"))
+    }
+
+    @Test
+    fun `recording skips a mirror with no character name`() {
+        val a = mirrorOf("group-uberbar-1", null)
+        val state = newState()
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a),
+            register(state),
+            DockSpotMemory(),
+            NoMirrorOrder,
+        )
+        val order = FakeMirrorOrder(emptyList())
+        recordMirrorSpots(state.layout, listOf(a), order)
+        assertTrue(order.spots.isEmpty())
+    }
+
+    @Test
+    fun `recording keeps a remembered spot when a docked mirror is not live`() {
+        val a = mirrorOf("group-uberbar-1", "A")
+        val b = mirrorOf("group-uberbar-2", "B")
+        val state = newState()
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b),
+            register(state),
+            DockSpotMemory(),
+            NoMirrorOrder,
+        )
+        val order = FakeMirrorOrder(emptyList())
+        val spot = rememberedSpotOf(state, "group-uberbar-1")!!
+        order.spots["A"] = spot
+        recordMirrorSpots(state.layout, listOf(a), order)
+        assertEquals(spot, order.spotOf("A"))
+        assertNull(order.spotOf("B"))
+    }
+
+    @Test
+    fun `recording keeps the spot of a mirror that is no longer docked`() {
+        val a = mirrorOf("group-uberbar-1", "A")
+        val state = newState()
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a),
+            register(state),
+            DockSpotMemory(),
+            NoMirrorOrder,
+        )
+        val order = FakeMirrorOrder(emptyList())
+        val spot = rememberedSpotOf(state, "group-uberbar-1")!!
+        order.spots["B"] = spot
+        recordMirrorSpots(state.layout, listOf(a), order)
+        assertEquals(spot, order.spotOf("B"))
+    }
+
+    @Test
+    fun `the layout overload of rememberedSpotOf agrees with the state overload`() {
+        val a = mirrorOf("group-uberbar-1", "A")
+        val state = newState()
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a),
+            register(state),
+            DockSpotMemory(),
+            NoMirrorOrder,
+        )
+        assertEquals(
+            rememberedSpotOf(state, "group-uberbar-1"),
+            rememberedSpotOf(state.layout, "group-uberbar-1"),
+        )
+    }
+
+    private fun referenceSpot(
+        name: String,
+        char: String,
+    ): Pair<DockState, RememberedSpot> {
+        val ref = newState()
+        reconcile(
+            ref,
+            openWindows(MAIN_WINDOW_NAME to main(), name to mirrorOf(name, char)),
+            register(ref),
+            DockSpotMemory(),
+            NoMirrorOrder,
+        )
+        ref.dock(DockableId(name), DockTarget.OnDockable(DockableId(MAIN_WINDOW_NAME)), DockRegion.West, 0.3f)
+        val spot = rememberedSpotOf(ref, name)!!
+        return ref to spot
+    }
+
+    private fun controlSpot(
+        name: String,
+        char: String,
+    ): Pair<DockState, RememberedSpot> {
+        val control = newState()
+        reconcile(
+            control,
+            openWindows(MAIN_WINDOW_NAME to main(), name to mirrorOf(name, char)),
+            register(control),
+            DockSpotMemory(),
+            NoMirrorOrder,
+        )
+        return control to rememberedSpotOf(control, name)!!
+    }
+
+    @Test
+    fun `reconcile puts a mirror back where the group remembers it`() {
+        val (ref, spot) = referenceSpot("group-uberbar-1", "A")
+        val (_, controlSpot) = controlSpot("group-uberbar-1", "A")
+        assertNotEquals(controlSpot, spot)
+        val order = FakeMirrorOrder(emptyList())
+        order.spots["A"] = spot
+        val state = newState()
+        val spots = DockSpotMemory()
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to mirrorOf("group-uberbar-1", "A")),
+            register(state),
+            spots,
+            order,
+        )
+        assertEquals(spot, rememberedSpotOf(state, "group-uberbar-1"))
+    }
+
+    @Test
+    fun `reconcile does not spend the group's copy`() {
+        val (ref, spot) = referenceSpot("group-uberbar-1", "A")
+        val order = FakeMirrorOrder(emptyList())
+        order.spots["A"] = spot
+        val state = newState()
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to mirrorOf("group-uberbar-1", "A")),
+            register(state),
+            DockSpotMemory(),
+            order,
+        )
+        assertEquals(spot, order.spotOf("A"))
+    }
+
+    @Test
+    fun `reconcile matches the seed by character name, not window name`() {
+        val (ref, spot) = referenceSpot("group-uberbar-2", "A")
+        val order = FakeMirrorOrder(emptyList())
+        order.spots["A"] = spot
+        val state = newState()
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-2" to mirrorOf("group-uberbar-2", "A")),
+            register(state),
+            DockSpotMemory(),
+            order,
+        )
+        assertEquals(spot, rememberedSpotOf(state, "group-uberbar-2"))
+    }
+
+    @Test
+    fun `a mirror with no remembered spot gets the default placement`() {
+        val (_, controlSpot) = controlSpot("group-uberbar-2", "B")
+        val state = newState()
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-2" to mirrorOf("group-uberbar-2", "B")),
+            register(state),
+            DockSpotMemory(),
+            FakeMirrorOrder(emptyList()),
+        )
+        assertEquals(controlSpot, rememberedSpotOf(state, "group-uberbar-2"))
+    }
+
+    @Test
+    fun `a remembered spot whose neighbours are gone falls back to the default without throwing`() {
+        val (_, controlSpot) = controlSpot("group-uberbar-1", "A")
+        val order = FakeMirrorOrder(emptyList())
+        order.spots["A"] = RememberedSpot(listOf("group-uberbar-9"), DockRegion.West, 0.3f)
+        val state = newState()
+        val spots = DockSpotMemory()
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to mirrorOf("group-uberbar-1", "A")),
+            register(state),
+            spots,
+            order,
+        )
+        assertTrue("group-uberbar-1" in dockedMirrorOrder(state))
+        assertEquals(controlSpot, rememberedSpotOf(state, "group-uberbar-1"))
+        assertNull(spots.peek("group-uberbar-1"))
+    }
+
+    @Test
+    fun `a seed alone does not mark the spots changed`() {
+        val (ref, spot) = referenceSpot("group-uberbar-1", "A")
+        assertNotNull(spot)
+        val spots = DockSpotMemory()
+        spots.seed("group-uberbar-1", spot)
+        assertFalse(spots.isDirty())
+        assertEquals(spot, spots.peek("group-uberbar-1"))
+    }
+
+    @Test
+    fun `a seed of an existing name moves it to the end so trim keeps it`() {
+        val spots = DockSpotMemory()
+        val spot = RememberedSpot(listOf("sib"), DockRegion.West, 0.3f)
+        repeat(128) { spots.remember("name-$it", spot) }
+        spots.seed("name-0", spot.copy(proportion = 0.9f))
+        assertNotNull(spots.peek("name-0"))
+    }
+
+    @Test
+    fun `a seed trims the oldest spot once over the cap`() {
+        val spots = DockSpotMemory()
+        val spot = RememberedSpot(listOf("sib"), DockRegion.West, 0.3f)
+        repeat(128) { spots.remember("name-$it", spot) }
+        spots.seed("name-new", spot)
+        val encoded = spots.encode()
+        assertTrue(encoded.contains("name-new"))
+        assertFalse(encoded.contains("name-0"))
+    }
+
+    @Test
+    fun `a mirror arranged on one dock comes back in the same place on a rebuilt one`() {
+        val a = mirrorOf("group-uberbar-1", "A")
+        val b = mirrorOf("group-uberbar-2", "B")
+        val windows = openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b)
+        val first = newState()
+        reconcile(first, windows, register(first), DockSpotMemory(), NoMirrorOrder)
+        first.dock(DockableId("group-uberbar-1"), DockTarget.OnDockable(DockableId(MAIN_WINDOW_NAME)), DockRegion.West, 0.3f)
+        val group = FakeMirrorOrder(emptyList())
+        recordMirrorSpots(first.layout, listOf(a, b), group)
+
+        val rebuilt = newState()
+        reconcile(rebuilt, windows, register(rebuilt), DockSpotMemory(), group)
+
+        assertEquals(rememberedSpotOf(first, "group-uberbar-1"), rememberedSpotOf(rebuilt, "group-uberbar-1"))
+        assertEquals(rememberedSpotOf(first, "group-uberbar-2"), rememberedSpotOf(rebuilt, "group-uberbar-2"))
+
+        val control = newState()
+        reconcile(control, windows, register(control), DockSpotMemory(), NoMirrorOrder)
+        assertNotEquals(rememberedSpotOf(first, "group-uberbar-1"), rememberedSpotOf(control, "group-uberbar-1"))
+
+        assertTrue(group.spots.isNotEmpty())
     }
 }

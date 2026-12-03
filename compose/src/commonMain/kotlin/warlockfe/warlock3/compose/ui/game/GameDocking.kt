@@ -403,6 +403,7 @@ fun rememberGameDockState(
                         .drop(1)
                         .onEach {
                             recordMirrorOrder(it, mirrors.value, mirrorOrder)
+                            recordMirrorSpots(it, mirrors.value, mirrorOrder)
                             viewModel.dockLayout.recordLayout { DockingPersistence.encode(state.captureLayout().withoutMirrors()) }
                             viewModel.dockLayout.recordSpots { dockSpotsToSave(spots) }
                         }.debounce(1.seconds)
@@ -411,6 +412,7 @@ fun rememberGameDockState(
                     // Leaving the composition (a rotation, say) while the game goes on: save a change
                     // the debounce has not gotten to now, so the view model does not hold this state
                     // until the game closes. The state replacing this one waits for it when loading.
+                    recordMirrorSpots(state.layout, mirrors.value, mirrorOrder)
                     withContext(NonCancellable) { viewModel.dockLayout.flush() }
                 }
             }
@@ -518,6 +520,25 @@ internal fun recordMirrorOrder(
 }
 
 /**
+ * Records where each docked mirror sits, keyed by its character name, so a mirror put back later can
+ * return to the same place. Records nothing when a docked mirror has no live match (a stale layout),
+ * so a spot already held is not overwritten with nothing.
+ */
+internal fun recordMirrorSpots(
+    layout: DockLayout,
+    mirrors: List<OpenGameWindow>,
+    order: MirrorOrder,
+) {
+    val docked = dockedIds(layout).map { it.value }.filter { it.startsWith(GROUP_MIRROR_PREFIX) }
+    val byName = mirrors.associateBy { it.name }
+    if (docked.any { it !in byName }) return
+    docked.forEach { name ->
+        val key = byName.getValue(name).mirrorKey() ?: return@forEach
+        rememberedSpotOf(layout, name)?.let { order.recordSpot(key, it) }
+    }
+}
+
+/**
  * Puts the character's saved arrangement back: decodes [saved] over the layout, restores any area
  * it does not carry, and reconciles the result against [openWindows].
  *
@@ -609,6 +630,15 @@ internal fun reconcile(
     }
 
     val pending = openWindows.filterKeys { !state.isOpen(DockableId(it)) }.toMutableMap()
+    // A mirror the group remembers a spot for goes back where it was left, found by its character name.
+    // It is seeded here so the loop below places it like any other window.
+    val seeded =
+        pending.mapNotNull { (name, window) ->
+            if (!name.startsWith(GROUP_MIRROR_PREFIX)) return@mapNotNull null
+            val spot = window.mirrorKey()?.let { mirrorOrder.spotOf(it) } ?: return@mapNotNull null
+            spots.seed(name, spot)
+            name
+        }
     // Windows are put back by their remembered spots first, and in whatever order those become
     // usable: closing a pair and reopening it leaves each of them waiting on the other, and the one
     // that can be placed goes first so the other has something to be placed against. A spot is only
@@ -639,6 +669,9 @@ internal fun reconcile(
         }
         pending.remove(name)
     }
+
+    // A seed no pass could use is forgotten again, so the spots memory never keeps a copy it did not need.
+    seeded.filter { it in pending }.forEach(spots::forget)
 
     val arranged =
         pending.values.filterNot { it.name.startsWith(GROUP_MIRROR_PREFIX) } +
@@ -874,7 +907,7 @@ internal fun opensDetached(window: OpenGameWindow): Boolean =
  * [siblings] empty with [detached] set is the other case: it was alone in a window of its own, and
  * reopens in one, at [bounds].
  */
-internal data class RememberedSpot(
+data class RememberedSpot(
     val siblings: List<String>,
     val region: DockRegion,
     val proportion: Float,
@@ -942,6 +975,19 @@ internal class DockSpotMemory {
 
     /** Spends a spot: it is good for the reopen that follows the close it came from, and no more. */
     fun spend(name: String): RememberedSpot? = spots.remove(name)?.also { dirty = true }
+
+    /**
+     * Puts [spot] in as [name]'s remembered spot without marking anything changed. A seed is a copy of a
+     * spot held elsewhere (the group, for a mirror), not a change to what is saved.
+     */
+    fun seed(
+        name: String,
+        spot: RememberedSpot,
+    ) {
+        spots.remove(name)
+        spots[name] = spot
+        trim()
+    }
 
     fun encode(): String {
         dirty = false
@@ -1041,19 +1087,24 @@ private fun RememberedSpot.toStored(): StoredSpot =
         tabIndex = tabIndex,
     )
 
+internal fun rememberedSpotOf(
+    state: DockState,
+    name: String,
+): RememberedSpot? = rememberedSpotOf(state.layout, name)
+
 /**
  * Where [name] is sitting right now, in the terms [RememberedSpot] keeps, or null when there is
  * nothing worth remembering - it is alone in the layout, or not docked at all.
  */
 internal fun rememberedSpotOf(
-    state: DockState,
+    layout: DockLayout,
     name: String,
 ): RememberedSpot? {
     val id = DockableId(name)
     // Whichever window it is in, not just the main one: a window torn off with company remembers
     // that company, so reopening puts it back beside them in the same torn-off window rather than
     // opening a second one on top of the first.
-    val window = state.layout.windows.firstOrNull { it.containsDockable(id) } ?: return null
+    val window = layout.windows.firstOrNull { it.containsDockable(id) } ?: return null
     val detached = window.id != WindowId.MAIN
     val tree = window.arrangement
     val neighbours =

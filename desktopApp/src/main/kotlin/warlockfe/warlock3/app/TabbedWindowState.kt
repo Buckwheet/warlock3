@@ -45,6 +45,7 @@ import warlockfe.warlock3.compose.ui.game.GROUP_MIRROR_PREFIX
 import warlockfe.warlock3.compose.ui.game.MirrorOrder
 import warlockfe.warlock3.compose.ui.game.OpenGameWindow
 import warlockfe.warlock3.compose.ui.game.PanelSource
+import warlockfe.warlock3.compose.ui.game.RememberedSpot
 import warlockfe.warlock3.compose.ui.window.PanelWindowData
 import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
@@ -81,6 +82,18 @@ internal class GameWindowGroup(
 
     override fun record(names: List<String>) {
         arrangedMirrors = names
+    }
+
+    // The spot each sibling's mirror was last left at, keyed by character name (see mirrorKey). In memory only, as the order is.
+    private val mirrorSpots = mutableMapOf<String, RememberedSpot>()
+
+    override fun spotOf(characterName: String): RememberedSpot? = mirrorSpots[characterName]
+
+    override fun recordSpot(
+        characterName: String,
+        spot: RememberedSpot,
+    ) {
+        mirrorSpots[characterName] = spot
     }
 
     val tabs = mutableStateListOf(initialTab)

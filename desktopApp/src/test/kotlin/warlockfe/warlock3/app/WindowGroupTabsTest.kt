@@ -795,11 +795,13 @@ class WindowGroupTabsTest {
     private class AnnouncingClient(
         delegate: WarlockClient,
         uberBar: WindowInfo,
+        characterName: String = "test-character",
     ) : WarlockClient by delegate {
         val sent = mutableListOf<String>()
         val events = MutableSharedFlow<ClientEvent>(replay = 1)
         override val eventFlow: SharedFlow<ClientEvent> = events
-        override val characterId = MutableStateFlow<String?>("test-character")
+        override val characterId = MutableStateFlow<String?>(characterName)
+        override val characterName = MutableStateFlow<String?>(characterName)
         override val windowInfo = MutableStateFlow<List<WindowInfo>>(listOf(uberBar))
 
         override suspend fun connect(key: String) = Unit
@@ -1855,17 +1857,20 @@ class WindowGroupTabsTest {
     private fun announcingClient(
         container: AppContainer,
         registry: WindowRegistry,
+        characterName: String = "test-character",
     ): AnnouncingClient =
         AnnouncingClient(
             container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)),
-            WindowInfo(
-                name = "UberBar",
-                title = "UberBar",
-                subtitle = null,
-                windowType = WindowType.PANEL,
-                showTimestamps = false,
-                backgroundImage = null,
-            ),
+            characterName = characterName,
+            uberBar =
+                WindowInfo(
+                    name = "UberBar",
+                    title = "UberBar",
+                    subtitle = null,
+                    windowType = WindowType.PANEL,
+                    showTimestamps = false,
+                    backgroundImage = null,
+                ),
         )
 
     @Test
@@ -2517,6 +2522,106 @@ class WindowGroupTabsTest {
                     siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
                     waitForIdle()
                     assertFalse(dock!!.isOpen(DockableId(GROUP_MIRROR_PREFIX + 1)))
+                } finally {
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
+                    runCatching { siblingClient.close() }
+                    runCatching { leaderClient.close() }
+                }
+            }
+        }
+
+    @Test
+    fun `a mirror's arranged spot reaches the group as the layout changes`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-mirror-spot-layout") { container ->
+                val leaderRegistry = container.windowRegistryFactory.create()
+                val siblingRegistry = container.windowRegistryFactory.create()
+                val leaderTab = GameState()
+                val siblingTab = GameState()
+                val leaderClient =
+                    NamedCharacterClient(
+                        container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)),
+                        "test-character",
+                    )
+                val siblingClient = announcingClient(container, siblingRegistry, characterName = "sibling-character")
+                try {
+                    val leaderVm = connectTab(container, leaderTab, leaderRegistry, leaderClient)
+                    connectTab(container, siblingTab, siblingRegistry, siblingClient)
+                    val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
+                    var dock: DockState? = null
+                    setContent {
+                        dock =
+                            rememberGameDockState(
+                                viewModel = leaderVm,
+                                trailingActions = { _, _ -> },
+                                windowContent = { },
+                                mirrors = group.mirrors,
+                                mirrorOrder = group,
+                            )
+                    }
+                    waitUntil(timeoutMillis = 15_000) { leaderVm.connectedCharacterId.value != null }
+                    waitForIdle()
+                    siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
+                    group.setLeader(leaderTab)
+                    assertNull(group.spotOf("sibling-character"))
+                    assertNull(group.spotOf(GROUP_MIRROR_PREFIX + 1))
+                    waitUntil(timeoutMillis = 15_000) { dock?.isOpen(DockableId(GROUP_MIRROR_PREFIX + 1)) == true }
+                    waitUntil(timeoutMillis = 15_000) { group.spotOf("sibling-character") != null }
+                } finally {
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
+                    runCatching { siblingClient.close() }
+                    runCatching { leaderClient.close() }
+                }
+            }
+        }
+
+    @Test
+    fun `a mirror's spot is kept in the group when the leader leaves composition`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-mirror-spot-dispose") { container ->
+                val leaderRegistry = container.windowRegistryFactory.create()
+                val siblingRegistry = container.windowRegistryFactory.create()
+                val leaderTab = GameState()
+                val siblingTab = GameState()
+                val leaderClient =
+                    NamedCharacterClient(
+                        container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)),
+                        "test-character",
+                    )
+                val siblingClient = announcingClient(container, siblingRegistry, characterName = "sibling-character")
+                try {
+                    val leaderVm = connectTab(container, leaderTab, leaderRegistry, leaderClient)
+                    connectTab(container, siblingTab, siblingRegistry, siblingClient)
+                    val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
+                    var dock: DockState? = null
+                    var showLeader = true
+                    setContent {
+                        if (showLeader) {
+                            dock =
+                                rememberGameDockState(
+                                    viewModel = leaderVm,
+                                    trailingActions = { _, _ -> },
+                                    windowContent = { },
+                                    mirrors = group.mirrors,
+                                    mirrorOrder = group,
+                                )
+                        }
+                    }
+                    waitUntil(timeoutMillis = 15_000) { leaderVm.connectedCharacterId.value != null }
+                    waitForIdle()
+                    siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
+                    group.setLeader(leaderTab)
+                    waitUntil(timeoutMillis = 15_000) { dock?.isOpen(DockableId(GROUP_MIRROR_PREFIX + 1)) == true }
+                    waitUntil(timeoutMillis = 15_000) { group.spotOf("sibling-character") != null }
+                    // One block, no suspension between reading the spot and leaving the composition.
+                    val expected = group.spotOf("sibling-character")
+                    showLeader = false
+                    waitForIdle()
+                    assertEquals(expected, group.spotOf("sibling-character"))
                 } finally {
                     runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
                     runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
