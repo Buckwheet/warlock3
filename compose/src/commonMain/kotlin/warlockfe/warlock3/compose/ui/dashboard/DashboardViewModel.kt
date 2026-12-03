@@ -47,6 +47,8 @@ class DashboardViewModel(
     private val connectToGame: ConnectToGameUseCase,
     // Puts the games the connect use cases dial on this window's screen.
     private val gameStarter: GameStarter,
+    // A starter for a tab a later launch dials on.
+    private val tabStarter: (GameState) -> GameStarter,
     private val clientSettingRepository: ClientSettingRepository,
     private val accountRepository: AccountRepository,
     private val mudMobileApi: MudMobileApi,
@@ -223,6 +225,36 @@ class DashboardViewModel(
             }
     }
 
+    /** How a login to a stored connection ended. [Started]: the game is on its tab. */
+    internal sealed interface LoginResult {
+        data object Started : LoginResult
+        data class AutoConnectFailed(val reason: String) : LoginResult
+        data class GameFailed(val message: String) : LoginResult
+    }
+
+    /**
+     * Logs [connection] in and starts its game on [tab]. Records the connection id on [tab] first.
+     * Does not touch the last-connection id or any error state: the callers decide where a failure shows.
+     */
+    internal suspend fun loginOnto(connection: StoredConnection, tab: GameState): LoginResult {
+        tab.launchedConnectionId = connection.id
+        val sgeClient = sgeClientFactory.create()
+        val result =
+            try {
+                sgeClient.autoConnect(sgeSettings, connection)
+            } finally {
+                sgeClient.close()
+            }
+        return when (result) {
+            is AutoConnectResult.Failure -> LoginResult.AutoConnectFailed(result.reason)
+            is AutoConnectResult.Success ->
+                when (val game = connectToGame(result.credentials, connection.proxySettings, tabStarter(tab))) {
+                    is GameConnectResult.Failure -> LoginResult.GameFailed(game.message)
+                    GameConnectResult.Started -> LoginResult.Started
+                }
+        }
+    }
+
     fun connect(connection: StoredConnection) {
         // A telnet MUD is dialed directly: no login server, no password of ours.
         if (connection.protocol == ConnectionProtocol.TELNET) {
@@ -238,24 +270,10 @@ class DashboardViewModel(
             try {
                 // Remember this as the last launched connection (for auto-connect-on-startup).
                 clientSettingRepository.putLastConnectionId(connection.id)
-                val sgeClient = sgeClientFactory.create()
-                val result =
-                    try {
-                        sgeClient.autoConnect(sgeSettings, connection)
-                    } finally {
-                        sgeClient.close()
-                    }
-                when (result) {
-                    is AutoConnectResult.Failure -> {
-                        connectError = result.reason
-                    }
-
-                    is AutoConnectResult.Success -> {
-                        val game = connectToGame(result.credentials, connection.proxySettings, gameStarter)
-                        if (game is GameConnectResult.Failure) {
-                            gameState.showError(game.message, returnTo = GameScreen.Dashboard)
-                        }
-                    }
+                when (val outcome = loginOnto(connection, gameState)) {
+                    is LoginResult.AutoConnectFailed -> connectError = outcome.reason
+                    is LoginResult.GameFailed -> gameState.showError(outcome.message, returnTo = GameScreen.Dashboard)
+                    LoginResult.Started -> {}
                 }
             } catch (e: CancellationException) {
                 throw e

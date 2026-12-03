@@ -25,6 +25,7 @@ open class MainScreenViewModels(
                 sgeClientFactory = sgeClientFactory,
                 connectToGame = connectToGameUseCase,
                 gameStarter = gameViewModelFactory.starter(gameState),
+                tabStarter = { tab -> gameViewModelFactory.starter(tab) },
                 clientSettingRepository = clientSettings,
                 accountRepository = accountRepository,
                 mudMobileApi = mudMobileApi,

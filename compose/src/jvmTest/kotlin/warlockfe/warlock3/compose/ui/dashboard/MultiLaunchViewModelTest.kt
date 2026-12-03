@@ -15,11 +15,18 @@ import kotlinx.coroutines.test.setMain
 import warlockfe.warlock3.compose.AppContainer
 import warlockfe.warlock3.compose.MainScreenViewModels
 import warlockfe.warlock3.compose.deleteTestDir
+import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.testAppContainer
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
+import warlockfe.warlock3.core.sge.SgeClient
+import warlockfe.warlock3.core.sge.SgeClientFactory
+import warlockfe.warlock3.core.sge.SgeEvent
 import warlockfe.warlock3.core.sge.SgeSettings
+import warlockfe.warlock3.core.sge.AutoConnectResult
+import warlockfe.warlock3.core.sge.SimuGameCredentials
 import warlockfe.warlock3.core.sge.StoredConnection
+import kotlinx.coroutines.flow.MutableSharedFlow
 import java.nio.file.Files
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -27,6 +34,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 private fun conn(id: String) =
@@ -62,6 +70,76 @@ class MultiLaunchViewModelTest {
         val appContainer = testAppContainer(dir, ioDispatcher)
         val sgeSettings = SgeSettings(host = "127.0.0.1", port = 1, certificate = ByteArray(0), secure = false)
         return appContainer to MainScreenViewModels(appContainer, sgeSettings).dashboard(gameState)
+    }
+
+
+    private fun fakeSgeClientFactory(result: AutoConnectResult) =
+        object : SgeClientFactory {
+            override fun create() =
+                object : SgeClient {
+                    override val eventFlow = MutableSharedFlow<SgeEvent>()
+
+                    override suspend fun connect(settings: SgeSettings) = false
+
+                    override suspend fun login(username: String, password: String) {}
+
+                    override suspend fun requestGameList() {}
+
+                    override suspend fun requestCharacterList() {}
+
+                    override suspend fun selectGame(gameCode: String) {}
+
+                    override suspend fun selectCharacter(characterCode: String) {}
+
+                    override suspend fun autoConnect(
+                        settings: SgeSettings,
+                        connection: StoredConnection,
+                    ) = result
+
+                    override fun close() {}
+                }
+        }
+
+    private suspend fun directDashboard(
+        gameState: GameState,
+        ioDispatcher: CoroutineDispatcher,
+        tabStarterCalls: MutableList<GameState> = mutableListOf(),
+        autoConnectResult: AutoConnectResult = AutoConnectResult.Failure("no such account"),
+    ): Pair<AppContainer, DashboardViewModel> {
+        val appContainer = testAppContainer(dir, ioDispatcher)
+        val sgeSettings = SgeSettings(host = "127.0.0.1", port = 1, certificate = ByteArray(0), secure = false)
+        val container = appContainer
+        val viewModel = DashboardViewModel(
+            gameState = gameState,
+            sgeSettings = sgeSettings,
+            connectionRepository = container.connectionRepository,
+            connectionSettingsRepository = container.connectionSettingsRepository,
+            sgeClientFactory = fakeSgeClientFactory(autoConnectResult),
+            connectToGame = container.connectToGameUseCase,
+            gameStarter = container.gameViewModelFactory.starter(gameState),
+            tabStarter = { tab ->
+                tabStarterCalls += tab
+                container.gameViewModelFactory.starter(tab)
+            },
+            clientSettingRepository = container.clientSettings,
+            accountRepository = container.accountRepository,
+            mudMobileApi = container.mudMobileApi,
+            mudMobileConnect = container.mudMobileConnectUseCase,
+            mudMobileDiscover = container.mudMobileDiscoverUseCase,
+            warlockSettingsSync = container.warlockSettingsSync,
+            connectToTelnet = container.connectToTelnetUseCase,
+        )
+        return appContainer to viewModel
+    }
+
+
+    private fun awaitConnect(viewModel: DashboardViewModel) {
+        // The connect block writes the last-connection id through Room, whose DAO work runs on a
+        // real thread; wait for that to finish before the assertions read the tab.
+        val deadline = System.currentTimeMillis() + 5_000
+        while (viewModel.busy && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10)
+        }
     }
 
     @Test
@@ -189,5 +267,86 @@ class MultiLaunchViewModelTest {
             runCurrent()
 
             assertEquals(listOf("a"), calls)
+        }
+
+    @Test
+    fun `a connect records the connection id on its tab`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val a = conn("a")
+            val gameState = GameState()
+            val (appContainer, viewModel) = directDashboard(gameState, StandardTestDispatcher(testScheduler))
+            viewModel.connect(a)
+            advanceUntilIdle()
+            awaitConnect(viewModel)
+            advanceUntilIdle()
+            assertEquals("a", gameState.launchedConnectionId)
+        }
+
+    @Test
+    fun `a failed login shows its reason as the connect error`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val a = conn("a")
+            val gameState = GameState()
+            val (_, viewModel) = directDashboard(gameState, StandardTestDispatcher(testScheduler))
+            viewModel.connect(a)
+            advanceUntilIdle()
+            awaitConnect(viewModel)
+            advanceUntilIdle()
+
+            assertEquals("no such account", viewModel.connectError)
+        }
+
+    @Test
+    fun `a failed login does not put the error screen on the tab`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val a = conn("a")
+            val gameState = GameState()
+            val (_, viewModel) = directDashboard(gameState, StandardTestDispatcher(testScheduler))
+            viewModel.connect(a)
+            advanceUntilIdle()
+            awaitConnect(viewModel)
+            advanceUntilIdle()
+
+            assertTrue(gameState.screen is GameScreen.Dashboard)
+        }
+
+    @Test
+    fun `loginOnto records the id on the tab it is given, not on the home tab`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val otherTab = GameState()
+            val tabStarterCalls = mutableListOf<GameState>()
+            val gameState = GameState()
+            val (_, viewModel) = directDashboard(
+                gameState,
+                StandardTestDispatcher(testScheduler),
+                tabStarterCalls,
+                autoConnectResult = AutoConnectResult.Success(
+                    SimuGameCredentials(host = "127.0.0.1", port = 1, key = "KEY"),
+                ),
+            )
+            viewModel.loginOnto(conn("b"), otherTab)
+
+            assertEquals("b", otherTab.launchedConnectionId)
+            assertNull(gameState.launchedConnectionId)
+            assertEquals(listOf(otherTab), tabStarterCalls)
+        }
+
+    @Test
+    fun `connect still records the last launched connection`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val a = conn("a")
+            val gameState = GameState()
+            val (appContainer, viewModel) = directDashboard(gameState, StandardTestDispatcher(testScheduler))
+            viewModel.connect(a)
+            advanceUntilIdle()
+            awaitConnect(viewModel)
+            advanceUntilIdle()
+
+            assertEquals("a", appContainer.clientSettings.getLastConnectionId())
         }
 }
