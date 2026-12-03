@@ -72,7 +72,10 @@ class MultiLaunchViewModelTest {
         return appContainer to MainScreenViewModels(appContainer, sgeSettings).dashboard(gameState)
     }
 
-    private fun fakeSgeClientFactory(result: AutoConnectResult) =
+    private fun fakeSgeClientFactory(
+        result: AutoConnectResult,
+        closeCalls: MutableList<Boolean> = mutableListOf(),
+    ) =
         object : SgeClientFactory {
             override fun create() =
                 object : SgeClient {
@@ -98,7 +101,9 @@ class MultiLaunchViewModelTest {
                         connection: StoredConnection,
                     ) = result
 
-                    override fun close() {}
+                    override fun close() {
+                        closeCalls += true
+                    }
                 }
         }
 
@@ -107,6 +112,7 @@ class MultiLaunchViewModelTest {
         ioDispatcher: CoroutineDispatcher,
         tabStarterCalls: MutableList<GameState> = mutableListOf(),
         autoConnectResult: AutoConnectResult = AutoConnectResult.Failure("no such account"),
+        closeCalls: MutableList<Boolean> = mutableListOf(),
     ): Pair<AppContainer, DashboardViewModel> {
         val appContainer = testAppContainer(dir, ioDispatcher)
         val sgeSettings = SgeSettings(host = "127.0.0.1", port = 1, certificate = ByteArray(0), secure = false)
@@ -117,7 +123,7 @@ class MultiLaunchViewModelTest {
                 sgeSettings = sgeSettings,
                 connectionRepository = container.connectionRepository,
                 connectionSettingsRepository = container.connectionSettingsRepository,
-                sgeClientFactory = fakeSgeClientFactory(autoConnectResult),
+                sgeClientFactory = fakeSgeClientFactory(autoConnectResult, closeCalls),
                 connectToGame = container.connectToGameUseCase,
                 gameStarter = container.gameViewModelFactory.starter(gameState),
                 tabStarter = { tab ->
@@ -352,5 +358,45 @@ class MultiLaunchViewModelTest {
             advanceUntilIdle()
 
             assertEquals("a", appContainer.clientSettings.getLastConnectionId())
+        }
+
+    @Test
+    fun `loginOnto closes the sge client it made`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val closeCalls = mutableListOf<Boolean>()
+            val gameState = GameState()
+            val (_, viewModel) =
+                directDashboard(
+                    gameState,
+                    StandardTestDispatcher(testScheduler),
+                    closeCalls = closeCalls,
+                )
+            viewModel.loginOnto(conn("a"), gameState)
+
+            assertEquals(1, closeCalls.size)
+        }
+
+    @Test
+    fun `a failed game start shows the error screen on the tab`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val gameState = GameState()
+            val (_, viewModel) =
+                directDashboard(
+                    gameState,
+                    StandardTestDispatcher(testScheduler),
+                    autoConnectResult =
+                        AutoConnectResult.Success(
+                            SimuGameCredentials(host = "127.0.0.1", port = 1, key = "KEY"),
+                        ),
+                )
+            viewModel.connect(conn("a"))
+            advanceUntilIdle()
+            awaitConnect(viewModel)
+            advanceUntilIdle()
+
+            assertTrue(gameState.screen is GameScreen.ErrorState)
+            assertNull(viewModel.connectError)
         }
 }
