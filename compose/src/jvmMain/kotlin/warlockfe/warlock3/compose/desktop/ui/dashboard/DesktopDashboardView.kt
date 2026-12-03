@@ -74,7 +74,11 @@ import warlockfe.warlock3.core.sge.StoredConnection
 internal fun launchSelectedLabel(ticked: Int): String = "Launch selected ($ticked)"
 
 /** The launch button is enabled with at least one ticked connection, no connect busy, and a tab group to open tabs in. */
-internal fun launchSelectedEnabled(ticked: Int, busy: Boolean, hasTabs: Boolean): Boolean = ticked >= 1 && !busy && hasTabs
+internal fun launchSelectedEnabled(
+    ticked: Int,
+    busy: Boolean,
+    hasTabs: Boolean,
+): Boolean = ticked >= 1 && !busy && hasTabs
 
 /** The Clear button shows while at least one connection is ticked. */
 internal fun launchClearShown(ticked: Int): Boolean = ticked >= 1
