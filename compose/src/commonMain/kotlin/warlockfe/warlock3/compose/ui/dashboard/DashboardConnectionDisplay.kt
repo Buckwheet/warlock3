@@ -43,8 +43,7 @@ internal val StoredConnection.isTelnet: Boolean
     get() = protocol == ConnectionProtocol.TELNET
 
 /** Whether a saved row offers the multi-launch checkbox: a play.net connection, not MUD Mobile and not telnet. */
-internal fun showsMultiLaunchCheckbox(connection: StoredConnection): Boolean =
-    !connection.mudMobile && !connection.isTelnet
+internal fun showsMultiLaunchCheckbox(connection: StoredConnection): Boolean = !connection.mudMobile && !connection.isTelnet
 
 /** What the telnet connection dialog collects, on desktop and mobile alike. */
 data class TelnetConnectionForm(

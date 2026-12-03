@@ -63,9 +63,9 @@ import warlockfe.warlock3.compose.ui.dashboard.DashboardViewModel
 import warlockfe.warlock3.compose.ui.dashboard.MUD_MOBILE_GAME_CODES
 import warlockfe.warlock3.compose.ui.dashboard.MudMobileAccent
 import warlockfe.warlock3.compose.ui.dashboard.connectionSubline
-import warlockfe.warlock3.compose.ui.dashboard.showsMultiLaunchCheckbox
 import warlockfe.warlock3.compose.ui.dashboard.isTelnet
 import warlockfe.warlock3.compose.ui.dashboard.needsPasswordPrompt
+import warlockfe.warlock3.compose.ui.dashboard.showsMultiLaunchCheckbox
 import warlockfe.warlock3.core.mudmobile.SyncStatus
 import warlockfe.warlock3.core.prefs.models.AccountEntity
 import warlockfe.warlock3.core.sge.StoredConnection
