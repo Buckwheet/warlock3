@@ -874,7 +874,7 @@ internal fun opensDetached(window: OpenGameWindow): Boolean =
  * [siblings] empty with [detached] set is the other case: it was alone in a window of its own, and
  * reopens in one, at [bounds].
  */
-internal data class RememberedSpot(
+data class RememberedSpot(
     val siblings: List<String>,
     val region: DockRegion,
     val proportion: Float,

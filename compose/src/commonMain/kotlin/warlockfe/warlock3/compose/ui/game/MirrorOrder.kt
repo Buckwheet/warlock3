@@ -5,6 +5,15 @@ interface MirrorOrder {
     fun recorded(): List<String>
 
     fun record(names: List<String>)
+
+    /** Where the mirror of the sibling [characterName] was last left, or null. In memory only; never saved. */
+    fun spotOf(characterName: String): RememberedSpot? = null
+
+    /** Remembers where the mirror of the sibling [characterName] was left. */
+    fun recordSpot(
+        characterName: String,
+        spot: RememberedSpot,
+    ) {}
 }
 
 /** Keeps no order: every mirror stays in tab order. */
