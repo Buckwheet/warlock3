@@ -60,6 +60,7 @@ import warlockfe.warlock3.compose.shim.WarlockPasswordField
 import warlockfe.warlock3.compose.shim.WarlockScrollableColumn
 import warlockfe.warlock3.compose.shim.WarlockTextField
 import warlockfe.warlock3.compose.ui.dashboard.DashboardViewModel
+import warlockfe.warlock3.compose.ui.dashboard.MultiLaunchTabs
 import warlockfe.warlock3.compose.ui.dashboard.MUD_MOBILE_GAME_CODES
 import warlockfe.warlock3.compose.ui.dashboard.MudMobileAccent
 import warlockfe.warlock3.compose.ui.dashboard.connectionSubline
@@ -82,6 +83,9 @@ internal fun launchSelectedEnabled(
 
 /** The Clear button shows while at least one connection is ticked. */
 internal fun launchClearShown(ticked: Int): Boolean = ticked >= 1
+
+/** A tab group is present when the window has one. */
+internal fun hasTabGroup(tabs: MultiLaunchTabs?): Boolean = tabs != null
 
 // Below this window width the action rail collapses into a toolbar + MUD Mobile menu (design D).
 private val RAIL_BREAKPOINT = 720.dp
@@ -333,7 +337,7 @@ private fun ConnectionListPane(
             WarlockButton(
                 onClick = { viewModel.launchSelected(connections) },
                 text = launchSelectedLabel(ticked),
-                enabled = launchSelectedEnabled(ticked, viewModel.busy, viewModel.multiLaunchTabs != null),
+                enabled = launchSelectedEnabled(ticked, viewModel.busy, hasTabGroup(viewModel.multiLaunchTabs)),
                 modifier = Modifier.semantics { contentDescription = "Launch selected connections" },
             )
             if (launchClearShown(ticked)) {
