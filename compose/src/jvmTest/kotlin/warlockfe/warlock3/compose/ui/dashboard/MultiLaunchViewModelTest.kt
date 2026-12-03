@@ -398,6 +398,7 @@ class MultiLaunchViewModelTest {
             assertTrue(gameState.screen is GameScreen.ErrorState)
             assertNull(viewModel.connectError)
         }
+
     private class FakeTabs(
         private val alreadyConnectedIds: Set<String> = emptySet(),
     ) : MultiLaunchTabs {
