@@ -72,7 +72,8 @@ internal class GameWindowGroup(
     internal val panelSourceOf: (GameState) -> PanelSource? = ::defaultPanelSource,
     // The choice for a sibling with no explicit one. False keeps a new tab's UberBar out of the leader.
     internal val defaultMirrorShown: () -> Boolean = { false },
-) : MirrorOrder, MultiLaunchTabs {
+) : MirrorOrder,
+    MultiLaunchTabs {
     // The arranged order of the sibling mirrors by character name. In memory only, as the show/hide overrides are (issue #22).
     private var arrangedMirrors: List<String> = emptyList()
 
@@ -83,9 +84,11 @@ internal class GameWindowGroup(
     }
 
     val tabs = mutableStateListOf(initialTab)
+
     init {
         initialTab.multiLaunchTabs = this
     }
+
     var activeTab by mutableStateOf(initialTab)
         private set
     var closing by mutableStateOf(false)
