@@ -630,6 +630,15 @@ internal fun reconcile(
     }
 
     val pending = openWindows.filterKeys { !state.isOpen(DockableId(it)) }.toMutableMap()
+    // A mirror the group remembers a spot for goes back where it was left, found by its character name.
+    // It is seeded here so the loop below places it like any other window.
+    val seeded =
+        pending.mapNotNull { (name, window) ->
+            if (!name.startsWith(GROUP_MIRROR_PREFIX)) return@mapNotNull null
+            val spot = window.mirrorKey()?.let { mirrorOrder.spotOf(it) } ?: return@mapNotNull null
+            spots.seed(name, spot)
+            name
+        }
     // Windows are put back by their remembered spots first, and in whatever order those become
     // usable: closing a pair and reopening it leaves each of them waiting on the other, and the one
     // that can be placed goes first so the other has something to be placed against. A spot is only
@@ -660,6 +669,9 @@ internal fun reconcile(
         }
         pending.remove(name)
     }
+
+    // A seed no pass could use is forgotten again, so the spots memory never keeps a copy it did not need.
+    seeded.filter { it in pending }.forEach(spots::forget)
 
     val arranged =
         pending.values.filterNot { it.name.startsWith(GROUP_MIRROR_PREFIX) } +
@@ -963,6 +975,19 @@ internal class DockSpotMemory {
 
     /** Spends a spot: it is good for the reopen that follows the close it came from, and no more. */
     fun spend(name: String): RememberedSpot? = spots.remove(name)?.also { dirty = true }
+
+    /**
+     * Puts [spot] in as [name]'s remembered spot without marking anything changed. A seed is a copy of a
+     * spot held elsewhere (the group, for a mirror), not a change to what is saved.
+     */
+    fun seed(
+        name: String,
+        spot: RememberedSpot,
+    ) {
+        spots.remove(name)
+        spots[name] = spot
+        trim()
+    }
 
     fun encode(): String {
         dirty = false
