@@ -10,8 +10,8 @@ import org.jetbrains.jewel.intui.standalone.theme.IntUiTheme
 import org.jetbrains.jewel.intui.standalone.theme.default
 import org.jetbrains.jewel.intui.standalone.theme.lightThemeDefinition
 import org.jetbrains.jewel.ui.ComponentStyling
-import warlockfe.warlock3.compose.desktop.ui.dashboard.hasTabGroup
 import warlockfe.warlock3.compose.desktop.ui.dashboard.MultiLaunchRow
+import warlockfe.warlock3.compose.desktop.ui.dashboard.hasTabGroup
 import warlockfe.warlock3.compose.desktop.ui.dashboard.launchClearShown
 import warlockfe.warlock3.compose.desktop.ui.dashboard.launchSelectedEnabled
 import warlockfe.warlock3.compose.desktop.ui.dashboard.launchSelectedLabel
