@@ -1,6 +1,17 @@
 package warlockfe.warlock3.compose.ui.dashboard
 
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.runComposeUiTest
+import org.jetbrains.jewel.foundation.theme.JewelTheme
+import org.jetbrains.jewel.intui.standalone.theme.IntUiTheme
+import org.jetbrains.jewel.intui.standalone.theme.default
+import org.jetbrains.jewel.intui.standalone.theme.lightThemeDefinition
+import org.jetbrains.jewel.ui.ComponentStyling
 import warlockfe.warlock3.compose.desktop.ui.dashboard.hasTabGroup
+import warlockfe.warlock3.compose.desktop.ui.dashboard.MultiLaunchRow
 import warlockfe.warlock3.compose.desktop.ui.dashboard.launchClearShown
 import warlockfe.warlock3.compose.desktop.ui.dashboard.launchSelectedEnabled
 import warlockfe.warlock3.compose.desktop.ui.dashboard.launchSelectedLabel
@@ -57,4 +68,46 @@ class MultiLaunchButtonTest {
         assertTrue(launchClearShown(1))
         assertFalse(launchClearShown(0))
     }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `the Clear button UI renders when a connection is ticked`() =
+        runComposeUiTest {
+            setContent {
+                IntUiTheme(
+                    theme = JewelTheme.lightThemeDefinition(),
+                    styling = ComponentStyling.default(),
+                ) {
+                    MultiLaunchRow(
+                        ticked = 1,
+                        busy = false,
+                        hasTabs = true,
+                        onLaunch = {},
+                        onClear = {},
+                    )
+                }
+            }
+            onNodeWithText("Clear").assertIsDisplayed()
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `the Clear button UI is absent with no ticked connections`() =
+        runComposeUiTest {
+            setContent {
+                IntUiTheme(
+                    theme = JewelTheme.lightThemeDefinition(),
+                    styling = ComponentStyling.default(),
+                ) {
+                    MultiLaunchRow(
+                        ticked = 0,
+                        busy = false,
+                        hasTabs = true,
+                        onLaunch = {},
+                        onClear = {},
+                    )
+                }
+            }
+            assertTrue(onAllNodesWithText("Clear").fetchSemanticsNodes().isEmpty())
+        }
 }

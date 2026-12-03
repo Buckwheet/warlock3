@@ -318,6 +318,31 @@ private fun MudMobileMenu(
 // Connection list
 // ---------------------------------------------------------------------------------------------
 
+@Composable
+internal fun MultiLaunchRow(
+    ticked: Int,
+    busy: Boolean,
+    hasTabs: Boolean,
+    onLaunch: () -> Unit,
+    onClear: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        WarlockButton(
+            onClick = onLaunch,
+            text = launchSelectedLabel(ticked),
+            enabled = launchSelectedEnabled(ticked, busy, hasTabs),
+            modifier = Modifier.semantics { contentDescription = "Launch selected connections" },
+        )
+        if (launchClearShown(ticked)) {
+            WarlockOutlinedButton(onClick = onClear, text = "Clear")
+        }
+    }
+}
+
 @Suppress("ktlint:compose:vm-forwarding-check")
 @Composable
 private fun ConnectionListPane(
@@ -328,22 +353,13 @@ private fun ConnectionListPane(
 ) {
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Saved connections", fontWeight = FontWeight.SemiBold)
-        val ticked = viewModel.multiLaunch.selectedIds.size
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            WarlockButton(
-                onClick = { viewModel.launchSelected(connections) },
-                text = launchSelectedLabel(ticked),
-                enabled = launchSelectedEnabled(ticked, viewModel.busy, hasTabGroup(viewModel.multiLaunchTabs)),
-                modifier = Modifier.semantics { contentDescription = "Launch selected connections" },
-            )
-            if (launchClearShown(ticked)) {
-                WarlockOutlinedButton(onClick = { viewModel.multiLaunch.clear() }, text = "Clear")
-            }
-        }
+        MultiLaunchRow(
+            ticked = viewModel.multiLaunch.selectedIds.size,
+            busy = viewModel.busy,
+            hasTabs = hasTabGroup(viewModel.multiLaunchTabs),
+            onLaunch = { viewModel.launchSelected(connections) },
+            onClear = { viewModel.multiLaunch.clear() },
+        )
         if (connections.isEmpty()) {
             // Not first-run (handled earlier), so MUD Mobile is connected but has no characters yet.
             NoCharactersPointer()
