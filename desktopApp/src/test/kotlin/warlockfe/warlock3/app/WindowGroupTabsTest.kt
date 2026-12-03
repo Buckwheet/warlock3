@@ -1862,14 +1862,15 @@ class WindowGroupTabsTest {
         AnnouncingClient(
             container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)),
             characterName = characterName,
-            uberBar = WindowInfo(
-                name = "UberBar",
-                title = "UberBar",
-                subtitle = null,
-                windowType = WindowType.PANEL,
-                showTimestamps = false,
-                backgroundImage = null,
-            ),
+            uberBar =
+                WindowInfo(
+                    name = "UberBar",
+                    title = "UberBar",
+                    subtitle = null,
+                    windowType = WindowType.PANEL,
+                    showTimestamps = false,
+                    backgroundImage = null,
+                ),
         )
 
     @Test
