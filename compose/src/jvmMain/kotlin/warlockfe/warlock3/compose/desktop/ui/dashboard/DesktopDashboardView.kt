@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import org.jetbrains.jewel.foundation.theme.JewelTheme
+import org.jetbrains.jewel.ui.component.Checkbox
 import org.jetbrains.jewel.ui.component.Icon
 import org.jetbrains.jewel.ui.component.Text
 import org.jetbrains.jewel.ui.icons.AllIconsKeys
@@ -61,12 +62,30 @@ import warlockfe.warlock3.compose.shim.WarlockTextField
 import warlockfe.warlock3.compose.ui.dashboard.DashboardViewModel
 import warlockfe.warlock3.compose.ui.dashboard.MUD_MOBILE_GAME_CODES
 import warlockfe.warlock3.compose.ui.dashboard.MudMobileAccent
+import warlockfe.warlock3.compose.ui.dashboard.MultiLaunchTabs
 import warlockfe.warlock3.compose.ui.dashboard.connectionSubline
 import warlockfe.warlock3.compose.ui.dashboard.isTelnet
 import warlockfe.warlock3.compose.ui.dashboard.needsPasswordPrompt
+import warlockfe.warlock3.compose.ui.dashboard.showsMultiLaunchCheckbox
 import warlockfe.warlock3.core.mudmobile.SyncStatus
 import warlockfe.warlock3.core.prefs.models.AccountEntity
 import warlockfe.warlock3.core.sge.StoredConnection
+
+/** The launch button's text: how many connections are ticked. */
+internal fun launchSelectedLabel(ticked: Int): String = "Launch selected ($ticked)"
+
+/** The launch button is enabled with at least one ticked connection, no connect busy, and a tab group to open tabs in. */
+internal fun launchSelectedEnabled(
+    ticked: Int,
+    busy: Boolean,
+    hasTabs: Boolean,
+): Boolean = ticked >= 1 && !busy && hasTabs
+
+/** The Clear button shows while at least one connection is ticked. */
+internal fun launchClearShown(ticked: Int): Boolean = ticked >= 1
+
+/** A tab group is present when the window has one. */
+internal fun hasTabGroup(tabs: MultiLaunchTabs?): Boolean = tabs != null
 
 // Below this window width the action rail collapses into a toolbar + MUD Mobile menu (design D).
 private val RAIL_BREAKPOINT = 720.dp
@@ -299,6 +318,31 @@ private fun MudMobileMenu(
 // Connection list
 // ---------------------------------------------------------------------------------------------
 
+@Composable
+internal fun MultiLaunchRow(
+    ticked: Int,
+    busy: Boolean,
+    hasTabs: Boolean,
+    onLaunch: () -> Unit,
+    onClear: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        WarlockButton(
+            onClick = onLaunch,
+            text = launchSelectedLabel(ticked),
+            enabled = launchSelectedEnabled(ticked, busy, hasTabs),
+            modifier = Modifier.semantics { contentDescription = "Launch selected connections" },
+        )
+        if (launchClearShown(ticked)) {
+            WarlockOutlinedButton(onClick = onClear, text = "Clear")
+        }
+    }
+}
+
 @Suppress("ktlint:compose:vm-forwarding-check")
 @Composable
 private fun ConnectionListPane(
@@ -309,6 +353,13 @@ private fun ConnectionListPane(
 ) {
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Saved connections", fontWeight = FontWeight.SemiBold)
+        MultiLaunchRow(
+            ticked = viewModel.multiLaunch.selectedIds.size,
+            busy = viewModel.busy,
+            hasTabs = hasTabGroup(viewModel.multiLaunchTabs),
+            onLaunch = { viewModel.launchSelected(connections) },
+            onClear = { viewModel.multiLaunch.clear() },
+        )
         if (connections.isEmpty()) {
             // Not first-run (handled earlier), so MUD Mobile is connected but has no characters yet.
             NoCharactersPointer()
@@ -424,6 +475,13 @@ private fun ConnectionRow(
             // Accent stripe (emerald for MUD Mobile, neutral otherwise).
             Box(modifier = Modifier.width(5.dp).fillMaxHeight().background(stripeColor))
             dragHandle()
+            if (showsMultiLaunchCheckbox(connection)) {
+                Checkbox(
+                    checked = viewModel.multiLaunch.isSelected(connection.id),
+                    onCheckedChange = { viewModel.multiLaunch.toggle(connection.id) },
+                    modifier = Modifier.semantics { contentDescription = "Select ${connection.name} for multi launch" },
+                )
+            }
             Row(
                 modifier = Modifier.weight(1f).padding(horizontal = 8.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),

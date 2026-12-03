@@ -1,6 +1,7 @@
 @file:OptIn(ExperimentalKotlinGradlePluginApi::class)
 
 import com.android.build.api.withAndroid
+import org.gradle.api.tasks.testing.Test
 import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
 
 plugins {
@@ -274,4 +275,11 @@ compose {
             customDirectory(sourceSetName = "iosMain", directoryProvider = skinResourceDir)
         }
     }
+}
+
+// Jewel ships class file 69 (Java 25); jvmTest otherwise runs under the project toolchain (21) and
+// dies loading the first Jewel component. Mirror the `run` pattern from desktopApp.
+val testRuntime = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(25) }
+tasks.named<Test>("jvmTest") {
+    javaLauncher = testRuntime
 }

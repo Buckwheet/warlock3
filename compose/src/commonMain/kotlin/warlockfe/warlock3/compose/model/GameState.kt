@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.withContext
+import warlockfe.warlock3.compose.ui.dashboard.MultiLaunchTabs
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.core.client.WarlockSocket
 import warlockfe.warlock3.core.sge.SgeSettings
@@ -47,6 +48,12 @@ class GameState(
 
     var initialBounds: WindowBounds? = null
     var exitOnDisconnect: Boolean = false
+
+    /** The stored connection this tab last logged in to. A multi launch skips a connection whose tab is connected. */
+    var launchedConnectionId: String? = null
+
+    /** The tab group this tab is in, set by the group. Null for a window with no group. */
+    var multiLaunchTabs: MultiLaunchTabs? = null
 
     var closing by mutableStateOf(false)
         private set

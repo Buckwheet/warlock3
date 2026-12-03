@@ -1,0 +1,35 @@
+package warlockfe.warlock3.compose.ui.dashboard
+
+import warlockfe.warlock3.compose.model.GameState
+import warlockfe.warlock3.core.sge.StoredConnection
+
+/** The tab group a multi launch opens its tabs in. The desktop tab group implements it. */
+interface MultiLaunchTabs {
+    /** Ids of the stored connections that have a connected tab in this group. */
+    fun alreadyConnected(): Set<String>
+
+    /** Adds a new tab without selecting it, and returns it. */
+    fun openTab(): GameState
+
+    /** Makes [tab], a tab of this group, the active one. */
+    fun select(tab: GameState)
+}
+
+/**
+ * One batch's dial. Launch 1 logs in on [home], the dashboard's own tab, through [loginHere]. Every
+ * later launch opens a new tab and logs in there through [loginOn]. Each call returns once that
+ * launch's login has finished. [finish] selects [home], once, when the batch is over.
+ */
+internal class MultiLaunchDial(
+    private val home: GameState,
+    private val tabs: MultiLaunchTabs,
+    private val loginHere: suspend (StoredConnection) -> LaunchOutcome,
+    private val loginOn: suspend (StoredConnection, GameState) -> LaunchOutcome,
+) {
+    private var launches = 0
+
+    suspend fun launch(connection: StoredConnection): LaunchOutcome =
+        if (launches++ == 0) loginHere(connection) else loginOn(connection, tabs.openTab())
+
+    fun finish() = tabs.select(home)
+}

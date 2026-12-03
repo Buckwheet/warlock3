@@ -38,6 +38,14 @@ import warlockfe.warlock3.core.sge.SgeClientFactory
 import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.sge.StoredConnection
 
+/** How a login ended, as the dial reports it. Pure: [LoginResult.Started] is Connected; a failure keeps its text. */
+internal fun DashboardViewModel.LoginResult.toLaunchOutcome(): LaunchOutcome =
+    when (this) {
+        DashboardViewModel.LoginResult.Started -> LaunchOutcome.Connected
+        is DashboardViewModel.LoginResult.AutoConnectFailed -> LaunchOutcome.Failed(reason)
+        is DashboardViewModel.LoginResult.GameFailed -> LaunchOutcome.Failed(message)
+    }
+
 class DashboardViewModel(
     private val gameState: GameState,
     private val sgeSettings: SgeSettings,
@@ -47,6 +55,8 @@ class DashboardViewModel(
     private val connectToGame: ConnectToGameUseCase,
     // Puts the games the connect use cases dial on this window's screen.
     private val gameStarter: GameStarter,
+    // A starter for a tab a later launch dials on.
+    private val tabStarter: (GameState) -> GameStarter,
     private val clientSettingRepository: ClientSettingRepository,
     private val accountRepository: AccountRepository,
     private val mudMobileApi: MudMobileApi,
@@ -223,6 +233,49 @@ class DashboardViewModel(
             }
     }
 
+    /** How a login to a stored connection ended. [Started]: the game is on its tab. */
+    internal sealed interface LoginResult {
+        data object Started : LoginResult
+
+        data class AutoConnectFailed(
+            val reason: String,
+        ) : LoginResult
+
+        data class GameFailed(
+            val message: String,
+        ) : LoginResult
+    }
+
+    /**
+     * Logs [connection] in and starts its game on [tab]. Records the connection id on [tab] first.
+     * Does not touch the last-connection id or any error state: the callers decide where a failure shows.
+     */
+    internal suspend fun loginOnto(
+        connection: StoredConnection,
+        tab: GameState,
+    ): LoginResult {
+        tab.launchedConnectionId = connection.id
+        val sgeClient = sgeClientFactory.create()
+        val result =
+            try {
+                sgeClient.autoConnect(sgeSettings, connection)
+            } finally {
+                sgeClient.close()
+            }
+        return when (result) {
+            is AutoConnectResult.Failure -> {
+                LoginResult.AutoConnectFailed(result.reason)
+            }
+
+            is AutoConnectResult.Success -> {
+                when (val game = connectToGame(result.credentials, connection.proxySettings, tabStarter(tab))) {
+                    is GameConnectResult.Failure -> LoginResult.GameFailed(game.message)
+                    GameConnectResult.Started -> LoginResult.Started
+                }
+            }
+        }
+    }
+
     fun connect(connection: StoredConnection) {
         // A telnet MUD is dialed directly: no login server, no password of ours.
         if (connection.protocol == ConnectionProtocol.TELNET) {
@@ -238,24 +291,16 @@ class DashboardViewModel(
             try {
                 // Remember this as the last launched connection (for auto-connect-on-startup).
                 clientSettingRepository.putLastConnectionId(connection.id)
-                val sgeClient = sgeClientFactory.create()
-                val result =
-                    try {
-                        sgeClient.autoConnect(sgeSettings, connection)
-                    } finally {
-                        sgeClient.close()
-                    }
-                when (result) {
-                    is AutoConnectResult.Failure -> {
-                        connectError = result.reason
+                when (val outcome = loginOnto(connection, gameState)) {
+                    is LoginResult.AutoConnectFailed -> {
+                        connectError = outcome.reason
                     }
 
-                    is AutoConnectResult.Success -> {
-                        val game = connectToGame(result.credentials, connection.proxySettings, gameStarter)
-                        if (game is GameConnectResult.Failure) {
-                            gameState.showError(game.message, returnTo = GameScreen.Dashboard)
-                        }
+                    is LoginResult.GameFailed -> {
+                        gameState.showError(outcome.message, returnTo = GameScreen.Dashboard)
                     }
+
+                    LoginResult.Started -> {}
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -282,6 +327,7 @@ class DashboardViewModel(
      */
     internal fun launchPlan(
         plan: MultiLaunchPlan,
+        afterBatch: () -> Unit = {},
         dial: suspend (StoredConnection) -> LaunchOutcome,
     ) {
         val record = MultiLaunchRecord()
@@ -292,8 +338,31 @@ class DashboardViewModel(
                 completed = true
             } finally {
                 connectError = multiLaunchSummary(plan, record, cancelled = !completed)
+                afterBatch()
             }
         }
+    }
+
+    /** The tabs of this window's group, or null for a window in no group. */
+    internal val multiLaunchTabs: MultiLaunchTabs? get() = gameState.multiLaunchTabs
+
+    /**
+     * Launches the ticked connections in [ordered] order (the list as shown). Does nothing while a connect is busy,
+     * and keeps the ticks in that case. Clears the ticks once the batch is started.
+     */
+    internal fun launchSelected(ordered: List<StoredConnection>) {
+        if (busy) return
+        val tabs = gameState.multiLaunchTabs ?: return
+        val plan = planMultiLaunch(ordered, multiLaunch.selectedIds, tabs.alreadyConnected())
+        val dial =
+            MultiLaunchDial(
+                home = gameState,
+                tabs = tabs,
+                loginHere = { connection -> loginOnto(connection, gameState).toLaunchOutcome() },
+                loginOn = { connection, tab -> loginOnto(connection, tab).toLaunchOutcome() },
+            )
+        launchPlan(plan, afterBatch = { dial.finish() }, dial = { dial.launch(it) })
+        multiLaunch.clear()
     }
 
     private fun connectTelnet(connection: StoredConnection) {
