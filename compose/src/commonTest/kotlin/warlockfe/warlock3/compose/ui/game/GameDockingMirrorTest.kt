@@ -571,4 +571,24 @@ class GameDockingMirrorTest {
         assertFalse(spots.isDirty())
         assertEquals(spot, spots.peek("group-uberbar-1"))
     }
+
+    @Test
+    fun `a seed of an existing name moves it to the end so trim keeps it`() {
+        val spots = DockSpotMemory()
+        val spot = RememberedSpot(listOf("sib"), DockRegion.West, 0.3f)
+        repeat(128) { spots.remember("name-$it", spot) }
+        spots.seed("name-0", spot.copy(proportion = 0.9f))
+        assertNotNull(spots.peek("name-0"))
+    }
+
+    @Test
+    fun `a seed trims the oldest spot once over the cap`() {
+        val spots = DockSpotMemory()
+        val spot = RememberedSpot(listOf("sib"), DockRegion.West, 0.3f)
+        repeat(128) { spots.remember("name-$it", spot) }
+        spots.seed("name-new", spot)
+        val encoded = spots.encode()
+        assertTrue(encoded.contains("name-new"))
+        assertFalse(encoded.contains("name-0"))
+    }
 }
