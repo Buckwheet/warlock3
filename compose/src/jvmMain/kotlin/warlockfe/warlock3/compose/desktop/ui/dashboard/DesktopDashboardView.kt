@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import org.jetbrains.jewel.foundation.theme.JewelTheme
+import org.jetbrains.jewel.ui.component.Checkbox
 import org.jetbrains.jewel.ui.component.Icon
 import org.jetbrains.jewel.ui.component.Text
 import org.jetbrains.jewel.ui.icons.AllIconsKeys
@@ -62,6 +63,7 @@ import warlockfe.warlock3.compose.ui.dashboard.DashboardViewModel
 import warlockfe.warlock3.compose.ui.dashboard.MUD_MOBILE_GAME_CODES
 import warlockfe.warlock3.compose.ui.dashboard.MudMobileAccent
 import warlockfe.warlock3.compose.ui.dashboard.connectionSubline
+import warlockfe.warlock3.compose.ui.dashboard.showsMultiLaunchCheckbox
 import warlockfe.warlock3.compose.ui.dashboard.isTelnet
 import warlockfe.warlock3.compose.ui.dashboard.needsPasswordPrompt
 import warlockfe.warlock3.core.mudmobile.SyncStatus
@@ -424,6 +426,13 @@ private fun ConnectionRow(
             // Accent stripe (emerald for MUD Mobile, neutral otherwise).
             Box(modifier = Modifier.width(5.dp).fillMaxHeight().background(stripeColor))
             dragHandle()
+            if (showsMultiLaunchCheckbox(connection)) {
+                Checkbox(
+                    checked = viewModel.multiLaunch.isSelected(connection.id),
+                    onCheckedChange = { viewModel.multiLaunch.toggle(connection.id) },
+                    modifier = Modifier.semantics { contentDescription = "Select ${connection.name} for multi launch" },
+                )
+            }
             Row(
                 modifier = Modifier.weight(1f).padding(horizontal = 8.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
