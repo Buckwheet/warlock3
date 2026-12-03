@@ -38,6 +38,14 @@ import warlockfe.warlock3.core.sge.SgeClientFactory
 import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.sge.StoredConnection
 
+/** How a login ended, as the dial reports it. Pure: [LoginResult.Started] is Connected; a failure keeps its text. */
+internal fun DashboardViewModel.LoginResult.toLaunchOutcome(): LaunchOutcome =
+    when (this) {
+        DashboardViewModel.LoginResult.Started -> LaunchOutcome.Connected
+        is DashboardViewModel.LoginResult.AutoConnectFailed -> LaunchOutcome.Failed(reason)
+        is DashboardViewModel.LoginResult.GameFailed -> LaunchOutcome.Failed(message)
+    }
+
 class DashboardViewModel(
     private val gameState: GameState,
     private val sgeSettings: SgeSettings,
@@ -319,6 +327,7 @@ class DashboardViewModel(
      */
     internal fun launchPlan(
         plan: MultiLaunchPlan,
+        afterBatch: () -> Unit = {},
         dial: suspend (StoredConnection) -> LaunchOutcome,
     ) {
         val record = MultiLaunchRecord()
@@ -329,8 +338,31 @@ class DashboardViewModel(
                 completed = true
             } finally {
                 connectError = multiLaunchSummary(plan, record, cancelled = !completed)
+                afterBatch()
             }
         }
+    }
+
+    /** The tabs of this window's group, or null for a window in no group. */
+    internal val multiLaunchTabs: MultiLaunchTabs? get() = gameState.multiLaunchTabs
+
+    /**
+     * Launches the ticked connections in [ordered] order (the list as shown). Does nothing while a connect is busy,
+     * and keeps the ticks in that case. Clears the ticks once the batch is started.
+     */
+    internal fun launchSelected(ordered: List<StoredConnection>) {
+        if (busy) return
+        val tabs = gameState.multiLaunchTabs ?: return
+        val plan = planMultiLaunch(ordered, multiLaunch.selectedIds, tabs.alreadyConnected())
+        val dial =
+            MultiLaunchDial(
+                home = gameState,
+                tabs = tabs,
+                loginHere = { connection -> loginOnto(connection, gameState).toLaunchOutcome() },
+                loginOn = { connection, tab -> loginOnto(connection, tab).toLaunchOutcome() },
+            )
+        launchPlan(plan, afterBatch = { dial.finish() }, dial = { dial.launch(it) })
+        multiLaunch.clear()
     }
 
     private fun connectTelnet(connection: StoredConnection) {

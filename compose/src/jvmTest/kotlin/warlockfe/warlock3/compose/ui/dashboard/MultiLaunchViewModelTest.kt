@@ -398,4 +398,213 @@ class MultiLaunchViewModelTest {
             assertTrue(gameState.screen is GameScreen.ErrorState)
             assertNull(viewModel.connectError)
         }
+    private class FakeTabs(
+        private val alreadyConnectedIds: Set<String> = emptySet(),
+    ) : MultiLaunchTabs {
+        val opened = mutableListOf<GameState>()
+        val selected = mutableListOf<GameState>()
+
+        override fun alreadyConnected(): Set<String> = alreadyConnectedIds
+
+        override fun openTab(): GameState = GameState(startupConnection = null).also { opened += it }
+
+        override fun select(tab: GameState) {
+            selected += tab
+        }
+    }
+
+    private suspend fun multiLaunchViewModel(
+        gameState: GameState,
+        fakeTabs: FakeTabs,
+        ioDispatcher: CoroutineDispatcher,
+    ): DashboardViewModel {
+        val (_, viewModel) = directDashboard(gameState, ioDispatcher)
+        gameState.multiLaunchTabs = fakeTabs
+        return viewModel
+    }
+
+    @Test
+    fun `launchSelected dials the ticked connections in list order`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val a = conn("a")
+            val b = conn("b")
+            val c = conn("c")
+            val gameState = GameState()
+            val fakeTabs = FakeTabs()
+            val viewModel = multiLaunchViewModel(gameState, fakeTabs, StandardTestDispatcher(testScheduler))
+            viewModel.multiLaunch.toggle("a")
+            viewModel.multiLaunch.toggle("c")
+
+            viewModel.launchSelected(listOf(a, b, c))
+            advanceUntilIdle()
+
+            assertTrue(viewModel.connectError!!.contains("Failed: A (no such account), C (no such account)"))
+            assertFalse(viewModel.connectError!!.contains("B"))
+        }
+
+    @Test
+    fun `launchSelected opens exactly one new tab per launch after the first`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            for (n in 1..3) {
+                val gameState = GameState()
+                val fakeTabs = FakeTabs()
+                val viewModel = multiLaunchViewModel(gameState, fakeTabs, StandardTestDispatcher(testScheduler))
+                val conns = (1..n).map { conn("c$it") }
+                conns.forEach { viewModel.multiLaunch.toggle(it.id) }
+
+                viewModel.launchSelected(conns)
+                advanceUntilIdle()
+
+                assertEquals(n - 1, fakeTabs.opened.size)
+            }
+        }
+
+    @Test
+    fun `the first launch logs in on the dashboard tab`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val a = conn("a")
+            val c = conn("c")
+            val gameState = GameState()
+            val fakeTabs = FakeTabs()
+            val viewModel = multiLaunchViewModel(gameState, fakeTabs, StandardTestDispatcher(testScheduler))
+            viewModel.multiLaunch.toggle("a")
+            viewModel.multiLaunch.toggle("c")
+
+            viewModel.launchSelected(listOf(c, a))
+            advanceUntilIdle()
+
+            assertEquals("c", gameState.launchedConnectionId)
+            assertFalse(fakeTabs.opened.any { it.launchedConnectionId == "c" })
+        }
+
+    @Test
+    fun `the home tab is selected once, at the end of the batch`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val a = conn("a")
+            val b = conn("b")
+            val gameState = GameState()
+            val fakeTabs = FakeTabs()
+            val viewModel = multiLaunchViewModel(gameState, fakeTabs, StandardTestDispatcher(testScheduler))
+            viewModel.multiLaunch.toggle("a")
+            viewModel.multiLaunch.toggle("b")
+
+            viewModel.launchSelected(listOf(a, b))
+            advanceUntilIdle()
+
+            assertEquals(listOf(gameState), fakeTabs.selected)
+        }
+
+    @Test
+    fun `an already connected id is planned out and never dialed`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val a = conn("a")
+            val b = conn("b")
+            val gameState = GameState()
+            val fakeTabs = FakeTabs(alreadyConnectedIds = setOf("b"))
+            val viewModel = multiLaunchViewModel(gameState, fakeTabs, StandardTestDispatcher(testScheduler))
+            viewModel.multiLaunch.toggle("a")
+            viewModel.multiLaunch.toggle("b")
+
+            viewModel.launchSelected(listOf(a, b))
+            advanceUntilIdle()
+
+            assertTrue(viewModel.connectError!!.contains("Skipped: B (already connected)"))
+            assertFalse(fakeTabs.opened.any { it.launchedConnectionId == "b" })
+        }
+
+    @Test
+    fun `launchSelected clears the ticks`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val a = conn("a")
+            val gameState = GameState()
+            val fakeTabs = FakeTabs()
+            val viewModel = multiLaunchViewModel(gameState, fakeTabs, StandardTestDispatcher(testScheduler))
+            viewModel.multiLaunch.toggle("a")
+
+            viewModel.launchSelected(listOf(a))
+
+            assertTrue(viewModel.multiLaunch.selectedIds.isEmpty())
+        }
+
+    @Test
+    fun `launchSelected keeps the ticks and dials nothing while a connect is busy`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val a = conn("a")
+            val gameState = GameState()
+            val fakeTabs = FakeTabs()
+            val viewModel = multiLaunchViewModel(gameState, fakeTabs, StandardTestDispatcher(testScheduler))
+            viewModel.multiLaunch.toggle("a")
+            val never = CompletableDeferred<LaunchOutcome>()
+            viewModel.launchPlan(MultiLaunchPlan(listOf(conn("x")), emptyList())) { never.await() }
+
+            viewModel.launchSelected(listOf(a))
+
+            assertTrue(fakeTabs.opened.isEmpty())
+            assertEquals(setOf("a"), viewModel.multiLaunch.selectedIds)
+            viewModel.cancelConnect()
+            advanceUntilIdle()
+        }
+
+    @Test
+    fun `launchSelected does nothing when the window has no group`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val a = conn("a")
+            val gameState = GameState()
+            val (_, viewModel) = directDashboard(gameState, StandardTestDispatcher(testScheduler))
+            viewModel.multiLaunch.toggle("a")
+
+            viewModel.launchSelected(listOf(a))
+
+            assertNull(viewModel.connectError)
+            assertEquals(setOf("a"), viewModel.multiLaunch.selectedIds)
+        }
+
+    @Test
+    fun `toLaunchOutcome maps Started to Connected`() {
+        assertEquals(
+            LaunchOutcome.Connected,
+            DashboardViewModel.LoginResult.Started.toLaunchOutcome(),
+        )
+    }
+
+    @Test
+    fun `toLaunchOutcome maps a failure to Failed with the same text`() {
+        assertEquals(
+            LaunchOutcome.Failed("x"),
+            DashboardViewModel.LoginResult.AutoConnectFailed("x").toLaunchOutcome(),
+        )
+        assertEquals(
+            LaunchOutcome.Failed("y"),
+            DashboardViewModel.LoginResult.GameFailed("y").toLaunchOutcome(),
+        )
+    }
+
+    @Test
+    fun `the single-connect reason is the same text the batch shows`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val a = conn("a")
+            val gameState = GameState()
+            val fakeTabs = FakeTabs()
+            val viewModel = multiLaunchViewModel(gameState, fakeTabs, StandardTestDispatcher(testScheduler))
+            viewModel.connect(a)
+            advanceUntilIdle()
+            awaitConnect(viewModel)
+            advanceUntilIdle()
+            assertEquals("no such account", viewModel.connectError)
+
+            viewModel.multiLaunch.toggle("a")
+            viewModel.launchSelected(listOf(a))
+            advanceUntilIdle()
+
+            assertEquals("Failed: A (no such account)", viewModel.connectError)
+        }
 }
