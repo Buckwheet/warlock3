@@ -591,4 +591,28 @@ class GameDockingMirrorTest {
         assertTrue(encoded.contains("name-new"))
         assertFalse(encoded.contains("name-0"))
     }
+
+    @Test
+    fun `a mirror arranged on one dock comes back in the same place on a rebuilt one`() {
+        val a = mirrorOf("group-uberbar-1", "A")
+        val b = mirrorOf("group-uberbar-2", "B")
+        val windows = openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b)
+        val first = newState()
+        reconcile(first, windows, register(first), DockSpotMemory(), NoMirrorOrder)
+        first.dock(DockableId("group-uberbar-1"), DockTarget.OnDockable(DockableId(MAIN_WINDOW_NAME)), DockRegion.West, 0.3f)
+        val group = FakeMirrorOrder(emptyList())
+        recordMirrorSpots(first.layout, listOf(a, b), group)
+
+        val rebuilt = newState()
+        reconcile(rebuilt, windows, register(rebuilt), DockSpotMemory(), group)
+
+        assertEquals(rememberedSpotOf(first, "group-uberbar-1"), rememberedSpotOf(rebuilt, "group-uberbar-1"))
+        assertEquals(rememberedSpotOf(first, "group-uberbar-2"), rememberedSpotOf(rebuilt, "group-uberbar-2"))
+
+        val control = newState()
+        reconcile(control, windows, register(control), DockSpotMemory(), NoMirrorOrder)
+        assertNotEquals(rememberedSpotOf(first, "group-uberbar-1"), rememberedSpotOf(control, "group-uberbar-1"))
+
+        assertTrue(group.spots.isNotEmpty())
+    }
 }
