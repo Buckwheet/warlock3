@@ -1,17 +1,17 @@
 package warlockfe.warlock3.app
 
+import com.seanproctor.docking.model.DockRegion
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
 import warlockfe.warlock3.compose.model.GameState
-import com.seanproctor.docking.model.DockRegion
 import warlockfe.warlock3.compose.ui.game.NoMirrorOrder
 import warlockfe.warlock3.compose.ui.game.RememberedSpot
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertSame
 import kotlin.test.assertNull
-
+import kotlin.test.assertSame
 
 private fun sampleSpot(): RememberedSpot = RememberedSpot(listOf("Bob"), DockRegion.East, 0.3f)
+
 class GroupMirrorOrderTest {
     @Test
     fun `a fresh group records no order`() {

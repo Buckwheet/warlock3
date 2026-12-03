@@ -42,9 +42,9 @@ import warlockfe.warlock3.compose.model.WindowBounds
 import warlockfe.warlock3.compose.storeKeys
 import warlockfe.warlock3.compose.ui.game.GROUP_MIRROR_PREFIX
 import warlockfe.warlock3.compose.ui.game.MirrorOrder
-import warlockfe.warlock3.compose.ui.game.RememberedSpot
 import warlockfe.warlock3.compose.ui.game.OpenGameWindow
 import warlockfe.warlock3.compose.ui.game.PanelSource
+import warlockfe.warlock3.compose.ui.game.RememberedSpot
 import warlockfe.warlock3.compose.ui.window.PanelWindowData
 import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
