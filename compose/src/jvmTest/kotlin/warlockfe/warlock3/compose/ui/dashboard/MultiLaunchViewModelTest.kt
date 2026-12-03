@@ -75,37 +75,36 @@ class MultiLaunchViewModelTest {
     private fun fakeSgeClientFactory(
         result: AutoConnectResult,
         closeCalls: MutableList<Boolean> = mutableListOf(),
-    ) =
-        object : SgeClientFactory {
-            override fun create() =
-                object : SgeClient {
-                    override val eventFlow = MutableSharedFlow<SgeEvent>()
+    ) = object : SgeClientFactory {
+        override fun create() =
+            object : SgeClient {
+                override val eventFlow = MutableSharedFlow<SgeEvent>()
 
-                    override suspend fun connect(settings: SgeSettings) = false
+                override suspend fun connect(settings: SgeSettings) = false
 
-                    override suspend fun login(
-                        username: String,
-                        password: String,
-                    ) {}
+                override suspend fun login(
+                    username: String,
+                    password: String,
+                ) {}
 
-                    override suspend fun requestGameList() {}
+                override suspend fun requestGameList() {}
 
-                    override suspend fun requestCharacterList() {}
+                override suspend fun requestCharacterList() {}
 
-                    override suspend fun selectGame(gameCode: String) {}
+                override suspend fun selectGame(gameCode: String) {}
 
-                    override suspend fun selectCharacter(characterCode: String) {}
+                override suspend fun selectCharacter(characterCode: String) {}
 
-                    override suspend fun autoConnect(
-                        settings: SgeSettings,
-                        connection: StoredConnection,
-                    ) = result
+                override suspend fun autoConnect(
+                    settings: SgeSettings,
+                    connection: StoredConnection,
+                ) = result
 
-                    override fun close() {
-                        closeCalls += true
-                    }
+                override fun close() {
+                    closeCalls += true
                 }
-        }
+            }
+    }
 
     private suspend fun directDashboard(
         gameState: GameState,
