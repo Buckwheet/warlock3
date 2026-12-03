@@ -403,6 +403,7 @@ fun rememberGameDockState(
                         .drop(1)
                         .onEach {
                             recordMirrorOrder(it, mirrors.value, mirrorOrder)
+                            recordMirrorSpots(it, mirrors.value, mirrorOrder)
                             viewModel.dockLayout.recordLayout { DockingPersistence.encode(state.captureLayout().withoutMirrors()) }
                             viewModel.dockLayout.recordSpots { dockSpotsToSave(spots) }
                         }.debounce(1.seconds)
@@ -411,6 +412,7 @@ fun rememberGameDockState(
                     // Leaving the composition (a rotation, say) while the game goes on: save a change
                     // the debounce has not gotten to now, so the view model does not hold this state
                     // until the game closes. The state replacing this one waits for it when loading.
+                    recordMirrorSpots(state.layout, mirrors.value, mirrorOrder)
                     withContext(NonCancellable) { viewModel.dockLayout.flush() }
                 }
             }
