@@ -36,7 +36,10 @@ private class FakeMirrorOrder(
 
     override fun spotOf(characterName: String): RememberedSpot? = spots[characterName]
 
-    override fun recordSpot(characterName: String, spot: RememberedSpot) {
+    override fun recordSpot(
+        characterName: String,
+        spot: RememberedSpot,
+    ) {
         spots[characterName] = spot
     }
 }

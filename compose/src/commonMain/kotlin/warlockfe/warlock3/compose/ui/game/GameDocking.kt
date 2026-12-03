@@ -1060,7 +1060,10 @@ private fun RememberedSpot.toStored(): StoredSpot =
         tabIndex = tabIndex,
     )
 
-internal fun rememberedSpotOf(state: DockState, name: String): RememberedSpot? = rememberedSpotOf(state.layout, name)
+internal fun rememberedSpotOf(
+    state: DockState,
+    name: String,
+): RememberedSpot? = rememberedSpotOf(state.layout, name)
 
 /**
  * Where [name] is sitting right now, in the terms [RememberedSpot] keeps, or null when there is
