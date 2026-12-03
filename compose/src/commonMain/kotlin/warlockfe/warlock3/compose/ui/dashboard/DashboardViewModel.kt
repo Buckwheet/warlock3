@@ -228,15 +228,24 @@ class DashboardViewModel(
     /** How a login to a stored connection ended. [Started]: the game is on its tab. */
     internal sealed interface LoginResult {
         data object Started : LoginResult
-        data class AutoConnectFailed(val reason: String) : LoginResult
-        data class GameFailed(val message: String) : LoginResult
+
+        data class AutoConnectFailed(
+            val reason: String,
+        ) : LoginResult
+
+        data class GameFailed(
+            val message: String,
+        ) : LoginResult
     }
 
     /**
      * Logs [connection] in and starts its game on [tab]. Records the connection id on [tab] first.
      * Does not touch the last-connection id or any error state: the callers decide where a failure shows.
      */
-    internal suspend fun loginOnto(connection: StoredConnection, tab: GameState): LoginResult {
+    internal suspend fun loginOnto(
+        connection: StoredConnection,
+        tab: GameState,
+    ): LoginResult {
         tab.launchedConnectionId = connection.id
         val sgeClient = sgeClientFactory.create()
         val result =
@@ -246,12 +255,16 @@ class DashboardViewModel(
                 sgeClient.close()
             }
         return when (result) {
-            is AutoConnectResult.Failure -> LoginResult.AutoConnectFailed(result.reason)
-            is AutoConnectResult.Success ->
+            is AutoConnectResult.Failure -> {
+                LoginResult.AutoConnectFailed(result.reason)
+            }
+
+            is AutoConnectResult.Success -> {
                 when (val game = connectToGame(result.credentials, connection.proxySettings, tabStarter(tab))) {
                     is GameConnectResult.Failure -> LoginResult.GameFailed(game.message)
                     GameConnectResult.Started -> LoginResult.Started
                 }
+            }
         }
     }
 
@@ -271,8 +284,14 @@ class DashboardViewModel(
                 // Remember this as the last launched connection (for auto-connect-on-startup).
                 clientSettingRepository.putLastConnectionId(connection.id)
                 when (val outcome = loginOnto(connection, gameState)) {
-                    is LoginResult.AutoConnectFailed -> connectError = outcome.reason
-                    is LoginResult.GameFailed -> gameState.showError(outcome.message, returnTo = GameScreen.Dashboard)
+                    is LoginResult.AutoConnectFailed -> {
+                        connectError = outcome.reason
+                    }
+
+                    is LoginResult.GameFailed -> {
+                        gameState.showError(outcome.message, returnTo = GameScreen.Dashboard)
+                    }
+
                     LoginResult.Started -> {}
                 }
             } catch (e: CancellationException) {

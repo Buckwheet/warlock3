@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -18,15 +19,14 @@ import warlockfe.warlock3.compose.deleteTestDir
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.testAppContainer
+import warlockfe.warlock3.core.sge.AutoConnectResult
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
 import warlockfe.warlock3.core.sge.SgeClient
 import warlockfe.warlock3.core.sge.SgeClientFactory
 import warlockfe.warlock3.core.sge.SgeEvent
 import warlockfe.warlock3.core.sge.SgeSettings
-import warlockfe.warlock3.core.sge.AutoConnectResult
 import warlockfe.warlock3.core.sge.SimuGameCredentials
 import warlockfe.warlock3.core.sge.StoredConnection
-import kotlinx.coroutines.flow.MutableSharedFlow
 import java.nio.file.Files
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -72,7 +72,6 @@ class MultiLaunchViewModelTest {
         return appContainer to MainScreenViewModels(appContainer, sgeSettings).dashboard(gameState)
     }
 
-
     private fun fakeSgeClientFactory(result: AutoConnectResult) =
         object : SgeClientFactory {
             override fun create() =
@@ -81,7 +80,10 @@ class MultiLaunchViewModelTest {
 
                     override suspend fun connect(settings: SgeSettings) = false
 
-                    override suspend fun login(username: String, password: String) {}
+                    override suspend fun login(
+                        username: String,
+                        password: String,
+                    ) {}
 
                     override suspend fun requestGameList() {}
 
@@ -109,29 +111,29 @@ class MultiLaunchViewModelTest {
         val appContainer = testAppContainer(dir, ioDispatcher)
         val sgeSettings = SgeSettings(host = "127.0.0.1", port = 1, certificate = ByteArray(0), secure = false)
         val container = appContainer
-        val viewModel = DashboardViewModel(
-            gameState = gameState,
-            sgeSettings = sgeSettings,
-            connectionRepository = container.connectionRepository,
-            connectionSettingsRepository = container.connectionSettingsRepository,
-            sgeClientFactory = fakeSgeClientFactory(autoConnectResult),
-            connectToGame = container.connectToGameUseCase,
-            gameStarter = container.gameViewModelFactory.starter(gameState),
-            tabStarter = { tab ->
-                tabStarterCalls += tab
-                container.gameViewModelFactory.starter(tab)
-            },
-            clientSettingRepository = container.clientSettings,
-            accountRepository = container.accountRepository,
-            mudMobileApi = container.mudMobileApi,
-            mudMobileConnect = container.mudMobileConnectUseCase,
-            mudMobileDiscover = container.mudMobileDiscoverUseCase,
-            warlockSettingsSync = container.warlockSettingsSync,
-            connectToTelnet = container.connectToTelnetUseCase,
-        )
+        val viewModel =
+            DashboardViewModel(
+                gameState = gameState,
+                sgeSettings = sgeSettings,
+                connectionRepository = container.connectionRepository,
+                connectionSettingsRepository = container.connectionSettingsRepository,
+                sgeClientFactory = fakeSgeClientFactory(autoConnectResult),
+                connectToGame = container.connectToGameUseCase,
+                gameStarter = container.gameViewModelFactory.starter(gameState),
+                tabStarter = { tab ->
+                    tabStarterCalls += tab
+                    container.gameViewModelFactory.starter(tab)
+                },
+                clientSettingRepository = container.clientSettings,
+                accountRepository = container.accountRepository,
+                mudMobileApi = container.mudMobileApi,
+                mudMobileConnect = container.mudMobileConnectUseCase,
+                mudMobileDiscover = container.mudMobileDiscoverUseCase,
+                warlockSettingsSync = container.warlockSettingsSync,
+                connectToTelnet = container.connectToTelnetUseCase,
+            )
         return appContainer to viewModel
     }
-
 
     private fun awaitConnect(viewModel: DashboardViewModel) {
         // The connect block writes the last-connection id through Room, whose DAO work runs on a
@@ -320,14 +322,16 @@ class MultiLaunchViewModelTest {
             val otherTab = GameState()
             val tabStarterCalls = mutableListOf<GameState>()
             val gameState = GameState()
-            val (_, viewModel) = directDashboard(
-                gameState,
-                StandardTestDispatcher(testScheduler),
-                tabStarterCalls,
-                autoConnectResult = AutoConnectResult.Success(
-                    SimuGameCredentials(host = "127.0.0.1", port = 1, key = "KEY"),
-                ),
-            )
+            val (_, viewModel) =
+                directDashboard(
+                    gameState,
+                    StandardTestDispatcher(testScheduler),
+                    tabStarterCalls,
+                    autoConnectResult =
+                        AutoConnectResult.Success(
+                            SimuGameCredentials(host = "127.0.0.1", port = 1, key = "KEY"),
+                        ),
+                )
             viewModel.loginOnto(conn("b"), otherTab)
 
             assertEquals("b", otherTab.launchedConnectionId)
