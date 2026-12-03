@@ -24,7 +24,7 @@ object NoMirrorOrder : MirrorOrder {
 }
 
 /** The character name a mirror is keyed under; null when it has none (unset or blank). */
-private fun OpenGameWindow.mirrorKey(): String? = source?.characterName?.value?.takeIf { it.isNotBlank() }
+internal fun OpenGameWindow.mirrorKey(): String? = source?.characterName?.value?.takeIf { it.isNotBlank() }
 
 /**
  * [mirrors] in the arranged order. A mirror whose character name is in [recorded] goes in that name's slot;

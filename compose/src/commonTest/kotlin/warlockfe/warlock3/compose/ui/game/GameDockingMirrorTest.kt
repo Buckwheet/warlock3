@@ -26,10 +26,18 @@ import kotlin.test.assertTrue
 private class FakeMirrorOrder(
     var names: List<String>,
 ) : MirrorOrder {
+    val spots = mutableMapOf<String, RememberedSpot>()
+
     override fun recorded(): List<String> = names
 
     override fun record(names: List<String>) {
         this.names = names
+    }
+
+    override fun spotOf(characterName: String): RememberedSpot? = spots[characterName]
+
+    override fun recordSpot(characterName: String, spot: RememberedSpot) {
+        spots[characterName] = spot
     }
 }
 
@@ -339,5 +347,97 @@ class GameDockingMirrorTest {
             order,
         )
         assertEquals(listOf("group-uberbar-2", "group-uberbar-1"), dockedMirrorOrder(state))
+    }
+
+    @Test
+    fun `recording a dock keeps each docked mirror's spot under its character name`() {
+        val a = mirrorOf("group-uberbar-1", "A")
+        val b = mirrorOf("group-uberbar-2", "B")
+        val state = newState()
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b),
+            register(state),
+            DockSpotMemory(),
+            NoMirrorOrder,
+        )
+        val order = FakeMirrorOrder(emptyList())
+        recordMirrorSpots(state.layout, listOf(a, b), order)
+        assertNotNull(order.spotOf("A"))
+        assertEquals(rememberedSpotOf(state, "group-uberbar-1"), order.spotOf("A"))
+        assertNotNull(order.spotOf("B"))
+        assertEquals(rememberedSpotOf(state, "group-uberbar-2"), order.spotOf("B"))
+        assertNull(order.spotOf("group-uberbar-1"))
+    }
+
+    @Test
+    fun `recording skips a mirror with no character name`() {
+        val a = mirrorOf("group-uberbar-1", null)
+        val state = newState()
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a),
+            register(state),
+            DockSpotMemory(),
+            NoMirrorOrder,
+        )
+        val order = FakeMirrorOrder(emptyList())
+        recordMirrorSpots(state.layout, listOf(a), order)
+        assertTrue(order.spots.isEmpty())
+    }
+
+    @Test
+    fun `recording keeps a remembered spot when a docked mirror is not live`() {
+        val a = mirrorOf("group-uberbar-1", "A")
+        val b = mirrorOf("group-uberbar-2", "B")
+        val state = newState()
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b),
+            register(state),
+            DockSpotMemory(),
+            NoMirrorOrder,
+        )
+        val order = FakeMirrorOrder(emptyList())
+        val spot = rememberedSpotOf(state, "group-uberbar-1")!!
+        order.spots["A"] = spot
+        recordMirrorSpots(state.layout, listOf(a), order)
+        assertEquals(spot, order.spotOf("A"))
+        assertNull(order.spotOf("B"))
+    }
+
+    @Test
+    fun `recording keeps the spot of a mirror that is no longer docked`() {
+        val a = mirrorOf("group-uberbar-1", "A")
+        val state = newState()
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a),
+            register(state),
+            DockSpotMemory(),
+            NoMirrorOrder,
+        )
+        val order = FakeMirrorOrder(emptyList())
+        val spot = rememberedSpotOf(state, "group-uberbar-1")!!
+        order.spots["B"] = spot
+        recordMirrorSpots(state.layout, listOf(a), order)
+        assertEquals(spot, order.spotOf("B"))
+    }
+
+    @Test
+    fun `the layout overload of rememberedSpotOf agrees with the state overload`() {
+        val a = mirrorOf("group-uberbar-1", "A")
+        val state = newState()
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a),
+            register(state),
+            DockSpotMemory(),
+            NoMirrorOrder,
+        )
+        assertEquals(
+            rememberedSpotOf(state, "group-uberbar-1"),
+            rememberedSpotOf(state.layout, "group-uberbar-1"),
+        )
     }
 }

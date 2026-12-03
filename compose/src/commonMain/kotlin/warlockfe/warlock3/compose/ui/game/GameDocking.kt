@@ -518,6 +518,25 @@ internal fun recordMirrorOrder(
 }
 
 /**
+ * Records where each docked mirror sits, keyed by its character name, so a mirror put back later can
+ * return to the same place. Records nothing when a docked mirror has no live match (a stale layout),
+ * so a spot already held is not overwritten with nothing.
+ */
+internal fun recordMirrorSpots(
+    layout: DockLayout,
+    mirrors: List<OpenGameWindow>,
+    order: MirrorOrder,
+) {
+    val docked = dockedIds(layout).map { it.value }.filter { it.startsWith(GROUP_MIRROR_PREFIX) }
+    val byName = mirrors.associateBy { it.name }
+    if (docked.any { it !in byName }) return
+    docked.forEach { name ->
+        val key = byName.getValue(name).mirrorKey() ?: return@forEach
+        rememberedSpotOf(layout, name)?.let { order.recordSpot(key, it) }
+    }
+}
+
+/**
  * Puts the character's saved arrangement back: decodes [saved] over the layout, restores any area
  * it does not carry, and reconciles the result against [openWindows].
  *
@@ -1041,19 +1060,21 @@ private fun RememberedSpot.toStored(): StoredSpot =
         tabIndex = tabIndex,
     )
 
+internal fun rememberedSpotOf(state: DockState, name: String): RememberedSpot? = rememberedSpotOf(state.layout, name)
+
 /**
  * Where [name] is sitting right now, in the terms [RememberedSpot] keeps, or null when there is
  * nothing worth remembering - it is alone in the layout, or not docked at all.
  */
 internal fun rememberedSpotOf(
-    state: DockState,
+    layout: DockLayout,
     name: String,
 ): RememberedSpot? {
     val id = DockableId(name)
     // Whichever window it is in, not just the main one: a window torn off with company remembers
     // that company, so reopening puts it back beside them in the same torn-off window rather than
     // opening a second one on top of the first.
-    val window = state.layout.windows.firstOrNull { it.containsDockable(id) } ?: return null
+    val window = layout.windows.firstOrNull { it.containsDockable(id) } ?: return null
     val detached = window.id != WindowId.MAIN
     val tree = window.arrangement
     val neighbours =
