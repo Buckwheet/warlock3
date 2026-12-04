@@ -2598,6 +2598,108 @@ class WindowGroupTabsTest {
         }
 
     @Test
+    fun `a docked mirror's order is recorded when the layout changes`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-mirror-order-recorded") { container ->
+                val leaderRegistry = container.windowRegistryFactory.create()
+                val siblingRegistry = container.windowRegistryFactory.create()
+                val leaderTab = GameState()
+                val siblingTab = GameState()
+                val leaderClient =
+                    NamedCharacterClient(
+                        container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)),
+                        "test-character",
+                    )
+                val siblingClient = announcingClient(container, siblingRegistry, characterName = "sibling-character")
+                try {
+                    val leaderVm = connectTab(container, leaderTab, leaderRegistry, leaderClient)
+                    connectTab(container, siblingTab, siblingRegistry, siblingClient)
+                    val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
+                    var dock: DockState? = null
+                    setContent {
+                        dock =
+                            rememberGameDockState(
+                                viewModel = leaderVm,
+                                trailingActions = { _, _ -> },
+                                windowContent = { },
+                                mirrors = group.mirrors,
+                                mirrorOrder = group,
+                            )
+                    }
+                    waitUntil(timeoutMillis = 15_000) { leaderVm.connectedCharacterId.value != null }
+                    waitForIdle()
+                    siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
+                    group.setLeader(leaderTab)
+                    waitUntil(timeoutMillis = 15_000) { dock?.isOpen(DockableId(GROUP_MIRROR_PREFIX + 1)) == true }
+                    println("DEBUG recorded=" + group.recorded() + " spot=" + group.spotOf("sibling-character") + " mirrors=" + group.mirrors.value.map { it.name })
+                    waitUntil(timeoutMillis = 15_000) { group.recorded() == listOf("sibling-character") } // order-check-v2
+                } finally {
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
+                    runCatching { siblingClient.close() }
+                    runCatching { leaderClient.close() }
+                }
+            }
+        }
+
+    @Test
+    fun `a docked mirror's spot is recorded when the dock leaves composition`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-mirror-spot-dispose-finally") { container ->
+                val leaderRegistry = container.windowRegistryFactory.create()
+                val siblingRegistry = container.windowRegistryFactory.create()
+                val leaderTab = GameState()
+                val siblingTab = GameState()
+                val leaderClient =
+                    NamedCharacterClient(
+                        container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)),
+                        "test-character",
+                    )
+                val siblingClient = announcingClient(container, siblingRegistry, characterName = "sibling-character")
+                try {
+                    val leaderVm = connectTab(container, leaderTab, leaderRegistry, leaderClient)
+                    connectTab(container, siblingTab, siblingRegistry, siblingClient)
+                    val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
+                    val spotted = CopyOnWriteArrayList<String>()
+                    val spotRecordingOrder =
+                        object : MirrorOrder by group {
+                            override fun recordSpot(characterName: String, spot: RememberedSpot) {
+                                spotted += characterName
+                            }
+                        }
+                    var dock: DockState? = null
+                    var showDock = true
+                    setContent {
+                        if (showDock) {
+                            dock =
+                                rememberGameDockState(
+                                    viewModel = leaderVm,
+                                    trailingActions = { _, _ -> },
+                                    windowContent = { },
+                                    mirrors = group.mirrors,
+                                    mirrorOrder = spotRecordingOrder,
+                                )
+                        }
+                    }
+                    waitUntil(timeoutMillis = 15_000) { leaderVm.connectedCharacterId.value != null }
+                    waitForIdle()
+                    siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
+                    group.setLeader(leaderTab)
+                    waitUntil(timeoutMillis = 15_000) { dock?.isOpen(DockableId(GROUP_MIRROR_PREFIX + 1)) == true }
+                    showDock = false
+                    waitUntil(timeoutMillis = 15_000) { "sibling-character" in spotted }
+                } finally {
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
+                    runCatching { siblingClient.close() }
+                    runCatching { leaderClient.close() }
+                }
+            }
+        }
+
+    @Test
     fun `a mirror is not docked when no leader is set`() =
         runComposeUiTest {
             Dispatchers.setMain(Edt)
