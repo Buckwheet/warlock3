@@ -151,10 +151,9 @@ class MultiLaunchDialTest {
     @Test
     fun `a launch that fails closes the tab it opened`() =
         runBlockingDial {
-            val home = GameState(startupConnection = null)
             val tabs = FakeTabs()
             val logins = FakeLogins(onOutcome = LaunchOutcome.Failed("wrong password"))
-            val dial = MultiLaunchDial(home, tabs, logins::loginHere, logins::loginOn)
+            val dial = MultiLaunchDial(tabs, logins::loginOn)
 
             dial.launch(conn("a"))
             dial.launch(conn("b"))
@@ -165,47 +164,44 @@ class MultiLaunchDialTest {
     @Test
     fun `a connected launch keeps its tab`() =
         runBlockingDial {
-            val home = GameState(startupConnection = null)
             val tabs = FakeTabs()
             val logins = FakeLogins()
-            val dial = MultiLaunchDial(home, tabs, logins::loginHere, logins::loginOn)
+            val dial = MultiLaunchDial(tabs, logins::loginOn)
 
             dial.launch(conn("a"))
             dial.launch(conn("b"))
 
             assertTrue(tabs.discarded.isEmpty())
-            assertEquals(1, tabs.opened.size)
+            assertEquals(2, tabs.opened.size)
         }
 
     @Test
-    fun `the home tab is never discarded, even when its login fails`() =
+    fun `finish selects the first tab that is still open when the first launch failed`() =
         runBlockingDial {
-            val home = GameState(startupConnection = null)
             val tabs = FakeTabs()
-            val logins = FakeLogins(hereOutcome = LaunchOutcome.Failed("nope"))
-            val dial = MultiLaunchDial(home, tabs, logins::loginHere, logins::loginOn)
+            val logins = FakeLogins(outcomes = ArrayDeque(listOf(LaunchOutcome.Failed("nope"))))
+            val dial = MultiLaunchDial(tabs, logins::loginOn)
 
             dial.launch(conn("a"))
+            dial.launch(conn("b"))
+            dial.finish()
 
-            assertTrue(tabs.discarded.isEmpty())
+            assertEquals(listOf(tabs.opened[1]), tabs.selected)
         }
 
     @Test
     fun `a cancelled launch closes its tab and the cancellation propagates`() =
         runBlockingDial {
-            val home = GameState(startupConnection = null)
             val tabs = FakeTabs()
             val started = CompletableDeferred<Unit>()
-            val logins = FakeLogins()
             val dial =
-                MultiLaunchDial(home, tabs, logins::loginHere, { _, _ ->
+                MultiLaunchDial(tabs, { _, _ ->
                     started.complete(Unit)
                     awaitCancellation()
                 })
 
-            dial.launch(conn("a"))
             kotlinx.coroutines.coroutineScope {
-                val job = launch { dial.launch(conn("b")) }
+                val job = launch { dial.launch(conn("a")) }
                 started.await()
                 job.cancelAndJoin()
 
@@ -217,16 +213,13 @@ class MultiLaunchDialTest {
     @Test
     fun `a launch whose login throws closes its tab and rethrows`() =
         runBlockingDial {
-            val home = GameState(startupConnection = null)
             val tabs = FakeTabs()
-            val logins = FakeLogins()
             val dial =
-                MultiLaunchDial(home, tabs, logins::loginHere, { _, _ ->
+                MultiLaunchDial(tabs, { _, _ ->
                     throw IllegalStateException("boom")
                 })
 
-            dial.launch(conn("a"))
-            assertFailsWith<IllegalStateException> { dial.launch(conn("b")) }
+            assertFailsWith<IllegalStateException> { dial.launch(conn("a")) }
 
             assertEquals(1, tabs.discarded.size)
         }
