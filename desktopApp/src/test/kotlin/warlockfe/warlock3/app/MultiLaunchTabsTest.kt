@@ -59,4 +59,41 @@ class MultiLaunchTabsTest {
         val (group, first) = groupWithFirst()
         assertEquals(emptySet(), group.alreadyConnected())
     }
+
+    @Test
+    fun `discardTab removes the tab it is given and keeps the others`() {
+        val (group, first) = groupWithFirst()
+        val second = group.openTab()
+        group.discardTab(second)
+        assertEquals(listOf(first), group.tabs.toList())
+    }
+
+    @Test
+    fun `discardTab of the active tab makes the home tab active again`() {
+        val (group, first) = groupWithFirst()
+        val second = group.openTab()
+        group.select(second)
+        group.discardTab(second)
+        assertSame(first, group.activeTab)
+    }
+
+    @Test
+    fun `discardTab of an inactive tab leaves the active tab alone`() {
+        val (group, first) = groupWithFirst()
+        val second = group.openTab()
+        val third = group.openTab()
+        group.select(third)
+        group.discardTab(second)
+        assertSame(third, group.activeTab)
+        assertEquals(listOf(first, third), group.tabs.toList())
+    }
+
+    @Test
+    fun `discardTab of a tab the group does not hold changes nothing`() {
+        val (group, first) = groupWithFirst()
+        val other = GameState(startupConnection = null)
+        group.discardTab(other)
+        assertEquals(1, group.tabs.size)
+        assertSame(first, group.activeTab)
+    }
 }
