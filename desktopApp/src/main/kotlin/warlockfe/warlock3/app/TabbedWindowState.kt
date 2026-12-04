@@ -17,6 +17,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -130,7 +131,7 @@ internal class GameWindowGroup(
     // Per-sibling show/hide choices keyed by mirror name (see mirrorNameOf). In memory only; reset on restart.
     private val mirrorOverrides = mutableStateMapOf<String, Boolean>()
     private var mirrorsCollector: Job? = null
-    private val mirrorScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    internal val mirrorScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     internal fun clearMirrorsCollector() {
         mirrorsCollector?.cancel()
@@ -287,6 +288,14 @@ internal class GameWindowGroup(
         source: PanelSource,
     ): Boolean = mirrorOverrides[mirrorNameOf(tab, source)] ?: mirrorOverrides[placeholderNameOf(tab)] ?: defaultMirrorShown()
 
+    /** Drops the show/hide choice of the mirror name [game] shows, unless a remaining tab still carries that name. Computed before [game] leaves [tabs]: a blank name is index-based. */
+    private fun dropOverrideOf(game: GameState) {
+        val source = panelSourceOf(game) ?: return
+        val name = mirrorNameOf(game, source)
+        val shared = tabs.any { it !== game && panelSourceOf(it)?.let { s -> mirrorNameOf(it, s) == name } == true }
+        if (!shared) mirrorOverrides.remove(name)
+    }
+
     /** One entry per live sibling with a panel source, in tab order. Empty without a leader. Lists a sibling whether or not its UberBar is open. */
     internal fun mirrorEntries(): List<MirrorEntry> {
         val leader = leaderTab ?: return emptyList()
@@ -367,6 +376,7 @@ internal class GameWindowGroup(
     fun closeTab(game: GameState): Boolean {
         val index = tabs.indexOf(game)
         if (index < 0) return tabs.isEmpty()
+        dropOverrideOf(game) // before removeAt: the name of a blank tab depends on its index
         tabs.removeAt(index)
         if (tabs.isEmpty()) clearMirrorsCollector()
         if (chosenLeader === game) chosenLeader = null
@@ -386,6 +396,8 @@ internal class GameWindowGroup(
         closing = true
         chosenLeader = null
         publishMirrors()
+        // closing is one-way (addTab and setLeader refuse), so nothing launches into the scope after this.
+        mirrorScope.cancel()
         val toClose = tabs.toList()
         val released = toClose.flatMap { clearStore(it) }
         toClose.forEach { close(it) }

@@ -761,4 +761,121 @@ class MirrorShownTest {
             assertEquals(1, group.siblingUberBars().size)
             assertEquals(listOf(true), group.mirrorEntries().map { it.shown })
         }
+
+    @Test
+    fun `closing a group cancels its mirror scope`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B")
+            val group = GameWindowGroup(1, a, panelSourceOf = { sources[it] }).apply { addTab(b, select = false) }
+            group.setLeader(a)
+            assertTrue(group.mirrorScope.isActive)
+            group.closeTabs { }
+            assertFalse(group.mirrorScope.isActive)
+        }
+
+    @Test
+    fun `closing a tab drops the override of the mirror name it showed`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val b2 = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B")
+            sources[b2] = FakePanelSource("B")
+            val group =
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { true }).apply { addTab(b, select = false) }
+            group.setLeader(a)
+            group.setMirrorShown("B", false)
+            group.closeTab(b)
+            group.addTab(b2, select = false)
+            assertEquals(true, group.mirrorEntries().single { it.name == "B" }.shown)
+        }
+
+    @Test
+    fun `closing a tab with a blank name drops the "Tab 2" override`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("")
+            sources[c] = FakePanelSource("")
+            val group =
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { true }).apply {
+                    addTab(b, select = false)
+                    addTab(c, select = false)
+                }
+            group.setLeader(a)
+            group.setMirrorShown("Tab 2", false)
+            group.closeTab(b)
+            assertTrue(group.mirrorEntries().all { it.shown })
+        }
+
+    @Test
+    fun `closing one of two same-named tabs keeps the override`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val b2 = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B")
+            sources[b2] = FakePanelSource("B")
+            val group =
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { true }).apply {
+                    addTab(b, select = false)
+                    addTab(b2, select = false)
+                }
+            group.setLeader(a)
+            group.setMirrorShown("B", false)
+            group.closeTab(b)
+            assertEquals(false, group.mirrorEntries().single { it.name == "B" }.shown)
+        }
+
+    @Test
+    fun `closing a tab keeps the override of another character`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("C")
+            sources[c] = FakePanelSource("B")
+            val group =
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { true }).apply {
+                    addTab(b, select = false)
+                    addTab(c, select = false)
+                }
+            group.setLeader(a)
+            group.setMirrorShown("B", false)
+            group.closeTab(b)
+            assertEquals(false, group.mirrorEntries().single { it.name == "B" }.shown)
+        }
+
+    @Test
+    fun `closing a tab with no panel source keeps every override`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[c] = FakePanelSource("B")
+            val group =
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { true }).apply {
+                    addTab(b, select = false)
+                    addTab(c, select = false)
+                }
+            group.setLeader(a)
+            group.setMirrorShown("B", false)
+            group.closeTab(b)
+            assertEquals(false, group.mirrorEntries().single { it.name == "B" }.shown)
+        }
 }
