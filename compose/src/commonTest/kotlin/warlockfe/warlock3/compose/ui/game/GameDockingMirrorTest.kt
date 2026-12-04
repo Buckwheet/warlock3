@@ -2,6 +2,9 @@ package warlockfe.warlock3.compose.ui.game
 
 import androidx.compose.runtime.mutableStateOf
 import com.seanproctor.docking.model.AnchorId
+import com.seanproctor.docking.persistence.DockingPersistence
+import com.seanproctor.docking.persistence.PersistedApplicationLayout
+import com.seanproctor.docking.persistence.captureLayout
 import com.seanproctor.docking.model.DockLayout
 import com.seanproctor.docking.model.DockNode
 import com.seanproctor.docking.model.DockRegion
@@ -887,6 +890,142 @@ class GameDockingMirrorTest {
             collector.join()
             assertEquals(listOf("B", "A"), order.recorded())
             assertEquals(1, flushes)
+        }
+    @Test
+    fun `applyRestoredLayoutPrefersTheCachedLayout`() {
+        val a = mirrorOf("group-uberbar-1", "A")
+        val source = newState()
+        reconcile(source, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a), register(source), DockSpotMemory(), NoMirrorOrder)
+        source.dock(DockableId("group-uberbar-1"), DockTarget.OnDockable(DockableId(MAIN_WINDOW_NAME)), DockRegion.West, 0.3f)
+        val cached = source.layoutToCache()
+        val saved = DockingPersistence.encode(newState().captureLayout())
+        val state = newState()
+        applyRestoredLayout(state, saved, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a), register(state), DockSpotMemory(), NoMirrorOrder, cachedLayout = cached)
+        assertEquals(DockingPersistence.encode(cached), DockingPersistence.encode(state.captureLayout()))
+        assertTrue("group-uberbar-1" in dockedMirrorOrder(state))
+        assertNotEquals(saved, DockingPersistence.encode(state.captureLayout()))
+    }
+
+    @Test
+    fun `withoutACacheTheSavedLayoutIsRestoredAsBefore`() {
+        val thoughts = OpenGameWindow(uiState("thoughts", WindowLocation.LEFT))
+        val source = newState()
+        reconcile(source, openWindows(MAIN_WINDOW_NAME to main()), register(source), DockSpotMemory(), NoMirrorOrder)
+        register(source)("thoughts", null)
+        source.dock(DockableId("thoughts"), DockTarget.OnDockable(DockableId(MAIN_WINDOW_NAME)), DockRegion.South, 0.5f)
+        val saved = DockingPersistence.encode(source.captureLayout())
+        val state = newState()
+        applyRestoredLayout(state, saved, openWindows(MAIN_WINDOW_NAME to main(), "thoughts" to thoughts), register(state), DockSpotMemory(), NoMirrorOrder, cachedLayout = null)
+        assertEquals(saved, DockingPersistence.encode(state.captureLayout()))
+        assertFalse(DockingPersistence.encode(state.captureLayout()).contains("group-uberbar-"))
+    }
+
+    @Test
+    fun `aMirrorWhoseTabClosedIsNotDockedAfterTheRestore`() {
+        val a = mirrorOf("group-uberbar-1", "A")
+        val b = mirrorOf("group-uberbar-2", "B")
+        val source = newState()
+        reconcile(source, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b), register(source), DockSpotMemory(), NoMirrorOrder)
+        val cached = source.layoutToCache()
+        val state = newState()
+        applyRestoredLayout(state, null, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a), register(state), DockSpotMemory(), NoMirrorOrder, cachedLayout = cached)
+        assertEquals(listOf("group-uberbar-1"), dockedMirrorOrder(state))
+    }
+
+    @Test
+    fun `aMirrorOpenedInBetweenGetsItsDefaultPlacementAndTheRestStayPut`() {
+        val a = mirrorOf("group-uberbar-1", "A")
+        val c = mirrorOf("group-uberbar-3", "C")
+        val source = newState()
+        reconcile(source, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a), register(source), DockSpotMemory(), NoMirrorOrder)
+        val cached = source.layoutToCache()
+        val state = newState()
+        applyRestoredLayout(state, null, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-3" to c), register(state), DockSpotMemory(), NoMirrorOrder, cachedLayout = cached)
+        assertTrue("group-uberbar-3" in dockedMirrorOrder(state))
+        assertEquals(rememberedSpotOf(source, "group-uberbar-1"), rememberedSpotOf(state, "group-uberbar-1"))
+    }
+
+    @Test
+    fun `layoutToCacheKeepsTheMirrors`() {
+        val a = mirrorOf("group-uberbar-1", "A")
+        val b = mirrorOf("group-uberbar-2", "B")
+        val state = newState()
+        reconcile(state, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b), register(state), DockSpotMemory(), NoMirrorOrder)
+        val enc = DockingPersistence.encode(state.layoutToCache())
+        assertEquals(DockingPersistence.encode(state.captureLayout()), enc)
+        assertTrue(enc.contains("group-uberbar-2"))
+        val onlyMain = newState()
+        reconcile(onlyMain, openWindows(MAIN_WINDOW_NAME to main()), register(onlyMain), DockSpotMemory(), NoMirrorOrder)
+        assertFalse(DockingPersistence.encode(onlyMain.layoutToCache()).contains("group-uberbar-"))
+    }
+
+    @Test
+    fun `recordMirrorsAndFlushCapturesTheSettledLayoutOnTheDebounce`() =
+        runTest {
+            val a = mirrorOf("group-uberbar-1", "A")
+            val b = mirrorOf("group-uberbar-2", "B")
+            val state = newState()
+            reconcile(state, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b), register(state), DockSpotMemory(), NoMirrorOrder)
+            val layout = state.layout
+            val flow = MutableStateFlow(LayoutStep(layout, -1))
+            val order = CountingMirrorOrder(emptyList())
+            var captures = 0
+            var lastCaptured: PersistedApplicationLayout? = null
+            val collector =
+                launch {
+                    flow.map { it.layout }.recordMirrorsAndFlush(
+                        current = { flow.value.layout },
+                        mirrors = { listOf(a, b) },
+                        order = order,
+                        flush = {},
+                        capture = {
+                            captures++
+                            lastCaptured = state.layoutToCache()
+                        },
+                    )
+                }
+            flow.value = LayoutStep(layout, 0)
+            advanceTimeBy(999)
+            runCurrent()
+            assertEquals(0, captures)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(1, captures)
+            collector.cancel()
+            collector.join()
+        }
+
+    @Test
+    fun `recordMirrorsAndFlushCapturesOnDisposeWithoutWaitingForTheDebounce`() =
+        runTest {
+            val a = mirrorOf("group-uberbar-1", "A")
+            val b = mirrorOf("group-uberbar-2", "B")
+            val state = newState()
+            reconcile(state, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b), register(state), DockSpotMemory(), NoMirrorOrder)
+            val layout = state.layout
+            val flow = MutableStateFlow(LayoutStep(layout, -1))
+            val order = CountingMirrorOrder(emptyList())
+            var captures = 0
+            var lastCaptured: PersistedApplicationLayout? = null
+            val collector =
+                launch {
+                    flow.map { it.layout }.recordMirrorsAndFlush(
+                        current = { flow.value.layout },
+                        mirrors = { listOf(a, b) },
+                        order = order,
+                        flush = {},
+                        capture = {
+                            captures++
+                            lastCaptured = state.layoutToCache()
+                        },
+                    )
+                }
+            flow.value = LayoutStep(layout, 0)
+            advanceTimeBy(500)
+            collector.cancel()
+            collector.join()
+            assertEquals(1, captures)
+            assertTrue(DockingPersistence.encode(lastCaptured!!).contains("group-uberbar-1"))
         }
 }
 

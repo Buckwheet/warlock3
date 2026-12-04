@@ -233,6 +233,10 @@ fun rememberGameDockState(
     tabActions: @Composable (window: OpenGameWindow, hasUnreadText: Boolean) -> Unit = { _, _ -> },
     mirrors: StateFlow<List<OpenGameWindow>> = NO_MIRRORS,
     mirrorOrder: MirrorOrder = NoMirrorOrder,
+    // The arrangement this connection's dock had when it was last left, mirrors included. Restored in
+    // place of the disk copy when present; the disk copy is read only when there is none.
+    cachedLayout: PersistedApplicationLayout? = null,
+    onCacheLayout: (PersistedApplicationLayout) -> Unit = {},
 ): DockState {
     val main by viewModel.mainWindowUiState.collectAsState()
     val windows by viewModel.windowUiStates.collectAsState()
@@ -245,6 +249,7 @@ fun rememberGameDockState(
     // source and order through these: a tab flagged Group leader after the dock opened hands them in later.
     val currentMirrors by rememberUpdatedState(mirrors)
     val currentMirrorOrder by rememberUpdatedState(mirrorOrder)
+    val currentOnCacheLayout by rememberUpdatedState(onCacheLayout)
 
     // The open set as the view model has it right now, rather than as of the last composition.
     // Reconciles run from coroutines that can outpace recomposition - the first one after a restore
@@ -395,11 +400,11 @@ fun rememberGameDockState(
                 if (withTimeoutOrNull(CHARACTER_WAIT) { viewModel.awaitWindowsRestored() } == null) {
                     Logger.w { "Window restore still running after $CHARACTER_WAIT; docking against it" }
                 }
-                val saved = runCatching { viewModel.dockLayout.loadLayout() }.getOrNull()
+                val saved = if (cachedLayout == null) runCatching { viewModel.dockLayout.loadLayout() }.getOrNull() else null
                 // Before the restore, so the reconcile inside it can already put a window the
                 // character closed in an earlier session back where they left it.
                 spots.restore(runCatching { viewModel.dockLayout.loadSpots() }.getOrNull())
-                applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder)
+                applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder, cachedLayout)
                 restoreFinished.complete(Unit)
                 // Record every change right away and save on a debounce: the view model saves what is
                 // recorded when the game closes, so a change made just before is not lost. Only the
@@ -426,6 +431,7 @@ fun rememberGameDockState(
                                 ) = currentMirrorOrder.recordSpot(characterName, spot)
                             },
                         flush = { viewModel.dockLayout.flush() },
+                        capture = { currentOnCacheLayout(state.layoutToCache()) },
                     )
             }
             // Hold the first layout pass for the restore, so early windows do not flash into
@@ -554,6 +560,7 @@ internal fun recordMirrorSpots(
  * The debounced save of the docked layout. Once the layout has been still for a second, records the
  * mirror order and spots and flushes. When the composition leaves while a change is still pending,
  * records the current arrangement on the way out, so the debounce never loses the last one.
+ * [capture] runs on the same two beats as the save.
  */
 @OptIn(FlowPreview::class)
 internal suspend fun Flow<DockLayout>.recordMirrorsAndFlush(
@@ -561,16 +568,19 @@ internal suspend fun Flow<DockLayout>.recordMirrorsAndFlush(
     mirrors: () -> List<OpenGameWindow>,
     order: MirrorOrder,
     flush: suspend () -> Unit,
+    capture: () -> Unit = {},
 ) {
     try {
         debounce(1.seconds).collect { layout ->
             recordMirrorOrder(layout, mirrors(), order)
             recordMirrorSpots(layout, mirrors(), order)
             flush()
+            capture()
         }
     } finally {
         recordMirrorOrder(current(), mirrors(), order)
         recordMirrorSpots(current(), mirrors(), order)
+        capture()
         withContext(NonCancellable) { flush() }
     }
 }
@@ -592,8 +602,19 @@ internal fun applyRestoredLayout(
     registerWindow: (String, AnchorId?) -> Unit,
     spots: DockSpotMemory,
     mirrorOrder: MirrorOrder = NoMirrorOrder,
+    cachedLayout: PersistedApplicationLayout? = null,
 ) {
-    if (saved != null) {
+    if (cachedLayout != null) {
+        // The same session's arrangement, mirrors included: it wins over the disk copy, which is read only when there is none.
+        state.restoreLayout(
+            cachedLayout,
+            // Detached windows come back detached, at the size and screen position they
+            // were left at - the layout JSON carries both. On a platform with no OS windows
+            // to put them back in, their contents are grafted into the main window instead,
+            // which is also how a layout detached on the desktop opens on a phone.
+            mergeFloatingWindows = !platformDockCapabilities.floatingWindows,
+        )
+    } else if (saved != null) {
         runCatching { DockingPersistence.decode(saved) }
             .onSuccess {
                 state.restoreLayout(
@@ -968,6 +989,12 @@ data class RememberedSpot(
  * undo, one second after they closed it. There is no set of live windows to be tempted by here.
  */
 internal fun dockSpotsToSave(spots: DockSpotMemory): String? = if (spots.isDirty()) spots.encode() else null
+
+/**
+ * The arrangement to cache for this connection's next mount: every window, mirrors included. Unlike the
+ * disk copy, which is written without the mirrors, so a tab switch can bring the mirrors back.
+ */
+internal fun DockState.layoutToCache(): PersistedApplicationLayout = captureLayout()
 
 /**
  * Where closed windows were, saved alongside the character's arrangement.
