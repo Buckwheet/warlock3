@@ -52,6 +52,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.debounce
@@ -398,23 +399,18 @@ fun rememberGameDockState(
                 // Record every change right away and save on a debounce: the view model saves what is
                 // recorded when the game closes, so a change made just before is not lost. Only the
                 // save encodes the layout, not each change.
-                try {
-                    snapshotFlow { state.layout }
-                        .drop(1)
-                        .onEach {
-                            recordMirrorOrder(it, mirrors.value, mirrorOrder)
-                            recordMirrorSpots(it, mirrors.value, mirrorOrder)
-                            viewModel.dockLayout.recordLayout { DockingPersistence.encode(state.captureLayout().withoutMirrors()) }
-                            viewModel.dockLayout.recordSpots { dockSpotsToSave(spots) }
-                        }.debounce(1.seconds)
-                        .collect { viewModel.dockLayout.flush() }
-                } finally {
-                    // Leaving the composition (a rotation, say) while the game goes on: save a change
-                    // the debounce has not gotten to now, so the view model does not hold this state
-                    // until the game closes. The state replacing this one waits for it when loading.
-                    recordMirrorSpots(state.layout, mirrors.value, mirrorOrder)
-                    withContext(NonCancellable) { viewModel.dockLayout.flush() }
-                }
+                snapshotFlow { state.layout }
+                    .drop(1)
+                    .onEach {
+                        viewModel.dockLayout.recordLayout { DockingPersistence.encode(state.captureLayout().withoutMirrors()) }
+                        viewModel.dockLayout.recordSpots { dockSpotsToSave(spots) }
+                    }
+                    .recordMirrorsAndFlush(
+                        current = { state.layout },
+                        mirrors = { mirrors.value },
+                        order = mirrorOrder,
+                        flush = { viewModel.dockLayout.flush() },
+                    )
             }
             // Hold the first layout pass for the restore, so early windows do not flash into
             // default spots only to be replaced - but only for a bounded moment, so a session
@@ -535,6 +531,31 @@ internal fun recordMirrorSpots(
     docked.forEach { name ->
         val key = byName.getValue(name).mirrorKey() ?: return@forEach
         rememberedSpotOf(layout, name)?.let { order.recordSpot(key, it) }
+    }
+}
+
+@OptIn(FlowPreview::class)
+/**
+ * The debounced save of the docked layout. Once the layout has been still for a second, records the
+ * mirror order and spots and flushes. When the composition leaves while a change is still pending,
+ * records the current arrangement on the way out, so the debounce never loses the last one.
+ */
+internal suspend fun Flow<DockLayout>.recordMirrorsAndFlush(
+    current: () -> DockLayout,
+    mirrors: () -> List<OpenGameWindow>,
+    order: MirrorOrder,
+    flush: suspend () -> Unit,
+) {
+    try {
+        debounce(1.seconds).collect { layout ->
+            recordMirrorOrder(layout, mirrors(), order)
+            recordMirrorSpots(layout, mirrors(), order)
+            flush()
+        }
+    } finally {
+        recordMirrorOrder(current(), mirrors(), order)
+        recordMirrorSpots(current(), mirrors(), order)
+        withContext(NonCancellable) { flush() }
     }
 }
 
