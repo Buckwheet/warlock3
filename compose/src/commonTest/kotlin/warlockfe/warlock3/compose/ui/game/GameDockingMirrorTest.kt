@@ -621,7 +621,16 @@ class GameDockingMirrorTest {
         val state = newState()
         val mirror = siblingPanelWindow("group-uberbar-1")
         reconcile(state, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to mirror), register(state), DockSpotMemory())
-        val placement = defaultPlacement("thoughts", WindowLocation.CENTER, state.layout, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to mirror))
+        val placement =
+            defaultPlacement(
+                "thoughts",
+                WindowLocation.CENTER,
+                state.layout,
+                openWindows(
+                    MAIN_WINDOW_NAME to main(),
+                    "group-uberbar-1" to mirror,
+                ),
+            )
         assertEquals(DockRegion.East, placement.region)
         assertEquals(0.5f, placement.proportion)
     }
