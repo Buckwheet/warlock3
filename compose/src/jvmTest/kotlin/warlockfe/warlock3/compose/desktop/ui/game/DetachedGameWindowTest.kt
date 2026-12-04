@@ -1,8 +1,8 @@
 package warlockfe.warlock3.compose.desktop.ui.game
 
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.dp
 import warlockfe.warlock3.compose.ui.game.OpenGameWindow
 import warlockfe.warlock3.compose.ui.window.ComposePanelState
 import warlockfe.warlock3.compose.ui.window.PanelWindowData
@@ -90,10 +90,17 @@ class DetachedGameWindowTest {
         )
     }
 
-    private fun windowInfoNamed(name: String, requestedWidth: Int?, requestedHeight: Int?): WindowInfo =
-        windowInfo(name).copy(requestedWidth = requestedWidth, requestedHeight = requestedHeight)
+    private fun windowInfoNamed(
+        name: String,
+        requestedWidth: Int?,
+        requestedHeight: Int?,
+    ): WindowInfo = windowInfo(name).copy(requestedWidth = requestedWidth, requestedHeight = requestedHeight)
 
-    private fun mirrorWith(name: String, requestedWidth: Int?, requestedHeight: Int?): OpenGameWindow =
+    private fun mirrorWith(
+        name: String,
+        requestedWidth: Int?,
+        requestedHeight: Int?,
+    ): OpenGameWindow =
         OpenGameWindow(
             WindowUiState(
                 name = name,
