@@ -1,4 +1,5 @@
 @file:OptIn(ExperimentalCoroutinesApi::class)
+
 package warlockfe.warlock3.compose.ui.game
 
 import kotlinx.coroutines.CoroutineDispatcher
@@ -36,27 +37,31 @@ private class LoggingClient(
     override suspend fun sendCommand(line: String) = super.sendCommand(line).also { log += "$name:$line" }
 }
 
-private suspend fun appContainer(dir: java.nio.file.Path, ioDispatcher: CoroutineDispatcher): AppContainer =
-    testAppContainer(dir, ioDispatcher)
+private suspend fun appContainer(
+    dir: java.nio.file.Path,
+    ioDispatcher: CoroutineDispatcher,
+): AppContainer = testAppContainer(dir, ioDispatcher)
 
-private fun runContainerTest(dir: java.nio.file.Path, block: suspend TestScope.(AppContainer) -> Unit) =
-    runTest {
-        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-        val app = appContainer(dir, StandardTestDispatcher(testScheduler))
-        try {
-            block(app)
-        } finally {
-            app.externalScope.cancel()
-            val job = app.externalScope.coroutineContext[Job]
-            val deadline = System.nanoTime() + 5_000_000_000L
-            while (job?.isCompleted == false && System.nanoTime() < deadline) {
-                advanceUntilIdle()
-                if (!job.isCompleted) Thread.sleep(5)
-            }
-            app.close()
+private fun runContainerTest(
+    dir: java.nio.file.Path,
+    block: suspend TestScope.(AppContainer) -> Unit,
+) = runTest {
+    Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+    val app = appContainer(dir, StandardTestDispatcher(testScheduler))
+    try {
+        block(app)
+    } finally {
+        app.externalScope.cancel()
+        val job = app.externalScope.coroutineContext[Job]
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (job?.isCompleted == false && System.nanoTime() < deadline) {
             advanceUntilIdle()
+            if (!job.isCompleted) Thread.sleep(5)
         }
+        app.close()
+        advanceUntilIdle()
     }
+}
 
 private suspend fun TestScope.connectedTab(
     container: AppContainer,
@@ -173,7 +178,10 @@ class GameViewModelCommandTest {
 
     private class RecordingBroadcast : CommandBroadcast {
         val sent = mutableListOf<String>()
-        override suspend fun broadcastCommand(command: String) { sent += command }
+
+        override suspend fun broadcastCommand(command: String) {
+            sent += command
+        }
     }
 
     @Test
