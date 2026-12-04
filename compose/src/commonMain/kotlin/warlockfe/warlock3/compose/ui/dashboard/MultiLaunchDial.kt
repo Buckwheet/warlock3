@@ -13,6 +13,9 @@ interface MultiLaunchTabs {
 
     /** Makes [tab], a tab of this group, the active one. */
     fun select(tab: GameState)
+
+    /** Removes [tab], a tab of this group that a launch opened and did not connect. The default keeps it. */
+    fun discardTab(tab: GameState) {}
 }
 
 /**

@@ -217,6 +217,10 @@ internal class GameWindowGroup(
 
     override fun select(tab: GameState) = selectTab(tab)
 
+    override fun discardTab(tab: GameState) {
+        closeTab(tab)
+    }
+
     // The group's leader, in memory only, as state so a derived read follows it. Read it through [leaderTab], which drops a stale choice.
     private var chosenLeader by mutableStateOf<GameState?>(null)
 
