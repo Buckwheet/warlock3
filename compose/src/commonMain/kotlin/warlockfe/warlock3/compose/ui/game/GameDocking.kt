@@ -88,7 +88,7 @@ const val MAIN_WINDOW_NAME = "main"
 /** Main is fixed; a group mirror belongs to its sibling's UberBar, so it is not the user's to close. */
 internal fun dockableIsClosable(name: String): Boolean = name != MAIN_WINDOW_NAME && !name.startsWith(GROUP_MIRROR_PREFIX)
 
-private val NO_MIRRORS = MutableStateFlow<List<OpenGameWindow>>(emptyList())
+internal val NO_MIRRORS = MutableStateFlow<List<OpenGameWindow>>(emptyList())
 
 // A side column's share of the window when it opens at the root, and a top/bottom band's share of
 // the main text area: rough ports of the old fixed-dp docks into split proportions. Only the
