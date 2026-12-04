@@ -34,7 +34,10 @@ internal class CommandHandler(
     /** Runs [line] as another tab's `/all` sent it: as [handle], except that a `/all` in it is not broadcast again. */
     suspend fun handleBroadcast(line: String): SendCommandType = dispatch(line, broadcastAllowed = false)
 
-    private suspend fun dispatch(line: String, broadcastAllowed: Boolean): SendCommandType {
+    private suspend fun dispatch(
+        line: String,
+        broadcastAllowed: Boolean,
+    ): SendCommandType {
         // `/all` is read before aliases: its payload goes to each tab, which applies its own aliases once.
         val (word, payload) = line.splitFirstWord()
         if (broadcastAllowed && word == "/all") {
