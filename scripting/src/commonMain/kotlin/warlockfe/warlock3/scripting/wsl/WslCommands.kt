@@ -13,6 +13,8 @@ import warlockfe.warlock3.scripting.util.ScriptLoggingLevel
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.seconds
 
+private val WHITESPACE_RUN = Regex("[ \t]+")
+
 // The command table. Trivial one-liners stay inline; anything with real logic lives in a named
 // `private suspend fun` below so each command is navigable and the table stays readable.
 val wslCommands =
@@ -302,7 +304,7 @@ private suspend fun randomCommand(
     context: WslContext,
     args: String,
 ) {
-    val argList = args.split(Regex("[ \t]+"))
+    val argList = args.split(WHITESPACE_RUN)
     val min = argList[0].toIntOrNull() ?: throw WslRuntimeException("Invalid arguments to random")
     val max =
         argList.getOrNull(1)?.toIntOrNull()
