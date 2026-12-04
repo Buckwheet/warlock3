@@ -44,14 +44,17 @@ class MultiLaunchBatchTest {
         runTest {
             val tabs = RecordingTabs()
             val logins = mutableListOf<Pair<StoredConnection, GameState>>()
-            val dial = MultiLaunchDial(tabs) { connection, tab ->
-                logins += connection to tab
-                tabs.events += "login:${connection.id}"
-                LaunchOutcome.Connected
-            }
+            val dial =
+                MultiLaunchDial(tabs) { connection, tab ->
+                    logins += connection to tab
+                    tabs.events += "login:${connection.id}"
+                    LaunchOutcome.Connected
+                }
             val runner = MultiLaunchRunner(dial::launch, pause = { })
 
-            val a = conn("a"); val b = conn("b"); val c = conn("c")
+            val a = conn("a")
+            val b = conn("b")
+            val c = conn("c")
             runner.run(MultiLaunchPlan(listOf(a, b, c), emptyList()), MultiLaunchRecord())
             dial.finish()
 
@@ -66,21 +69,24 @@ class MultiLaunchBatchTest {
             val logins = mutableListOf<Pair<StoredConnection, GameState>>()
             var inFlight = 0
             var maxInFlight = 0
-            val dial = MultiLaunchDial(tabs) { connection, tab ->
-                logins += connection to tab
-                tabs.events += "login:${connection.id}"
-                inFlight++
-                if (inFlight > maxInFlight) maxInFlight = inFlight
-                try {
-                    kotlinx.coroutines.yield()
-                    LaunchOutcome.Connected
-                } finally {
-                    inFlight--
+            val dial =
+                MultiLaunchDial(tabs) { connection, tab ->
+                    logins += connection to tab
+                    tabs.events += "login:${connection.id}"
+                    inFlight++
+                    if (inFlight > maxInFlight) maxInFlight = inFlight
+                    try {
+                        kotlinx.coroutines.yield()
+                        LaunchOutcome.Connected
+                    } finally {
+                        inFlight--
+                    }
                 }
-            }
             val runner = MultiLaunchRunner(dial::launch, pause = { })
 
-            val a = conn("a"); val b = conn("b"); val c = conn("c")
+            val a = conn("a")
+            val b = conn("b")
+            val c = conn("c")
             runner.run(MultiLaunchPlan(listOf(a, b, c), emptyList()), MultiLaunchRecord())
             dial.finish()
 
@@ -94,14 +100,17 @@ class MultiLaunchBatchTest {
             val tabs = RecordingTabs()
             val home = GameState(startupConnection = null)
             val logins = mutableListOf<Pair<StoredConnection, GameState>>()
-            val dial = MultiLaunchDial(tabs) { connection, tab ->
-                logins += connection to tab
-                tabs.events += "login:${connection.id}"
-                LaunchOutcome.Connected
-            }
+            val dial =
+                MultiLaunchDial(tabs) { connection, tab ->
+                    logins += connection to tab
+                    tabs.events += "login:${connection.id}"
+                    LaunchOutcome.Connected
+                }
             val runner = MultiLaunchRunner(dial::launch, pause = { })
 
-            val a = conn("a"); val b = conn("b"); val c = conn("c")
+            val a = conn("a")
+            val b = conn("b")
+            val c = conn("c")
             runner.run(MultiLaunchPlan(listOf(a, b, c), emptyList()), MultiLaunchRecord())
             dial.finish()
 
@@ -113,13 +122,16 @@ class MultiLaunchBatchTest {
     fun `the first opened tab is selected once, after the last login`() =
         runTest {
             val tabs = RecordingTabs()
-            val dial = MultiLaunchDial(tabs) { connection, tab ->
-                tabs.events += "login:${connection.id}"
-                LaunchOutcome.Connected
-            }
+            val dial =
+                MultiLaunchDial(tabs) { connection, tab ->
+                    tabs.events += "login:${connection.id}"
+                    LaunchOutcome.Connected
+                }
             val runner = MultiLaunchRunner(dial::launch, pause = { })
 
-            val a = conn("a"); val b = conn("b"); val c = conn("c")
+            val a = conn("a")
+            val b = conn("b")
+            val c = conn("c")
             runner.run(MultiLaunchPlan(listOf(a, b, c), emptyList()), MultiLaunchRecord())
             dial.finish()
 
@@ -133,18 +145,22 @@ class MultiLaunchBatchTest {
         runTest {
             val tabs = RecordingTabs()
             val logins = mutableListOf<Pair<StoredConnection, GameState>>()
-            val outcomes = mapOf(
-                "b" to LaunchOutcome.Failed("wrong password"),
-            )
-            val dial = MultiLaunchDial(tabs) { connection, tab ->
-                logins += connection to tab
-                tabs.events += "login:${connection.id}"
-                outcomes[connection.id] ?: LaunchOutcome.Connected
-            }
+            val outcomes =
+                mapOf(
+                    "b" to LaunchOutcome.Failed("wrong password"),
+                )
+            val dial =
+                MultiLaunchDial(tabs) { connection, tab ->
+                    logins += connection to tab
+                    tabs.events += "login:${connection.id}"
+                    outcomes[connection.id] ?: LaunchOutcome.Connected
+                }
             val runner = MultiLaunchRunner(dial::launch, pause = { })
             val record = MultiLaunchRecord()
 
-            val a = conn("a"); val b = conn("b"); val c = conn("c")
+            val a = conn("a")
+            val b = conn("b")
+            val c = conn("c")
             runner.run(MultiLaunchPlan(listOf(a, b, c), emptyList()), record)
             dial.finish()
 
@@ -160,22 +176,26 @@ class MultiLaunchBatchTest {
             val tabs = RecordingTabs()
             val never = CompletableDeferred<LaunchOutcome>()
             val logins = mutableListOf<Pair<StoredConnection, GameState>>()
-            val dial = MultiLaunchDial(tabs) { connection, tab ->
-                logins += connection to tab
-                tabs.events += "login:${connection.id}"
-                if (connection.id == "b") never.await() else LaunchOutcome.Connected
-            }
+            val dial =
+                MultiLaunchDial(tabs) { connection, tab ->
+                    logins += connection to tab
+                    tabs.events += "login:${connection.id}"
+                    if (connection.id == "b") never.await() else LaunchOutcome.Connected
+                }
             val runner = MultiLaunchRunner(dial::launch, pause = { })
             val record = MultiLaunchRecord()
 
-            val a = conn("a"); val b = conn("b"); val c = conn("c")
-            val job = launch {
-                try {
-                    runner.run(MultiLaunchPlan(listOf(a, b, c), emptyList()), record)
-                } finally {
-                    dial.finish()
+            val a = conn("a")
+            val b = conn("b")
+            val c = conn("c")
+            val job =
+                launch {
+                    try {
+                        runner.run(MultiLaunchPlan(listOf(a, b, c), emptyList()), record)
+                    } finally {
+                        dial.finish()
+                    }
                 }
-            }
             advanceUntilIdle()
             job.cancel()
             job.join()
@@ -189,10 +209,11 @@ class MultiLaunchBatchTest {
     fun `an empty plan opens no tab and selects nothing`() =
         runTest {
             val tabs = RecordingTabs()
-            val dial = MultiLaunchDial(tabs) { connection, tab ->
-                tabs.events += "login:${connection.id}"
-                LaunchOutcome.Connected
-            }
+            val dial =
+                MultiLaunchDial(tabs) { connection, tab ->
+                    tabs.events += "login:${connection.id}"
+                    LaunchOutcome.Connected
+                }
             val runner = MultiLaunchRunner(dial::launch, pause = { })
 
             runner.run(MultiLaunchPlan(emptyList(), emptyList()), MultiLaunchRecord())
