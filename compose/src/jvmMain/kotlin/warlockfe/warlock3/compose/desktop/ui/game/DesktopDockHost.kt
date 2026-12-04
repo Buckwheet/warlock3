@@ -46,6 +46,7 @@ import com.seanproctor.docking.desktop.FloatingWindowModel
 import com.seanproctor.docking.desktop.dockIntoMainWindow
 import com.seanproctor.docking.jewel.JewelDocking
 import com.seanproctor.docking.model.DockableId
+import com.seanproctor.docking.persistence.PersistedApplicationLayout
 import com.seanproctor.docking.spi.DockingRenderer
 import com.seanproctor.docking.spi.HeaderModel
 import com.seanproctor.docking.spi.LocalDockingRenderer
@@ -102,6 +103,23 @@ class DesktopDockHost {
     var mirrorOrder: MirrorOrder = NoMirrorOrder
         private set
 
+    // The arrangement a leader's dock had when it was last left, mirrors included. Held per tab group, and
+    // read back only for the same view model: a tab switch keeps the connection, a reconnect does not.
+    private var cachedOwner: GameViewModel? = null
+    private var cachedLayout: PersistedApplicationLayout? = null
+
+    /** Keeps [layout] as [owner]'s arrangement, replacing whatever was kept before. */
+    fun cacheLayout(
+        owner: GameViewModel,
+        layout: PersistedApplicationLayout,
+    ) {
+        cachedOwner = owner
+        cachedLayout = layout
+    }
+
+    /** The layout kept for [owner], or null when none was kept for that very view model. */
+    fun cachedLayoutFor(owner: GameViewModel?): PersistedApplicationLayout? = cachedLayout.takeIf { owner != null && owner === cachedOwner }
+
     /** Publishes [state] together with the connection it belongs to (state first, so no mix). */
     fun publish(
         owner: GameViewModel,
@@ -113,6 +131,10 @@ class DesktopDockHost {
 
     /** Clears the state when [owner] still owns it, or unconditionally when no owner is given. */
     fun release(owner: GameViewModel? = null) {
+        if (owner == null || cachedOwner === owner) {
+            cachedOwner = null
+            cachedLayout = null
+        }
         if (owner != null && this.owner !== owner) return
         state = null
         this.owner = null
