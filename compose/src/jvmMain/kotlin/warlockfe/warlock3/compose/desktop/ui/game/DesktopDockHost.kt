@@ -202,7 +202,7 @@ fun NucleusApplicationScope.DetachedGameWindows(
                     // usual order it opens at this size rather than being resized after.
                     val requestedSize =
                         model.dockableId?.value?.let { name ->
-                            windows.firstOrNull { it.name == name }?.requestedWindowSize(titleBarHeight)
+                            detachedRequestedSize(name, windows, mirrors, titleBarHeight)
                         }
                     remember(model.windowId, requestedSize) { model.applyRequestedSize(requestedSize) }
                     val close = model.onCloseRequest
@@ -488,6 +488,19 @@ internal fun WindowInfo.requestedWindowSize(titleBarHeight: Dp): DpSize? {
         height = requestedHeight?.let { it.dp + titleBarHeight } ?: DEFAULT_DETACHED_SIZE.height,
     )
 }
+
+/**
+ * The size the window named [name] asked for. The game window's own info is read first; a group
+ * mirror is not in [windows], so its sibling's UberBar info is read from the mirror itself.
+ */
+internal fun detachedRequestedSize(
+    name: String,
+    windows: List<WindowInfo>,
+    mirrors: List<OpenGameWindow>,
+    titleBarHeight: Dp,
+): DpSize? =
+    (windows.firstOrNull { it.name == name } ?: mirrors.firstOrNull { it.name == name }?.let { it.uiState.windowInfo.value })
+        ?.requestedWindowSize(titleBarHeight)
 
 /** The game window a detached window named [name] holds: a game window, or a group mirror, which only the mirrors list has. */
 internal fun detachedGameWindow(
