@@ -1102,27 +1102,28 @@ class GameDockingMirrorTest {
         runTest {
             val cached = newState().layoutToCache()
             var diskReads = 0
-            var saved = loadSavedLayout(
-                loadLayout = {
-                    diskReads++
-                    "disk copy"
-                },
-                cachedLayout = cached,
-            )
+            var saved =
+                loadSavedLayout(
+                    loadLayout = {
+                        diskReads++
+                        "disk copy"
+                    },
+                    cachedLayout = cached,
+                )
             assertNull(saved)
             assertEquals(0, diskReads)
 
-            saved = loadSavedLayout(
-                loadLayout = {
-                    diskReads++
-                    "disk copy"
-                },
-                cachedLayout = null,
-            )
+            saved =
+                loadSavedLayout(
+                    loadLayout = {
+                        diskReads++
+                        "disk copy"
+                    },
+                    cachedLayout = null,
+                )
             assertEquals("disk copy", saved)
             assertEquals(1, diskReads)
         }
-
 }
 
 private data class LayoutStep(

@@ -1004,8 +1004,7 @@ internal fun DockState.layoutToCache(): PersistedApplicationLayout = captureLayo
 internal suspend fun loadSavedLayout(
     loadLayout: suspend () -> String?,
     cachedLayout: PersistedApplicationLayout?,
-): String? =
-    if (cachedLayout == null) runCatching { loadLayout() }.getOrNull() else null
+): String? = if (cachedLayout == null) runCatching { loadLayout() }.getOrNull() else null
 
 /**
  * Where closed windows were, saved alongside the character's arrangement.
