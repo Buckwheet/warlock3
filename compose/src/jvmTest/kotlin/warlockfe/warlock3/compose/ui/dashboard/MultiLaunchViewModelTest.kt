@@ -404,6 +404,7 @@ class MultiLaunchViewModelTest {
     ) : MultiLaunchTabs {
         val opened = mutableListOf<GameState>()
         val selected = mutableListOf<GameState>()
+        val discarded = mutableListOf<GameState>()
 
         override fun alreadyConnected(): Set<String> = alreadyConnectedIds
 
@@ -411,6 +412,10 @@ class MultiLaunchViewModelTest {
 
         override fun select(tab: GameState) {
             selected += tab
+        }
+
+        override fun discardTab(tab: GameState) {
+            discarded += tab
         }
     }
 
@@ -708,5 +713,25 @@ class MultiLaunchViewModelTest {
             advanceUntilIdle()
 
             assertEquals(setOf("b"), viewModel.multiLaunch.selectedIds)
+        }
+
+    @Test
+    fun `a new tab whose login fails is discarded through the batch`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val a = conn("a")
+            val b = conn("b")
+            val gameState = GameState()
+            val fakeTabs = FakeTabs()
+            val viewModel = multiLaunchViewModel(gameState, fakeTabs, StandardTestDispatcher(testScheduler))
+            viewModel.multiLaunch.toggle("a")
+            viewModel.multiLaunch.toggle("b")
+
+            viewModel.launchSelected(listOf(a, b))
+            advanceUntilIdle()
+
+            assertEquals(1, fakeTabs.discarded.size)
+            assertTrue(fakeTabs.discarded.single() === fakeTabs.opened.single())
+            assertTrue(fakeTabs.discarded.none { it === gameState })
         }
 }

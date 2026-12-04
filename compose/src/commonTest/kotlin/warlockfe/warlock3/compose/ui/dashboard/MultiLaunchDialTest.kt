@@ -6,7 +6,12 @@ import warlockfe.warlock3.core.sge.StoredConnection
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 
 private fun conn(id: String) =
     StoredConnection(
@@ -22,6 +27,7 @@ private fun conn(id: String) =
 private class FakeTabs : MultiLaunchTabs {
     val opened = mutableListOf<GameState>()
     val selected = mutableListOf<GameState>()
+    val discarded = mutableListOf<GameState>()
 
     override fun alreadyConnected(): Set<String> = emptySet()
 
@@ -29,6 +35,10 @@ private class FakeTabs : MultiLaunchTabs {
 
     override fun select(tab: GameState) {
         selected += tab
+    }
+
+    override fun discardTab(tab: GameState) {
+        discarded += tab
     }
 }
 
@@ -148,6 +158,88 @@ class MultiLaunchDialTest {
             assertEquals(LaunchOutcome.Connected, second)
             assertEquals(1, tabs.opened.size)
             assertTrue(logins.onCalls.first().second !== home)
+        }
+
+
+    @Test
+    fun `a launch that fails closes the tab it opened`() =
+        runBlockingDial {
+            val home = GameState(startupConnection = null)
+            val tabs = FakeTabs()
+            val logins = FakeLogins(onOutcome = LaunchOutcome.Failed("wrong password"))
+            val dial = MultiLaunchDial(home, tabs, logins::loginHere, logins::loginOn)
+
+            dial.launch(conn("a"))
+            dial.launch(conn("b"))
+
+            assertEquals(tabs.opened, tabs.discarded)
+        }
+
+    @Test
+    fun `a connected launch keeps its tab`() =
+        runBlockingDial {
+            val home = GameState(startupConnection = null)
+            val tabs = FakeTabs()
+            val logins = FakeLogins()
+            val dial = MultiLaunchDial(home, tabs, logins::loginHere, logins::loginOn)
+
+            dial.launch(conn("a"))
+            dial.launch(conn("b"))
+
+            assertTrue(tabs.discarded.isEmpty())
+            assertEquals(1, tabs.opened.size)
+        }
+
+    @Test
+    fun `the home tab is never discarded, even when its login fails`() =
+        runBlockingDial {
+            val home = GameState(startupConnection = null)
+            val tabs = FakeTabs()
+            val logins = FakeLogins(hereOutcome = LaunchOutcome.Failed("nope"))
+            val dial = MultiLaunchDial(home, tabs, logins::loginHere, logins::loginOn)
+
+            dial.launch(conn("a"))
+
+            assertTrue(tabs.discarded.isEmpty())
+        }
+
+    @Test
+    fun `a cancelled launch closes its tab and the cancellation propagates`() =
+        runBlockingDial {
+            val home = GameState(startupConnection = null)
+            val tabs = FakeTabs()
+            val started = CompletableDeferred<Unit>()
+            val logins = FakeLogins()
+            val dial = MultiLaunchDial(home, tabs, logins::loginHere, { _, _ ->
+                started.complete(Unit)
+                awaitCancellation()
+            })
+
+            dial.launch(conn("a"))
+            kotlinx.coroutines.coroutineScope {
+                val job = launch { dial.launch(conn("b")) }
+                started.await()
+                job.cancelAndJoin()
+
+                assertTrue(job.isCancelled)
+                assertEquals(1, tabs.discarded.size)
+            }
+        }
+
+    @Test
+    fun `a launch whose login throws closes its tab and rethrows`() =
+        runBlockingDial {
+            val home = GameState(startupConnection = null)
+            val tabs = FakeTabs()
+            val logins = FakeLogins()
+            val dial = MultiLaunchDial(home, tabs, logins::loginHere, { _, _ ->
+                throw IllegalStateException("boom")
+            })
+
+            dial.launch(conn("a"))
+            assertFailsWith<IllegalStateException> { dial.launch(conn("b")) }
+
+            assertEquals(1, tabs.discarded.size)
         }
 
     private fun runBlockingDial(block: suspend () -> Unit) {

@@ -1,5 +1,6 @@
 package warlockfe.warlock3.compose.ui.dashboard
 
+import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.core.sge.StoredConnection
 
@@ -22,6 +23,7 @@ interface MultiLaunchTabs {
  * One batch's dial. Launch 1 logs in on [home], the dashboard's own tab, through [loginHere]. Every
  * later launch opens a new tab and logs in there through [loginOn]. Each call returns once that
  * launch's login has finished. [finish] selects [home], once, when the batch is over.
+ * A launch that does not connect closes its tab.
  */
 internal class MultiLaunchDial(
     private val home: GameState,
@@ -31,8 +33,21 @@ internal class MultiLaunchDial(
 ) {
     private var launches = 0
 
-    suspend fun launch(connection: StoredConnection): LaunchOutcome =
-        if (launches++ == 0) loginHere(connection) else loginOn(connection, tabs.openTab())
+    suspend fun launch(connection: StoredConnection): LaunchOutcome {
+        if (launches++ == 0) return loginHere(connection)
+        val tab = tabs.openTab()
+        val outcome =
+            try {
+                loginOn(connection, tab)
+            } catch (e: Throwable) {
+                // Cancelled or crashed: close the tab, unless the game got onto it.
+                if (tab.screen !is GameScreen.ConnectedGameState) tabs.discardTab(tab)
+                throw e
+            }
+        // A launch that did not connect leaves no tab behind. Its reason still goes to the summary.
+        if (outcome != LaunchOutcome.Connected) tabs.discardTab(tab)
+        return outcome
+    }
 
     fun finish() = tabs.select(home)
 }
