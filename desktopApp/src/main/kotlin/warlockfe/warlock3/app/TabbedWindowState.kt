@@ -39,8 +39,8 @@ import warlockfe.warlock3.compose.desktop.ui.game.MirrorEntry
 import warlockfe.warlock3.compose.model.CommandBroadcast
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
-import warlockfe.warlock3.compose.model.broadcastToConnected
 import warlockfe.warlock3.compose.model.WindowBounds
+import warlockfe.warlock3.compose.model.broadcastToConnected
 import warlockfe.warlock3.compose.storeKeys
 import warlockfe.warlock3.compose.ui.dashboard.MultiLaunchTabs
 import warlockfe.warlock3.compose.ui.game.GROUP_MIRROR_PREFIX
