@@ -174,7 +174,8 @@ class MirrorShownTest {
             group.tabs.reverse()
             val bars = group.siblingUberBars()
             assertEquals(1, bars.size)
-            assertEquals(GROUP_MIRROR_PREFIX + 2, bars.single().name) // C keeps the id it was given when it joined, not its position after the reversal
+            // C keeps the id it was given when it joined, not its position after the reversal
+            assertEquals(GROUP_MIRROR_PREFIX + 2, bars.single().name)
             group.setMirrorShown("B", true)
             assertEquals(2, group.siblingUberBars().size)
         }
