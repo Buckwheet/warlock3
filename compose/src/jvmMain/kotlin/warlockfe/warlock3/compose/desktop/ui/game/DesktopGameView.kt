@@ -252,6 +252,8 @@ fun DesktopGameView(
                         tabActions = tabActions,
                         mirrors = dockHost?.mirrors ?: EMPTY_MIRRORS,
                         mirrorOrder = dockHost?.mirrorOrder ?: NoMirrorOrder,
+                        cachedLayout = dockHost?.cachedLayoutFor(viewModel),
+                        onCacheLayout = { dockHost?.cacheLayout(viewModel, it) },
                     )
                 SideEffect { dockHost?.publish(viewModel, dockState) }
                 // The game's own pane frame, over Jewel's chrome for everything else. Provided

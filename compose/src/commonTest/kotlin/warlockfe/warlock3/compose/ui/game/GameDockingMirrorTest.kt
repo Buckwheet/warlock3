@@ -1124,6 +1124,92 @@ class GameDockingMirrorTest {
             assertEquals("disk copy", saved)
             assertEquals(1, diskReads)
         }
+    private fun buildCluster(): Pair<DockState, Map<String, OpenGameWindow>> {
+        val windows = openWindows(
+            MAIN_WINDOW_NAME to main(),
+            "thoughts" to OpenGameWindow(uiState("thoughts", WindowLocation.LEFT)),
+            "group-uberbar-1" to mirrorOf("group-uberbar-1", "C1"),
+            "group-uberbar-2" to mirrorOf("group-uberbar-2", "C2"),
+            "group-uberbar-3" to mirrorOf("group-uberbar-3", "C3"),
+            "group-uberbar-4" to mirrorOf("group-uberbar-4", "C4"),
+            "group-uberbar-5" to mirrorOf("group-uberbar-5", "C5"),
+        )
+        val state = newState()
+        reconcile(state, windows, register(state), DockSpotMemory(), NoMirrorOrder)
+        val m3 = DockableId("group-uberbar-3")
+        val m1 = DockableId("group-uberbar-1")
+        val m5 = DockableId("group-uberbar-5")
+        val m2 = DockableId("group-uberbar-2")
+        val m4 = DockableId("group-uberbar-4")
+        val thoughts = DockableId("thoughts")
+        state.dock(m3, DockTarget.OnDockable(thoughts), DockRegion.West, 0.3f)
+        state.dock(m1, DockTarget.OnDockable(m3), DockRegion.South, 0.6f)
+        state.dock(m5, DockTarget.OnDockable(m1), DockRegion.East, 0.4f)
+        state.dock(m2, DockTarget.OnDockable(m5), DockRegion.North, 0.25f)
+        state.dock(m4, DockTarget.OnDockable(m3), DockRegion.East, 0.7f)
+        listOf("group-uberbar-1", "group-uberbar-2", "group-uberbar-3", "group-uberbar-4", "group-uberbar-5").forEach { m ->
+            val spot = rememberedSpotOf(state, m)!!
+            assertFalse(spot.siblings.contains(MAIN_WINDOW_NAME), "cluster precondition: $m must not sit beside main")
+        }
+        return state to windows
+    }
+
+    @Test
+    fun `aMirrorClusterComesBackAsItWasLeftAfterARebuild`() {
+        val (state, windows) = buildCluster()
+        val captured = state.layoutToCache()
+        val rebuilt = newState()
+        applyRestoredLayout(
+            rebuilt,
+            null,
+            windows,
+            register(rebuilt),
+            DockSpotMemory(),
+            NoMirrorOrder,
+            cachedLayout = captured,
+        )
+        assertEquals(DockingPersistence.encode(captured), DockingPersistence.encode(rebuilt.captureLayout()))
+    }
+
+    @Test
+    fun `withoutTheCacheTheClusterDoesNotComeBack`() {
+        val (state, windows) = buildCluster()
+        val captured = state.layoutToCache()
+        val order = FakeMirrorOrder(emptyList())
+        recordMirrorSpots(state.layout, listOf("group-uberbar-1", "group-uberbar-2", "group-uberbar-3", "group-uberbar-4", "group-uberbar-5").map { name -> windows[name]!! }, order)
+        val rebuilt = newState()
+        applyRestoredLayout(
+            rebuilt,
+            null,
+            windows,
+            register(rebuilt),
+            DockSpotMemory(),
+            order,
+        )
+        assertNotEquals(DockingPersistence.encode(captured), DockingPersistence.encode(rebuilt.captureLayout()))
+    }
+
+    @Test
+    fun `aMirrorAbsentFromTheRestoredWindowsIsNotDocked`() {
+        val (state, windows) = buildCluster()
+        val captured = state.layoutToCache()
+        val rebuilt = newState()
+        applyRestoredLayout(
+            rebuilt,
+            null,
+            windows - "group-uberbar-4",
+            register(rebuilt),
+            DockSpotMemory(),
+            NoMirrorOrder,
+            cachedLayout = captured,
+        )
+        assertFalse("group-uberbar-4" in dockedMirrorOrder(rebuilt))
+        assertEquals(
+            listOf("group-uberbar-1", "group-uberbar-2", "group-uberbar-3", "group-uberbar-5"),
+            dockedMirrorOrder(rebuilt).sorted(),
+        )
+    }
+
 }
 
 private data class LayoutStep(
