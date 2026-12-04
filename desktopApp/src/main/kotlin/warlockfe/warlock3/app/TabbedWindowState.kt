@@ -98,7 +98,22 @@ internal class GameWindowGroup(
 
     val tabs = mutableStateListOf(initialTab)
 
+    // Stable per-tab ids: assigned once when a tab joins, never reused, so a mirror keeps its name while its tab stays.
+    private val tabIds = mutableMapOf<GameState, Int>()
+    private var nextTabId = 0
+
+    private fun assignTabId(game: GameState) {
+        tabIds.getOrPut(game) { nextTabId++ }
+    }
+
+    /** The stable id of [game], a tab of this group: the first tab is 0 and each later tab takes the next. */
+    private fun tabIdOf(game: GameState): Int = tabIds.getValue(game)
+
+    /** The name a sibling is keyed under while its character name is blank or unknown: `Tab <n>` (1-based), from its stable id. */
+    private fun placeholderNameOf(tab: GameState): String = "Tab ${tabIdOf(tab) + 1}"
+
     init {
+        assignTabId(initialTab)
         initialTab.multiLaunchTabs = this
     }
 
@@ -200,7 +215,10 @@ internal class GameWindowGroup(
         select: Boolean = true,
     ) {
         if (closing) return
-        if (game !in tabs) tabs.add(game)
+        if (game !in tabs) {
+            tabs.add(game)
+            assignTabId(game)
+        }
         game.multiLaunchTabs = this
         if (select) activeTab = game
     }
@@ -254,10 +272,16 @@ internal class GameWindowGroup(
     private fun mirrorNameOf(
         tab: GameState,
         source: PanelSource,
-    ): String = source.characterName.value?.takeIf { it.isNotBlank() } ?: "Tab ${tabs.indexOf(tab) + 1}"
+    ): String = source.characterName.value?.takeIf { it.isNotBlank() } ?: placeholderNameOf(tab)
 
-    /** The sibling's explicit choice, or the default rule when it has none. */
-    private fun mirrorShown(name: String): Boolean = mirrorOverrides[name] ?: defaultMirrorShown()
+    /**
+     * The sibling's choice under its name; else the one made under its placeholder before the name arrived; else the default rule.
+     * A choice under a real name wins over a stale one under the placeholder.
+     */
+    private fun mirrorShownOf(
+        tab: GameState,
+        source: PanelSource,
+    ): Boolean = mirrorOverrides[mirrorNameOf(tab, source)] ?: mirrorOverrides[placeholderNameOf(tab)] ?: defaultMirrorShown()
 
     /** One entry per live sibling with a panel source, in tab order. Empty without a leader. Lists a sibling whether or not its UberBar is open. */
     internal fun mirrorEntries(): List<MirrorEntry> {
@@ -265,7 +289,7 @@ internal class GameWindowGroup(
         return tabs.filter { it !== leader && !it.closing }.mapNotNull { tab ->
             val source = panelSourceOf(tab) ?: return@mapNotNull null
             val name = mirrorNameOf(tab, source)
-            MirrorEntry(name, mirrorShown(name))
+            MirrorEntry(name, mirrorShownOf(tab, source))
         }
     }
 
@@ -278,17 +302,17 @@ internal class GameWindowGroup(
         publishMirrors()
     }
 
-    /** Each live sibling's own UberBar window, copied under a mirror name keyed by its position in [tabs], in tab order. Empty without a leader. */
+    /** Each live sibling's own UberBar window, copied under a mirror name keyed by its stable tab id, in tab order. Empty without a leader. */
     internal fun siblingUberBars(): List<OpenGameWindow> {
         val leader = leaderTab ?: return emptyList()
         return tabs.filter { it !== leader && !it.closing }.mapNotNull { tab ->
             val source = panelSourceOf(tab) ?: return@mapNotNull null
-            if (!mirrorShown(mirrorNameOf(tab, source))) return@mapNotNull null
+            if (!mirrorShownOf(tab, source)) return@mapNotNull null
             val bar =
                 source.windowUiStates.value
                     .firstOrNull { it.name == "UberBar" && it.data is PanelWindowData }
                     ?: return@mapNotNull null
-            OpenGameWindow(bar.copy(name = GROUP_MIRROR_PREFIX + tabs.indexOf(tab)), source)
+            OpenGameWindow(bar.copy(name = GROUP_MIRROR_PREFIX + tabIdOf(tab)), source)
         }
     }
 
@@ -300,7 +324,7 @@ internal class GameWindowGroup(
         }.flatMapLatest { (leader, rows) ->
             val sources =
                 rows.mapNotNull { (tab, closing, source) ->
-                    source?.takeIf { leader != null && tab !== leader && !closing && mirrorShown(mirrorNameOf(tab, it)) }
+                    source?.takeIf { leader != null && tab !== leader && !closing && mirrorShownOf(tab, it) }
                 }
             if (sources.isEmpty()) {
                 flowOf<List<OpenGameWindow>>(emptyList())
