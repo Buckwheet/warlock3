@@ -354,7 +354,7 @@ private fun ConnectionListPane(
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Saved connections", fontWeight = FontWeight.SemiBold)
         MultiLaunchRow(
-            ticked = viewModel.multiLaunch.selectedIds.size,
+            ticked = viewModel.multiLaunch.tickedCount(connections),
             busy = viewModel.busy,
             hasTabs = hasTabGroup(viewModel.multiLaunchTabs),
             onLaunch = { viewModel.launchSelected(connections) },
