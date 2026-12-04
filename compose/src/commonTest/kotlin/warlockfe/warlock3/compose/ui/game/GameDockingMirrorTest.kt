@@ -2,14 +2,14 @@ package warlockfe.warlock3.compose.ui.game
 
 import androidx.compose.runtime.mutableStateOf
 import com.seanproctor.docking.model.AnchorId
-import com.seanproctor.docking.persistence.DockingPersistence
-import com.seanproctor.docking.persistence.PersistedApplicationLayout
-import com.seanproctor.docking.persistence.captureLayout
 import com.seanproctor.docking.model.DockLayout
 import com.seanproctor.docking.model.DockNode
 import com.seanproctor.docking.model.DockRegion
 import com.seanproctor.docking.model.DockableId
 import com.seanproctor.docking.model.DockableOptions
+import com.seanproctor.docking.persistence.DockingPersistence
+import com.seanproctor.docking.persistence.PersistedApplicationLayout
+import com.seanproctor.docking.persistence.captureLayout
 import com.seanproctor.docking.state.DockState
 import com.seanproctor.docking.state.DockTarget
 import com.seanproctor.docking.state.DockableSpec
@@ -891,16 +891,31 @@ class GameDockingMirrorTest {
             assertEquals(listOf("B", "A"), order.recorded())
             assertEquals(1, flushes)
         }
+
     @Test
     fun `applyRestoredLayoutPrefersTheCachedLayout`() {
         val a = mirrorOf("group-uberbar-1", "A")
         val source = newState()
-        reconcile(source, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a), register(source), DockSpotMemory(), NoMirrorOrder)
+        reconcile(
+            source,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a),
+            register(source),
+            DockSpotMemory(),
+            NoMirrorOrder,
+        )
         source.dock(DockableId("group-uberbar-1"), DockTarget.OnDockable(DockableId(MAIN_WINDOW_NAME)), DockRegion.West, 0.3f)
         val cached = source.layoutToCache()
         val saved = DockingPersistence.encode(newState().captureLayout())
         val state = newState()
-        applyRestoredLayout(state, saved, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a), register(state), DockSpotMemory(), NoMirrorOrder, cachedLayout = cached)
+        applyRestoredLayout(
+            state,
+            saved,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a),
+            register(state),
+            DockSpotMemory(),
+            NoMirrorOrder,
+            cachedLayout = cached,
+        )
         assertEquals(DockingPersistence.encode(cached), DockingPersistence.encode(state.captureLayout()))
         assertTrue("group-uberbar-1" in dockedMirrorOrder(state))
         assertNotEquals(saved, DockingPersistence.encode(state.captureLayout()))
@@ -915,7 +930,15 @@ class GameDockingMirrorTest {
         source.dock(DockableId("thoughts"), DockTarget.OnDockable(DockableId(MAIN_WINDOW_NAME)), DockRegion.South, 0.5f)
         val saved = DockingPersistence.encode(source.captureLayout())
         val state = newState()
-        applyRestoredLayout(state, saved, openWindows(MAIN_WINDOW_NAME to main(), "thoughts" to thoughts), register(state), DockSpotMemory(), NoMirrorOrder, cachedLayout = null)
+        applyRestoredLayout(
+            state,
+            saved,
+            openWindows(MAIN_WINDOW_NAME to main(), "thoughts" to thoughts),
+            register(state),
+            DockSpotMemory(),
+            NoMirrorOrder,
+            cachedLayout = null,
+        )
         assertEquals(saved, DockingPersistence.encode(state.captureLayout()))
         assertFalse(DockingPersistence.encode(state.captureLayout()).contains("group-uberbar-"))
     }
@@ -925,10 +948,24 @@ class GameDockingMirrorTest {
         val a = mirrorOf("group-uberbar-1", "A")
         val b = mirrorOf("group-uberbar-2", "B")
         val source = newState()
-        reconcile(source, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b), register(source), DockSpotMemory(), NoMirrorOrder)
+        reconcile(
+            source,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b),
+            register(source),
+            DockSpotMemory(),
+            NoMirrorOrder,
+        )
         val cached = source.layoutToCache()
         val state = newState()
-        applyRestoredLayout(state, null, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a), register(state), DockSpotMemory(), NoMirrorOrder, cachedLayout = cached)
+        applyRestoredLayout(
+            state,
+            null,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a),
+            register(state),
+            DockSpotMemory(),
+            NoMirrorOrder,
+            cachedLayout = cached,
+        )
         assertEquals(listOf("group-uberbar-1"), dockedMirrorOrder(state))
     }
 
@@ -937,10 +974,24 @@ class GameDockingMirrorTest {
         val a = mirrorOf("group-uberbar-1", "A")
         val c = mirrorOf("group-uberbar-3", "C")
         val source = newState()
-        reconcile(source, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a), register(source), DockSpotMemory(), NoMirrorOrder)
+        reconcile(
+            source,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a),
+            register(source),
+            DockSpotMemory(),
+            NoMirrorOrder,
+        )
         val cached = source.layoutToCache()
         val state = newState()
-        applyRestoredLayout(state, null, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-3" to c), register(state), DockSpotMemory(), NoMirrorOrder, cachedLayout = cached)
+        applyRestoredLayout(
+            state,
+            null,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-3" to c),
+            register(state),
+            DockSpotMemory(),
+            NoMirrorOrder,
+            cachedLayout = cached,
+        )
         assertTrue("group-uberbar-3" in dockedMirrorOrder(state))
         assertEquals(rememberedSpotOf(source, "group-uberbar-1"), rememberedSpotOf(state, "group-uberbar-1"))
     }
@@ -950,7 +1001,13 @@ class GameDockingMirrorTest {
         val a = mirrorOf("group-uberbar-1", "A")
         val b = mirrorOf("group-uberbar-2", "B")
         val state = newState()
-        reconcile(state, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b), register(state), DockSpotMemory(), NoMirrorOrder)
+        reconcile(
+            state,
+            openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b),
+            register(state),
+            DockSpotMemory(),
+            NoMirrorOrder,
+        )
         val enc = DockingPersistence.encode(state.layoutToCache())
         assertEquals(DockingPersistence.encode(state.captureLayout()), enc)
         assertTrue(enc.contains("group-uberbar-2"))
@@ -965,7 +1022,13 @@ class GameDockingMirrorTest {
             val a = mirrorOf("group-uberbar-1", "A")
             val b = mirrorOf("group-uberbar-2", "B")
             val state = newState()
-            reconcile(state, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b), register(state), DockSpotMemory(), NoMirrorOrder)
+            reconcile(
+                state,
+                openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b),
+                register(state),
+                DockSpotMemory(),
+                NoMirrorOrder,
+            )
             val layout = state.layout
             val flow = MutableStateFlow(LayoutStep(layout, -1))
             val order = CountingMirrorOrder(emptyList())
@@ -1001,7 +1064,13 @@ class GameDockingMirrorTest {
             val a = mirrorOf("group-uberbar-1", "A")
             val b = mirrorOf("group-uberbar-2", "B")
             val state = newState()
-            reconcile(state, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b), register(state), DockSpotMemory(), NoMirrorOrder)
+            reconcile(
+                state,
+                openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b),
+                register(state),
+                DockSpotMemory(),
+                NoMirrorOrder,
+            )
             val layout = state.layout
             val flow = MutableStateFlow(LayoutStep(layout, -1))
             val order = CountingMirrorOrder(emptyList())
