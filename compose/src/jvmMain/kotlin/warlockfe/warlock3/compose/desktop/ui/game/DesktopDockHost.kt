@@ -69,9 +69,9 @@ import warlockfe.warlock3.compose.model.SkinObject
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.compose.ui.game.GameWindowStyles
 import warlockfe.warlock3.compose.ui.game.MirrorOrder
+import warlockfe.warlock3.compose.ui.game.NO_MIRRORS
 import warlockfe.warlock3.compose.ui.game.NoMirrorOrder
 import warlockfe.warlock3.compose.ui.game.OpenGameWindow
-import warlockfe.warlock3.compose.ui.game.NO_MIRRORS
 import warlockfe.warlock3.compose.ui.game.openGameWindows
 import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.compose.util.LocalSkin
