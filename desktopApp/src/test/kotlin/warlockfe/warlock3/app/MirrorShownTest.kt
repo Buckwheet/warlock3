@@ -174,9 +174,77 @@ class MirrorShownTest {
             group.tabs.reverse()
             val bars = group.siblingUberBars()
             assertEquals(1, bars.size)
-            assertEquals(GROUP_MIRROR_PREFIX + 0, bars.single().name) // C, now at index 0 after reversal
+            assertEquals(GROUP_MIRROR_PREFIX + 2, bars.single().name) // C keeps the id it was given when it joined, not its position after the reversal
             group.setMirrorShown("B", true)
             assertEquals(2, group.siblingUberBars().size)
+        }
+
+    @Test
+    fun `closing a middle tab keeps a later sibling's mirror name`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B").withUberBar()
+            sources[c] = FakePanelSource("C").withUberBar()
+            val group =
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { true }).apply {
+                    addTab(b, select = false)
+                    addTab(c, select = false)
+                }
+            group.setLeader(a)
+            assertEquals(listOf(GROUP_MIRROR_PREFIX + 1, GROUP_MIRROR_PREFIX + 2), group.siblingUberBars().map { it.name })
+            group.closeTab(b)
+            assertEquals(listOf(GROUP_MIRROR_PREFIX + 2), group.siblingUberBars().map { it.name })
+            assertFalse(group.siblingUberBars().any { it.name == GROUP_MIRROR_PREFIX + 1 })
+        }
+
+    @Test
+    fun `a tab added after a close takes a new mirror name, not the closed tab's`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("B").withUberBar()
+            sources[c] = FakePanelSource("C").withUberBar()
+            val group =
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { true }).apply {
+                    addTab(b, select = false)
+                    addTab(c, select = false)
+                }
+            group.setLeader(a)
+            group.closeTab(b)
+            val d = GameState()
+            sources[d] = FakePanelSource("D").withUberBar()
+            group.addTab(d, select = false)
+            assertEquals(listOf(GROUP_MIRROR_PREFIX + 2, GROUP_MIRROR_PREFIX + 3), group.siblingUberBars().map { it.name })
+            assertFalse(group.siblingUberBars().any { it.name == GROUP_MIRROR_PREFIX + 1 })
+        }
+
+    @Test
+    fun `a blank name keeps its Tab n after a middle tab closes`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("")
+            sources[c] = FakePanelSource("")
+            val group =
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { true }).apply {
+                    addTab(b, select = false)
+                    addTab(c, select = false)
+                }
+            group.setLeader(a)
+            assertEquals(listOf("Tab 2", "Tab 3"), group.mirrorEntries().map { it.name })
+            group.closeTab(b)
+            assertEquals(listOf("Tab 3"), group.mirrorEntries().map { it.name })
+            assertFalse(group.mirrorEntries().any { it.name == "Tab 2" })
         }
 
     @Test
