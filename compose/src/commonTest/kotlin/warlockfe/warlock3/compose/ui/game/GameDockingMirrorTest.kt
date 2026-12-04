@@ -821,6 +821,8 @@ class GameDockingMirrorTest {
             collector.cancel()
             collector.join()
             assertEquals(listOf("A", "B"), order.recorded())
+            assertNotNull(order.spotOf("A"))
+            assertNotNull(order.spotOf("B"))
             assertEquals(1, flushes)
         }
 
