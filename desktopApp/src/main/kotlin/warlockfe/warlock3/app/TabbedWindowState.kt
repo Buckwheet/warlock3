@@ -274,8 +274,14 @@ internal class GameWindowGroup(
         source: PanelSource,
     ): String = source.characterName.value?.takeIf { it.isNotBlank() } ?: placeholderNameOf(tab)
 
-    /** The sibling's explicit choice, or the default rule when it has none. */
-    private fun mirrorShown(name: String): Boolean = mirrorOverrides[name] ?: defaultMirrorShown()
+    /**
+     * The sibling's choice under its name; else the one made under its placeholder before the name arrived; else the default rule.
+     * A choice under a real name wins over a stale one under the placeholder.
+     */
+    private fun mirrorShownOf(
+        tab: GameState,
+        source: PanelSource,
+    ): Boolean = mirrorOverrides[mirrorNameOf(tab, source)] ?: mirrorOverrides[placeholderNameOf(tab)] ?: defaultMirrorShown()
 
     /** One entry per live sibling with a panel source, in tab order. Empty without a leader. Lists a sibling whether or not its UberBar is open. */
     internal fun mirrorEntries(): List<MirrorEntry> {
@@ -283,7 +289,7 @@ internal class GameWindowGroup(
         return tabs.filter { it !== leader && !it.closing }.mapNotNull { tab ->
             val source = panelSourceOf(tab) ?: return@mapNotNull null
             val name = mirrorNameOf(tab, source)
-            MirrorEntry(name, mirrorShown(name))
+            MirrorEntry(name, mirrorShownOf(tab, source))
         }
     }
 
@@ -301,7 +307,7 @@ internal class GameWindowGroup(
         val leader = leaderTab ?: return emptyList()
         return tabs.filter { it !== leader && !it.closing }.mapNotNull { tab ->
             val source = panelSourceOf(tab) ?: return@mapNotNull null
-            if (!mirrorShown(mirrorNameOf(tab, source))) return@mapNotNull null
+            if (!mirrorShownOf(tab, source)) return@mapNotNull null
             val bar =
                 source.windowUiStates.value
                     .firstOrNull { it.name == "UberBar" && it.data is PanelWindowData }
@@ -318,7 +324,7 @@ internal class GameWindowGroup(
         }.flatMapLatest { (leader, rows) ->
             val sources =
                 rows.mapNotNull { (tab, closing, source) ->
-                    source?.takeIf { leader != null && tab !== leader && !closing && mirrorShown(mirrorNameOf(tab, it)) }
+                    source?.takeIf { leader != null && tab !== leader && !closing && mirrorShownOf(tab, it) }
                 }
             if (sources.isEmpty()) {
                 flowOf<List<OpenGameWindow>>(emptyList())

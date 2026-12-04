@@ -656,4 +656,109 @@ class MirrorShownTest {
         group.leaderItemFor(b).onToggle()
         assertNull(group.leaderTab)
     }
+
+    @Test
+    fun `a hide made before the name arrives still applies once it does`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            val bSource = FakePanelSource("").withUberBar()
+            sources[b] = bSource
+            val group =
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { true }).apply {
+                    addTab(b, select = false)
+                }
+            group.setLeader(a)
+            group.setMirrorShown("Tab 2", false)
+            bSource.characterName.value = "Bob"
+            assertTrue(group.siblingUberBars().isEmpty())
+            val entries = group.mirrorEntries()
+            assertEquals(listOf("Bob"), entries.map { it.name })
+            assertEquals(listOf(false), entries.map { it.shown })
+        }
+
+    @Test
+    fun `a show made before the name arrives still applies once it does`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            val bSource = FakePanelSource("").withUberBar()
+            sources[b] = bSource
+            val group =
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { false }).apply {
+                    addTab(b, select = false)
+                }
+            group.setLeader(a)
+            group.setMirrorShown("Tab 2", true)
+            assertEquals(1, group.siblingUberBars().size)
+            bSource.characterName.value = "Bob"
+            assertEquals(1, group.siblingUberBars().size)
+        }
+
+    @Test
+    fun `a hide on a blank sibling does not hide a named sibling`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("")
+            sources[c] = FakePanelSource("C").withUberBar()
+            val group =
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { true }).apply {
+                    addTab(b, select = false)
+                    addTab(c, select = false)
+                }
+            group.setLeader(a)
+            group.setMirrorShown("Tab 2", false)
+            assertEquals(1, group.siblingUberBars().size)
+            assertEquals(GROUP_MIRROR_PREFIX + 2, group.siblingUberBars().single().name)
+        }
+
+    @Test
+    fun `a hide on a blank sibling does not hide another blank sibling`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val c = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            sources[b] = FakePanelSource("").withUberBar()
+            sources[c] = FakePanelSource("").withUberBar()
+            val group =
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { true }).apply {
+                    addTab(b, select = false)
+                    addTab(c, select = false)
+                }
+            group.setLeader(a)
+            group.setMirrorShown("Tab 2", false)
+            assertEquals(1, group.siblingUberBars().size)
+            assertEquals(GROUP_MIRROR_PREFIX + 2, group.siblingUberBars().single().name)
+        }
+
+    @Test
+    fun `a name's own choice wins over a hide left under its placeholder`() =
+        runBlocking {
+            val a = GameState()
+            val b = GameState()
+            val sources = mutableMapOf<GameState, FakePanelSource>()
+            sources[a] = FakePanelSource("A")
+            val bSource = FakePanelSource("").withUberBar()
+            sources[b] = bSource
+            val group =
+                GameWindowGroup(1, a, panelSourceOf = { sources[it] }, defaultMirrorShown = { true }).apply {
+                    addTab(b, select = false)
+                }
+            group.setLeader(a)
+            group.setMirrorShown("Tab 2", false)
+            bSource.characterName.value = "Bob"
+            group.setMirrorShown("Bob", true)
+            assertEquals(1, group.siblingUberBars().size)
+            assertEquals(listOf(true), group.mirrorEntries().map { it.shown })
+        }
 }
