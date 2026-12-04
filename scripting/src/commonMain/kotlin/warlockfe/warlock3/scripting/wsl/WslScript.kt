@@ -476,7 +476,7 @@ enum class WslInfixOperator {
         override fun getValue(
             value1: WslValue,
             value2: WslValue,
-        ): WslValue = WslBoolean(value1.toText().contains(value2.toText().toRegex()))
+        ): WslValue = WslBoolean(value1.toText().contains(containsRegexCache.get(value2.toText())))
     }, ;
 
     abstract fun getValue(
