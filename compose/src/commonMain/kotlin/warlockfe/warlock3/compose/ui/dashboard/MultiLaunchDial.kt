@@ -16,20 +16,22 @@ interface MultiLaunchTabs {
 }
 
 /**
- * One batch's dial. Launch 1 logs in on [home], the dashboard's own tab, through [loginHere]. Every
- * later launch opens a new tab and logs in there through [loginOn]. Each call returns once that
- * launch's login has finished. [finish] selects [home], once, when the batch is over.
+ * One batch's dial. Every launch opens a new tab, without selecting it, and logs in there through [loginOn].
+ * Each call returns once that launch's login has finished. [finish] selects the first tab the batch opened, once.
  */
 internal class MultiLaunchDial(
-    private val home: GameState,
     private val tabs: MultiLaunchTabs,
-    private val loginHere: suspend (StoredConnection) -> LaunchOutcome,
     private val loginOn: suspend (StoredConnection, GameState) -> LaunchOutcome,
 ) {
-    private var launches = 0
+    private var firstTab: GameState? = null
 
-    suspend fun launch(connection: StoredConnection): LaunchOutcome =
-        if (launches++ == 0) loginHere(connection) else loginOn(connection, tabs.openTab())
+    suspend fun launch(connection: StoredConnection): LaunchOutcome {
+        val tab = tabs.openTab()
+        if (firstTab == null) firstTab = tab
+        return loginOn(connection, tab)
+    }
 
-    fun finish() = tabs.select(home)
+    fun finish() {
+        firstTab?.let { tabs.select(it) }
+    }
 }

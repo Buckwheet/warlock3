@@ -3,6 +3,7 @@ package warlockfe.warlock3.compose.ui.dashboard
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
 import warlockfe.warlock3.core.sge.StoredConnection
+import kotlin.collections.ArrayDeque
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -34,120 +35,107 @@ private class FakeTabs : MultiLaunchTabs {
 
 class MultiLaunchDialTest {
     private class FakeLogins(
-        var hereOutcome: LaunchOutcome = LaunchOutcome.Connected,
         var onOutcome: LaunchOutcome = LaunchOutcome.Connected,
+        var outcomes: ArrayDeque<LaunchOutcome> = ArrayDeque(),
     ) {
-        val hereCalls = mutableListOf<StoredConnection>()
         val onCalls = mutableListOf<Pair<StoredConnection, GameState>>()
-
-        suspend fun loginHere(connection: StoredConnection): LaunchOutcome {
-            hereCalls += connection
-            return hereOutcome
-        }
 
         suspend fun loginOn(
             connection: StoredConnection,
             tab: GameState,
         ): LaunchOutcome {
             onCalls += connection to tab
-            return onOutcome
+            return if (outcomes.isNotEmpty()) outcomes.removeFirst() else onOutcome
         }
     }
 
     @Test
-    fun `the first launch logs in on the home tab and opens no tab`() =
+    fun `each launch opens exactly one new tab, the first included`() =
         runBlockingDial {
-            val home = GameState(startupConnection = null)
             val tabs = FakeTabs()
             val logins = FakeLogins()
-            val dial = MultiLaunchDial(home, tabs, logins::loginHere, logins::loginOn)
-
-            dial.launch(conn("a"))
-
-            assertEquals(listOf(conn("a")), logins.hereCalls)
-            assertTrue(logins.onCalls.isEmpty())
-            assertTrue(tabs.opened.isEmpty())
-        }
-
-    @Test
-    fun `each later launch opens exactly one new tab and logs in on it`() =
-        runBlockingDial {
-            val home = GameState(startupConnection = null)
-            val tabs = FakeTabs()
-            val logins = FakeLogins()
-            val dial = MultiLaunchDial(home, tabs, logins::loginHere, logins::loginOn)
-
-            dial.launch(conn("a"))
-            dial.launch(conn("b"))
-            assertEquals(1, tabs.opened.size)
-
-            dial.launch(conn("c"))
-
-            assertEquals(2, tabs.opened.size)
-            assertEquals(listOf(tabs.opened[0], tabs.opened[1]), logins.onCalls.map { it.second })
-            assertEquals(listOf("b", "c"), logins.onCalls.map { it.first.id })
-        }
-
-    @Test
-    fun `a later launch never logs in on the home tab`() =
-        runBlockingDial {
-            val home = GameState(startupConnection = null)
-            val tabs = FakeTabs()
-            val logins = FakeLogins()
-            val dial = MultiLaunchDial(home, tabs, logins::loginHere, logins::loginOn)
+            val dial = MultiLaunchDial(tabs, logins::loginOn)
 
             dial.launch(conn("a"))
             dial.launch(conn("b"))
             dial.launch(conn("c"))
 
-            assertTrue(logins.onCalls.isNotEmpty())
-            assertTrue(logins.onCalls.all { it.second !== home })
+            assertEquals(3, tabs.opened.size)
+            assertEquals(3, logins.onCalls.size)
+            assertTrue(tabs.opened.indices.all { logins.onCalls[it].second === tabs.opened[it] })
         }
 
     @Test
-    fun `finish selects the home tab once`() =
+    fun `every launch logs in on the tab opened for it`() =
         runBlockingDial {
-            val home = GameState(startupConnection = null)
             val tabs = FakeTabs()
             val logins = FakeLogins()
-            val dial = MultiLaunchDial(home, tabs, logins::loginHere, logins::loginOn)
+            val dial = MultiLaunchDial(tabs, logins::loginOn)
 
             dial.launch(conn("a"))
             dial.launch(conn("b"))
+            dial.launch(conn("c"))
+
+            assertEquals(3, logins.onCalls.size)
+            for (i in 0 until 3) assertTrue(logins.onCalls[i].second === tabs.opened[i])
+            assertEquals(logins.onCalls.size, tabs.opened.size)
+        }
+
+    @Test
+    fun `finish selects the first opened tab, once`() =
+        runBlockingDial {
+            val tabs = FakeTabs()
+            val logins = FakeLogins()
+            val dial = MultiLaunchDial(tabs, logins::loginOn)
+
+            dial.launch(conn("a"))
+            dial.launch(conn("b"))
+            dial.launch(conn("c"))
 
             assertTrue(tabs.selected.isEmpty())
             dial.finish()
-            assertEquals(listOf(home), tabs.selected)
+            assertEquals(listOf(tabs.opened[0]), tabs.selected)
+            assertFalse(tabs.selected.contains(tabs.opened[2]))
+        }
+
+    @Test
+    fun `finish with no launch selects nothing`() =
+        runBlockingDial {
+            val tabs = FakeTabs()
+            val logins = FakeLogins()
+            val dial = MultiLaunchDial(tabs, logins::loginOn)
+
+            dial.finish()
+
+            assertTrue(tabs.opened.isEmpty())
+            assertTrue(tabs.selected.isEmpty())
         }
 
     @Test
     fun `the outcome of each launch is returned unchanged`() =
         runBlockingDial {
-            val home = GameState(startupConnection = null)
             val tabs = FakeTabs()
             val failed = LaunchOutcome.Failed("wrong password")
-            val logins = FakeLogins(hereOutcome = failed, onOutcome = LaunchOutcome.Connected)
-            val dial = MultiLaunchDial(home, tabs, logins::loginHere, logins::loginOn)
+            val logins = FakeLogins(outcomes = ArrayDeque(listOf(failed)))
+            val dial = MultiLaunchDial(tabs, logins::loginOn)
 
             assertEquals(failed, dial.launch(conn("a")))
             assertEquals(LaunchOutcome.Connected, dial.launch(conn("b")))
         }
 
     @Test
-    fun `a failed first launch still makes later launches open new tabs`() =
+    fun `a failed launch still opens a tab for each later launch`() =
         runBlockingDial {
-            val home = GameState(startupConnection = null)
             val tabs = FakeTabs()
-            val logins = FakeLogins(hereOutcome = LaunchOutcome.Failed("nope"))
-            val dial = MultiLaunchDial(home, tabs, logins::loginHere, logins::loginOn)
+            val logins = FakeLogins(outcomes = ArrayDeque(listOf(LaunchOutcome.Failed("nope"))))
+            val dial = MultiLaunchDial(tabs, logins::loginOn)
 
             val first = dial.launch(conn("a"))
             val second = dial.launch(conn("b"))
 
             assertEquals(LaunchOutcome.Failed("nope"), first)
-            assertEquals(LaunchOutcome.Connected, second)
-            assertEquals(1, tabs.opened.size)
-            assertTrue(logins.onCalls.first().second !== home)
+            assertFalse(second is LaunchOutcome.Failed)
+            assertEquals(2, tabs.opened.size)
         }
 
     private fun runBlockingDial(block: suspend () -> Unit) {

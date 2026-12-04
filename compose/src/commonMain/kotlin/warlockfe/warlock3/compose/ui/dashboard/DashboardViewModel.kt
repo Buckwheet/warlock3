@@ -356,9 +356,7 @@ class DashboardViewModel(
         val plan = planMultiLaunch(ordered, multiLaunch.selectedIds, tabs.alreadyConnected())
         val dial =
             MultiLaunchDial(
-                home = gameState,
                 tabs = tabs,
-                loginHere = { connection -> loginOnto(connection, gameState).toLaunchOutcome() },
                 loginOn = { connection, tab -> loginOnto(connection, tab).toLaunchOutcome() },
             )
         launchPlan(plan, afterBatch = { dial.finish() }, dial = { dial.launch(it) })

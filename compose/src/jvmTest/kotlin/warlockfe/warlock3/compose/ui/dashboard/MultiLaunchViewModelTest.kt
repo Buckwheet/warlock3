@@ -445,7 +445,7 @@ class MultiLaunchViewModelTest {
         }
 
     @Test
-    fun `launchSelected opens exactly one new tab per launch after the first`() =
+    fun `launchSelected opens one new tab per launch, the first included`() =
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))
             for (n in 1..3) {
@@ -458,12 +458,12 @@ class MultiLaunchViewModelTest {
                 viewModel.launchSelected(conns)
                 advanceUntilIdle()
 
-                assertEquals(n - 1, fakeTabs.opened.size)
+                assertEquals(n, fakeTabs.opened.size)
             }
         }
 
     @Test
-    fun `the first launch logs in on the dashboard tab`() =
+    fun `no launch logs in on the dashboard tab`() =
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))
             val a = conn("a")
@@ -477,12 +477,12 @@ class MultiLaunchViewModelTest {
             viewModel.launchSelected(listOf(c, a))
             advanceUntilIdle()
 
-            assertEquals("c", gameState.launchedConnectionId)
-            assertFalse(fakeTabs.opened.any { it.launchedConnectionId == "c" })
+            assertNull(gameState.launchedConnectionId)
+            assertEquals(listOf("c", "a"), fakeTabs.opened.map { it.launchedConnectionId })
         }
 
     @Test
-    fun `the home tab is selected once, at the end of the batch`() =
+    fun `the first opened tab is selected once, at the end of the batch`() =
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))
             val a = conn("a")
@@ -496,7 +496,8 @@ class MultiLaunchViewModelTest {
             viewModel.launchSelected(listOf(a, b))
             advanceUntilIdle()
 
-            assertEquals(listOf(gameState), fakeTabs.selected)
+            assertEquals(listOf(fakeTabs.opened[0]), fakeTabs.selected)
+            assertFalse(fakeTabs.selected.any { it === gameState })
         }
 
     @Test
