@@ -164,7 +164,16 @@ class WslCommandsTest {
     fun randomWithMinNotLessThanMaxThrows() =
         runTest {
             val ctx = buildTestContext(backgroundScope)
-            assertFailsWith<WslRuntimeException> { ctx.command("random", "10 5") }
+            val e = assertFailsWith<WslRuntimeException> { ctx.command("random", "9 5") }
+            assertTrue(e.message!!.contains("min must be less than max"))
+        }
+
+    @Test
+    fun randomWithoutMaxThrows() =
+        runTest {
+            val ctx = buildTestContext(backgroundScope)
+            val e = assertFailsWith<WslRuntimeException> { ctx.command("random", "5") }
+            assertTrue(e.message!!.contains("Invalid arguments to random"))
         }
 
     @Test

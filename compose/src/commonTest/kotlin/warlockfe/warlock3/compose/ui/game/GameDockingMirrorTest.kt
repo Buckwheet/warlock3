@@ -2,6 +2,7 @@ package warlockfe.warlock3.compose.ui.game
 
 import androidx.compose.runtime.mutableStateOf
 import com.seanproctor.docking.model.AnchorId
+import com.seanproctor.docking.model.DockLayout
 import com.seanproctor.docking.model.DockNode
 import com.seanproctor.docking.model.DockRegion
 import com.seanproctor.docking.model.DockableId
@@ -10,6 +11,13 @@ import com.seanproctor.docking.state.DockState
 import com.seanproctor.docking.state.DockTarget
 import com.seanproctor.docking.state.DockableSpec
 import com.seanproctor.docking.ui.platformDockCapabilities
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import warlockfe.warlock3.compose.ui.window.ComposePanelState
 import warlockfe.warlock3.compose.ui.window.PanelWindowData
 import warlockfe.warlock3.compose.ui.window.WindowUiState
@@ -644,4 +652,268 @@ class GameDockingMirrorTest {
         assertEquals(DockRegion.North, placement.region)
         assertEquals(0.25f, placement.proportion)
     }
+
+    @Test
+    fun `mirrorOrderIsRecordedOnceWhenTheLayoutSettles`() =
+        runTest {
+            val a = mirrorOf("group-uberbar-1", "A")
+            val b = mirrorOf("group-uberbar-2", "B")
+            val state = newState()
+            reconcile(
+                state,
+                openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b),
+                register(state),
+                DockSpotMemory(),
+                NoMirrorOrder,
+            )
+            val layout = state.layout
+            val flow = MutableStateFlow(LayoutStep(layout, -1))
+            val order = CountingMirrorOrder(emptyList())
+            var flushes = 0
+            val collector =
+                launch {
+                    flow.map { it.layout }.recordMirrorsAndFlush(
+                        current = { flow.value.layout },
+                        mirrors = { listOf(a, b) },
+                        order = order,
+                        flush = { flushes++ },
+                    )
+                }
+            launch {
+                flow.value = LayoutStep(layout, 0)
+                delay(100)
+                flow.value = LayoutStep(layout, 1)
+                delay(100)
+                flow.value = LayoutStep(layout, 2)
+            }
+            advanceTimeBy(200)
+            advanceTimeBy(999)
+            runCurrent()
+            assertEquals(0, order.recordCount)
+            assertEquals(0, flushes)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(1, order.recordCount)
+            assertEquals(1, flushes)
+            assertEquals(listOf("A", "B"), order.recorded())
+            collector.cancel()
+            collector.join()
+        }
+
+    @Test
+    fun `noMirrorIsRecordedWhileTheLayoutKeepsChanging`() =
+        runTest {
+            val a = mirrorOf("group-uberbar-1", "A")
+            val b = mirrorOf("group-uberbar-2", "B")
+            val state = newState()
+            reconcile(
+                state,
+                openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b),
+                register(state),
+                DockSpotMemory(),
+                NoMirrorOrder,
+            )
+            val layout = state.layout
+            val flow = MutableStateFlow(LayoutStep(layout, -1))
+            val order = CountingMirrorOrder(emptyList())
+            var flushes = 0
+            val collector =
+                launch {
+                    flow.map { it.layout }.recordMirrorsAndFlush(
+                        current = { flow.value.layout },
+                        mirrors = { listOf(a, b) },
+                        order = order,
+                        flush = { flushes++ },
+                    )
+                }
+            launch {
+                flow.value = LayoutStep(layout, 0)
+                delay(100)
+                flow.value = LayoutStep(layout, 1)
+                delay(100)
+                flow.value = LayoutStep(layout, 2)
+            }
+            advanceTimeBy(200)
+            advanceTimeBy(700)
+            assertEquals(0, order.recordCount)
+            flow.value = LayoutStep(layout, 3)
+            advanceTimeBy(100)
+            assertEquals(0, order.recordCount)
+            advanceTimeBy(900)
+            runCurrent()
+            assertEquals(1, order.recordCount)
+            collector.cancel()
+            collector.join()
+        }
+
+    @Test
+    fun `spotsAreNotRecordedBeforeTheLayoutSettles`() =
+        runTest {
+            val a = mirrorOf("group-uberbar-1", "A")
+            val b = mirrorOf("group-uberbar-2", "B")
+            val state = newState()
+            reconcile(
+                state,
+                openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b),
+                register(state),
+                DockSpotMemory(),
+                NoMirrorOrder,
+            )
+            val layout = state.layout
+            val flow = MutableStateFlow(LayoutStep(layout, -1))
+            val order = CountingMirrorOrder(emptyList())
+            var flushes = 0
+            val collector =
+                launch {
+                    flow.map { it.layout }.recordMirrorsAndFlush(
+                        current = { flow.value.layout },
+                        mirrors = { listOf(a, b) },
+                        order = order,
+                        flush = { flushes++ },
+                    )
+                }
+            launch {
+                flow.value = LayoutStep(layout, 0)
+            }
+            advanceTimeBy(999)
+            assertNull(order.spotOf("A"))
+            collector.cancel()
+            collector.join()
+        }
+
+    @Test
+    fun `spotsAreRecordedWhenTheLayoutSettles`() =
+        runTest {
+            val a = mirrorOf("group-uberbar-1", "A")
+            val b = mirrorOf("group-uberbar-2", "B")
+            val state = newState()
+            reconcile(
+                state,
+                openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b),
+                register(state),
+                DockSpotMemory(),
+                NoMirrorOrder,
+            )
+            val layout = state.layout
+            val flow = MutableStateFlow(LayoutStep(layout, -1))
+            val order = CountingMirrorOrder(emptyList())
+            var flushes = 0
+            val collector =
+                launch {
+                    flow.map { it.layout }.recordMirrorsAndFlush(
+                        current = { flow.value.layout },
+                        mirrors = { listOf(a, b) },
+                        order = order,
+                        flush = { flushes++ },
+                    )
+                }
+            launch {
+                flow.value = LayoutStep(layout, 0)
+            }
+            advanceTimeBy(1000)
+            runCurrent()
+            assertNotNull(order.spotOf("A"))
+            collector.cancel()
+            collector.join()
+        }
+
+    @Test
+    fun `disposeRecordsTheLastArrangementWithoutWaitingForTheDebounce`() =
+        runTest {
+            val a = mirrorOf("group-uberbar-1", "A")
+            val b = mirrorOf("group-uberbar-2", "B")
+            val state = newState()
+            reconcile(
+                state,
+                openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to a, "group-uberbar-2" to b),
+                register(state),
+                DockSpotMemory(),
+                NoMirrorOrder,
+            )
+            val layout = state.layout
+            val flow = MutableStateFlow(LayoutStep(layout, -1))
+            val order = CountingMirrorOrder(emptyList())
+            var flushes = 0
+            val collector =
+                launch {
+                    flow.map { it.layout }.recordMirrorsAndFlush(
+                        current = { flow.value.layout },
+                        mirrors = { listOf(a, b) },
+                        order = order,
+                        flush = { flushes++ },
+                    )
+                }
+            launch {
+                flow.value = LayoutStep(layout, 0)
+            }
+            advanceTimeBy(500)
+            collector.cancel()
+            collector.join()
+            assertEquals(listOf("A", "B"), order.recorded())
+            assertNotNull(order.spotOf("A"))
+            assertNotNull(order.spotOf("B"))
+            assertEquals(1, flushes)
+        }
+
+    @Test
+    fun `disposeWithNoMirrorDockedRecordsNothing`() =
+        runTest {
+            val state = newState()
+            reconcile(
+                state,
+                openWindows(MAIN_WINDOW_NAME to main()),
+                register(state),
+                DockSpotMemory(),
+                NoMirrorOrder,
+            )
+            val layout = state.layout
+            val flow = MutableStateFlow(LayoutStep(layout, -1))
+            val order = CountingMirrorOrder(listOf("B", "A"))
+            var flushes = 0
+            val collector =
+                launch {
+                    flow.map { it.layout }.recordMirrorsAndFlush(
+                        current = { flow.value.layout },
+                        mirrors = { emptyList() },
+                        order = order,
+                        flush = { flushes++ },
+                    )
+                }
+            launch {
+                flow.value = LayoutStep(layout, 0)
+            }
+            advanceTimeBy(500)
+            collector.cancel()
+            collector.join()
+            assertEquals(listOf("B", "A"), order.recorded())
+            assertEquals(1, flushes)
+        }
+}
+
+private data class LayoutStep(
+    val layout: DockLayout,
+    val seq: Int,
+)
+
+private class CountingMirrorOrder(
+    initial: List<String>,
+) : MirrorOrder {
+    private val inner = FakeMirrorOrder(initial)
+
+    var recordCount = 0
+        private set
+
+    override fun recorded(): List<String> = inner.recorded()
+
+    override fun record(names: List<String>) {
+        recordCount++
+        inner.record(names)
+    }
+
+    override fun spotOf(characterName: String): RememberedSpot? = inner.spotOf(characterName)
+
+    override fun recordSpot(
+        characterName: String,
+        spot: RememberedSpot,
+    ) = inner.recordSpot(characterName, spot)
 }

@@ -1,7 +1,9 @@
 package warlockfe.warlock3.core.util
 
+private val WHITESPACE_RUN = Regex("[ \t]+")
+
 fun String.splitFirstWord(): Pair<String, String?> {
-    val list = trim().split(Regex("[ \t]+"), limit = 2)
+    val list = trim().split(WHITESPACE_RUN, limit = 2)
     return Pair(list[0], list.getOrNull(1))
 }
 
