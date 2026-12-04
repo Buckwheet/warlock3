@@ -1,17 +1,17 @@
 package warlockfe.warlock3.compose.ui.dashboard
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
 import warlockfe.warlock3.core.sge.StoredConnection
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.launch
 
 private fun conn(id: String) =
     StoredConnection(
@@ -160,7 +160,6 @@ class MultiLaunchDialTest {
             assertTrue(logins.onCalls.first().second !== home)
         }
 
-
     @Test
     fun `a launch that fails closes the tab it opened`() =
         runBlockingDial {
@@ -210,10 +209,11 @@ class MultiLaunchDialTest {
             val tabs = FakeTabs()
             val started = CompletableDeferred<Unit>()
             val logins = FakeLogins()
-            val dial = MultiLaunchDial(home, tabs, logins::loginHere, { _, _ ->
-                started.complete(Unit)
-                awaitCancellation()
-            })
+            val dial =
+                MultiLaunchDial(home, tabs, logins::loginHere, { _, _ ->
+                    started.complete(Unit)
+                    awaitCancellation()
+                })
 
             dial.launch(conn("a"))
             kotlinx.coroutines.coroutineScope {
@@ -232,9 +232,10 @@ class MultiLaunchDialTest {
             val home = GameState(startupConnection = null)
             val tabs = FakeTabs()
             val logins = FakeLogins()
-            val dial = MultiLaunchDial(home, tabs, logins::loginHere, { _, _ ->
-                throw IllegalStateException("boom")
-            })
+            val dial =
+                MultiLaunchDial(home, tabs, logins::loginHere, { _, _ ->
+                    throw IllegalStateException("boom")
+                })
 
             dial.launch(conn("a"))
             assertFailsWith<IllegalStateException> { dial.launch(conn("b")) }
