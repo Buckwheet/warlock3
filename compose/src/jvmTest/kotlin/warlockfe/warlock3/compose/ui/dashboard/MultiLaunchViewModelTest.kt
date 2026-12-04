@@ -487,7 +487,7 @@ class MultiLaunchViewModelTest {
         }
 
     @Test
-    fun `the first opened tab is selected once, at the end of the batch`() =
+    fun `a batch whose launches all fail closes every tab and selects none`() =
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))
             val a = conn("a")
@@ -501,7 +501,8 @@ class MultiLaunchViewModelTest {
             viewModel.launchSelected(listOf(a, b))
             advanceUntilIdle()
 
-            assertEquals(listOf(fakeTabs.opened[0]), fakeTabs.selected)
+            assertEquals(2, fakeTabs.opened.size)
+            assertTrue(fakeTabs.selected.isEmpty())
             assertFalse(fakeTabs.selected.any { it === gameState })
         }
 
@@ -731,8 +732,8 @@ class MultiLaunchViewModelTest {
             viewModel.launchSelected(listOf(a, b))
             advanceUntilIdle()
 
-            assertEquals(1, fakeTabs.discarded.size)
-            assertTrue(fakeTabs.discarded.single() === fakeTabs.opened.single())
+            assertEquals(2, fakeTabs.discarded.size)
+            assertEquals(fakeTabs.opened, fakeTabs.discarded)
             assertTrue(fakeTabs.discarded.none { it === gameState })
         }
 }
