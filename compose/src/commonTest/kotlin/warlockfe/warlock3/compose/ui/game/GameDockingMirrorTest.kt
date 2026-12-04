@@ -615,4 +615,24 @@ class GameDockingMirrorTest {
 
         assertTrue(group.spots.isNotEmpty())
     }
+
+    @Test
+    fun `a window reattached while a mirror is open lands beside it`() {
+        val state = newState()
+        val mirror = siblingPanelWindow("group-uberbar-1")
+        reconcile(state, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to mirror), register(state), DockSpotMemory())
+        val placement = defaultPlacement("thoughts", WindowLocation.CENTER, state.layout, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to mirror))
+        assertEquals(DockRegion.East, placement.region)
+        assertEquals(0.5f, placement.proportion)
+    }
+
+    @Test
+    fun `a window reattached without the mirror open falls to the band above main`() {
+        val state = newState()
+        val mirror = siblingPanelWindow("group-uberbar-1")
+        reconcile(state, openWindows(MAIN_WINDOW_NAME to main(), "group-uberbar-1" to mirror), register(state), DockSpotMemory())
+        val placement = defaultPlacement("thoughts", WindowLocation.CENTER, state.layout, openWindows(MAIN_WINDOW_NAME to main()))
+        assertEquals(DockRegion.North, placement.region)
+        assertEquals(0.25f, placement.proportion)
+    }
 }

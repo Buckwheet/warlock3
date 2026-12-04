@@ -243,7 +243,7 @@ fun NucleusApplicationScope.DetachedGameWindows(
                                 onToggleMaximize = { window.setMaximized(!maximized) },
                                 windowActions =
                                     gameWindow?.let {
-                                        { DesktopDockWindowActions(state, viewModel, it, inTitleBar = true) }
+                                        { DesktopDockWindowActions(state, viewModel, it, mirrors = mirrors, inTitleBar = true) }
                                     },
                             )
                             CompositionLocalProvider(LocalDockingRenderer provides renderer) {
