@@ -23,11 +23,34 @@ internal class CommandHandler(
     private val scripts: ScriptControl,
     private val aliases: StateFlow<List<Alias>>,
     private val scriptCommandPrefix: StateFlow<String>,
+    // Null means this tab alone: a `/all` line is answered by sending the payload to this tab.
+    private val broadcast: (suspend (String) -> Unit)? = null,
 ) {
     private fun applyAliases(line: String): String = aliases.value.fold(line) { acc, alias -> alias.replace(acc) }
 
     /** Runs [line], returning what kind of command it turned out to be. */
-    suspend fun handle(line: String): SendCommandType {
+    suspend fun handle(line: String): SendCommandType = dispatch(line, broadcastAllowed = true)
+
+    /** Runs [line] as another tab's `/all` sent it: as [handle], except that a `/all` in it is not broadcast again. */
+    suspend fun handleBroadcast(line: String): SendCommandType = dispatch(line, broadcastAllowed = false)
+
+    private suspend fun dispatch(
+        line: String,
+        broadcastAllowed: Boolean,
+    ): SendCommandType {
+        // `/all` is read before aliases: its payload goes to each tab, which applies its own aliases once.
+        val (word, payload) = line.splitFirstWord()
+        if (broadcastAllowed && word == "/all") {
+            client.print(StyledString(line.trim(), WarlockStyle.Command))
+            if (payload.isNullOrEmpty()) {
+                client.print(StyledString("Usage: /all <command>", WarlockStyle.Error))
+            } else if (broadcast != null) {
+                broadcast(payload)
+            } else {
+                handleBroadcast(payload)
+            }
+            return SendCommandType.ACTION
+        }
         val aliasedLine = applyAliases(line)
         val prefix = scriptCommandPrefix.value
         return if (aliasedLine.startsWith(prefix)) {

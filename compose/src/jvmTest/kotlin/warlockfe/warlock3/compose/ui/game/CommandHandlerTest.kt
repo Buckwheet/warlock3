@@ -128,11 +128,11 @@ class CommandHandlerTest {
     private val aliases = MutableStateFlow<List<Alias>>(emptyList())
     private lateinit var client: FakeWarlockClient
 
-    private suspend fun TestScope.handler(): CommandHandler {
+    private suspend fun TestScope.handler(broadcast: (suspend (String) -> Unit)? = null): CommandHandler {
         client = FakeWarlockClient(testAppContainer(dir, StandardTestDispatcher(testScheduler)).windowRegistryFactory.create())
         val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + job)
         val control = ScriptControl(client, scriptManager, scope)
-        return CommandHandler(client, scriptManager, control, aliases, MutableStateFlow("."))
+        return CommandHandler(client, scriptManager, control, aliases, MutableStateFlow("."), broadcast)
     }
 
     @Test
@@ -222,5 +222,103 @@ class CommandHandlerTest {
             assertEquals(listOf("raw line"), client.directCommands)
             assertTrue(client.disconnectRequested)
             assertEquals("Invalid command.", client.printed.last())
+        }
+
+    @Test
+    fun allSendsItsPayloadToTheBroadcastOnce() =
+        runTest {
+            val payloads = mutableListOf<String>()
+            val handler = handler { payloads += it }
+
+            assertEquals(SendCommandType.ACTION, handler.handle("/all hi there"))
+
+            assertEquals(listOf("hi there"), payloads)
+            assertEquals(emptyList(), client.sentCommands)
+            assertEquals("/all hi there", client.printed.last())
+        }
+
+    @Test
+    fun aTabSeparatesTheWordFromThePayloadByAnyBlank() =
+        runTest {
+            val payloads = mutableListOf<String>()
+            val handler = handler { payloads += it }
+
+            handler.handle("/all\thi")
+
+            assertEquals(listOf("hi"), payloads)
+        }
+
+    @Test
+    fun aLoneTabSendsThePayloadItselfWithItsAliases() =
+        runTest {
+            val handler = handler()
+            aliases.value = listOf(Alias(pattern = "^att\\b", replacement = "attack target"))
+
+            handler.handle("/all att")
+
+            assertEquals(listOf("attack target"), client.sentCommands)
+        }
+
+    @Test
+    fun theSendersAliasesAreNotAppliedToThePayload() =
+        runTest {
+            val payloads = mutableListOf<String>()
+            val handler = handler { payloads += it }
+            aliases.value = listOf(Alias(pattern = "^att\\b", replacement = "attack target"))
+
+            handler.handle("/all att")
+
+            assertEquals(listOf("att"), payloads)
+        }
+
+    @Test
+    fun anOrdinaryLineIsNotBroadcast() =
+        runTest {
+            val payloads = mutableListOf<String>()
+            val handler = handler { payloads += it }
+
+            handler.handle("hi")
+
+            assertEquals(emptyList(), payloads)
+            assertEquals(listOf("hi"), client.sentCommands)
+        }
+
+    @Test
+    fun anAllWithNoCommandShowsUsageAndBroadcastsNothing() =
+        runTest {
+            val payloads = mutableListOf<String>()
+            val handler = handler { payloads += it }
+
+            handler.handle("/all")
+            handler.handle("/all   ")
+
+            assertEquals(emptyList(), payloads)
+            assertEquals("Usage: /all <command>", client.printed.last())
+            assertEquals(emptyList(), client.sentCommands)
+        }
+
+    @Test
+    fun theWordMustBeWhole() =
+        runTest {
+            val payloads = mutableListOf<String>()
+            val handler = handler { payloads += it }
+
+            handler.handle("/allies")
+
+            assertEquals(emptyList(), payloads)
+            assertEquals("Invalid command.", client.printed.last())
+        }
+
+    @Test
+    fun aTabNeverBroadcastsAnAllItWasSentByAnother() =
+        runTest {
+            val payloads = mutableListOf<String>()
+            val handler = handler { payloads += it }
+
+            handler.handleBroadcast("/all x")
+
+            assertEquals(emptyList(), payloads)
+            assertEquals("Invalid command.", client.printed.last())
+            assertEquals(emptyList(), client.sentCommands)
         }
 }

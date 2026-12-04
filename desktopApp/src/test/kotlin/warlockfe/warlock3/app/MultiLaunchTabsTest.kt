@@ -4,6 +4,7 @@ import warlockfe.warlock3.compose.model.GameState
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -95,5 +96,31 @@ class MultiLaunchTabsTest {
         group.discardTab(other)
         assertEquals(1, group.tabs.size)
         assertSame(first, group.activeTab)
+    }
+
+    @Test
+    fun `theGroupIsTheCommandBroadcastOfItsFirstTab`() {
+        val (group, first) = groupWithFirst()
+        assertSame(group, first.commandBroadcast)
+    }
+
+    @Test
+    fun `aTabOpenedInTheGroupHasTheGroupAsItsCommandBroadcast`() {
+        val (group, _) = groupWithFirst()
+        val tab = group.openTab()
+        assertSame(group, tab.commandBroadcast)
+    }
+
+    @Test
+    fun `aTabOutsideTheGroupHasNoCommandBroadcast`() {
+        assertNull(GameState().commandBroadcast)
+    }
+
+    @Test
+    fun `addingAGroupTabLeavesTheFirstTabsBroadcastAlone`() {
+        val (group, first) = groupWithFirst()
+        val newTab = group.openTab()
+        assertSame(group, first.commandBroadcast)
+        assertSame(group, newTab.commandBroadcast)
     }
 }
