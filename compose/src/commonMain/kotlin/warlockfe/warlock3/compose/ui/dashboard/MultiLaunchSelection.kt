@@ -19,4 +19,9 @@ internal class MultiLaunchSelection {
     fun clear() {
         ids = emptySet()
     }
+
+    /** Drops [id]'s tick, if any. Called when its connection is deleted. */
+    fun remove(id: String) {
+        ids = ids - id
+    }
 }

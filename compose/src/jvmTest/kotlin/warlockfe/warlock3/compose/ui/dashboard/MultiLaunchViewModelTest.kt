@@ -608,4 +608,52 @@ class MultiLaunchViewModelTest {
 
             assertEquals("Failed: A (no such account)", viewModel.connectError)
         }
+
+    @Test
+    fun `deleteConnection drops the tick of the deleted connection`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val gameState = GameState()
+            val fakeTabs = FakeTabs()
+            val viewModel = multiLaunchViewModel(gameState, fakeTabs, StandardTestDispatcher(testScheduler))
+            viewModel.multiLaunch.toggle("a")
+            viewModel.multiLaunch.toggle("b")
+
+            viewModel.deleteConnection("a")
+            advanceUntilIdle()
+
+            assertEquals(setOf("b"), viewModel.multiLaunch.selectedIds)
+        }
+
+    @Test
+    fun `deleteConnection of an unticked connection keeps every tick`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val gameState = GameState()
+            val fakeTabs = FakeTabs()
+            val viewModel = multiLaunchViewModel(gameState, fakeTabs, StandardTestDispatcher(testScheduler))
+            viewModel.multiLaunch.toggle("a")
+            viewModel.multiLaunch.toggle("b")
+
+            viewModel.deleteConnection("zz")
+            advanceUntilIdle()
+
+            assertEquals(setOf("a", "b"), viewModel.multiLaunch.selectedIds)
+        }
+
+    @Test
+    fun `deleteMudMobileConnection drops the tick of the deleted connection`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val gameState = GameState()
+            val fakeTabs = FakeTabs()
+            val viewModel = multiLaunchViewModel(gameState, fakeTabs, StandardTestDispatcher(testScheduler))
+            viewModel.multiLaunch.toggle("a")
+            viewModel.multiLaunch.toggle("b")
+
+            viewModel.deleteMudMobileConnection(conn("a"))
+            advanceUntilIdle()
+
+            assertEquals(setOf("b"), viewModel.multiLaunch.selectedIds)
+        }
 }

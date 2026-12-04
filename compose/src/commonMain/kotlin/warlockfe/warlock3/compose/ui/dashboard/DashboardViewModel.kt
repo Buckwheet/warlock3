@@ -545,6 +545,7 @@ class DashboardViewModel(
                 mudMobileMessage = "Couldn't remove ${connection.character}."
                 return@launch
             }
+            multiLaunch.remove(connection.id)
             connectionRepository.deleteConnection(connection.id)
         }
     }
@@ -668,6 +669,7 @@ class DashboardViewModel(
     }
 
     fun deleteConnection(id: String) {
+        multiLaunch.remove(id)
         viewModelScope.launch {
             connectionRepository.deleteConnection(id)
         }
