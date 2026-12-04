@@ -69,9 +69,11 @@ import warlockfe.warlock3.compose.model.SkinObject
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.compose.ui.game.GameWindowStyles
 import warlockfe.warlock3.compose.ui.game.MirrorOrder
+import warlockfe.warlock3.compose.ui.game.NO_MIRRORS
 import warlockfe.warlock3.compose.ui.game.NoMirrorOrder
 import warlockfe.warlock3.compose.ui.game.OpenGameWindow
 import warlockfe.warlock3.compose.ui.game.openGameWindows
+import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.compose.util.LocalSkin
 import warlockfe.warlock3.core.window.WindowInfo
 
@@ -193,13 +195,14 @@ fun NucleusApplicationScope.DetachedGameWindows(
             JewelDocking {
                 val titleBarHeight = LocalTitleBarStyle.current.metrics.height
                 val windows by viewModel.windows.collectAsState()
+                val mirrors by (dockHost.mirrors ?: NO_MIRRORS).collectAsState()
                 FloatingDockWindows(state) { model ->
                     // Keyed on the size as well, so a window whose info arrives after it was first
                     // composed still gets it. Applied before the window is emitted, so that in the
                     // usual order it opens at this size rather than being resized after.
                     val requestedSize =
                         model.dockableId?.value?.let { name ->
-                            windows.firstOrNull { it.name == name }?.requestedWindowSize(titleBarHeight)
+                            detachedRequestedSize(name, windows, mirrors, titleBarHeight)
                         }
                     remember(model.windowId, requestedSize) { model.applyRequestedSize(requestedSize) }
                     val close = model.onCloseRequest
@@ -225,7 +228,11 @@ fun NucleusApplicationScope.DetachedGameWindows(
                             val uiStates by viewModel.windowUiStates.collectAsState()
                             val mainUiState by viewModel.mainWindowUiState.collectAsState()
                             val gameWindow =
-                                model.dockableId?.let { id -> openGameWindows(mainUiState, uiStates)[id.value] }
+                                remember(mainUiState, uiStates, mirrors, model.dockableId) {
+                                    model.dockableId?.let { id ->
+                                        detachedGameWindow(id.value, mainUiState, uiStates, mirrors)
+                                    }
+                                }
                             val maximized by window.maximizedFlow.collectAsState()
                             DetachedWindowTitleBar(
                                 model = model,
@@ -236,7 +243,7 @@ fun NucleusApplicationScope.DetachedGameWindows(
                                 onToggleMaximize = { window.setMaximized(!maximized) },
                                 windowActions =
                                     gameWindow?.let {
-                                        { DesktopDockWindowActions(state, viewModel, it, inTitleBar = true) }
+                                        { DesktopDockWindowActions(state, viewModel, it, mirrors = mirrors, inTitleBar = true) }
                                     },
                             )
                             CompositionLocalProvider(LocalDockingRenderer provides renderer) {
@@ -481,6 +488,27 @@ internal fun WindowInfo.requestedWindowSize(titleBarHeight: Dp): DpSize? {
         height = requestedHeight?.let { it.dp + titleBarHeight } ?: DEFAULT_DETACHED_SIZE.height,
     )
 }
+
+/**
+ * The size the window named [name] asked for. The game window's own info is read first; a group
+ * mirror is not in [windows], so its sibling's UberBar info is read from the mirror itself.
+ */
+internal fun detachedRequestedSize(
+    name: String,
+    windows: List<WindowInfo>,
+    mirrors: List<OpenGameWindow>,
+    titleBarHeight: Dp,
+): DpSize? =
+    (windows.firstOrNull { it.name == name } ?: mirrors.firstOrNull { it.name == name }?.let { it.uiState.windowInfo.value })
+        ?.requestedWindowSize(titleBarHeight)
+
+/** The game window a detached window named [name] holds: a game window, or a group mirror, which only the mirrors list has. */
+internal fun detachedGameWindow(
+    name: String,
+    main: WindowUiState,
+    uiStates: List<WindowUiState>,
+    mirrors: List<OpenGameWindow>,
+): OpenGameWindow? = openGameWindows(main, uiStates, mirrors)[name]
 
 // compose-docking's size for a floating window it has no bounds for.
 private val DEFAULT_DETACHED_SIZE = DpSize(400.dp, 300.dp)

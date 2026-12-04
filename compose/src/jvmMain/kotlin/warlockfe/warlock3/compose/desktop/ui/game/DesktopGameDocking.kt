@@ -65,6 +65,7 @@ internal fun groupLeaderLabel(checked: Boolean): String = if (checked) "\u2713 G
  * [inTitleBar] when drawn in a detached window's title bar instead of the header
  * ([DetachedGameWindows]): the bar has its own dock, maximize and close buttons, so the menu's
  * "Reattach window" and "Maximize" and the close button would only repeat them there.
+ * [mirrors] the group mirrors open beside the window, so a reattach lands by them.
  */
 @Suppress("ktlint:compose:vm-forwarding-check")
 @Composable
@@ -72,6 +73,7 @@ internal fun DesktopDockWindowActions(
     state: DockState,
     viewModel: GameViewModel,
     window: OpenGameWindow,
+    mirrors: List<OpenGameWindow>,
     inTitleBar: Boolean = false,
     leaderItem: LeaderItem? = null,
 ) {
@@ -148,6 +150,7 @@ internal fun DesktopDockWindowActions(
                                     openGameWindows(
                                         viewModel.mainWindowUiState.value,
                                         viewModel.windowUiStates.value,
+                                        mirrors,
                                     ),
                             )
                         } else {

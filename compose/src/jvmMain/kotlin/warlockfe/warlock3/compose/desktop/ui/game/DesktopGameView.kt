@@ -211,6 +211,9 @@ fun DesktopGameView(
                 // Both lambdas read everything they need from the view model at invocation time and
                 // capture only it, so their instances survive recomposition and a keystroke in the
                 // entry (which recomposes this view) does not invalidate every docked window.
+                val dockHost = LocalDesktopDockHost.current
+                val mirrorsNow by (dockHost?.mirrors ?: EMPTY_MIRRORS).collectAsState()
+                val mirrorsState = rememberUpdatedState(mirrorsNow)
                 val leaderItemState = rememberUpdatedState(leaderItem)
                 val trailingActions =
                     remember(viewModel) {
@@ -219,6 +222,7 @@ fun DesktopGameView(
                                 state = state,
                                 viewModel = viewModel,
                                 window = window,
+                                mirrors = mirrorsState.value,
                                 leaderItem = leaderItemState.value,
                             )
                         }
@@ -240,7 +244,6 @@ fun DesktopGameView(
                             TabActivityDot(hasUnreadText, gameChrome.accentSubtle)
                         }
                     }
-                val dockHost = LocalDesktopDockHost.current
                 val dockState =
                     rememberGameDockState(
                         viewModel = viewModel,
