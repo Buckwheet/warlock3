@@ -400,7 +400,7 @@ fun rememberGameDockState(
                 if (withTimeoutOrNull(CHARACTER_WAIT) { viewModel.awaitWindowsRestored() } == null) {
                     Logger.w { "Window restore still running after $CHARACTER_WAIT; docking against it" }
                 }
-                val saved = if (cachedLayout == null) runCatching { viewModel.dockLayout.loadLayout() }.getOrNull() else null
+                val saved = loadSavedLayout({ viewModel.dockLayout.loadLayout() }, cachedLayout)
                 // Before the restore, so the reconcile inside it can already put a window the
                 // character closed in an earlier session back where they left it.
                 spots.restore(runCatching { viewModel.dockLayout.loadSpots() }.getOrNull())
@@ -995,6 +995,17 @@ internal fun dockSpotsToSave(spots: DockSpotMemory): String? = if (spots.isDirty
  * disk copy, which is written without the mirrors, so a tab switch can bring the mirrors back.
  */
 internal fun DockState.layoutToCache(): PersistedApplicationLayout = captureLayout()
+
+/**
+ * The disk copy to restore from, or null when there is a cached layout to restore instead. The disk
+ * copy is read only when there is none, so a cached layout never costs the read - or the chance of
+ * the load failing.
+ */
+internal suspend fun loadSavedLayout(
+    loadLayout: suspend () -> String?,
+    cachedLayout: PersistedApplicationLayout?,
+): String? =
+    if (cachedLayout == null) runCatching { loadLayout() }.getOrNull() else null
 
 /**
  * Where closed windows were, saved alongside the character's arrangement.

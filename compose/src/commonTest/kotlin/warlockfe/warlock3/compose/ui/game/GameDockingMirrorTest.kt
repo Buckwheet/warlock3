@@ -1096,6 +1096,33 @@ class GameDockingMirrorTest {
             assertEquals(1, captures)
             assertTrue(DockingPersistence.encode(lastCaptured!!).contains("group-uberbar-1"))
         }
+
+    @Test
+    fun `loadSavedLayoutSkipsTheDiskReadWhenThereIsACachedLayout`() =
+        runTest {
+            val cached = newState().layoutToCache()
+            var diskReads = 0
+            var saved = loadSavedLayout(
+                loadLayout = {
+                    diskReads++
+                    "disk copy"
+                },
+                cachedLayout = cached,
+            )
+            assertNull(saved)
+            assertEquals(0, diskReads)
+
+            saved = loadSavedLayout(
+                loadLayout = {
+                    diskReads++
+                    "disk copy"
+                },
+                cachedLayout = null,
+            )
+            assertEquals("disk copy", saved)
+            assertEquals(1, diskReads)
+        }
+
 }
 
 private data class LayoutStep(
