@@ -1,3 +1,4 @@
+@file:OptIn(ExperimentalCoroutinesApi::class)
 package warlockfe.warlock3.compose.ui.game
 
 import kotlinx.coroutines.CoroutineDispatcher
@@ -14,6 +15,7 @@ import kotlinx.coroutines.test.setMain
 import warlockfe.warlock3.compose.AppContainer
 import warlockfe.warlock3.compose.GameConnection
 import warlockfe.warlock3.compose.deleteTestDir
+import warlockfe.warlock3.compose.model.CommandBroadcast
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.broadcastToConnected
@@ -25,6 +27,54 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+
+private class LoggingClient(
+    windowRegistry: WindowRegistry,
+    private val name: String,
+    private val log: MutableList<String>,
+) : FakeWarlockClient(windowRegistry) {
+    override suspend fun sendCommand(line: String) = super.sendCommand(line).also { log += "$name:$line" }
+}
+
+private suspend fun appContainer(dir: java.nio.file.Path, ioDispatcher: CoroutineDispatcher): AppContainer =
+    testAppContainer(dir, ioDispatcher)
+
+private fun runContainerTest(dir: java.nio.file.Path, block: suspend TestScope.(AppContainer) -> Unit) =
+    runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val app = appContainer(dir, StandardTestDispatcher(testScheduler))
+        try {
+            block(app)
+        } finally {
+            app.externalScope.cancel()
+            val job = app.externalScope.coroutineContext[Job]
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (job?.isCompleted == false && System.nanoTime() < deadline) {
+                advanceUntilIdle()
+                if (!job.isCompleted) Thread.sleep(5)
+            }
+            app.close()
+            advanceUntilIdle()
+        }
+    }
+
+private suspend fun TestScope.connectedTab(
+    container: AppContainer,
+    name: String,
+    log: MutableList<String>,
+): Pair<GameState, LoggingClient> {
+    val windowRegistry = container.windowRegistryFactory.create()
+    val client = LoggingClient(windowRegistry, name, log)
+    val gameState = GameState()
+
+    container.gameViewModelFactory.start(
+        connection = GameConnection(client, windowRegistry, key = "key", reconnect = null),
+        gameState = gameState,
+    )
+    advanceUntilIdle()
+    assertTrue(gameState.screen is GameScreen.ConnectedGameState)
+    return gameState to client
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CommandBroadcastTest {
@@ -41,56 +91,9 @@ class CommandBroadcastTest {
         deleteTestDir(dir)
     }
 
-    private class LoggingClient(
-        windowRegistry: WindowRegistry,
-        private val name: String,
-        private val log: MutableList<String>,
-    ) : FakeWarlockClient(windowRegistry) {
-        override suspend fun sendCommand(line: String) = super.sendCommand(line).also { log += "$name:$line" }
-    }
-
-    private suspend fun appContainer(ioDispatcher: CoroutineDispatcher): AppContainer = testAppContainer(dir, ioDispatcher)
-
-    private fun runContainerTest(block: suspend TestScope.(AppContainer) -> Unit) =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-            val app = appContainer(StandardTestDispatcher(testScheduler))
-            try {
-                block(app)
-            } finally {
-                app.externalScope.cancel()
-                val job = app.externalScope.coroutineContext[Job]
-                val deadline = System.nanoTime() + 5_000_000_000L
-                while (job?.isCompleted == false && System.nanoTime() < deadline) {
-                    advanceUntilIdle()
-                    if (!job.isCompleted) Thread.sleep(5)
-                }
-                app.close()
-                advanceUntilIdle()
-            }
-        }
-
-    private suspend fun TestScope.connectedTab(
-        container: AppContainer,
-        name: String,
-        log: MutableList<String>,
-    ): Pair<GameState, LoggingClient> {
-        val windowRegistry = container.windowRegistryFactory.create()
-        val client = LoggingClient(windowRegistry, name, log)
-        val gameState = GameState()
-
-        container.gameViewModelFactory.start(
-            connection = GameConnection(client, windowRegistry, key = "key", reconnect = null),
-            gameState = gameState,
-        )
-        advanceUntilIdle()
-        assertTrue(gameState.screen is GameScreen.ConnectedGameState)
-        return gameState to client
-    }
-
     @Test
     fun everyConnectedTabGetsTheCommandOnceInTabOrder() =
-        runContainerTest { container ->
+        runContainerTest(dir) { container ->
             val log = mutableListOf<String>()
             val (a, _) = connectedTab(container, "A", log)
             val (b, _) = connectedTab(container, "B", log)
@@ -103,7 +106,7 @@ class CommandBroadcastTest {
 
     @Test
     fun aDashboardTabGetsNothing() =
-        runContainerTest { container ->
+        runContainerTest(dir) { container ->
             val log = mutableListOf<String>()
             val (a, _) = connectedTab(container, "A", log)
             val dashboard = GameState()
@@ -115,7 +118,7 @@ class CommandBroadcastTest {
 
     @Test
     fun aLostTabGetsNothingAndTheOthersStillDo() =
-        runContainerTest { container ->
+        runContainerTest(dir) { container ->
             val log = mutableListOf<String>()
             val (a, _) = connectedTab(container, "A", log)
             val (b, bClient) = connectedTab(container, "B", log)
@@ -130,7 +133,7 @@ class CommandBroadcastTest {
 
     @Test
     fun aClosingTabGetsNothing() =
-        runContainerTest { container ->
+        runContainerTest(dir) { container ->
             val log = mutableListOf<String>()
             val (a, _) = connectedTab(container, "A", log)
             val (b, _) = connectedTab(container, "B", log)
@@ -144,11 +147,93 @@ class CommandBroadcastTest {
 
     @Test
     fun anEmptyGroupIsANoOp() =
-        runContainerTest {
+        runContainerTest(dir) {
             val log = mutableListOf<String>()
 
             broadcastToConnected(emptyList(), "look")
 
             assertTrue(log.isEmpty())
+        }
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class GameViewModelCommandTest {
+    private lateinit var dir: java.nio.file.Path
+
+    @BeforeTest
+    fun setUp() {
+        dir = Files.createTempDirectory("game-view-model-command-test")
+    }
+
+    @AfterTest
+    fun tearDown() {
+        Dispatchers.resetMain()
+        deleteTestDir(dir)
+    }
+
+    private class RecordingBroadcast : CommandBroadcast {
+        val sent = mutableListOf<String>()
+        override suspend fun broadcastCommand(command: String) { sent += command }
+    }
+
+    @Test
+    fun aSlashAllTypedInATabGoesToItsGroup() =
+        runContainerTest(dir) { container ->
+            val log = mutableListOf<String>()
+            val (gameState, client) = connectedTab(container, "A", log)
+            val recording = RecordingBroadcast()
+            gameState.commandBroadcast = recording
+            val viewModel = (gameState.screen as GameScreen.ConnectedGameState).viewModel
+
+            viewModel.sendCommand("/all look")
+            advanceUntilIdle()
+
+            assertEquals(listOf("look"), recording.sent)
+            assertTrue(client.sentCommands.isEmpty())
+        }
+
+    @Test
+    fun aLoneTabSendsAnAllPayloadToItself() =
+        runContainerTest(dir) { container ->
+            val log = mutableListOf<String>()
+            val (gameState, client) = connectedTab(container, "A", log)
+            val viewModel = (gameState.screen as GameScreen.ConnectedGameState).viewModel
+
+            viewModel.sendCommand("/all look")
+            advanceUntilIdle()
+
+            assertEquals(listOf("look"), client.sentCommands)
+        }
+
+    @Test
+    fun aPlainLineIsNotBroadcast() =
+        runContainerTest(dir) { container ->
+            val log = mutableListOf<String>()
+            val (gameState, client) = connectedTab(container, "A", log)
+            val recording = RecordingBroadcast()
+            gameState.commandBroadcast = recording
+            val viewModel = (gameState.screen as GameScreen.ConnectedGameState).viewModel
+
+            viewModel.sendCommand("look")
+            advanceUntilIdle()
+
+            assertTrue(recording.sent.isEmpty())
+            assertEquals(listOf("look"), client.sentCommands)
+        }
+
+    @Test
+    fun aSlashAllWithNoCommandReachesNoGroup() =
+        runContainerTest(dir) { container ->
+            val log = mutableListOf<String>()
+            val (gameState, client) = connectedTab(container, "A", log)
+            val recording = RecordingBroadcast()
+            gameState.commandBroadcast = recording
+            val viewModel = (gameState.screen as GameScreen.ConnectedGameState).viewModel
+
+            viewModel.sendCommand("/all")
+            advanceUntilIdle()
+
+            assertTrue(recording.sent.isEmpty())
+            assertTrue(client.sentCommands.isEmpty())
         }
 }

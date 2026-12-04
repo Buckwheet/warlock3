@@ -44,6 +44,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.io.files.Path
 import warlockfe.warlock3.compose.components.DEFAULT_PANEL_SCALE
+import warlockfe.warlock3.compose.model.CommandBroadcast
 import warlockfe.warlock3.compose.ui.window.ComposePanelState
 import warlockfe.warlock3.compose.ui.window.StreamWindowData
 import warlockfe.warlock3.compose.ui.window.WindowFindController
@@ -123,6 +124,8 @@ class GameViewModel(
     private val reconnectAction: (suspend () -> Unit)? = null,
     // Told the names of the scripts a reconnect stopped, once the game that replaced this one is up.
     private val onReconnectStoppedScripts: suspend (names: List<String>) -> Unit = {},
+    // Read per command, not once: the group joins its tabs after they are built.
+    private val commandBroadcast: () -> CommandBroadcast? = { null },
 ) : ViewModel(),
     MacroHandler,
     PanelSource {
@@ -368,7 +371,8 @@ class GameViewModel(
 
     private val scripts = ScriptControl(client, scriptManager, viewModelScope)
 
-    private val commands = CommandHandler(client, scriptManager, scripts, aliases, scriptCommandPrefix)
+    private val commands =
+        CommandHandler(client, scriptManager, scripts, aliases, scriptCommandPrefix) { command -> broadcastAll(command) }
 
     private val launcher = ScriptLauncher(client, scriptManager, mudScriptStore, commands, viewModelScope, ioDispatcher)
 
@@ -517,6 +521,12 @@ class GameViewModel(
         viewModelScope.launch {
             commands.handle(command)
         }
+    }
+
+    // A `/all` payload goes to every connected tab of the group, this one included; a tab with no group gets it alone.
+    private suspend fun broadcastAll(command: String) {
+        val group = commandBroadcast()
+        if (group != null) group.broadcastCommand(command) else commands.handleBroadcast(command)
     }
 
     /** Runs a `/all` payload that another tab of the window sent; see [broadcastToConnected]. */

@@ -6,6 +6,7 @@ import warlockfe.warlock3.compose.AppContainer
 import warlockfe.warlock3.compose.GameConnectResult
 import warlockfe.warlock3.compose.GameConnection
 import warlockfe.warlock3.compose.GameStarter
+import warlockfe.warlock3.compose.model.CommandBroadcast
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.core.client.WarlockClient
@@ -61,7 +62,7 @@ class GameViewModelFactory(
                     }
                 }
             val viewModel =
-                create(connection.client, connection.windowRegistry, reconnect) { stoppedScripts ->
+                create(connection.client, connection.windowRegistry, reconnect, { gameState.commandBroadcast }) { stoppedScripts ->
                     // By now the reconnect has put its game on screen, unless it failed to an error.
                     (gameState.screen as? GameScreen.ConnectedGameState)
                         ?.viewModel
@@ -89,6 +90,7 @@ class GameViewModelFactory(
         client: WarlockClient,
         windowRegistry: WindowRegistry,
         reconnect: (suspend () -> Unit)?,
+        commandBroadcast: () -> CommandBroadcast?,
         onReconnectStoppedScripts: suspend (names: List<String>) -> Unit,
     ): GameViewModel =
         with(container) {
@@ -110,6 +112,7 @@ class GameViewModelFactory(
                 mudScriptStore = mudScriptStore,
                 ioDispatcher = ioDispatcher,
                 reconnectAction = reconnect,
+                commandBroadcast = commandBroadcast,
                 onReconnectStoppedScripts = onReconnectStoppedScripts,
             )
         }
