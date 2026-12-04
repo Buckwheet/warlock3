@@ -240,12 +240,17 @@ fun rememberGameDockState(
     val openWindows: Map<String, OpenGameWindow> = openGameWindows(main, windows, mirrorNow)
     val currentOpenWindows: State<Map<String, OpenGameWindow>> = rememberUpdatedState(openWindows)
 
+    // The launched effects below outlive the composition that started them, so they read the mirror
+    // source and order through these: a tab flagged Group leader after the dock opened hands them in later.
+    val currentMirrors by rememberUpdatedState(mirrors)
+    val currentMirrorOrder by rememberUpdatedState(mirrorOrder)
+
     // The open set as the view model has it right now, rather than as of the last composition.
     // Reconciles run from coroutines that can outpace recomposition - the first one after a restore
     // reliably does - and reconciling against a stale, still-empty set undocks the whole restored
     // arrangement. The composition-lagged state above stays as the recomposition trigger only.
     fun liveOpenWindows(): Map<String, OpenGameWindow> =
-        openGameWindows(viewModel.mainWindowUiState.value, viewModel.windowUiStates.value, mirrors.value)
+        openGameWindows(viewModel.mainWindowUiState.value, viewModel.windowUiStates.value, currentMirrors.value)
 
     // Snapshot-state mirror read by the dockable specs' lambdas (title, actions, content), so a
     // registered dockable keeps rendering the live ui state without re-registration.
@@ -393,7 +398,7 @@ fun rememberGameDockState(
                 // Before the restore, so the reconcile inside it can already put a window the
                 // character closed in an earlier session back where they left it.
                 spots.restore(runCatching { viewModel.dockLayout.loadSpots() }.getOrNull())
-                applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots, mirrorOrder)
+                applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder)
                 restoreFinished.complete(Unit)
                 // Record every change right away and save on a debounce: the view model saves what is
                 // recorded when the game closes, so a change made just before is not lost. Only the
@@ -402,8 +407,8 @@ fun rememberGameDockState(
                     snapshotFlow { state.layout }
                         .drop(1)
                         .onEach {
-                            recordMirrorOrder(it, mirrors.value, mirrorOrder)
-                            recordMirrorSpots(it, mirrors.value, mirrorOrder)
+                            recordMirrorOrder(it, currentMirrors.value, currentMirrorOrder)
+                            recordMirrorSpots(it, currentMirrors.value, currentMirrorOrder)
                             viewModel.dockLayout.recordLayout { DockingPersistence.encode(state.captureLayout().withoutMirrors()) }
                             viewModel.dockLayout.recordSpots { dockSpotsToSave(spots) }
                         }.debounce(1.seconds)
@@ -412,7 +417,7 @@ fun rememberGameDockState(
                     // Leaving the composition (a rotation, say) while the game goes on: save a change
                     // the debounce has not gotten to now, so the view model does not hold this state
                     // until the game closes. The state replacing this one waits for it when loading.
-                    recordMirrorSpots(state.layout, mirrors.value, mirrorOrder)
+                    recordMirrorSpots(state.layout, currentMirrors.value, currentMirrorOrder)
                     withContext(NonCancellable) { viewModel.dockLayout.flush() }
                 }
             }
@@ -422,7 +427,7 @@ fun rememberGameDockState(
             // after the timeout reconciles again above.
             launch {
                 withTimeoutOrNull(CHARACTER_WAIT) { restoreFinished.await() }
-                reconcile(state, liveOpenWindows(), ::registerWindow, spots, mirrorOrder)
+                reconcile(state, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder)
                 merge(
                     snapshotFlow { currentOpenWindows.value }.map { },
                     // A drop can re-dock a window the game closed mid-drag; a Docked event is the
@@ -432,7 +437,7 @@ fun rememberGameDockState(
                         .filter { !it.isTemporary }
                         .map { },
                 ).collect {
-                    reconcile(state, liveOpenWindows(), ::registerWindow, spots, mirrorOrder)
+                    reconcile(state, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder)
                 }
             }
             // A detached window's own close button is the OS one, which drops the window's contents

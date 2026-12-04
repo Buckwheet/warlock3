@@ -16,6 +16,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -103,7 +104,10 @@ import warlockfe.warlock3.compose.shim.WarlockDialog
 import warlockfe.warlock3.compose.ui.game.GROUP_MIRROR_PREFIX
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.compose.ui.game.MAIN_WINDOW_NAME
+import warlockfe.warlock3.compose.ui.game.MirrorOrder
+import warlockfe.warlock3.compose.ui.game.NoMirrorOrder
 import warlockfe.warlock3.compose.ui.game.OpenGameWindow
+import warlockfe.warlock3.compose.ui.game.RememberedSpot
 import warlockfe.warlock3.compose.ui.game.rememberGameDockState
 import warlockfe.warlock3.compose.ui.sge.SgeViewModel
 import warlockfe.warlock3.compose.ui.sge.SgeViewState
@@ -140,6 +144,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.coroutines.CoroutineContext
@@ -2478,6 +2483,110 @@ class WindowGroupTabsTest {
                     assertFalse(dock!!.isOpen(DockableId(GROUP_MIRROR_PREFIX + 1)))
                     siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
                     group.setLeader(leaderTab)
+                    waitUntil(timeoutMillis = 15_000) { dock?.isOpen(DockableId(GROUP_MIRROR_PREFIX + 1)) == true }
+                } finally {
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
+                    runCatching { siblingClient.close() }
+                    runCatching { leaderClient.close() }
+                }
+            }
+        }
+
+    @Test
+    fun `a mirror source handed in after the dock started is used by the dock`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-mirror-late-source") { container ->
+                val leaderRegistry = container.windowRegistryFactory.create()
+                val siblingRegistry = container.windowRegistryFactory.create()
+                val leaderTab = GameState()
+                val siblingTab = GameState()
+                val leaderClient =
+                    NamedCharacterClient(
+                        container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)),
+                        "test-character",
+                    )
+                val siblingClient = announcingClient(container, siblingRegistry, characterName = "sibling-character")
+                try {
+                    val leaderVm = connectTab(container, leaderTab, leaderRegistry, leaderClient)
+                    connectTab(container, siblingTab, siblingRegistry, siblingClient)
+                    val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
+                    var mirrorSource by mutableStateOf<StateFlow<List<OpenGameWindow>>>(MutableStateFlow(emptyList()))
+                    var dock: DockState? = null
+                    setContent {
+                        dock =
+                            rememberGameDockState(
+                                viewModel = leaderVm,
+                                trailingActions = { _, _ -> },
+                                windowContent = { },
+                                mirrors = mirrorSource,
+                            )
+                    }
+                    waitUntil(timeoutMillis = 15_000) { leaderVm.connectedCharacterId.value != null }
+                    waitForIdle()
+                    siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
+                    group.setLeader(leaderTab)
+                    waitUntil(timeoutMillis = 15_000) { group.mirrors.value.isNotEmpty() }
+                    assertFalse(dock!!.isOpen(DockableId(GROUP_MIRROR_PREFIX + 1)))
+                    mirrorSource = group.mirrors
+                    waitUntil(timeoutMillis = 15_000) { dock?.isOpen(DockableId(GROUP_MIRROR_PREFIX + 1)) == true }
+                } finally {
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
+                    runCatching { assertIs<GameScreen.ConnectedGameState>(leaderTab.screen).viewModel.close() }
+                    runCatching { siblingClient.close() }
+                    runCatching { leaderClient.close() }
+                }
+            }
+        }
+
+    @Test
+    fun `a mirror order handed in after the dock started is consulted when the mirror is placed`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-mirror-late-order") { container ->
+                val leaderRegistry = container.windowRegistryFactory.create()
+                val siblingRegistry = container.windowRegistryFactory.create()
+                val leaderTab = GameState()
+                val siblingTab = GameState()
+                val leaderClient =
+                    NamedCharacterClient(
+                        container.warlockClientFactory.createClient(leaderRegistry, NetworkSocket(Dispatchers.Default)),
+                        "test-character",
+                    )
+                val siblingClient = announcingClient(container, siblingRegistry, characterName = "sibling-character")
+                try {
+                    val leaderVm = connectTab(container, leaderTab, leaderRegistry, leaderClient)
+                    connectTab(container, siblingTab, siblingRegistry, siblingClient)
+                    val group = GameWindowGroup(1, leaderTab, defaultMirrorShown = { true }).apply { addTab(siblingTab, select = false) }
+                    val consulted = CopyOnWriteArrayList<String>()
+                    val consultingOrder =
+                        object : MirrorOrder by group {
+                            override fun spotOf(characterName: String): RememberedSpot? {
+                                consulted += characterName
+                                return group.spotOf(characterName)
+                            }
+                        }
+                    var mirrorOrder by mutableStateOf<MirrorOrder>(NoMirrorOrder)
+                    var dock: DockState? = null
+                    setContent {
+                        dock =
+                            rememberGameDockState(
+                                viewModel = leaderVm,
+                                trailingActions = { _, _ -> },
+                                windowContent = { },
+                                mirrors = group.mirrors,
+                                mirrorOrder = mirrorOrder,
+                            )
+                    }
+                    waitUntil(timeoutMillis = 15_000) { leaderVm.connectedCharacterId.value != null }
+                    waitForIdle()
+                    siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
+                    mirrorOrder = consultingOrder
+                    waitForIdle()
+                    assertTrue(consulted.isEmpty())
+                    group.setLeader(leaderTab)
+                    waitUntil(timeoutMillis = 15_000) { "sibling-character" in consulted }
                     waitUntil(timeoutMillis = 15_000) { dock?.isOpen(DockableId(GROUP_MIRROR_PREFIX + 1)) == true }
                 } finally {
                     runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
