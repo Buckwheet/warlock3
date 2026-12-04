@@ -55,6 +55,9 @@ class GameState(
     /** The tab group this tab is in, set by the group. Null for a window with no group. */
     var multiLaunchTabs: MultiLaunchTabs? = null
 
+    /** The group this tab's `/all` commands reach, set by the group as [multiLaunchTabs] is. */
+    var commandBroadcast: CommandBroadcast? = null
+
     var closing by mutableStateOf(false)
         private set
 
@@ -119,6 +122,27 @@ class GameState(
         returnTo: GameScreen,
     ) {
         setScreen(GameScreen.ErrorState(message, returnTo))
+    }
+}
+
+/** The tabs of one window's group, which a `/all` command reaches. The desktop tab group implements it. */
+interface CommandBroadcast {
+    /** Runs [command] on every connected tab of the group, in tab order, the tab it was typed in included. */
+    suspend fun broadcastCommand(command: String)
+}
+
+/**
+ * Runs [command] on each tab of [tabs] that is connected, not closing and not lost, in tab order. A dashboard
+ * tab, a closing tab and a lost tab get nothing.
+ */
+suspend fun broadcastToConnected(
+    tabs: List<GameState>,
+    command: String,
+) {
+    tabs.toList().forEach { tab ->
+        val model = (tab.screen as? GameScreen.ConnectedGameState)?.viewModel ?: return@forEach
+        if (tab.closing || model.connectionLost) return@forEach
+        model.runBroadcastCommand(command)
     }
 }
 

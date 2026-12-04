@@ -519,6 +519,11 @@ class GameViewModel(
         }
     }
 
+    /** Runs a `/all` payload that another tab of the window sent; see [broadcastToConnected]. */
+    internal suspend fun runBroadcastCommand(command: String) {
+        commands.handleBroadcast(command)
+    }
+
     fun sendWidgetCommand(
         command: String,
         echo: String?,
