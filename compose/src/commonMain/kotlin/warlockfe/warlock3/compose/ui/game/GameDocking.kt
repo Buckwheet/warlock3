@@ -404,8 +404,7 @@ fun rememberGameDockState(
                     .onEach {
                         viewModel.dockLayout.recordLayout { DockingPersistence.encode(state.captureLayout().withoutMirrors()) }
                         viewModel.dockLayout.recordSpots { dockSpotsToSave(spots) }
-                    }
-                    .recordMirrorsAndFlush(
+                    }.recordMirrorsAndFlush(
                         current = { state.layout },
                         mirrors = { mirrors.value },
                         order = mirrorOrder,
