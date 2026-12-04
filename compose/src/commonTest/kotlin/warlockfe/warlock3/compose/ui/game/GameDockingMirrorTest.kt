@@ -1124,16 +1124,18 @@ class GameDockingMirrorTest {
             assertEquals("disk copy", saved)
             assertEquals(1, diskReads)
         }
+
     private fun buildCluster(): Pair<DockState, Map<String, OpenGameWindow>> {
-        val windows = openWindows(
-            MAIN_WINDOW_NAME to main(),
-            "thoughts" to OpenGameWindow(uiState("thoughts", WindowLocation.LEFT)),
-            "group-uberbar-1" to mirrorOf("group-uberbar-1", "C1"),
-            "group-uberbar-2" to mirrorOf("group-uberbar-2", "C2"),
-            "group-uberbar-3" to mirrorOf("group-uberbar-3", "C3"),
-            "group-uberbar-4" to mirrorOf("group-uberbar-4", "C4"),
-            "group-uberbar-5" to mirrorOf("group-uberbar-5", "C5"),
-        )
+        val windows =
+            openWindows(
+                MAIN_WINDOW_NAME to main(),
+                "thoughts" to OpenGameWindow(uiState("thoughts", WindowLocation.LEFT)),
+                "group-uberbar-1" to mirrorOf("group-uberbar-1", "C1"),
+                "group-uberbar-2" to mirrorOf("group-uberbar-2", "C2"),
+                "group-uberbar-3" to mirrorOf("group-uberbar-3", "C3"),
+                "group-uberbar-4" to mirrorOf("group-uberbar-4", "C4"),
+                "group-uberbar-5" to mirrorOf("group-uberbar-5", "C5"),
+            )
         val state = newState()
         reconcile(state, windows, register(state), DockSpotMemory(), NoMirrorOrder)
         val m3 = DockableId("group-uberbar-3")
@@ -1176,7 +1178,13 @@ class GameDockingMirrorTest {
         val (state, windows) = buildCluster()
         val captured = state.layoutToCache()
         val order = FakeMirrorOrder(emptyList())
-        recordMirrorSpots(state.layout, listOf("group-uberbar-1", "group-uberbar-2", "group-uberbar-3", "group-uberbar-4", "group-uberbar-5").map { name -> windows[name]!! }, order)
+        recordMirrorSpots(
+            state.layout,
+            listOf("group-uberbar-1", "group-uberbar-2", "group-uberbar-3", "group-uberbar-4", "group-uberbar-5").map { name ->
+                windows[name]!!
+            },
+            order,
+        )
         val rebuilt = newState()
         applyRestoredLayout(
             rebuilt,
@@ -1209,7 +1217,6 @@ class GameDockingMirrorTest {
             dockedMirrorOrder(rebuilt).sorted(),
         )
     }
-
 }
 
 private data class LayoutStep(
