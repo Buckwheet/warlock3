@@ -533,12 +533,12 @@ internal fun recordMirrorSpots(
     }
 }
 
-@OptIn(FlowPreview::class)
 /**
  * The debounced save of the docked layout. Once the layout has been still for a second, records the
  * mirror order and spots and flushes. When the composition leaves while a change is still pending,
  * records the current arrangement on the way out, so the debounce never loses the last one.
  */
+@OptIn(FlowPreview::class)
 internal suspend fun Flow<DockLayout>.recordMirrorsAndFlush(
     current: () -> DockLayout,
     mirrors: () -> List<OpenGameWindow>,
