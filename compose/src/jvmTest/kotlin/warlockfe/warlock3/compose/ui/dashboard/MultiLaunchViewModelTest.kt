@@ -519,7 +519,7 @@ class MultiLaunchViewModelTest {
         }
 
     @Test
-    fun `launchSelected clears the ticks`() =
+    fun `launchSelected keeps the tick of a launch that did not connect`() =
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))
             val a = conn("a")
@@ -529,8 +529,61 @@ class MultiLaunchViewModelTest {
             viewModel.multiLaunch.toggle("a")
 
             viewModel.launchSelected(listOf(a))
+            advanceUntilIdle()
 
-            assertTrue(viewModel.multiLaunch.selectedIds.isEmpty())
+            assertTrue(viewModel.connectError!!.contains("Failed: A (no such account)"))
+            assertEquals(setOf("a"), viewModel.multiLaunch.selectedIds)
+        }
+
+    @Test
+    fun `a batch drops the tick of each launch that connected and keeps the others`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val a = conn("a")
+            val b = conn("b")
+            val c = conn("c")
+            val never = CompletableDeferred<LaunchOutcome>()
+            val gameState = GameState()
+            val fakeTabs = FakeTabs()
+            val viewModel = multiLaunchViewModel(gameState, fakeTabs, StandardTestDispatcher(testScheduler))
+            viewModel.multiLaunch.toggle("a")
+            viewModel.multiLaunch.toggle("b")
+            viewModel.multiLaunch.toggle("c")
+
+            viewModel.launchPlan(MultiLaunchPlan(listOf(a, b, c), emptyList())) { connection ->
+                when (connection.id) {
+                    "a" -> LaunchOutcome.Connected
+                    "b" -> LaunchOutcome.Failed("wrong password")
+                    else -> never.await()
+                }
+            }
+            advanceTimeBy(2 * MULTI_LAUNCH_GAP_MS)
+            runCurrent()
+            viewModel.cancelConnect()
+            advanceUntilIdle()
+
+            assertEquals(setOf("b", "c"), viewModel.multiLaunch.selectedIds)
+        }
+
+    @Test
+    fun `a cancelled batch keeps the ticks of every launch that did not connect`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val a = conn("a")
+            val b = conn("b")
+            val never = CompletableDeferred<LaunchOutcome>()
+            val gameState = GameState()
+            val fakeTabs = FakeTabs()
+            val viewModel = multiLaunchViewModel(gameState, fakeTabs, StandardTestDispatcher(testScheduler))
+            viewModel.multiLaunch.toggle("a")
+            viewModel.multiLaunch.toggle("b")
+
+            viewModel.launchPlan(MultiLaunchPlan(listOf(a, b), emptyList())) { never.await() }
+            runCurrent()
+            viewModel.cancelConnect()
+            advanceUntilIdle()
+
+            assertEquals(setOf("a", "b"), viewModel.multiLaunch.selectedIds)
         }
 
     @Test

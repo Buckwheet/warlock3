@@ -338,6 +338,8 @@ class DashboardViewModel(
                 completed = true
             } finally {
                 connectError = multiLaunchSummary(plan, record, cancelled = !completed)
+                // Only the launches that connected leave the selection; the rest keep their ticks to retry.
+                record.connected.forEach { multiLaunch.remove(it.id) }
                 afterBatch()
             }
         }
@@ -348,7 +350,7 @@ class DashboardViewModel(
 
     /**
      * Launches the ticked connections in [ordered] order (the list as shown). Does nothing while a connect is busy,
-     * and keeps the ticks in that case. Clears the ticks once the batch is started.
+     * and keeps the ticks in that case. A connection that connects drops its tick when the batch ends; the rest keep theirs.
      */
     internal fun launchSelected(ordered: List<StoredConnection>) {
         if (busy) return
@@ -362,7 +364,6 @@ class DashboardViewModel(
                 loginOn = { connection, tab -> loginOnto(connection, tab).toLaunchOutcome() },
             )
         launchPlan(plan, afterBatch = { dial.finish() }, dial = { dial.launch(it) })
-        multiLaunch.clear()
     }
 
     private fun connectTelnet(connection: StoredConnection) {
