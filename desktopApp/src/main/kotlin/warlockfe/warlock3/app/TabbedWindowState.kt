@@ -36,8 +36,10 @@ import warlockfe.warlock3.compose.clearLeftDestinations
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopDockHost
 import warlockfe.warlock3.compose.desktop.ui.game.LeaderItem
 import warlockfe.warlock3.compose.desktop.ui.game.MirrorEntry
+import warlockfe.warlock3.compose.model.CommandBroadcast
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
+import warlockfe.warlock3.compose.model.broadcastToConnected
 import warlockfe.warlock3.compose.model.WindowBounds
 import warlockfe.warlock3.compose.storeKeys
 import warlockfe.warlock3.compose.ui.dashboard.MultiLaunchTabs
@@ -74,7 +76,8 @@ internal class GameWindowGroup(
     // The choice for a sibling with no explicit one. False keeps a new tab's UberBar out of the leader.
     internal val defaultMirrorShown: () -> Boolean = { false },
 ) : MirrorOrder,
-    MultiLaunchTabs {
+    MultiLaunchTabs,
+    CommandBroadcast {
     // The arranged order of the sibling mirrors by character name. In memory only, as the show/hide overrides are (issue #22).
     private var arrangedMirrors: List<String> = emptyList()
 
@@ -100,6 +103,7 @@ internal class GameWindowGroup(
 
     init {
         initialTab.multiLaunchTabs = this
+        initialTab.commandBroadcast = this
     }
 
     var activeTab by mutableStateOf(initialTab)
@@ -202,6 +206,7 @@ internal class GameWindowGroup(
         if (closing) return
         if (game !in tabs) tabs.add(game)
         game.multiLaunchTabs = this
+        game.commandBroadcast = this
         if (select) activeTab = game
     }
 
@@ -216,6 +221,9 @@ internal class GameWindowGroup(
     override fun openTab(): GameState = newTabGameState().also { addTab(it, select = false) }
 
     override fun select(tab: GameState) = selectTab(tab)
+
+    // CommandBroadcast
+    override suspend fun broadcastCommand(command: String) = broadcastToConnected(tabs.toList(), command)
 
     // The group's leader, in memory only, as state so a derived read follows it. Read it through [leaderTab], which drops a stale choice.
     private var chosenLeader by mutableStateOf<GameState?>(null)
