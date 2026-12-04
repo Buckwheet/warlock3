@@ -2632,7 +2632,10 @@ class WindowGroupTabsTest {
                     siblingClient.events.emit(ClientOpenWindowEvent("UberBar"))
                     group.setLeader(leaderTab)
                     waitUntil(timeoutMillis = 15_000) { dock?.isOpen(DockableId(GROUP_MIRROR_PREFIX + 1)) == true }
-                    println("DEBUG recorded=" + group.recorded() + " spot=" + group.spotOf("sibling-character") + " mirrors=" + group.mirrors.value.map { it.name })
+                    println(
+                        "DEBUG recorded=" + group.recorded() + " spot=" + group.spotOf("sibling-character") + " mirrors=" +
+                            group.mirrors.value.map { it.name },
+                    )
                     waitUntil(timeoutMillis = 15_000) { group.recorded() == listOf("sibling-character") } // order-check-v2
                 } finally {
                     runCatching { assertIs<GameScreen.ConnectedGameState>(siblingTab.screen).viewModel.close() }
@@ -2665,7 +2668,10 @@ class WindowGroupTabsTest {
                     val spotted = CopyOnWriteArrayList<String>()
                     val spotRecordingOrder =
                         object : MirrorOrder by group {
-                            override fun recordSpot(characterName: String, spot: RememberedSpot) {
+                            override fun recordSpot(
+                                characterName: String,
+                                spot: RememberedSpot,
+                            ) {
                                 spotted += characterName
                             }
                         }
