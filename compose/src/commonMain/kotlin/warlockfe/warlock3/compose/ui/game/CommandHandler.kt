@@ -11,6 +11,9 @@ import warlockfe.warlock3.core.util.splitFirstWord
 
 const val CLIENT_COMMAND_PREFIX = '/'
 
+/** The client's own `/` commands, which always win over a character of the same name. */
+private val CLIENT_COMMANDS = setOf("all", "kill", "pause", "resume", "list", "disconnect", "dc", "send")
+
 /**
  * Where a command line goes, after the character's aliases are applied: one starting with the
  * script prefix starts a script, one starting with [CLIENT_COMMAND_PREFIX] is the client's own
@@ -25,6 +28,10 @@ internal class CommandHandler(
     private val scriptCommandPrefix: StateFlow<String>,
     // Null means this tab alone: a `/all` line is answered by sending the payload to this tab.
     private val broadcast: (suspend (String) -> Unit)? = null,
+    // Null means no group to look for characters in: `/<name>` and `/!<name>` fall through as unknown commands.
+    private val hasCharacter: ((String) -> Boolean)? = null,
+    private val sendToCharacter: (suspend (name: String, command: String) -> Boolean)? = null,
+    private val broadcastExceptCharacter: (suspend (name: String, command: String) -> Boolean)? = null,
 ) {
     private fun applyAliases(line: String): String = aliases.value.fold(line) { acc, alias -> alias.replace(acc) }
 
@@ -50,6 +57,36 @@ internal class CommandHandler(
                 handleBroadcast(payload)
             }
             return SendCommandType.ACTION
+        }
+        // `/<name>` and `/!<name>` reach one tab, or every tab but one, when a connected character matches.
+        // A built-in command, or a word that is no character, falls through to the usual handling below.
+        if (broadcastAllowed) {
+            val target =
+                when {
+                    word.startsWith("/!") -> {
+                        word.drop(2).takeIf { it.isNotEmpty() }
+                    }
+
+                    word.startsWith(CLIENT_COMMAND_PREFIX) -> {
+                        word.drop(1).takeIf { it.isNotEmpty() && it.lowercase() !in CLIENT_COMMANDS }
+                    }
+
+                    else -> {
+                        null
+                    }
+                }
+            if (target != null && hasCharacter?.invoke(target) == true) {
+                client.print(StyledString(line.trim(), WarlockStyle.Command))
+                if (payload.isNullOrEmpty()) {
+                    val prefix = if (word.startsWith("/!")) "/!" else CLIENT_COMMAND_PREFIX
+                    client.print(StyledString("Usage: $prefix$target <command>", WarlockStyle.Error))
+                } else if (word.startsWith("/!")) {
+                    broadcastExceptCharacter?.invoke(target, payload)
+                } else {
+                    sendToCharacter?.invoke(target, payload)
+                }
+                return SendCommandType.ACTION
+            }
         }
         val aliasedLine = applyAliases(line)
         val prefix = scriptCommandPrefix.value

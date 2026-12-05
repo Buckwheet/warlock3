@@ -372,7 +372,17 @@ class GameViewModel(
     private val scripts = ScriptControl(client, scriptManager, viewModelScope)
 
     private val commands =
-        CommandHandler(client, scriptManager, scripts, aliases, scriptCommandPrefix) { command -> broadcastAll(command) }
+        CommandHandler(
+            client = client,
+            scriptManager = scriptManager,
+            scripts = scripts,
+            aliases = aliases,
+            scriptCommandPrefix = scriptCommandPrefix,
+            broadcast = { command -> broadcastAll(command) },
+            hasCharacter = { name -> commandBroadcast()?.hasConnectedCharacter(name) == true },
+            sendToCharacter = { name, command -> commandBroadcast()?.sendToCharacter(name, command) == true },
+            broadcastExceptCharacter = { name, command -> commandBroadcast()?.broadcastExceptCharacter(name, command) == true },
+        )
 
     private val launcher = ScriptLauncher(client, scriptManager, mudScriptStore, commands, viewModelScope, ioDispatcher)
 

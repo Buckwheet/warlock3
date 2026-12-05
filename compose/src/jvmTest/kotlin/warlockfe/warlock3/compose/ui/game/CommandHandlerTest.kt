@@ -128,11 +128,26 @@ class CommandHandlerTest {
     private val aliases = MutableStateFlow<List<Alias>>(emptyList())
     private lateinit var client: FakeWarlockClient
 
-    private suspend fun TestScope.handler(broadcast: (suspend (String) -> Unit)? = null): CommandHandler {
+    private suspend fun TestScope.handler(
+        hasCharacter: ((String) -> Boolean)? = null,
+        sendToCharacter: (suspend (String, String) -> Boolean)? = null,
+        broadcastExceptCharacter: (suspend (String, String) -> Boolean)? = null,
+        broadcast: (suspend (String) -> Unit)? = null,
+    ): CommandHandler {
         client = FakeWarlockClient(testAppContainer(dir, StandardTestDispatcher(testScheduler)).windowRegistryFactory.create())
         val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + job)
         val control = ScriptControl(client, scriptManager, scope)
-        return CommandHandler(client, scriptManager, control, aliases, MutableStateFlow("."), broadcast)
+        return CommandHandler(
+            client = client,
+            scriptManager = scriptManager,
+            scripts = control,
+            aliases = aliases,
+            scriptCommandPrefix = MutableStateFlow("."),
+            broadcast = broadcast,
+            hasCharacter = hasCharacter,
+            sendToCharacter = sendToCharacter,
+            broadcastExceptCharacter = broadcastExceptCharacter,
+        )
     }
 
     @Test
@@ -319,6 +334,177 @@ class CommandHandlerTest {
 
             assertEquals(emptyList(), payloads)
             assertEquals("Invalid command.", client.printed.last())
+            assertEquals(emptyList(), client.sentCommands)
+        }
+
+    @Test
+    fun aSlashNameSendsItsPayloadToThatCharacterOnce() =
+        runTest {
+            val sends = mutableListOf<Pair<String, String>>()
+            val handler =
+                handler(
+                    hasCharacter = { it.equals("alice", ignoreCase = true) },
+                    sendToCharacter = { name, command ->
+                        sends += name to command
+                        true
+                    },
+                )
+
+            assertEquals(SendCommandType.ACTION, handler.handle("/alice look"))
+
+            assertEquals(listOf("alice" to "look"), sends)
+            assertEquals(emptyList(), client.sentCommands)
+            // Echoed, so the user sees the line that was typed.
+            assertEquals("/alice look", client.printed.last())
+        }
+
+    @Test
+    fun aSlashNameWithNoCommandShowsUsageAndSendsNothing() =
+        runTest {
+            val sends = mutableListOf<Pair<String, String>>()
+            val handler =
+                handler(
+                    hasCharacter = { true },
+                    sendToCharacter = { name, command ->
+                        sends += name to command
+                        true
+                    },
+                )
+
+            assertEquals(SendCommandType.ACTION, handler.handle("/alice"))
+            assertEquals(SendCommandType.ACTION, handler.handle("/alice   "))
+
+            assertEquals(emptyList(), sends)
+            assertEquals("Usage: /alice <command>", client.printed.last())
+            assertEquals(emptyList(), client.sentCommands)
+        }
+
+    @Test
+    fun aBangSlashNameSendsItsPayloadToEveryOtherCharacterOnce() =
+        runTest {
+            val sends = mutableListOf<Pair<String, String>>()
+            val handler =
+                handler(
+                    hasCharacter = { true },
+                    broadcastExceptCharacter = { name, command ->
+                        sends += name to command
+                        true
+                    },
+                )
+
+            assertEquals(SendCommandType.ACTION, handler.handle("/!alice look"))
+
+            assertEquals(listOf("alice" to "look"), sends)
+            assertEquals(emptyList(), client.sentCommands)
+            assertEquals("/!alice look", client.printed.last())
+        }
+
+    @Test
+    fun aBangSlashNameWithNoCommandShowsUsageAndSendsNothing() =
+        runTest {
+            val sends = mutableListOf<Pair<String, String>>()
+            val handler =
+                handler(
+                    hasCharacter = { true },
+                    broadcastExceptCharacter = { name, command ->
+                        sends += name to command
+                        true
+                    },
+                )
+
+            assertEquals(SendCommandType.ACTION, handler.handle("/!alice"))
+            assertEquals(SendCommandType.ACTION, handler.handle("/!alice   "))
+
+            assertEquals(emptyList(), sends)
+            assertEquals("Usage: /!alice <command>", client.printed.last())
+            assertEquals(emptyList(), client.sentCommands)
+        }
+
+    @Test
+    fun aBuiltInCommandIsNeverTakenAsACharacterName() =
+        runTest {
+            // Every connected character answers to every built-in name.
+            val calls = mutableListOf<String>()
+            val handler =
+                handler(
+                    hasCharacter = { true },
+                    sendToCharacter = { name, _ ->
+                        calls += "send:$name"
+                        true
+                    },
+                    broadcastExceptCharacter = { name, _ ->
+                        calls += "except:$name"
+                        true
+                    },
+                )
+
+            handler.handle("/kill hunt")
+            handler.handle("/list")
+            handler.handle("/send raw line")
+            handler.handle("/all look")
+            handler.handle("/dc")
+            handler.handle("/disconnect")
+            handler.handle("/pause hunt")
+            handler.handle("/resume hunt")
+
+            assertEquals(emptyList(), calls)
+            assertEquals(listOf("raw line"), client.directCommands)
+            assertTrue(client.disconnectRequested)
+            // `/all look` reached this lone tab.
+            assertEquals(listOf("look"), client.sentCommands)
+        }
+
+    @Test
+    fun anUnknownCharacterFallsThroughToClientCommands() =
+        runTest {
+            val calls = mutableListOf<String>()
+            val handler =
+                handler(
+                    hasCharacter = { false },
+                    sendToCharacter = { name, _ ->
+                        calls += "send:$name"
+                        true
+                    },
+                    broadcastExceptCharacter = { name, _ ->
+                        calls += "except:$name"
+                        true
+                    },
+                )
+
+            handler.handle("/alice look")
+            assertEquals("Invalid command.", client.printed.last())
+
+            handler.handle("/!alice look")
+            assertEquals("Invalid command.", client.printed.last())
+
+            assertEquals(emptyList(), calls)
+            assertEquals(emptyList(), client.sentCommands)
+        }
+
+    @Test
+    fun aLineSentByAnotherTabNeverForwardsToACharacter() =
+        runTest {
+            val calls = mutableListOf<String>()
+            val handler =
+                handler(
+                    hasCharacter = { true },
+                    sendToCharacter = { name, _ ->
+                        calls += "send:$name"
+                        true
+                    },
+                    broadcastExceptCharacter = { name, _ ->
+                        calls += "except:$name"
+                        true
+                    },
+                )
+
+            handler.handleBroadcast("/alice look")
+            assertEquals("Invalid command.", client.printed.last())
+
+            handler.handleBroadcast("/!alice look")
+            assertEquals("Invalid command.", client.printed.last())
+
+            assertEquals(emptyList(), calls)
             assertEquals(emptyList(), client.sentCommands)
         }
 }

@@ -42,6 +42,9 @@ import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.WindowBounds
 import warlockfe.warlock3.compose.model.broadcastToConnected
+import warlockfe.warlock3.compose.model.broadcastToConnectedExcept
+import warlockfe.warlock3.compose.model.findConnectedCharacter
+import warlockfe.warlock3.compose.model.sendToConnectedCharacter
 import warlockfe.warlock3.compose.storeKeys
 import warlockfe.warlock3.compose.ui.dashboard.MultiLaunchTabs
 import warlockfe.warlock3.compose.ui.game.GROUP_MIRROR_PREFIX
@@ -247,6 +250,18 @@ internal class GameWindowGroup(
 
     // CommandBroadcast
     override suspend fun broadcastCommand(command: String) = broadcastToConnected(tabs.toList(), command)
+
+    override fun hasConnectedCharacter(name: String): Boolean = findConnectedCharacter(tabs.toList(), name) != null
+
+    override suspend fun sendToCharacter(
+        name: String,
+        command: String,
+    ): Boolean = sendToConnectedCharacter(tabs.toList(), name, command)
+
+    override suspend fun broadcastExceptCharacter(
+        name: String,
+        command: String,
+    ): Boolean = broadcastToConnectedExcept(tabs.toList(), name, command)
 
     // The group's leader, in memory only, as state so a derived read follows it. Read it through [leaderTab], which drops a stale choice.
     private var chosenLeader by mutableStateOf<GameState?>(null)

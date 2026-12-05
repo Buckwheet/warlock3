@@ -129,6 +129,21 @@ class GameState(
 interface CommandBroadcast {
     /** Runs [command] on every connected tab of the group, in tab order, the tab it was typed in included. */
     suspend fun broadcastCommand(command: String)
+
+    /** Whether a connected tab of the group has [name] as its character, ignoring case. */
+    fun hasConnectedCharacter(name: String): Boolean = false
+
+    /** Runs [command] on the connected tab of the group whose character is [name], ignoring case; false if there is none. */
+    suspend fun sendToCharacter(
+        name: String,
+        command: String,
+    ): Boolean = false
+
+    /** Runs [command] on every connected tab of the group except [name]'s, ignoring case; false if no connected tab has it. */
+    suspend fun broadcastExceptCharacter(
+        name: String,
+        command: String,
+    ): Boolean = false
 }
 
 /**
@@ -144,6 +159,52 @@ suspend fun broadcastToConnected(
         if (tab.closing || model.connectionLost) return@forEach
         model.runBroadcastCommand(command)
     }
+}
+
+/**
+ * The first tab of [tabs], in tab order, whose connected character is [name], ignoring case. A dashboard,
+ * closing or lost tab has no character to match.
+ */
+fun findConnectedCharacter(
+    tabs: List<GameState>,
+    name: String,
+): GameViewModel? {
+    tabs.forEach { tab ->
+        val model = (tab.screen as? GameScreen.ConnectedGameState)?.viewModel ?: return@forEach
+        if (tab.closing || model.connectionLost) return@forEach
+        if (model.characterName.value?.equals(name, ignoreCase = true) == true) return model
+    }
+    return null
+}
+
+/** Runs [command] on the tab of [tabs] whose character is [name], ignoring case; false if there is none. */
+suspend fun sendToConnectedCharacter(
+    tabs: List<GameState>,
+    name: String,
+    command: String,
+): Boolean {
+    val model = findConnectedCharacter(tabs, name) ?: return false
+    model.runBroadcastCommand(command)
+    return true
+}
+
+/**
+ * Runs [command] on each tab of [tabs] that is connected, not closing and not lost, in tab order, except the
+ * tab whose character is [excludedName], ignoring case. False if no connected tab has that character.
+ */
+suspend fun broadcastToConnectedExcept(
+    tabs: List<GameState>,
+    excludedName: String,
+    command: String,
+): Boolean {
+    if (findConnectedCharacter(tabs, excludedName) == null) return false
+    tabs.toList().forEach { tab ->
+        val model = (tab.screen as? GameScreen.ConnectedGameState)?.viewModel ?: return@forEach
+        if (tab.closing || model.connectionLost) return@forEach
+        if (model.characterName.value?.equals(excludedName, ignoreCase = true) == true) return@forEach
+        model.runBroadcastCommand(command)
+    }
+    return true
 }
 
 sealed interface GameScreen {

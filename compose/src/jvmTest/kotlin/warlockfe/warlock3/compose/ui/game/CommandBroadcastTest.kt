@@ -20,6 +20,8 @@ import warlockfe.warlock3.compose.model.CommandBroadcast
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.model.broadcastToConnected
+import warlockfe.warlock3.compose.model.broadcastToConnectedExcept
+import warlockfe.warlock3.compose.model.sendToConnectedCharacter
 import warlockfe.warlock3.compose.testAppContainer
 import warlockfe.warlock3.core.window.WindowRegistry
 import java.nio.file.Files
@@ -27,6 +29,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 private class LoggingClient(
@@ -70,6 +73,8 @@ private suspend fun TestScope.connectedTab(
 ): Pair<GameState, LoggingClient> {
     val windowRegistry = container.windowRegistryFactory.create()
     val client = LoggingClient(windowRegistry, name, log)
+    // The tab is known by its character name, as the group finds it.
+    client.characterName.value = name
     val gameState = GameState()
 
     container.gameViewModelFactory.start(
@@ -156,6 +161,92 @@ class CommandBroadcastTest {
             val log = mutableListOf<String>()
 
             broadcastToConnected(emptyList(), "look")
+
+            assertTrue(log.isEmpty())
+        }
+
+    @Test
+    fun aNamedSendReachesOnlyThatCharacterIgnoringCase() =
+        runContainerTest(dir) { container ->
+            val log = mutableListOf<String>()
+            val (alice, _) = connectedTab(container, "Alice", log)
+            val (bob, _) = connectedTab(container, "Bob", log)
+            val dashboard = GameState()
+
+            assertTrue(sendToConnectedCharacter(listOf(dashboard, alice, bob), "aLiCe", "look"))
+
+            assertEquals(listOf("Alice:look"), log)
+        }
+
+    @Test
+    fun aNamedSendWithNoMatchingCharacterIsANoOp() =
+        runContainerTest(dir) { container ->
+            val log = mutableListOf<String>()
+            val (alice, _) = connectedTab(container, "Alice", log)
+
+            assertFalse(sendToConnectedCharacter(listOf(alice), "Nobody", "look"))
+
+            assertTrue(log.isEmpty())
+        }
+
+    @Test
+    fun aNamedSendSkipsAClosingOrLostCharacter() =
+        runContainerTest(dir) { container ->
+            val log = mutableListOf<String>()
+            val (alice, aliceClient) = connectedTab(container, "Alice", log)
+            val (bob, bobClient) = connectedTab(container, "Bob", log)
+
+            alice.beginClose()
+            assertFalse(sendToConnectedCharacter(listOf(alice), "Alice", "look"))
+
+            bobClient.disconnected.value = true
+            assertFalse(sendToConnectedCharacter(listOf(bob), "Bob", "look"))
+
+            assertTrue(log.isEmpty())
+        }
+
+    @Test
+    fun aBroadcastExceptOneReachesEveryOtherCharacterIgnoringCase() =
+        runContainerTest(dir) { container ->
+            val log = mutableListOf<String>()
+            val (alice, _) = connectedTab(container, "Alice", log)
+            val (bob, _) = connectedTab(container, "Bob", log)
+            val (carol, carolClient) = connectedTab(container, "Carol", log)
+            val (dave, _) = connectedTab(container, "Dave", log)
+            val dashboard = GameState()
+
+            // A lost tab and a closing tab get nothing, even though they are no excluded character.
+            carolClient.disconnected.value = true
+            dave.beginClose()
+
+            assertTrue(broadcastToConnectedExcept(listOf(dashboard, alice, bob, carol, dave), "aLiCe", "look"))
+
+            assertEquals(listOf("Bob:look"), log)
+        }
+
+    @Test
+    fun aBroadcastExceptAnAbsentCharacterIsANoOp() =
+        runContainerTest(dir) { container ->
+            val log = mutableListOf<String>()
+            val (alice, _) = connectedTab(container, "Alice", log)
+
+            assertFalse(broadcastToConnectedExcept(listOf(alice), "Nobody", "look"))
+
+            assertTrue(log.isEmpty())
+        }
+
+    @Test
+    fun aBroadcastExceptAClosingOrLostCharacterIsANoOp() =
+        runContainerTest(dir) { container ->
+            val log = mutableListOf<String>()
+            val (alice, aliceClient) = connectedTab(container, "Alice", log)
+            val (bob, bobClient) = connectedTab(container, "Bob", log)
+
+            alice.beginClose()
+            assertFalse(broadcastToConnectedExcept(listOf(alice), "Alice", "look"))
+
+            bobClient.disconnected.value = true
+            assertFalse(broadcastToConnectedExcept(listOf(bob), "Bob", "look"))
 
             assertTrue(log.isEmpty())
         }
