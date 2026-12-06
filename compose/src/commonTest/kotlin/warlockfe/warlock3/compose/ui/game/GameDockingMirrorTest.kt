@@ -981,6 +981,8 @@ class GameDockingMirrorTest {
             DockSpotMemory(),
             NoMirrorOrder,
         )
+        // Put group-uberbar-1 in a custom spot so CENTER_ANCHOR is free for the newcomer's default placement.
+        source.dock(DockableId("group-uberbar-1"), DockTarget.OnDockable(DockableId(MAIN_WINDOW_NAME)), DockRegion.West, 0.3f)
         val cached = source.layoutToCache()
         val state = newState()
         applyRestoredLayout(
@@ -993,6 +995,7 @@ class GameDockingMirrorTest {
             cachedLayout = cached,
         )
         assertTrue("group-uberbar-3" in dockedMirrorOrder(state))
+        assertEquals(c.location.anchor, currentAnchorOf(state.layout.mainWindow.root!!, "group-uberbar-3"))
         assertEquals(rememberedSpotOf(source, "group-uberbar-1"), rememberedSpotOf(state, "group-uberbar-1"))
     }
 

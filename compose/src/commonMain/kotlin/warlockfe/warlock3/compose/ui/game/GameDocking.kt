@@ -614,26 +614,28 @@ internal fun applyRestoredLayout(
             // which is also how a layout detached on the desktop opens on a phone.
             mergeFloatingWindows = !platformDockCapabilities.floatingWindows,
         )
-    } else if (saved != null) {
-        runCatching { DockingPersistence.decode(saved) }
-            .onSuccess {
-                state.restoreLayout(
-                    it,
-                    // Detached windows come back detached, at the size and screen position they
-                    // were left at - the layout JSON carries both. On a platform with no OS windows
-                    // to put them back in, their contents are grafted into the main window instead,
-                    // which is also how a layout detached on the desktop opens on a phone.
-                    mergeFloatingWindows = !platformDockCapabilities.floatingWindows,
-                )
-            }.onFailure { Logger.w(it) { "Discarding unreadable dock layout" } }
+    } else {
+        if (saved != null) {
+            runCatching { DockingPersistence.decode(saved) }
+                .onSuccess {
+                    state.restoreLayout(
+                        it,
+                        // Detached windows come back detached, at the size and screen position they
+                        // were left at - the layout JSON carries both. On a platform with no OS windows
+                        // to put them back in, their contents are grafted into the main window instead,
+                        // which is also how a layout detached on the desktop opens on a phone.
+                        mergeFloatingWindows = !platformDockCapabilities.floatingWindows,
+                    )
+                }.onFailure { Logger.w(it) { "Discarding unreadable dock layout" } }
+        }
+        // A restore replaces the layout the builder made, so a character whose JSON was saved before
+        // the areas were declared comes back without them - and would have nowhere to drop a window.
+        // Put back whichever are missing; same-session cached layouts already come from gameDockLayout()
+        // and carry their live anchor state directly.
+        state.ensureAnchor(LEFT_ANCHOR, DockRegion.West, SIDE_COLUMN_PROPORTION)
+        state.ensureAnchor(RIGHT_ANCHOR, DockRegion.East, SIDE_COLUMN_PROPORTION)
+        state.ensureAnchor(CENTER_ANCHOR, DockRegion.North, BAND_PROPORTION)
     }
-    // A restore replaces the layout the builder made, so a character whose JSON was saved before
-    // the areas were declared comes back without them - and would have nowhere to drop a window.
-    // Put back whichever are missing; each call is a no-op when the area is already there, whether
-    // as a placeholder or as windows the character has in it.
-    state.ensureAnchor(LEFT_ANCHOR, DockRegion.West, SIDE_COLUMN_PROPORTION)
-    state.ensureAnchor(RIGHT_ANCHOR, DockRegion.East, SIDE_COLUMN_PROPORTION)
-    state.ensureAnchor(CENTER_ANCHOR, DockRegion.North, BAND_PROPORTION)
     // A restored layout retains a leaf for every window it remembers, including ones that are
     // closed right now; reconcile immediately so they never render as placeholders. This also
     // re-docks anything a late restore displaced, when the bounded wait in the bridge gave up and
