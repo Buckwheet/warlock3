@@ -1,24 +1,20 @@
 package warlockfe.warlock3.compose.ui.game
 
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.runComposeUiTest
+import com.seanproctor.docking.model.DockableId
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import warlockfe.warlock3.compose.AppContainer
 import warlockfe.warlock3.compose.GameConnection
 import warlockfe.warlock3.compose.deleteTestDir
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.testAppContainer
-import warlockfe.warlock3.compose.ui.window.WindowUiState
-import warlockfe.warlock3.compose.util.SAFE_DEFAULT_STYLE
-import warlockfe.warlock3.core.window.WindowInfo
-import warlockfe.warlock3.core.window.WindowLocation
-import warlockfe.warlock3.core.window.WindowType
 import java.nio.file.Files
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -26,7 +22,6 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
-import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /**
@@ -49,91 +44,126 @@ class Frame1HydrationTest {
         deleteTestDir(dir)
     }
 
-    private fun openWindow(
-        name: String,
-        title: String = name,
-    ): OpenGameWindow =
-        OpenGameWindow(
-            WindowUiState(
-                name = name,
-                windowInfo =
-                    mutableStateOf(
-                        WindowInfo(
-                            name = name,
-                            title = title,
-                            subtitle = null,
-                            windowType = WindowType.STREAM,
-                            showTimestamps = false,
-                            backgroundImage = null,
-                            location = WindowLocation.CENTER,
-                        ),
-                    ),
-                style = SAFE_DEFAULT_STYLE,
-                data = null,
-            ),
+    /**
+     * Starts a connected view model over [container]'s own database, so restoring a character's
+     * saved windows goes through the same repository the docks read.
+     */
+    private class Session(
+        val container: AppContainer,
+        val client: FakeWarlockClient,
+        val viewModel: GameViewModel,
+    ) {
+        fun close() {
+            runBlocking { viewModel.close() }
+            container.externalScope.coroutineContext[Job]?.cancel()
+        }
+    }
+
+    private suspend fun startSession(): Session {
+        val container = testAppContainer(dir, Dispatchers.IO)
+        val windowRegistry = container.windowRegistryFactory.create()
+        val client = FakeWarlockClient(windowRegistry)
+        val gameState = GameState()
+        container.gameViewModelFactory.start(
+            connection = GameConnection(client, windowRegistry, key = "key", reconnect = null),
+            gameState = gameState,
         )
+        return Session(
+            container = container,
+            client = client,
+            viewModel = assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel,
+        )
+    }
+
+    /** Polls a non-compose state past its asynchronous update, on the real dispatchers it runs on. */
+    private fun awaitWithin(
+        description: String,
+        condition: () -> Boolean,
+    ) {
+        val deadline = System.currentTimeMillis() + 15_000
+        while (!condition() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10)
+        }
+        assertTrue(condition(), description)
+    }
 
     @Test
-    fun `the first composition already sees the live window`() =
+    fun `the first composition reads the live window through the dockable content`() =
         runComposeUiTest {
-            val window = openWindow(MAIN_WINDOW_NAME)
-            val open = mutableStateOf(mapOf(MAIN_WINDOW_NAME to window))
-            var firstFrame: OpenGameWindow? = null
-            var latest: OpenGameWindow? = null
-            var composed = false
-            setContent {
-                val windowsByName = rememberWindowsByName(open.value)
-                if (!composed) {
-                    composed = true
-                    // What a dockable's title/content lambda reads during the first composition,
-                    // before the side effect has had a chance to fill the map.
-                    firstFrame = windowsByName[MAIN_WINDOW_NAME]
+            val session = startSession()
+            try {
+                var registeredDuringComposition = false
+                var firstFrame: OpenGameWindow? = null
+                var frameOnFirstComposition: OpenGameWindow? = null
+                var firstComposition = true
+                setContent {
+                    val state =
+                        rememberGameDockState(
+                            viewModel = session.viewModel,
+                            trailingActions = { _, _ -> },
+                            windowContent = { window -> if (firstFrame == null) firstFrame = window },
+                            registerMainDuringComposition = true,
+                        )
+                    if (firstComposition) {
+                        firstComposition = false
+                        val spec = state.registry[DockableId(MAIN_WINDOW_NAME)]
+                        registeredDuringComposition = spec != null
+                        // Read the window the way the dock library does, on the first composition:
+                        // no effect, no collector, just the dockable's own lambdas.
+                        if (spec != null) spec.content()
+                        // Content lambdas recompose once the map's side effect fills it, so what
+                        // this read saw is only frame 1 while we are still inside the composition.
+                        frameOnFirstComposition = firstFrame
+                    }
                 }
-                latest = windowsByName[MAIN_WINDOW_NAME]
+                waitForIdle()
+
+                assertTrue(
+                    registeredDuringComposition,
+                    "main is registered during composition, so its content can be read on frame 1",
+                )
+                assertEquals(
+                    MAIN_WINDOW_NAME,
+                    frameOnFirstComposition?.name,
+                    "frame 1 content must already see the live window, before the map's side effect",
+                )
+            } finally {
+                session.close()
             }
-            waitForIdle()
-
-            assertSame(window, firstFrame, "Frame 1 renders before effects run, so the map must already hold the window")
-            assertSame(window, latest)
-
-            // The side effect still carries later frames: the map follows the open set.
-            val replacement = openWindow(MAIN_WINDOW_NAME, title = "replaced")
-            open.value = mapOf(MAIN_WINDOW_NAME to replacement)
-            waitForIdle()
-            assertSame(replacement, latest)
         }
 
     @Test
     fun `open windows and the restore flag are readable without collecting`() =
         runComposeUiTest {
-            val container = testAppContainer(dir, Dispatchers.IO)
-            val windowRegistry = container.windowRegistryFactory.create()
-            val client = FakeWarlockClient(windowRegistry)
-            val gameState = GameState()
-            container.gameViewModelFactory.start(
-                connection = GameConnection(client, windowRegistry, key = "key", reconnect = null),
-                gameState = gameState,
-            )
-            val viewModel = assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel
+            val session = startSession()
+            val viewModel = session.viewModel
             try {
-                // A StateFlow, so the dock reads the live list without waiting for a collector.
+                // A saved window that differs from the flow's initial value: a lazily started or
+                // permanently empty flow would keep reading emptyList() here.
+                runBlocking { session.container.windowSettingRepository.openWindow(CHARACTER, SAVED_WINDOW) }
+
+                // A StateFlow, so the dock reads the live list without a collector.
                 assertIs<StateFlow<List<String>>>(viewModel.openWindows)
                 assertEquals(emptyList(), viewModel.openWindows.value)
                 assertFalse(viewModel.isWindowsRestored, "nothing has been restored before the character is known")
 
-                client.characterId.value = CHARACTER
-                val deadline = System.currentTimeMillis() + 15_000
-                while (!viewModel.isWindowsRestored && System.currentTimeMillis() < deadline) {
-                    Thread.sleep(10)
+                session.client.characterId.value = CHARACTER
+                // Restoration completes independently of openWindows; this test never subscribes
+                // to it, so only an eagerly started flow can carry the saved window in .value.
+                awaitWithin("restoration completed but the accessor still reads false") {
+                    viewModel.isWindowsRestored
                 }
-                assertTrue(viewModel.isWindowsRestored, "restoration completed but the accessor still reads false")
+                awaitWithin("the restored window never reached the eagerly started open-window list") {
+                    SAVED_WINDOW in viewModel.openWindows.value
+                }
+                assertEquals(listOf(SAVED_WINDOW), viewModel.openWindows.value)
             } finally {
-                runBlocking { viewModel.close() }
-                container.externalScope.coroutineContext[Job]?.cancel()
+                session.close()
             }
         }
 
     private companion object {
         const val CHARACTER = "dr:grhim"
+        const val SAVED_WINDOW = "room"
     }
 }
