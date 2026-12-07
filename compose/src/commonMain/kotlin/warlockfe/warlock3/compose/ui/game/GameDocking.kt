@@ -259,10 +259,6 @@ fun rememberGameDockState(
     // place of the disk copy when present; the disk copy is read only when there is none.
     cachedLayout: PersistedApplicationLayout? = null,
     onCacheLayout: (PersistedApplicationLayout) -> Unit = {},
-    // Test seam: register main during composition, so a test can read its dockable content before
-    // the side effect that hydrates [windowsByName] has run. Production leaves this false and
-    // registers from the effect below, which also owns the unregistration.
-    registerMainDuringComposition: Boolean = false,
 ): DockState {
     val main by viewModel.mainWindowUiState.collectAsState()
     val windows by viewModel.windowUiStates.collectAsState()
@@ -382,17 +378,14 @@ fun rememberGameDockState(
         )
     }
 
-    if (registerMainDuringComposition) {
-        // Main carries no anchor: it belongs to no area, and a carrier would stop the center's
-        // placeholder from ever being restored. The effect below repeats this for production; its
-        // early return makes the second call a no-op.
-        registerWindow(MAIN_WINDOW_NAME, anchor = null)
-    }
+    // Main carries no anchor: it belongs to no area, and a carrier would stop the center's
+    // placeholder from ever being restored. Register it in the composition that creates the state,
+    // not from an effect: the dock renderer looks the spec up on its first pass, before effects
+    // run, and an effect-registered main leaves that first frame with nothing to draw. A
+    // recomposition keeps the remembered registration; the effect owns only its removal.
+    remember(state) { registerWindow(MAIN_WINDOW_NAME, anchor = null) }
 
     DisposableEffect(state) {
-        // Main carries no anchor: it belongs to no area, and a carrier would stop the center's
-        // placeholder from ever being restored.
-        registerWindow(MAIN_WINDOW_NAME, anchor = null)
         onDispose {
             state.registry.unregister(DockableId(MAIN_WINDOW_NAME))
         }

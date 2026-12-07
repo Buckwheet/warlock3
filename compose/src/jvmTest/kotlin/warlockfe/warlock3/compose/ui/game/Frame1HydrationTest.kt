@@ -3,18 +3,30 @@ package warlockfe.warlock3.compose.ui.game
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.runComposeUiTest
 import com.seanproctor.docking.model.DockableId
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.compose.AppContainer
 import warlockfe.warlock3.compose.GameConnection
 import warlockfe.warlock3.compose.deleteTestDir
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.testAppContainer
+import warlockfe.warlock3.core.prefs.SettingsProblems
+import warlockfe.warlock3.core.prefs.config.CharacterConfigStore
+import warlockfe.warlock3.core.prefs.dao.WindowSettingsDao
+import warlockfe.warlock3.core.prefs.models.WindowSettingsEntity
+import warlockfe.warlock3.core.prefs.repositories.WindowSettingsRepository
+import warlockfe.warlock3.core.window.WindowRegistry
 import java.nio.file.Files
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -102,7 +114,6 @@ class Frame1HydrationTest {
                             viewModel = session.viewModel,
                             trailingActions = { _, _ -> },
                             windowContent = { window -> if (firstFrame == null) firstFrame = window },
-                            registerMainDuringComposition = true,
                         )
                     if (firstComposition) {
                         firstComposition = false
@@ -161,6 +172,117 @@ class Frame1HydrationTest {
                 session.close()
             }
         }
+
+    @Test
+    fun `the restore flag waits for the saved windows to reach the dock list`() =
+        runComposeUiTest {
+            val dao =
+                GatedWindowSettingsDao(
+                    WindowSettingsEntity(characterId = CHARACTER, name = SAVED_WINDOW, open = true),
+                )
+            val container = testAppContainer(dir, Dispatchers.IO)
+            val windowRegistry = container.windowRegistryFactory.create()
+            val client = FakeWarlockClient(windowRegistry)
+            val repository =
+                WindowSettingsRepository(
+                    dao,
+                    CharacterConfigStore(dir.resolve("gated-config").toString(), SystemFileSystem),
+                    SettingsProblems(dir.toString()),
+                )
+            val viewModel = gatedViewModel(container, client, windowRegistry, repository)
+            try {
+                assertFalse(viewModel.isWindowsRestored, "nothing has been restored before the character is known")
+
+                client.characterId.value = CHARACTER
+                // The restore has asked the repository for the character's rows and is parked there:
+                // a flag tied to identification rather than to the loaded list would already be true.
+                awaitWithin("the restore never asked for the character's saved windows") {
+                    dao.requested.isCompleted
+                }
+                assertFalse(
+                    viewModel.isWindowsRestored,
+                    "the saved rows are still withheld, so the layout cannot be restored yet",
+                )
+                assertTrue(viewModel.windowUiStates.value.isEmpty(), "the withheld rows reach no window")
+
+                dao.release.complete(Unit)
+                awaitWithin("the restore never completed after its rows were released") {
+                    viewModel.isWindowsRestored
+                }
+                assertTrue(
+                    viewModel.windowUiStates.value.any { it.name == SAVED_WINDOW },
+                    "the flag must not report restored before the saved window is in the dock list",
+                )
+            } finally {
+                runBlocking { viewModel.close() }
+                container.externalScope.coroutineContext[Job]?.cancel()
+            }
+        }
+
+    /**
+     * A [GameViewModel] over [repository], wired like [GameViewModelFactory]'s own construction, so
+     * a test can withhold the window rows the restore reads.
+     */
+    private fun gatedViewModel(
+        container: AppContainer,
+        client: FakeWarlockClient,
+        windowRegistry: WindowRegistry,
+        repository: WindowSettingsRepository,
+    ): GameViewModel =
+        GameViewModel(
+            windowSettingsRepository = repository,
+            client = client,
+            macroRepository = container.macroRepository,
+            variableRepository = container.variableRepository,
+            presetRepository = container.presetRepository,
+            scriptManager = container.scriptManagerFactory.create(),
+            characterSettingsRepository = container.characterSettingsRepository,
+            aliasRepository = container.aliasRepository,
+            actionRepository = container.actionRepository,
+            windowRegistry = windowRegistry,
+            progressBarSettingRepository = container.progressBarSettingRepository,
+            clientSettingRepository = container.clientSettings,
+            commandHistoryRepository = container.commandHistoryRepository,
+            connectionRepository = container.connectionRepository,
+            mudScriptStore = container.mudScriptStore,
+            ioDispatcher = container.ioDispatcher,
+        )
+
+    /** Window rows whose first observation parks until [release], so a restore can be held pending. */
+    private class GatedWindowSettingsDao(
+        private val row: WindowSettingsEntity,
+    ) : WindowSettingsDao {
+        val requested = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+
+        override fun observeByCharacter(characterId: String): Flow<List<WindowSettingsEntity>> =
+            flow {
+                requested.complete(Unit)
+                release.await()
+                emitAll(flowOf(listOf(row).filter { it.characterId == characterId }))
+            }
+
+        override suspend fun getByCharacter(characterId: String) = error("not used")
+
+        override suspend fun getByName(
+            characterId: String,
+            name: String,
+        ): WindowSettingsEntity? = error("not used")
+
+        override suspend fun deleteByCharacter(characterId: String) = error("not used")
+
+        override suspend fun save(windowSettings: WindowSettingsEntity) = error("not used")
+
+        override suspend fun openWindow(
+            characterId: String,
+            name: String,
+        ) = error("not used")
+
+        override suspend fun closeWindow(
+            characterId: String,
+            name: String,
+        ) = error("not used")
+    }
 
     private companion object {
         const val CHARACTER = "dr:grhim"
