@@ -91,7 +91,7 @@ fun DesktopGameView(
                 .background(gameChrome.appBackground)
                 .onPreviewKeyEvent(handleKey),
     ) {
-        val openWindows by viewModel.openWindows.collectAsState(emptyList())
+        val openWindows by viewModel.openWindows.collectAsState()
 
         GameWindowStyles(viewModel) {
             Row(modifier = Modifier.weight(1f)) {

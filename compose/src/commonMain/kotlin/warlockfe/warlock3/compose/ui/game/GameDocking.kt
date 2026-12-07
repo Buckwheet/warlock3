@@ -18,6 +18,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
@@ -207,6 +208,27 @@ data class OpenGameWindow(
 }
 
 /**
+ * The windows keyed by name, as the dockable specs' lambdas (title, actions, content) read them.
+ *
+ * Seeded from [openWindows] in the same composition that creates it, not only from the side effect
+ * below: a tab that has just mounted reads this map for its windows' titles and bodies on its first
+ * frame, before any effect has run, and an empty map there is a frame of blank windows.
+ */
+@Composable
+internal fun rememberWindowsByName(openWindows: Map<String, OpenGameWindow>): SnapshotStateMap<String, OpenGameWindow> {
+    val windowsByName = remember { mutableStateMapOf<String, OpenGameWindow>().apply { putAll(openWindows) } }
+    SideEffect {
+        windowsByName.keys.retainAll(openWindows.keys)
+        openWindows.forEach { (name, window) ->
+            if (windowsByName[name] != window) {
+                windowsByName[name] = window
+            }
+        }
+    }
+    return windowsByName
+}
+
+/**
  * The docking layout for a game connection, bridging [GameViewModel]'s window state into a
  * compose-docking [DockState].
  *
@@ -258,21 +280,11 @@ fun rememberGameDockState(
     fun liveOpenWindows(): Map<String, OpenGameWindow> =
         openGameWindows(viewModel.mainWindowUiState.value, viewModel.windowUiStates.value, currentMirrors.value)
 
-    // Snapshot-state mirror read by the dockable specs' lambdas (title, actions, content), so a
-    // registered dockable keeps rendering the live ui state without re-registration.
-    val windowsByName = remember { mutableStateMapOf<String, OpenGameWindow>() }
+    val windowsByName = rememberWindowsByName(openWindows)
 
     // Where windows were when they were closed, so reopening puts them back. Held here rather than
     // inside reconcile so it outlives the pass that filled it.
     val spots = remember { DockSpotMemory() }
-    SideEffect {
-        windowsByName.keys.retainAll(openWindows.keys)
-        openWindows.forEach { (name, window) ->
-            if (windowsByName[name] != window) {
-                windowsByName[name] = window
-            }
-        }
-    }
 
     val currentTrailingActions by rememberUpdatedState(trailingActions)
     val currentWindowContent by rememberUpdatedState(windowContent)

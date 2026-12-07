@@ -111,6 +111,9 @@ internal class GameWindows(
         layoutRestored.await()
     }
 
+    /** Whether the saved layout has been loaded (or its restore has failed) without suspending. */
+    val isRestored: Boolean get() = layoutRestored.isCompleted
+
     private fun stampGameWindowEvent(name: String): Long {
         val stamp = ++gameWindowEventCounter
         latestGameWindowEvent[name] = stamp
