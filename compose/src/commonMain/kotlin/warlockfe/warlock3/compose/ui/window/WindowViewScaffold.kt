@@ -19,7 +19,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.contextmenu.data.TextContextMenuKeys
 import androidx.compose.foundation.text.contextmenu.modifier.appendTextContextMenuComponents
+import androidx.compose.foundation.text.contextmenu.modifier.filterTextContextMenuComponents
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -42,6 +44,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.layout.onLayoutRectChanged
+import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -161,6 +164,7 @@ internal fun WindowViewScaffold(
                                 selectionController = LocalWindowSelectionController.current,
                                 windowName = uiState.name,
                                 actions = LocalWindowMenuActions.current,
+                                clipboard = LocalClipboard.current,
                             ),
                         windowName = uiState.name,
                         stream = data.stream,
@@ -594,6 +598,8 @@ internal class StoryMenuItem(
 internal fun storyWindowMenuItems(
     hasSelection: Boolean,
     actions: WindowMenuActions?,
+    windowName: String,
+    clipboard: Clipboard,
     canHide: Boolean,
     showSettingsDialog: () -> Unit,
     onClearClick: () -> Unit,
@@ -604,7 +610,7 @@ internal fun storyWindowMenuItems(
         if (CopyContextMenuItemKey in keys) {
             add(
                 StoryMenuItem(CopyContextMenuItemKey, "Copy") { close ->
-                    actions?.copy()
+                    actions?.copy(windowName, clipboard)
                     close()
                 },
             )
@@ -612,7 +618,7 @@ internal fun storyWindowMenuItems(
         if (SelectAllContextMenuItemKey in keys) {
             add(
                 StoryMenuItem(SelectAllContextMenuItemKey, "Select all") { close ->
-                    actions?.selectAll()
+                    actions?.selectAll(windowName)
                     close()
                 },
             )
@@ -649,28 +655,35 @@ internal fun Modifier.addTextContextMenuOptions(
     selectionController: WindowSelectionController,
     windowName: String,
     actions: WindowMenuActions?,
+    clipboard: Clipboard,
 ): Modifier =
-    this.appendTextContextMenuComponents {
-        val hasSelection =
-            selectionController
-                .selectionFor(windowName)
-                ?.selectedTexts
-                .orEmpty()
-                .isNotEmpty()
-        for (item in storyWindowMenuItems(
-            hasSelection,
-            actions,
-            canHide,
-            showSettingsDialog,
-            onClearClick,
-            onCloseClick,
-        )) {
-            if (item.key == SettingsContextMenuItemKey) separator()
-            addItem(key = item.key, label = item.label) {
-                item.onClick { close() }
+    this
+        // Compose's SelectionContainer adds its own Copy and Select all; drop those two.
+        .filterTextContextMenuComponents {
+            it.key != TextContextMenuKeys.CopyKey && it.key != TextContextMenuKeys.SelectAllKey
+        }.appendTextContextMenuComponents {
+            val hasSelection =
+                selectionController
+                    .selectionFor(windowName)
+                    ?.selectedTexts
+                    .orEmpty()
+                    .isNotEmpty()
+            for (item in storyWindowMenuItems(
+                hasSelection,
+                actions,
+                windowName,
+                clipboard,
+                canHide,
+                showSettingsDialog,
+                onClearClick,
+                onCloseClick,
+            )) {
+                if (item.key == SettingsContextMenuItemKey) separator()
+                addItem(key = item.key, label = item.label) {
+                    item.onClick { close() }
+                }
             }
         }
-    }
 
 /**
  * The width of the serial-number range the displayed lines occupy: one past the distance from the

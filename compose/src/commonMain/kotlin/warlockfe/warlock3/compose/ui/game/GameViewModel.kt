@@ -6,6 +6,7 @@ import androidx.compose.foundation.text.input.delete
 import androidx.compose.foundation.text.input.selectAll
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.text.TextRange
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -637,16 +638,19 @@ class GameViewModel(
     val windowSelectionController = WindowSelectionController()
 
     /**
-     * Puts [text] on the platform clipboard, reporting whether it got there. The clipboard comes
-     * from a window's composition, so there may not be one yet.
+     * Puts [text] on [clipboard], reporting whether it got there. Defaults to the shared clipboard
+     * a window's composition supplied, which may not exist yet.
      */
-    private suspend fun copyToClipboard(text: String): Boolean {
+    private suspend fun copyToClipboard(
+        text: String,
+        clipboard: Clipboard? = windowSelectionController.clipboard,
+    ): Boolean {
         val entry = clipEntryOf(text) ?: return false
-        val clipboard = windowSelectionController.clipboard ?: return false
+        val target = clipboard ?: return false
         // A SafeClipboard has swallowed a failed write by the time setClipEntry returns, so ask it
         // for the outcome rather than assume one: {cut} deletes what this copies.
-        if (clipboard is SafeClipboard) return clipboard.trySetClipEntry(entry)
-        clipboard.setClipEntry(entry)
+        if (target is SafeClipboard) return target.trySetClipEntry(entry)
+        target.setClipEntry(entry)
         return true
     }
 
@@ -679,6 +683,25 @@ class GameViewModel(
         // Only what is composed: a lazy list's off-screen lines are not selectable, which the
         // Compose API documents and we cannot work around from here.
         windowSelectionController.selectionFor(selectedWindow.value)?.selectAll()
+    }
+
+    /**
+     * Copies [windowName]'s selection for the story window menu, using the clipboard of the
+     * composition it was opened in. The menu names its window, so focus and the selected window
+     * do not decide the target.
+     */
+    suspend fun copyWindowSelection(
+        windowName: String,
+        clipboard: Clipboard,
+    ) {
+        val texts = windowSelectionController.selectionFor(windowName)?.selectedTexts.orEmpty()
+        if (texts.isEmpty()) return
+        copyToClipboard(texts.joinToString("\n"), clipboard)
+    }
+
+    /** Selects all of [windowName]'s composed rows, whichever window is selected or focused. */
+    fun selectAllInWindow(windowName: String) {
+        windowSelectionController.selectionFor(windowName)?.selectAll()
     }
 
     private val entryFocused = MutableStateFlow(false)

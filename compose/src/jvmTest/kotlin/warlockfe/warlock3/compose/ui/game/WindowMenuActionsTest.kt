@@ -1,11 +1,10 @@
 package warlockfe.warlock3.compose.ui.game
 
-import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.platform.NativeClipboard
-import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.Density
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +24,7 @@ import warlockfe.warlock3.compose.deleteTestDir
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.testAppContainer
+import warlockfe.warlock3.compose.ui.window.WindowSelection
 import warlockfe.warlock3.compose.util.LocalWindowMenuActions
 import warlockfe.warlock3.compose.util.WindowMenuActions
 import warlockfe.warlock3.compose.util.plainText
@@ -92,50 +92,35 @@ class WindowMenuActionsTest {
     }
 
     @Test
-    fun copyActionWritesTheEntrySelectionWhenTheEntryIsFocused() =
+    fun copyWindowSelectionUsesTheClickedWindowEvenWhenTheEntryIsFocused() =
         runContainerTest { container ->
             val vm = startViewModel(container)
             val clipboard = FakeClipboard()
-            vm.windowSelectionController.clipboard = clipboard
-            vm.entryTextState.setTextAndPlaceCursorAtEnd("hello world")
-            vm.entryTextState.edit { selection = TextRange(0, 5) }
+            vm.windowSelectionController.register("main", FakeSelection("other window"))
+            vm.windowSelectionController.register("story", FakeSelection("first", "second"))
             vm.setEntryFocused(true)
 
-            windowMenuActions(vm, this).copy()
+            windowMenuActions(vm, this).copy("story", clipboard)
             advanceUntilIdle()
 
-            assertEquals("hello", clipboard.entry?.plainText())
+            assertEquals("first\nsecond", clipboard.entry?.plainText())
             vm.close()
         }
 
     @Test
-    fun copyActionWritesNothingWithNoSelection() =
+    fun selectAllInWindowSelectsTheClickedWindowEvenWhenTheEntryIsFocused() =
         runContainerTest { container ->
             val vm = startViewModel(container)
-            val clipboard = FakeClipboard()
-            vm.windowSelectionController.clipboard = clipboard
-            vm.entryTextState.setTextAndPlaceCursorAtEnd("hello world")
-            vm.entryTextState.edit { selection = TextRange(5, 5) }
+            val target = FakeSelection()
+            val other = FakeSelection()
+            vm.windowSelectionController.register("main", other)
+            vm.windowSelectionController.register("story", target)
             vm.setEntryFocused(true)
 
-            windowMenuActions(vm, this).copy()
-            advanceUntilIdle()
+            windowMenuActions(vm, this).selectAll("story")
 
-            assertNull(clipboard.entry)
-            assertEquals(0, clipboard.writes)
-            vm.close()
-        }
-
-    @Test
-    fun selectAllActionSelectsTheFocusedEntry() =
-        runContainerTest { container ->
-            val vm = startViewModel(container)
-            vm.entryTextState.setTextAndPlaceCursorAtEnd("hello world")
-            vm.setEntryFocused(true)
-
-            windowMenuActions(vm, this).selectAll()
-
-            assertEquals(TextRange(0, "hello world".length), vm.entryTextState.selection)
+            assertEquals(1, target.selectAllCalls)
+            assertEquals(0, other.selectAllCalls)
             vm.close()
         }
 
@@ -179,6 +164,15 @@ class WindowMenuActionsTest {
             scene.close()
             thread.shutdown()
         }
+    }
+
+    private class FakeSelection(
+        vararg texts: String,
+    ) : WindowSelection {
+        override val selectedTexts: List<AnnotatedString> = texts.map { AnnotatedString(it) }
+        var selectAllCalls = 0
+
+        override fun selectAll() = run { selectAllCalls += 1 }
     }
 
     private class FakeClipboard : Clipboard {

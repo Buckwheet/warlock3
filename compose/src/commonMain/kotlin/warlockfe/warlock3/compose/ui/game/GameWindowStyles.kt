@@ -38,8 +38,8 @@ internal fun windowMenuActions(
     scope: CoroutineScope,
 ): WindowMenuActions =
     WindowMenuActions(
-        copy = { scope.launch { viewModel.copySelection() } },
-        selectAll = { viewModel.selectAll() },
+        copy = { windowName, clipboard -> scope.launch { viewModel.copyWindowSelection(windowName, clipboard) } },
+        selectAll = { windowName -> viewModel.selectAllInWindow(windowName) },
     )
 
 @Suppress("ktlint:compose:vm-forwarding-check")

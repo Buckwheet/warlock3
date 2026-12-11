@@ -1,5 +1,8 @@
 package warlockfe.warlock3.compose.ui.window
 
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.Clipboard
+import androidx.compose.ui.platform.NativeClipboard
 import warlockfe.warlock3.compose.util.ClearContextMenuItemKey
 import warlockfe.warlock3.compose.util.CloseContextMenuItemKey
 import warlockfe.warlock3.compose.util.CopyContextMenuItemKey
@@ -56,9 +59,11 @@ class StoryWindowMenuItemKeysTest {
 }
 
 class StoryWindowMenuItemsTest {
+    private val clipboard = NoopClipboard()
+
     private fun recordingActions(): Pair<WindowMenuActions, BooleanArray> {
         val called = booleanArrayOf(false, false)
-        val actions = WindowMenuActions(copy = { called[0] = true }, selectAll = { called[1] = true })
+        val actions = WindowMenuActions(copy = { _, _ -> called[0] = true }, selectAll = { called[1] = true })
         return actions to called
     }
 
@@ -66,7 +71,7 @@ class StoryWindowMenuItemsTest {
     fun copyItemInvokesActionAndCloses() {
         val (actions, called) = recordingActions()
         var closed = false
-        val items = storyWindowMenuItems(true, actions, true, {}, {}, {})
+        val items = storyWindowMenuItems(true, actions, "story", clipboard, true, {}, {}, {})
         val copy = items.first { it.key == CopyContextMenuItemKey }
         copy.onClick { closed = true }
         kotlin.test.assertTrue(called[0])
@@ -77,7 +82,7 @@ class StoryWindowMenuItemsTest {
     fun selectAllItemInvokesActionAndCloses() {
         val (actions, called) = recordingActions()
         var closed = false
-        val items = storyWindowMenuItems(false, actions, true, {}, {}, {})
+        val items = storyWindowMenuItems(false, actions, "story", clipboard, true, {}, {}, {})
         val selectAll = items.first { it.key == SelectAllContextMenuItemKey }
         selectAll.onClick { closed = true }
         kotlin.test.assertTrue(called[1])
@@ -86,7 +91,7 @@ class StoryWindowMenuItemsTest {
 
     @Test
     fun copyAndSelectAllAbsentWithoutActions() {
-        val items = storyWindowMenuItems(true, null, true, {}, {}, {})
+        val items = storyWindowMenuItems(true, null, "story", clipboard, true, {}, {}, {})
         kotlin.test.assertFalse(items.any { it.key == CopyContextMenuItemKey })
         kotlin.test.assertFalse(items.any { it.key == SelectAllContextMenuItemKey })
     }
@@ -94,7 +99,7 @@ class StoryWindowMenuItemsTest {
     @Test
     fun selectAllPresentWithActionsAndNoSelection() {
         val (actions, _) = recordingActions()
-        val items = storyWindowMenuItems(false, actions, true, {}, {}, {})
+        val items = storyWindowMenuItems(false, actions, "story", clipboard, true, {}, {}, {})
         kotlin.test.assertTrue(items.any { it.key == SelectAllContextMenuItemKey })
         kotlin.test.assertFalse(items.any { it.key == CopyContextMenuItemKey })
     }
@@ -103,10 +108,20 @@ class StoryWindowMenuItemsTest {
     fun closeItemInvokesCloseClickAndCloses() {
         var closed = false
         var closeClicked = false
-        val items = storyWindowMenuItems(false, null, true, {}, {}, { closeClicked = true })
+        val items = storyWindowMenuItems(false, null, "story", clipboard, true, {}, {}, { closeClicked = true })
         val close = items.first { it.key == CloseContextMenuItemKey }
         close.onClick { closed = true }
         kotlin.test.assertTrue(closeClicked)
         kotlin.test.assertTrue(closed)
     }
+}
+
+private class NoopClipboard : Clipboard {
+    override suspend fun getClipEntry(): ClipEntry? = null
+
+    override suspend fun setClipEntry(clipEntry: ClipEntry?) {}
+
+    @Suppress("OVERRIDE_DEPRECATION")
+    override val nativeClipboard: NativeClipboard
+        get() = Any() as NativeClipboard
 }
