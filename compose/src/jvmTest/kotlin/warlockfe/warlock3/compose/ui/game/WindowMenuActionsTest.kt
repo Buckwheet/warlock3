@@ -1,10 +1,12 @@
 package warlockfe.warlock3.compose.ui.game
 
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.platform.NativeClipboard
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.unit.Density
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -98,12 +100,17 @@ class WindowMenuActionsTest {
             val clipboard = FakeClipboard()
             vm.windowSelectionController.register("main", FakeSelection("other window"))
             vm.windowSelectionController.register("story", FakeSelection("first", "second"))
+            vm.entryTextState.setTextAndPlaceCursorAtEnd("entry text")
+            vm.entryTextState.edit { selection = TextRange(0, "entry text".length) }
             vm.setEntryFocused(true)
 
             windowMenuActions(vm, this).copy("story", clipboard)
             advanceUntilIdle()
 
+            // The entry has a live selection, so a Copy that still prioritizes the focused entry
+            // would write "entry text" here instead of the clicked window's lines.
             assertEquals("first\nsecond", clipboard.entry?.plainText())
+            assertEquals(1, clipboard.writes)
             vm.close()
         }
 
