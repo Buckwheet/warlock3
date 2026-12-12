@@ -48,7 +48,7 @@ fun GameWindowStyles(
     viewModel: GameViewModel,
     content: @Composable () -> Unit,
 ) {
-    val presets by viewModel.presets.collectAsState(emptyMap())
+    val presets by viewModel.presets.collectAsState()
     val baseStyle by viewModel.baseStyle.collectAsState()
     val panelFont by viewModel.panelFont.collectAsState()
     val panelScale by viewModel.panelScale.collectAsState()

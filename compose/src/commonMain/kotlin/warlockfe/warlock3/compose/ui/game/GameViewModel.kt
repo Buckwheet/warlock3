@@ -237,12 +237,17 @@ class GameViewModel(
                 initialValue = emptyMap(),
             )
 
-    val openWindows =
-        windowSettings.map { currentWindowSettings ->
-            currentWindowSettings.mapNotNull { entity ->
-                entity.takeIf { it.open }?.name
-            }
-        }
+    val openWindows: StateFlow<List<String>> =
+        windowSettings
+            .map { currentWindowSettings ->
+                currentWindowSettings.mapNotNull { entity ->
+                    entity.takeIf { it.open }?.name
+                }
+            }.stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.Eagerly,
+                initialValue = emptyList(),
+            )
 
     val windows = client.windowInfo
 
@@ -462,6 +467,9 @@ class GameViewModel(
     suspend fun awaitWindowsRestored() {
         gameWindows.awaitRestored()
     }
+
+    /** Whether the character's saved windows have already been loaded into the docks. */
+    val isWindowsRestored: Boolean get() = gameWindows.isRestored
 
     // Subscribes before the constructor returns, on whatever thread builds this view model. The
     // client's eventFlow has no replay, so an event emitted before this collector is registered is

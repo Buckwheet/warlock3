@@ -18,6 +18,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
@@ -48,8 +49,10 @@ import com.seanproctor.docking.state.DockingEvent
 import com.seanproctor.docking.state.DockingSettings
 import com.seanproctor.docking.state.EmptyAnchorVisibility
 import com.seanproctor.docking.ui.platformDockCapabilities
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
@@ -65,6 +68,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -207,6 +211,27 @@ data class OpenGameWindow(
 }
 
 /**
+ * The windows keyed by name, as the dockable specs' lambdas (title, actions, content) read them.
+ *
+ * Seeded from [openWindows] in the same composition that creates it, not only from the side effect
+ * below: a tab that has just mounted reads this map for its windows' titles and bodies on its first
+ * frame, before any effect has run, and an empty map there is a frame of blank windows.
+ */
+@Composable
+internal fun rememberWindowsByName(openWindows: Map<String, OpenGameWindow>): SnapshotStateMap<String, OpenGameWindow> {
+    val windowsByName = remember { mutableStateMapOf<String, OpenGameWindow>().apply { putAll(openWindows) } }
+    SideEffect {
+        windowsByName.keys.retainAll(openWindows.keys)
+        openWindows.forEach { (name, window) ->
+            if (windowsByName[name] != window) {
+                windowsByName[name] = window
+            }
+        }
+    }
+    return windowsByName
+}
+
+/**
  * The docking layout for a game connection, bridging [GameViewModel]'s window state into a
  * compose-docking [DockState].
  *
@@ -258,21 +283,10 @@ fun rememberGameDockState(
     fun liveOpenWindows(): Map<String, OpenGameWindow> =
         openGameWindows(viewModel.mainWindowUiState.value, viewModel.windowUiStates.value, currentMirrors.value)
 
-    // Snapshot-state mirror read by the dockable specs' lambdas (title, actions, content), so a
-    // registered dockable keeps rendering the live ui state without re-registration.
-    val windowsByName = remember { mutableStateMapOf<String, OpenGameWindow>() }
+    val windowsByName = rememberWindowsByName(openWindows)
 
-    // Where windows were when they were closed, so reopening puts them back. Held here rather than
-    // inside reconcile so it outlives the pass that filled it.
-    val spots = remember { DockSpotMemory() }
-    SideEffect {
-        windowsByName.keys.retainAll(openWindows.keys)
-        openWindows.forEach { (name, window) ->
-            if (windowsByName[name] != window) {
-                windowsByName[name] = window
-            }
-        }
-    }
+    // Where windows were when they were closed; held on the store so pending edits survive tab switches.
+    val spots = viewModel.dockLayout.spots
 
     val currentTrailingActions by rememberUpdatedState(trailingActions)
     val currentWindowContent by rememberUpdatedState(windowContent)
@@ -366,10 +380,27 @@ fun rememberGameDockState(
         )
     }
 
+    // Main carries no anchor: it belongs to no area, and a carrier would stop the center's
+    // placeholder from ever being restored. Register it in the composition that creates the state,
+    // not from an effect: the dock renderer looks the spec up on its first pass, before effects
+    // run, and an effect-registered main leaves that first frame with nothing to draw. A
+    // recomposition keeps the remembered registration; the effect owns only its removal.
+    remember(state) { registerWindow(MAIN_WINDOW_NAME, anchor = null) }
+
+    // On a remount with a cached layout and restored windows, apply the cache synchronously so
+    // frame 1 renders it without a flash. Uncached windows wait for the background spots read.
+    val preRestore =
+        remember(state) {
+            cachedLayout?.takeIf { viewModel.connectedCharacterId.value != null && viewModel.isWindowsRestored }?.let { cached ->
+                openWindows
+                    .filterKeys { it in persistedNames(cached) }
+                    .also {
+                        applyRestoredLayout(state, saved = null, it, ::registerWindow, spots, currentMirrorOrder, cached)
+                    }.keys
+            }
+        }
+
     DisposableEffect(state) {
-        // Main carries no anchor: it belongs to no area, and a carrier would stop the center's
-        // placeholder from ever being restored.
-        registerWindow(MAIN_WINDOW_NAME, anchor = null)
         onDispose {
             state.registry.unregister(DockableId(MAIN_WINDOW_NAME))
         }
@@ -385,35 +416,87 @@ fun rememberGameDockState(
 
     LaunchedEffect(state, viewModel) {
         val restoreFinished = CompletableDeferred<Unit>()
+        // Completes when spots read finishes; writes stay gated on spotsMerged until a read succeeds.
+        val spotsReady = CompletableDeferred<Unit>()
+        if (viewModel.dockLayout.spotsMerged) spotsReady.complete(Unit)
+
+        fun recordLayout() = viewModel.dockLayout.recordLayout { DockingPersistence.encode(state.captureLayout().withoutMirrors()) }
+
+        fun recordSpots() {
+            if (viewModel.dockLayout.spotsMerged && spots.isDirty()) {
+                viewModel.dockLayout.recordSpots(spots.hasSpent) { dockSpotsToSave(spots) }
+            }
+        }
+
+        // Read and merge only: the caller signals readiness on return and persists separately.
+        suspend fun mergeStoredSpots(): Boolean {
+            if (viewModel.dockLayout.spotsMerged) return false
+            val stored = readDockState { viewModel.dockLayout.loadSpots() }
+            return stored.isSuccess && viewModel.dockLayout.mergeSpots(stored.getOrNull())
+        }
+
+        suspend fun saveSpots() {
+            recordSpots()
+            viewModel.dockLayout.flush()
+        }
+        var spotsRead: Job? = null
+        var reconciledOpenWindows: Set<String>? = preRestore
         coroutineScope {
             // Restore the saved arrangement once the character is known, however long
             // identification takes, and keep every later change saved. A session that never
             // identifies a character has nothing to restore from or save under.
             launch {
-                viewModel.connectedCharacterId.filterNotNull().first()
-                // The view model restores the character's open windows off that same emission, and
-                // nothing orders the two. Wait for its list before reconciling: the reconcile below
-                // undocks every window the saved arrangement names that is not open, so running it
-                // against a list that has not been filled in yet throws the arrangement away and
-                // then saves the wreckage over it a second later. Bounded like the gate below, so a
-                // restore that never finishes cannot strand the layout unrestored.
-                if (withTimeoutOrNull(CHARACTER_WAIT) { viewModel.awaitWindowsRestored() } == null) {
-                    Logger.w { "Window restore still running after $CHARACTER_WAIT; docking against it" }
+                if (preRestore != null) {
+                    restoreFinished.complete(Unit)
+                    if (!spotsReady.isCompleted) {
+                        spotsRead =
+                            launch {
+                                val merged = mergeStoredSpots()
+                                // Placeable now; the write runs on its own so it cannot hold the window up.
+                                spotsReady.complete(Unit)
+                                val open = liveOpenWindows()
+                                if (isActive && (open.keys != reconciledOpenWindows || open.keys != state.dockedNames())) {
+                                    reconcile(state, open, ::registerWindow, spots, currentMirrorOrder)
+                                    reconciledOpenWindows = open.keys
+                                    recordLayout()
+                                    recordSpots()
+                                }
+                                if (merged) launch { saveSpots() }
+                            }
+                    }
+                } else {
+                    viewModel.connectedCharacterId.filterNotNull().first()
+                    // The view model restores the character's open windows off that same emission, and
+                    // nothing orders the two. Wait for its list before reconciling: the reconcile below
+                    // undocks every window the saved arrangement names that is not open, so running it
+                    // against a list that has not been filled in yet throws the arrangement away and
+                    // then saves the wreckage over it a second later. Bounded like the gate below, so a
+                    // restore that never finishes cannot strand the layout unrestored.
+                    if (withTimeoutOrNull(CHARACTER_WAIT) { viewModel.awaitWindowsRestored() } == null) {
+                        Logger.w { "Window restore still running after $CHARACTER_WAIT; docking against it" }
+                    }
+                    val saved = loadSavedLayout({ viewModel.dockLayout.loadLayout() }, cachedLayout)
+                    // Before the restore, so the reconcile inside it can already put a window the
+                    // character closed in an earlier session back where they left it.
+                    if (!spotsReady.isCompleted) {
+                        mergeStoredSpots()
+                        spotsReady.complete(Unit)
+                    }
+                    applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder, cachedLayout)
+                    if (spots.isDirty()) {
+                        recordLayout()
+                        launch { saveSpots() }
+                    }
+                    restoreFinished.complete(Unit)
                 }
-                val saved = loadSavedLayout({ viewModel.dockLayout.loadLayout() }, cachedLayout)
-                // Before the restore, so the reconcile inside it can already put a window the
-                // character closed in an earlier session back where they left it.
-                spots.restore(runCatching { viewModel.dockLayout.loadSpots() }.getOrNull())
-                applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder, cachedLayout)
-                restoreFinished.complete(Unit)
                 // Record every change right away and save on a debounce: the view model saves what is
                 // recorded when the game closes, so a change made just before is not lost. Only the
                 // save encodes the layout, not each change.
                 snapshotFlow { state.layout }
                     .drop(1)
                     .onEach {
-                        viewModel.dockLayout.recordLayout { DockingPersistence.encode(state.captureLayout().withoutMirrors()) }
-                        viewModel.dockLayout.recordSpots { dockSpotsToSave(spots) }
+                        recordLayout()
+                        recordSpots()
                     }.recordMirrorsAndFlush(
                         current = { state.layout },
                         mirrors = { currentMirrors.value },
@@ -432,25 +515,43 @@ fun rememberGameDockState(
                             },
                         flush = { viewModel.dockLayout.flush() },
                         capture = { currentOnCacheLayout(state.layoutToCache()) },
+                        onExit = {
+                            spotsRead?.join()
+                            if (spots.isDirty() && (mergeStoredSpots() || viewModel.dockLayout.spotsMerged)) recordSpots()
+                        },
                     )
             }
             // Hold the first layout pass for the restore, so early windows do not flash into
             // default spots only to be replaced - but only for a bounded moment, so a session
             // whose character is identified slowly (or never) still lays out. A restore landing
-            // after the timeout reconciles again above.
+            // after the timeout reconciles again above; skip when restore already reconciled.
             launch {
-                withTimeoutOrNull(CHARACTER_WAIT) { restoreFinished.await() }
-                reconcile(state, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder)
+                if (withTimeoutOrNull(CHARACTER_WAIT) { restoreFinished.await() } == null) {
+                    reconcile(state, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder)
+                }
                 merge(
-                    snapshotFlow { currentOpenWindows.value }.map { },
+                    snapshotFlow { currentOpenWindows.value }.map { it.keys },
                     // A drop can re-dock a window the game closed mid-drag; a Docked event is the
                     // only signal (the open set did not change), so reconcile on those too.
                     state.events
                         .filterIsInstance<DockingEvent.Docked>()
                         .filter { !it.isTemporary }
-                        .map { },
-                ).collect {
-                    reconcile(state, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder)
+                        .map { null },
+                ).collect { openNames ->
+                    val open = liveOpenWindows()
+                    val placeable =
+                        if (preRestore != null && !spotsReady.isCompleted) open.filterKeys { it in preRestore } else open
+                    // Chrome undocks at once, so unchanged names do not prove the live dock still holds them.
+                    if (openNames != null && preRestore != null &&
+                        placeable.keys == reconciledOpenWindows && placeable.keys == state.dockedNames()
+                    ) {
+                        return@collect
+                    }
+                    val before = state.layout
+                    reconcile(state, placeable, ::registerWindow, spots, currentMirrorOrder)
+                    if (preRestore != null) reconciledOpenWindows = placeable.keys
+                    if (state.layout != before) recordLayout()
+                    recordSpots()
                 }
             }
             // A detached window's own close button is the OS one, which drops the window's contents
@@ -569,6 +670,7 @@ internal suspend fun Flow<DockLayout>.recordMirrorsAndFlush(
     order: MirrorOrder,
     flush: suspend () -> Unit,
     capture: () -> Unit = {},
+    onExit: suspend () -> Unit = {},
 ) {
     try {
         debounce(1.seconds).collect { layout ->
@@ -581,7 +683,10 @@ internal suspend fun Flow<DockLayout>.recordMirrorsAndFlush(
         recordMirrorOrder(current(), mirrors(), order)
         recordMirrorSpots(current(), mirrors(), order)
         capture()
-        withContext(NonCancellable) { flush() }
+        withContext(NonCancellable) {
+            onExit()
+            flush()
+        }
     }
 }
 
@@ -1006,7 +1111,11 @@ internal fun DockState.layoutToCache(): PersistedApplicationLayout = captureLayo
 internal suspend fun loadSavedLayout(
     loadLayout: suspend () -> String?,
     cachedLayout: PersistedApplicationLayout?,
-): String? = if (cachedLayout == null) runCatching { loadLayout() }.getOrNull() else null
+): String? = if (cachedLayout == null) readDockState(loadLayout).getOrNull() else null
+
+/** [block]'s result, or failure when it throws; cancellation rethrows so an unmounted tab cannot publish. */
+private suspend fun <T> readDockState(block: suspend () -> T): Result<T> =
+    runCatching { block() }.onFailure { if (it is CancellationException) throw it }
 
 /**
  * Where closed windows were, saved alongside the character's arrangement.
@@ -1018,7 +1127,10 @@ internal suspend fun loadSavedLayout(
  */
 internal class DockSpotMemory {
     private val spots = mutableMapOf<String, RememberedSpot>()
+    private val touched = mutableSetOf<String>()
     private var dirty = false
+    var hasSpent = false
+        private set
 
     /**
      * Records where [name] was. A null [spot] means "nothing worth recording", which is not the same
@@ -1030,6 +1142,7 @@ internal class DockSpotMemory {
         spot: RememberedSpot?,
     ) {
         if (spot == null) return
+        touched += name
         if (spots[name] != spot) dirty = true
         // Re-inserted rather than replaced, so the map runs least- to most-recently recorded and
         // [trim] drops whichever nobody has touched in longest.
@@ -1050,7 +1163,13 @@ internal class DockSpotMemory {
     fun peek(name: String): RememberedSpot? = spots[name]
 
     /** Spends a spot: it is good for the reopen that follows the close it came from, and no more. */
-    fun spend(name: String): RememberedSpot? = spots.remove(name)?.also { dirty = true }
+    fun spend(name: String): RememberedSpot? {
+        touched += name
+        return spots.remove(name)?.also {
+            dirty = true
+            hasSpent = true
+        }
+    }
 
     /**
      * Puts [spot] in as [name]'s remembered spot without marking anything changed. A seed is a copy of a
@@ -1067,6 +1186,7 @@ internal class DockSpotMemory {
 
     fun encode(): String {
         dirty = false
+        hasSpent = false
         return json.encodeToString(spots.mapValues { it.value.toStored() })
     }
 
@@ -1082,7 +1202,7 @@ internal class DockSpotMemory {
                 .onFailure { Logger.w(it) { "Discarding unreadable dock spots" } }
                 .getOrNull() ?: return
         entries.forEach { (name, element) ->
-            if (name in spots) return@forEach
+            if (name in spots || name in touched) return@forEach
             runCatching { json.decodeFromJsonElement<StoredSpot>(element).toSpot() }
                 .onSuccess { spot ->
                     spot?.let {
@@ -1469,6 +1589,9 @@ private fun dockedIds(layout: DockLayout): List<DockableId> =
             window.allTrees.flatMap { it.dockableIds() }
         }.distinct()
 
+/** What the dock actually holds right now, to compare against the open names a reconcile is given. */
+private fun DockState.dockedNames(): Set<String> = dockedIds(layout).mapTo(mutableSetOf()) { it.value }
+
 private fun DockNode.dockableIds(): List<DockableId> =
     when (this) {
         is DockNode.Leaf -> listOf(dockableId)
@@ -1532,6 +1655,21 @@ internal fun MirroredWindowContent(
 
 /** Mirror windows never reach the saved layout: a closed mirror must not come back as a placeholder after restart. */
 private fun PersistedApplicationLayout.withoutMirrors() = copy(windows = windows.mapNotNull { it.withoutMirrors() })
+
+/** The windows [layout] carries a place for; one it does not name waits for the spots read to place it. */
+private fun persistedNames(layout: PersistedApplicationLayout): Set<String> =
+    layout.windows
+        .flatMap { listOfNotNull(it.root, it.maximizedSavedRoot) }
+        .flatMap { it.dockableNames() }
+        .toSet()
+
+private fun PersistedNode.dockableNames(): List<String> =
+    when (this) {
+        is PersistedNode.Leaf -> listOf(dockableId)
+        is PersistedNode.Tabs -> tabs.flatMap { it.dockableNames() }
+        is PersistedNode.Split -> first.dockableNames() + second.dockableNames()
+        is PersistedNode.Anchor -> emptyList()
+    }
 
 private fun PersistedWindow.withoutMirrors(): PersistedWindow? {
     val newRoot = root?.withoutMirrors()
