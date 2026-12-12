@@ -7,7 +7,7 @@ import warlockfe.warlock3.core.prefs.repositories.MacroRepository
 
 // Bump this and tag new entries in [defaultGlobalMacros] with the new number whenever defaults are
 // added, so existing users get them on upgrade (see [seedAndMigrateDefaultMacros]).
-const val MACRO_DEFAULTS_VERSION = 4
+const val MACRO_DEFAULTS_VERSION = 5
 
 data class DefaultMacro(
     val keyCombo: MacroKeyCombo,
@@ -55,10 +55,24 @@ val defaultGlobalMacros: List<DefaultMacro> =
         DefaultMacro(MacroKeyCombo(Key.A.keyCode, ctrl = true), "{SelectAll}", 4),
     )
 
+// Apple platforms use Command, not Control, for the standard clipboard shortcuts. The Ctrl bindings
+// above stay everywhere, so nobody loses a binding they are used to.
+private val appleDefaultMacros =
+    listOf(
+        DefaultMacro(MacroKeyCombo(Key.C.keyCode, meta = true), "{Copy}", 5),
+        DefaultMacro(MacroKeyCombo(Key.V.keyCode, meta = true), "{Paste}", 5),
+        DefaultMacro(MacroKeyCombo(Key.X.keyCode, meta = true), "{Cut}", 5),
+        DefaultMacro(MacroKeyCombo(Key.A.keyCode, meta = true), "{SelectAll}", 5),
+    )
+
+/** The default set for one platform: [defaultGlobalMacros], plus the Command-key clipboard bindings on Apple. */
+internal fun defaultGlobalMacrosFor(isApple: Boolean = isApplePlatform()): List<DefaultMacro> =
+    if (isApple) defaultGlobalMacros + appleDefaultMacros else defaultGlobalMacros
+
 /** Seeds the full current default set, but only when no global macros exist (used by reset-to-defaults). */
-suspend fun MacroRepository.insertDefaultMacrosIfNeeded() {
+suspend fun MacroRepository.insertDefaultMacrosIfNeeded(isApple: Boolean = isApplePlatform()) {
     if (getGlobalCount() == 0) {
-        defaultGlobalMacros.forEach { put("global", it.keyCombo, it.action) }
+        defaultGlobalMacrosFor(isApple).forEach { put("global", it.keyCombo, it.action) }
     }
 }
 
@@ -71,10 +85,13 @@ suspend fun MacroRepository.insertDefaultMacrosIfNeeded() {
  * (they can delete it again) than leave them without one. Once the marker is recorded, later runs add
  * only defaults newer than it. Run once at startup.
  */
-suspend fun MacroRepository.seedAndMigrateDefaultMacros(clientSettings: ClientSettingRepository) {
+suspend fun MacroRepository.seedAndMigrateDefaultMacros(
+    clientSettings: ClientSettingRepository,
+    isApple: Boolean = isApplePlatform(),
+) {
     val baseline = clientSettings.getMacroDefaultsVersion() ?: 0
     addMissingGlobalMacros(
-        defaultGlobalMacros.filter { it.sinceVersion > baseline }.map { it.keyCombo to it.action },
+        defaultGlobalMacrosFor(isApple).filter { it.sinceVersion > baseline }.map { it.keyCombo to it.action },
     )
     clientSettings.putMacroDefaultsVersion(MACRO_DEFAULTS_VERSION)
 }

@@ -57,6 +57,22 @@ class DefaultMacroMigrationTest {
     private val ctrlR = MacroKeyCombo(Key.R.keyCode, ctrl = true)
     private val ctrlShiftR = MacroKeyCombo(Key.R.keyCode, ctrl = true, shift = true)
 
+    private val ctrlClipboardBindings =
+        mapOf(
+            MacroKeyCombo(Key.C.keyCode, ctrl = true) to "{Copy}",
+            MacroKeyCombo(Key.V.keyCode, ctrl = true) to "{Paste}",
+            MacroKeyCombo(Key.X.keyCode, ctrl = true) to "{Cut}",
+            MacroKeyCombo(Key.A.keyCode, ctrl = true) to "{SelectAll}",
+        )
+
+    private val metaClipboardBindings =
+        mapOf(
+            MacroKeyCombo(Key.C.keyCode, meta = true) to "{Copy}",
+            MacroKeyCombo(Key.V.keyCode, meta = true) to "{Paste}",
+            MacroKeyCombo(Key.X.keyCode, meta = true) to "{Cut}",
+            MacroKeyCombo(Key.A.keyCode, meta = true) to "{SelectAll}",
+        )
+
     @Test
     fun freshInstall_seedsAllDefaults_andSetsMarker() =
         runBlocking {
@@ -65,7 +81,7 @@ class DefaultMacroMigrationTest {
             val repo = newMacroRepo(characterStore)
             val settings = newClientSettings(clientStore)
 
-            repo.seedAndMigrateDefaultMacros(settings)
+            repo.seedAndMigrateDefaultMacros(settings, isApple = false)
 
             val combos =
                 repo
@@ -73,8 +89,9 @@ class DefaultMacroMigrationTest {
                     .first()
                     .map { it.keyCombo }
                     .toSet()
-            assertTrue(defaultGlobalMacros.all { it.keyCombo in combos }, "all defaults should be seeded")
-            assertEquals(defaultGlobalMacros.size, combos.size, "no extra or collapsed bindings")
+            val defaults = defaultGlobalMacrosFor(isApple = false)
+            assertTrue(defaults.all { it.keyCombo in combos }, "all defaults should be seeded")
+            assertEquals(defaults.size, combos.size, "no extra or collapsed bindings")
             assertEquals(MACRO_DEFAULTS_VERSION, settings.getMacroDefaultsVersion())
         }
 
@@ -94,7 +111,7 @@ class DefaultMacroMigrationTest {
             repo.put("global", MacroKeyCombo(Key.NumPad2.keyCode), "\\xs\\r\\?")
             assertNull(settings.getMacroDefaultsVersion())
 
-            repo.seedAndMigrateDefaultMacros(settings)
+            repo.seedAndMigrateDefaultMacros(settings, isApple = false)
 
             val combos =
                 repo
@@ -102,7 +119,7 @@ class DefaultMacroMigrationTest {
                     .first()
                     .map { it.keyCombo }
                     .toSet()
-            assertTrue(defaultGlobalMacros.all { it.keyCombo in combos }, "every default is backfilled")
+            assertTrue(defaultGlobalMacrosFor(isApple = false).all { it.keyCombo in combos }, "every default is backfilled")
             assertEquals(MACRO_DEFAULTS_VERSION, settings.getMacroDefaultsVersion())
         }
 
@@ -118,14 +135,14 @@ class DefaultMacroMigrationTest {
             repo.put("global", MacroKeyCombo(Key.DirectionUp.keyCode), "{HistoryPrev}")
             repo.put("global", ctrlR, "custom action")
 
-            repo.seedAndMigrateDefaultMacros(settings)
+            repo.seedAndMigrateDefaultMacros(settings, isApple = false)
 
             val macros = repo.observeGlobalMacros().first()
             assertEquals("custom action", macros.first { it.keyCombo == ctrlR }.action, "user binding wins")
             assertTrue(macros.any { it.keyCombo == ctrlShiftR }, "the other new default is still added")
         }
 
-    // A user already on the previous version gets only the newly introduced bindings, not a
+    // A user already past the older waves gets only the bindings introduced since, not a
     // re-seeding of everything they have pruned since.
     @Test
     fun upgradeFromPreviousVersion_addsOnlyTheNewWindowMacros() =
@@ -136,9 +153,10 @@ class DefaultMacroMigrationTest {
             val settings = newClientSettings(clientStore)
 
             repo.put("global", MacroKeyCombo(Key.DirectionUp.keyCode), "{HistoryPrev}")
-            settings.putMacroDefaultsVersion(MACRO_DEFAULTS_VERSION - 1)
+            // Version 3 is the state before the Ctrl clipboard bindings were introduced.
+            settings.putMacroDefaultsVersion(3)
 
-            repo.seedAndMigrateDefaultMacros(settings)
+            repo.seedAndMigrateDefaultMacros(settings, isApple = false)
 
             val macros = repo.observeGlobalMacros().first()
             val actions = macros.associate { it.keyCombo to it.action }
@@ -161,9 +179,10 @@ class DefaultMacroMigrationTest {
 
             val ctrlC = MacroKeyCombo(Key.C.keyCode, ctrl = true)
             repo.put("global", ctrlC, "\\xassess\\r")
-            settings.putMacroDefaultsVersion(MACRO_DEFAULTS_VERSION - 1)
+            // Version 3 is the state before the Ctrl clipboard bindings were introduced.
+            settings.putMacroDefaultsVersion(3)
 
-            repo.seedAndMigrateDefaultMacros(settings)
+            repo.seedAndMigrateDefaultMacros(settings, isApple = false)
 
             val macros = repo.observeGlobalMacros().first()
             val actions = macros.associate { it.keyCombo to it.action }
@@ -186,7 +205,7 @@ class DefaultMacroMigrationTest {
             repo.put("global", MacroKeyCombo(Key.DirectionUp.keyCode), "{HistoryPrev}")
             settings.putMacroDefaultsVersion(MACRO_DEFAULTS_VERSION)
 
-            repo.seedAndMigrateDefaultMacros(settings)
+            repo.seedAndMigrateDefaultMacros(settings, isApple = false)
 
             val combos =
                 repo
@@ -195,6 +214,63 @@ class DefaultMacroMigrationTest {
                     .map { it.keyCombo }
                     .toSet()
             assertFalse(ctrlR in combos, "a deleted default must not return once the marker is current")
+        }
+
+    @Test
+    fun appleFreshInstall_seedsCommandClipboardDefaults() =
+        runBlocking {
+            val characterStore = CharacterConfigStore(configDir, fs).also { it.load() }
+            val clientStore = ClientConfigStore(configDir, fs).also { it.load() }
+            val repo = newMacroRepo(characterStore)
+            val settings = newClientSettings(clientStore)
+
+            repo.seedAndMigrateDefaultMacros(settings, isApple = true)
+
+            val actions = repo.observeGlobalMacros().first().associate { it.keyCombo to it.action }
+            assertEquals(metaClipboardBindings, actions.filterKeys { it.meta }, "Cmd C/V/X/A are seeded on Apple")
+            val appleClipboardDefaults = defaultGlobalMacrosFor(isApple = true).filter { it.keyCombo.meta }
+            assertEquals(metaClipboardBindings.size, appleClipboardDefaults.size, "exactly the four Cmd clipboard bindings")
+            assertEquals(setOf(5), appleClipboardDefaults.map { it.sinceVersion }.toSet(), "introduced in version 5")
+            assertEquals(defaultGlobalMacrosFor(isApple = true).size, actions.size, "no extra or collapsed bindings")
+            assertEquals(5, settings.getMacroDefaultsVersion())
+        }
+
+    @Test
+    fun appleUpgradeFromVersion4_addsCommandClipboardDefaults() =
+        runBlocking {
+            val characterStore = CharacterConfigStore(configDir, fs).also { it.load() }
+            val clientStore = ClientConfigStore(configDir, fs).also { it.load() }
+            val repo = newMacroRepo(characterStore)
+            val settings = newClientSettings(clientStore)
+
+            // A user who is already past the version 4 wave (Ctrl clipboard bindings) but has not
+            // seen the Apple ones.
+            repo.put("global", MacroKeyCombo(Key.DirectionUp.keyCode), "{HistoryPrev}")
+            settings.putMacroDefaultsVersion(4)
+
+            repo.seedAndMigrateDefaultMacros(settings, isApple = true)
+
+            val actions = repo.observeGlobalMacros().first().associate { it.keyCombo to it.action }
+            assertEquals(metaClipboardBindings, actions.filterKeys { it.meta }, "Cmd C/V/X/A arrive on upgrade")
+            assertTrue(ctrlClipboardBindings.keys.none { it in actions }, "nothing from the version 4 wave is re-added")
+            assertEquals(5, settings.getMacroDefaultsVersion())
+        }
+
+    @Test
+    fun nonAppleDefaults_doNotAddCommandClipboardBindings() =
+        runBlocking {
+            val characterStore = CharacterConfigStore(configDir, fs).also { it.load() }
+            val clientStore = ClientConfigStore(configDir, fs).also { it.load() }
+            val repo = newMacroRepo(characterStore)
+            val settings = newClientSettings(clientStore)
+
+            repo.seedAndMigrateDefaultMacros(settings, isApple = false)
+
+            val actions = repo.observeGlobalMacros().first().associate { it.keyCombo to it.action }
+            assertTrue(actions.keys.none { it.meta }, "no Command bindings on Windows/Linux/Android")
+            assertEquals(ctrlClipboardBindings, actions.filterKeys { it in ctrlClipboardBindings.keys }, "Ctrl bindings remain")
+            assertEquals(defaultGlobalMacrosFor(isApple = false).size, actions.size, "the non-Apple set is unchanged")
+            assertEquals(5, settings.getMacroDefaultsVersion())
         }
 }
 
