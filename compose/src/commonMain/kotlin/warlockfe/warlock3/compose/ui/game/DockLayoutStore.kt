@@ -3,6 +3,9 @@ package warlockfe.warlock3.compose.ui.game
 import kotlinx.coroutines.flow.StateFlow
 import warlockfe.warlock3.compose.util.LatestValueWriter
 import warlockfe.warlock3.core.prefs.repositories.CharacterSettingsRepository
+import kotlin.concurrent.atomics.AtomicLong
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.concurrent.atomics.incrementAndFetch
 
 // The compose-docking layout JSON for this character, one blob per character. Written debounced on
 // every layout change; a window it does not know yet docks at its game-announced location.
@@ -23,19 +26,29 @@ const val DOCK_SPOTS_KEY = "dockSpots"
  * has not gotten to: an arrangement changed within a second of quitting would otherwise never reach
  * the database, the composition being torn down first.
  */
+@OptIn(ExperimentalAtomicApi::class)
 internal class DockLayoutStore(
     private val characterId: StateFlow<String?>,
     private val characterSettingsRepository: CharacterSettingsRepository,
 ) {
+    private val layoutSeq = AtomicLong(0L)
+    private val committedLayoutSeq = AtomicLong(0L)
+    private val requiredLayoutSeq = AtomicLong(0L)
+
     // These hold how to encode the latest layout and spots rather than the JSON itself: the layout
     // changes every frame of a drag, and only the encoding the debounce or the close gets to is
     // worth making. Each encoding is made at most once, so a save that fails retries the same JSON:
     // encoding the spots marks them saved, and a second encoding would find nothing to save. The
     // spots encode to null when nothing changed since they were last saved.
-    private val layoutWriter = LatestValueWriter<Lazy<String>> { save(DOCK_LAYOUT_KEY, it.value) }
+    private val layoutWriter =
+        LatestValueWriter<Pair<Long, Lazy<String>>> { (rev, json) ->
+            save(DOCK_LAYOUT_KEY, json.value)
+            committedLayoutSeq.store(rev)
+        }
 
     // Saved on the same beat as the arrangement, and for the same reason.
-    private val spotsWriter = LatestValueWriter<Lazy<String?>> { spots -> spots.value?.let { save(DOCK_SPOTS_KEY, it) } }
+    private val spotsWriter =
+        LatestValueWriter<Pair<Long, Lazy<String?>>> { (_, spots) -> spots.value?.let { save(DOCK_SPOTS_KEY, it) } }
 
     // Held on the store so pending edits survive rapid tab switches.
     internal val spots = DockSpotMemory()
@@ -61,7 +74,7 @@ internal class DockLayoutStore(
 
     /** The saved closed-window spots, or null when none have been saved yet; see [loadLayout]. */
     suspend fun loadSpots(): String? {
-        spotsWriter.flush()
+        spotsWriter.flushIf { committedLayoutSeq.load() >= it.first }
         return load(DOCK_SPOTS_KEY)
     }
 
@@ -71,21 +84,33 @@ internal class DockLayoutStore(
      * has not reached yet is still saved when the game closes.
      */
     fun recordLayout(encode: () -> String) {
-        layoutWriter.record(lazy(encode))
+        layoutWriter.record(layoutSeq.incrementAndFetch() to lazy(encode))
     }
 
     /**
      * Records how to [encode] where closed windows were, or null when that has not changed, so
-     * reopening puts them back in a later session too.
+     * reopening puts them back in a later session too. When [requireCommittedLayout] is true,
+     * the removal is held until the latest recorded layout revision commits.
      */
-    fun recordSpots(encode: () -> String?) {
-        spotsWriter.record(lazy(encode))
+    fun recordSpots(
+        requireCommittedLayout: Boolean = false,
+        encode: () -> String?,
+    ) {
+        if (requireCommittedLayout) {
+            val target = layoutSeq.load()
+            do {
+                val current = requiredLayoutSeq.load()
+            } while (current < target && !requiredLayoutSeq.compareAndSet(current, target))
+        }
+        spotsWriter.record(requiredLayoutSeq.load() to lazy(encode))
     }
 
     /** Saves the layout and spots recorded since they were last saved. */
     suspend fun flush() {
-        layoutWriter.flush()
-        spotsWriter.flush()
+        while (true) {
+            layoutWriter.flush()
+            if (spotsWriter.flushIf { committedLayoutSeq.load() >= it.first }) return
+        }
     }
 
     private suspend fun load(key: String): String? =

@@ -420,13 +420,11 @@ fun rememberGameDockState(
         val spotsReady = CompletableDeferred<Unit>()
         if (viewModel.dockLayout.spotsMerged) spotsReady.complete(Unit)
 
-        fun recordLayout() {
-            viewModel.dockLayout.recordLayout { DockingPersistence.encode(state.captureLayout().withoutMirrors()) }
-        }
+        fun recordLayout() = viewModel.dockLayout.recordLayout { DockingPersistence.encode(state.captureLayout().withoutMirrors()) }
 
         fun recordSpots() {
             if (viewModel.dockLayout.spotsMerged && spots.isDirty()) {
-                viewModel.dockLayout.recordSpots { dockSpotsToSave(spots) }
+                viewModel.dockLayout.recordSpots(spots.hasSpent) { dockSpotsToSave(spots) }
             }
         }
 
@@ -448,8 +446,7 @@ fun rememberGameDockState(
             // identification takes, and keep every later change saved. A session that never
             // identifies a character has nothing to restore from or save under.
             launch {
-                val cached = preRestore
-                if (cached != null) {
+                if (preRestore != null) {
                     restoreFinished.complete(Unit)
                     if (!spotsReady.isCompleted) {
                         spotsRead =
@@ -486,50 +483,49 @@ fun rememberGameDockState(
                         spotsReady.complete(Unit)
                     }
                     applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder, cachedLayout)
+                    if (spots.isDirty()) {
+                        recordLayout()
+                        launch { saveSpots() }
+                    }
                     restoreFinished.complete(Unit)
                 }
-                try {
-                    // Record every change right away and save on a debounce: the view model saves what is
-                    // recorded when the game closes, so a change made just before is not lost. Only the
-                    // save encodes the layout, not each change.
-                    snapshotFlow { state.layout }
-                        .drop(1)
-                        .onEach {
-                            recordLayout()
-                            recordSpots()
-                        }.recordMirrorsAndFlush(
-                            current = { state.layout },
-                            mirrors = { currentMirrors.value },
-                            order =
-                                object : MirrorOrder {
-                                    override fun recorded() = currentMirrorOrder.recorded()
+                // Record every change right away and save on a debounce: the view model saves what is
+                // recorded when the game closes, so a change made just before is not lost. Only the
+                // save encodes the layout, not each change.
+                snapshotFlow { state.layout }
+                    .drop(1)
+                    .onEach {
+                        recordLayout()
+                        recordSpots()
+                    }.recordMirrorsAndFlush(
+                        current = { state.layout },
+                        mirrors = { currentMirrors.value },
+                        order =
+                            object : MirrorOrder {
+                                override fun recorded() = currentMirrorOrder.recorded()
 
-                                    override fun record(names: List<String>) = currentMirrorOrder.record(names)
+                                override fun record(names: List<String>) = currentMirrorOrder.record(names)
 
-                                    override fun spotOf(characterName: String) = currentMirrorOrder.spotOf(characterName)
+                                override fun spotOf(characterName: String) = currentMirrorOrder.spotOf(characterName)
 
-                                    override fun recordSpot(
-                                        characterName: String,
-                                        spot: RememberedSpot,
-                                    ) = currentMirrorOrder.recordSpot(characterName, spot)
-                                },
-                            flush = { viewModel.dockLayout.flush() },
-                            capture = { currentOnCacheLayout(state.layoutToCache()) },
-                        )
-                } finally {
-                    // No spot edits means nothing to preserve: skip the extra non-cancellable read.
-                    withContext(NonCancellable) {
-                        spotsRead?.join()
-                        if (spots.isDirty() && (mergeStoredSpots() || viewModel.dockLayout.spotsMerged)) saveSpots()
-                    }
-                }
+                                override fun recordSpot(
+                                    characterName: String,
+                                    spot: RememberedSpot,
+                                ) = currentMirrorOrder.recordSpot(characterName, spot)
+                            },
+                        flush = { viewModel.dockLayout.flush() },
+                        capture = { currentOnCacheLayout(state.layoutToCache()) },
+                        onExit = {
+                            spotsRead?.join()
+                            if (spots.isDirty() && (mergeStoredSpots() || viewModel.dockLayout.spotsMerged)) recordSpots()
+                        },
+                    )
             }
             // Hold the first layout pass for the restore, so early windows do not flash into
             // default spots only to be replaced - but only for a bounded moment, so a session
             // whose character is identified slowly (or never) still lays out. A restore landing
             // after the timeout reconciles again above; skip when restore already reconciled.
             launch {
-                val cached = preRestore
                 if (withTimeoutOrNull(CHARACTER_WAIT) { restoreFinished.await() } == null) {
                     reconcile(state, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder)
                 }
@@ -544,20 +540,16 @@ fun rememberGameDockState(
                 ).collect { openNames ->
                     val open = liveOpenWindows()
                     val placeable =
-                        if (cached != null && !spotsReady.isCompleted) {
-                            open.filterKeys { it in cached }
-                        } else {
-                            open
-                        }
+                        if (preRestore != null && !spotsReady.isCompleted) open.filterKeys { it in preRestore } else open
                     // Chrome undocks at once, so unchanged names do not prove the live dock still holds them.
-                    if (openNames != null && cached != null && placeable.keys == reconciledOpenWindows &&
-                        placeable.keys == state.dockedNames()
+                    if (openNames != null && preRestore != null &&
+                        placeable.keys == reconciledOpenWindows && placeable.keys == state.dockedNames()
                     ) {
                         return@collect
                     }
                     val before = state.layout
                     reconcile(state, placeable, ::registerWindow, spots, currentMirrorOrder)
-                    if (cached != null) reconciledOpenWindows = placeable.keys
+                    if (preRestore != null) reconciledOpenWindows = placeable.keys
                     if (state.layout != before) recordLayout()
                     recordSpots()
                 }
@@ -678,6 +670,7 @@ internal suspend fun Flow<DockLayout>.recordMirrorsAndFlush(
     order: MirrorOrder,
     flush: suspend () -> Unit,
     capture: () -> Unit = {},
+    onExit: suspend () -> Unit = {},
 ) {
     try {
         debounce(1.seconds).collect { layout ->
@@ -690,7 +683,10 @@ internal suspend fun Flow<DockLayout>.recordMirrorsAndFlush(
         recordMirrorOrder(current(), mirrors(), order)
         recordMirrorSpots(current(), mirrors(), order)
         capture()
-        withContext(NonCancellable) { flush() }
+        withContext(NonCancellable) {
+            onExit()
+            flush()
+        }
     }
 }
 
@@ -1119,13 +1115,7 @@ internal suspend fun loadSavedLayout(
 
 /** [block]'s result, or failure when it throws; cancellation rethrows so an unmounted tab cannot publish. */
 private suspend fun <T> readDockState(block: suspend () -> T): Result<T> =
-    try {
-        Result.success(block())
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        Result.failure(e)
-    }
+    runCatching { block() }.onFailure { if (it is CancellationException) throw it }
 
 /**
  * Where closed windows were, saved alongside the character's arrangement.
@@ -1139,6 +1129,8 @@ internal class DockSpotMemory {
     private val spots = mutableMapOf<String, RememberedSpot>()
     private val touched = mutableSetOf<String>()
     private var dirty = false
+    var hasSpent = false
+        private set
 
     /**
      * Records where [name] was. A null [spot] means "nothing worth recording", which is not the same
@@ -1171,7 +1163,13 @@ internal class DockSpotMemory {
     fun peek(name: String): RememberedSpot? = spots[name]
 
     /** Spends a spot: it is good for the reopen that follows the close it came from, and no more. */
-    fun spend(name: String): RememberedSpot? = spots.remove(name)?.also { dirty = true }.also { touched += name }
+    fun spend(name: String): RememberedSpot? {
+        touched += name
+        return spots.remove(name)?.also {
+            dirty = true
+            hasSpent = true
+        }
+    }
 
     /**
      * Puts [spot] in as [name]'s remembered spot without marking anything changed. A seed is a copy of a
@@ -1188,6 +1186,7 @@ internal class DockSpotMemory {
 
     fun encode(): String {
         dirty = false
+        hasSpent = false
         return json.encodeToString(spots.mapValues { it.value.toStored() })
     }
 

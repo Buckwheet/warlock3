@@ -46,11 +46,18 @@ internal class LatestValueWriter<T : Any>(
 
     /** Writes the latest value, if one has been recorded since the last write. */
     suspend fun flush() {
+        flushIf { true }
+    }
+
+    /** Writes the latest value when [canFlush] holds, returning false while keeping it pending otherwise. */
+    suspend fun flushIf(canFlush: (T) -> Boolean): Boolean {
         mutex.withLock {
-            val latest = pending.load() ?: return
+            val latest = pending.load() ?: return true
+            if (!canFlush(latest.value)) return false
             save(latest.value)
             // Unless a newer value arrived while this one was being written.
             pending.compareAndSet(latest, null)
+            return true
         }
     }
 }
