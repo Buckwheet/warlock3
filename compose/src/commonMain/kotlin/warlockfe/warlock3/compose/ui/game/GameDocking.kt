@@ -294,9 +294,8 @@ fun rememberGameDockState(
 
     val windowsByName = rememberWindowsByName(openWindows)
 
-    // Where windows were when they were closed, so reopening puts them back. Held here rather than
-    // inside reconcile so it outlives the pass that filled it.
-    val spots = remember { DockSpotMemory() }
+    // Where windows were when they were closed; held on the store so pending edits survive tab switches.
+    val spots = viewModel.dockLayout.spots
 
     val currentTrailingActions by rememberUpdatedState(trailingActions)
     val currentWindowContent by rememberUpdatedState(windowContent)
@@ -397,23 +396,12 @@ fun rememberGameDockState(
     // recomposition keeps the remembered registration; the effect owns only its removal.
     remember(state) { registerWindow(MAIN_WINDOW_NAME, anchor = null) }
 
-    // A tab that is remounted while its connection stays up already has everything the restore
-    // needs: the character's windows were restored in an earlier mount, and the arrangement it left
-    // is still in memory. Applying it here, in the composition that creates the state, means the
-    // first frame draws that arrangement instead of the empty default and a flash before the effect
-    // below replaces it. The effect then skips its own restore (see preRestore), so reconcile does
-    // not run a second time for the same arrangement. spots is still empty on this pass: the open
-    // windows' live positions come from the cache, and the memory only matters when reopening a
-    // closed window, which the effect loads in the background. The names reconciled here are kept
-    // so the effects can tell a window the cache carried from one reopened while the tab was
-    // hidden: only the latter needs the spots read to place it.
+    // On a remount with a cached layout and restored windows, apply the cache synchronously so
+    // frame 1 renders it without a flash. Uncached windows wait for the background spots read.
     val preRestore =
         remember(state) {
             val cached = cachedLayout
             if (cached != null && viewModel.connectedCharacterId.value != null && viewModel.isWindowsRestored) {
-                // Only the windows the cache actually carries. One reopened while the tab was
-                // hidden is open but has no place there: docking it would put it at its default
-                // spot and the pass after the spots read would leave it there. It waits instead.
                 val carried = persistedNames(cached)
                 val cachedOpen = openWindows.filterKeys { it in carried }
                 applyRestoredLayout(state, saved = null, cachedOpen, ::registerWindow, spots, currentMirrorOrder, cached)
@@ -439,16 +427,27 @@ fun rememberGameDockState(
 
     LaunchedEffect(state, viewModel) {
         val restoreFinished = CompletableDeferred<Unit>()
-        // Completes once the closed windows' spots are in memory. Until then a reopened window has
-        // no spot to place it, and no spots are written: the record is saved whole, so a save while
-        // the read is pending would replace everything it has not seen with the closes since.
-        val spotsLoaded = CompletableDeferred<Unit>()
+        // Completes when the spots read finishes (even on failure, letting waiting windows fall back
+        // to default placement); writes stay gated on dockLayout.spotsMerged until a read succeeds.
+        val spotsReady = CompletableDeferred<Unit>()
+        if (viewModel.dockLayout.spotsMerged) spotsReady.complete(Unit)
 
         fun recordSpots() {
-            if (spotsLoaded.isCompleted) viewModel.dockLayout.recordSpots { dockSpotsToSave(spots) }
+            if (viewModel.dockLayout.spotsMerged && spots.isDirty()) {
+                viewModel.dockLayout.recordSpots { dockSpotsToSave(spots) }
+            }
         }
-        // The background spots read, so teardown can wait for it to stop before reading again itself.
+
+        suspend fun syncSpots(flush: Boolean = true) {
+            if (viewModel.dockLayout.spotsMerged) return
+            val stored = readDockState { viewModel.dockLayout.loadSpots() }
+            if (stored.isSuccess && viewModel.dockLayout.mergeSpots(stored.getOrNull()) && flush) {
+                recordSpots()
+                viewModel.dockLayout.flush()
+            }
+        }
         var spotsRead: Job? = null
+        var reconciledOpenWindows: Set<String>? = preRestore?.openWindows
         coroutineScope {
             // Restore the saved arrangement once the character is known, however long
             // identification takes, and keep every later change saved. A session that never
@@ -456,27 +455,20 @@ fun rememberGameDockState(
             launch {
                 val cached = preRestore
                 if (cached != null) {
-                    // The arrangement is already in the state: the composition that created it just
-                    // restored and reconciled it, so there is nothing to read from the character or
-                    // the disk. Release the gate at once - that is what keeps the second launch
-                    // below from reconciling the same arrangement again - and read the closed
-                    // windows' spots in the background, since nothing draws them.
                     restoreFinished.complete(Unit)
-                    spotsRead =
-                        launch {
-                            spots.restore(readDockState { viewModel.dockLayout.loadSpots() }.getOrNull())
-                            spotsLoaded.complete(Unit)
-                            // The closes recorded while the read was pending were held back; now
-                            // that both are in memory, save the merged record.
-                            recordSpots()
-                            viewModel.dockLayout.flush()
-                            // Place whatever opened while the read was pending; the reconcile loop
-                            // below could not, so this is the pass that gives it its remembered spot.
-                            val open = liveOpenWindows()
-                            if (isActive && open.keys.any { it !in cached.openWindows }) {
-                                reconcile(state, open, ::registerWindow, spots, currentMirrorOrder)
+                    if (!spotsReady.isCompleted) {
+                        spotsRead =
+                            launch {
+                                syncSpots()
+                                spotsReady.complete(Unit)
+                                val open = liveOpenWindows()
+                                if (isActive && open.keys != reconciledOpenWindows) {
+                                    reconcile(state, open, ::registerWindow, spots, currentMirrorOrder)
+                                    reconciledOpenWindows = open.keys
+                                    recordSpots()
+                                }
                             }
-                        }
+                    }
                 } else {
                     viewModel.connectedCharacterId.filterNotNull().first()
                     // The view model restores the character's open windows off that same emission, and
@@ -491,8 +483,10 @@ fun rememberGameDockState(
                     val saved = loadSavedLayout({ viewModel.dockLayout.loadLayout() }, cachedLayout)
                     // Before the restore, so the reconcile inside it can already put a window the
                     // character closed in an earlier session back where they left it.
-                    spots.restore(readDockState { viewModel.dockLayout.loadSpots() }.getOrNull())
-                    spotsLoaded.complete(Unit)
+                    if (!spotsReady.isCompleted) {
+                        syncSpots(flush = false)
+                        spotsReady.complete(Unit)
+                    }
                     applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder, cachedLayout)
                     restoreFinished.complete(Unit)
                 }
@@ -525,42 +519,22 @@ fun rememberGameDockState(
                             capture = { currentOnCacheLayout(state.layoutToCache()) },
                         )
                 } finally {
-                    // The debounce above withholds its spots write until the saved set is in memory,
-                    // and the tab may be leaving before the background read gets there. Read the
-                    // stored set now, merge the closes recorded since the remount into it, and save
-                    // the result; writing those closes alone would replace every other spot stored.
+                    // Merge pending spot edits with the stored record if the mount leaves before a read succeeded.
                     withContext(NonCancellable) {
                         spotsRead?.join()
-                        if (!spotsLoaded.isCompleted) {
-                            val stored = readDockState { viewModel.dockLayout.loadSpots() }
-                            // An unreadable record is left as it is rather than overwritten with
-                            // one that holds only what this mount happened to close.
-                            if (stored.isSuccess) {
-                                spots.restore(stored.getOrNull())
-                                spotsLoaded.complete(Unit)
-                                recordSpots()
-                                viewModel.dockLayout.flush()
-                            }
-                        }
+                        syncSpots()
                     }
                 }
             }
             // Hold the first layout pass for the restore, so early windows do not flash into
             // default spots only to be replaced - but only for a bounded moment, so a session
             // whose character is identified slowly (or never) still lays out. A restore landing
-            // after the timeout reconciles again above. When the gate opens normally the restore
-            // already reconciled, so the immediate pass is skipped; only a timed-out restore needs
-            // it to lay windows out against the default spots.
+            // after the timeout reconciles again above; skip when restore already reconciled.
             launch {
                 val cached = preRestore
                 if (withTimeoutOrNull(CHARACTER_WAIT) { restoreFinished.await() } == null) {
                     reconcile(state, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder)
                 }
-                // The first snapshot is the open set as it stands now. On a cached remount that is
-                // the set the synchronous restore already reconciled, so passing over it is what
-                // keeps this from reconciling the same arrangement a second time. A change that
-                // arrived before this collection makes the sets differ and is reconciled as usual.
-                var skipInitialOpenSet = cached != null
                 merge(
                     snapshotFlow { currentOpenWindows.value }.map { it.keys },
                     // A drop can re-dock a window the game closed mid-drag; a Docked event is the
@@ -570,24 +544,19 @@ fun rememberGameDockState(
                         .filter { !it.isTemporary }
                         .map { null },
                 ).collect { openNames ->
-                    if (openNames != null) {
-                        if (skipInitialOpenSet && openNames == cached?.openWindows) {
-                            skipInitialOpenSet = false
-                            return@collect
-                        }
-                        skipInitialOpenSet = false
-                    }
                     val open = liveOpenWindows()
-                    // Until the background spots read lands, a window the cache did not carry has
-                    // nowhere to go but its default. Leave it out of the pass so its remembered spot
-                    // is still there to place it once the read completes.
                     val placeable =
-                        if (cached != null && !spotsLoaded.isCompleted) {
+                        if (cached != null && !spotsReady.isCompleted) {
                             open.filterKeys { it in cached.openWindows }
                         } else {
                             open
                         }
+                    if (openNames != null && cached != null && placeable.keys == reconciledOpenWindows) {
+                        return@collect
+                    }
                     reconcile(state, placeable, ::registerWindow, spots, currentMirrorOrder)
+                    if (cached != null) reconciledOpenWindows = placeable.keys
+                    recordSpots()
                 }
             }
             // A detached window's own close button is the OS one, which drops the window's contents
@@ -1168,6 +1137,7 @@ private suspend fun <T> readDockState(block: suspend () -> T): Result<T> =
  */
 internal class DockSpotMemory {
     private val spots = mutableMapOf<String, RememberedSpot>()
+    private val touched = mutableSetOf<String>()
     private var dirty = false
 
     /**
@@ -1180,6 +1150,7 @@ internal class DockSpotMemory {
         spot: RememberedSpot?,
     ) {
         if (spot == null) return
+        touched += name
         if (spots[name] != spot) dirty = true
         // Re-inserted rather than replaced, so the map runs least- to most-recently recorded and
         // [trim] drops whichever nobody has touched in longest.
@@ -1200,7 +1171,10 @@ internal class DockSpotMemory {
     fun peek(name: String): RememberedSpot? = spots[name]
 
     /** Spends a spot: it is good for the reopen that follows the close it came from, and no more. */
-    fun spend(name: String): RememberedSpot? = spots.remove(name)?.also { dirty = true }
+    fun spend(name: String): RememberedSpot? {
+        touched += name
+        return spots.remove(name)?.also { dirty = true }
+    }
 
     /**
      * Puts [spot] in as [name]'s remembered spot without marking anything changed. A seed is a copy of a
@@ -1232,7 +1206,7 @@ internal class DockSpotMemory {
                 .onFailure { Logger.w(it) { "Discarding unreadable dock spots" } }
                 .getOrNull() ?: return
         entries.forEach { (name, element) ->
-            if (name in spots) return@forEach
+            if (name in spots || name in touched) return@forEach
             runCatching { json.decodeFromJsonElement<StoredSpot>(element).toSpot() }
                 .onSuccess { spot ->
                     spot?.let {

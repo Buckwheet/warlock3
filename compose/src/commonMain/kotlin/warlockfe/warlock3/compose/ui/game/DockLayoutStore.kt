@@ -37,6 +37,19 @@ internal class DockLayoutStore(
     // Saved on the same beat as the arrangement, and for the same reason.
     private val spotsWriter = LatestValueWriter<Lazy<String?>> { spots -> spots.value?.let { save(DOCK_SPOTS_KEY, it) } }
 
+    // Held on the store so pending spot edits survive rapid tab switches even while an outgoing
+    // mount's teardown read is still suspended.
+    internal val spots = DockSpotMemory()
+    var spotsMerged: Boolean = false
+        private set
+
+    fun mergeSpots(saved: String?): Boolean {
+        if (spotsMerged) return false
+        spots.restore(saved)
+        spotsMerged = true
+        return true
+    }
+
     /**
      * The saved docking-layout JSON, or null when none has been saved yet. A change recorded and not
      * yet saved, by a docking state that has since left the composition, is saved first, so the
