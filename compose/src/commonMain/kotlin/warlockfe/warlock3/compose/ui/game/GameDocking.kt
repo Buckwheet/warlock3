@@ -108,6 +108,15 @@ private val EMPTY_AREA_STRIP = 24.dp
 // the character however long identification takes.
 private val CHARACTER_WAIT = 10.seconds
 
+/**
+ * The windows a synchronous cache restore put in the dock, recorded by [rememberGameDockState] for
+ * the effects that follow it. Anything opened after this frame is absent: it has to wait for the
+ * background spots read before it can be placed where it was left.
+ */
+private class CachedRestore(
+    val openWindows: Set<String>,
+)
+
 // The three areas windows are arranged into, as compose-docking anchors. An anchor is a named slot:
 // when the last window carrying it leaves, the library restores a placeholder in its place instead
 // of collapsing the split, so an area the user empties is still there for the next window that
@@ -389,20 +398,22 @@ fun rememberGameDockState(
     // needs: the character's windows were restored in an earlier mount, and the arrangement it left
     // is still in memory. Applying it here, in the composition that creates the state, means the
     // first frame draws that arrangement instead of the empty default and a flash before the effect
-    // below replaces it. The effect then skips its own restore (see preRestored), so reconcile does
+    // below replaces it. The effect then skips its own restore (see preRestore), so reconcile does
     // not run a second time for the same arrangement.
     //
     // The cache wins over the disk copy exactly as it does in the effect, so saved is null. spots
     // is still empty on this pass: the open windows' live positions come from the cache, and the
     // memory only matters when reopening a closed window, which the effect loads in the background.
-    val preRestored =
+    // The names reconciled here are kept so the effects can tell a window the cache carried from one
+    // reopened after this frame: only the latter needs the spots read to place it.
+    val preRestore =
         remember(state) {
             val cached = cachedLayout
             if (cached != null && viewModel.connectedCharacterId.value != null && viewModel.isWindowsRestored) {
                 applyRestoredLayout(state, saved = null, openWindows, ::registerWindow, spots, currentMirrorOrder, cached)
-                true
+                CachedRestore(openWindows.keys)
             } else {
-                false
+                null
             }
         }
 
@@ -422,12 +433,17 @@ fun rememberGameDockState(
 
     LaunchedEffect(state, viewModel) {
         val restoreFinished = CompletableDeferred<Unit>()
+        // Completes once the closed windows' spots are in memory, in the cached path. A window
+        // reopened before then has no spot to place it, so reconcile leaves it out of the dock
+        // rather than putting it at its default and leaving it there when the spot finally arrives.
+        val spotsLoaded = CompletableDeferred<Unit>()
         coroutineScope {
             // Restore the saved arrangement once the character is known, however long
             // identification takes, and keep every later change saved. A session that never
             // identifies a character has nothing to restore from or save under.
             launch {
-                if (preRestored) {
+                val cached = preRestore
+                if (cached != null) {
                     // The arrangement is already in the state: the composition that created it just
                     // restored and reconciled it, so there is nothing to read from the character or
                     // the disk. Release the gate at once - that is what keeps the second launch
@@ -436,6 +452,13 @@ fun rememberGameDockState(
                     restoreFinished.complete(Unit)
                     launch {
                         spots.restore(runCatching { viewModel.dockLayout.loadSpots() }.getOrNull())
+                        spotsLoaded.complete(Unit)
+                        // Place whatever opened while the read was pending; the reconcile loop
+                        // below could not, so this is the pass that gives it its remembered spot.
+                        val open = liveOpenWindows()
+                        if (open.keys.any { it !in cached.openWindows }) {
+                            reconcile(state, open, ::registerWindow, spots, currentMirrorOrder)
+                        }
                     }
                 } else {
                     viewModel.connectedCharacterId.filterNotNull().first()
@@ -490,19 +513,42 @@ fun rememberGameDockState(
             // already reconciled, so the immediate pass is skipped; only a timed-out restore needs
             // it to lay windows out against the default spots.
             launch {
+                val cached = preRestore
                 if (withTimeoutOrNull(CHARACTER_WAIT) { restoreFinished.await() } == null) {
                     reconcile(state, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder)
                 }
+                // The first snapshot is the open set as it stands now. On a cached remount that is
+                // the set the synchronous restore already reconciled, so passing over it is what
+                // keeps this from reconciling the same arrangement a second time. A change that
+                // arrived before this collection makes the sets differ and is reconciled as usual.
+                var skipInitialOpenSet = cached != null
                 merge(
-                    snapshotFlow { currentOpenWindows.value }.map { },
+                    snapshotFlow { currentOpenWindows.value }.map { it.keys },
                     // A drop can re-dock a window the game closed mid-drag; a Docked event is the
                     // only signal (the open set did not change), so reconcile on those too.
                     state.events
                         .filterIsInstance<DockingEvent.Docked>()
                         .filter { !it.isTemporary }
-                        .map { },
-                ).collect {
-                    reconcile(state, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder)
+                        .map { null },
+                ).collect { openNames ->
+                    if (openNames != null) {
+                        if (skipInitialOpenSet && openNames == cached?.openWindows) {
+                            skipInitialOpenSet = false
+                            return@collect
+                        }
+                        skipInitialOpenSet = false
+                    }
+                    val open = liveOpenWindows()
+                    // Until the background spots read lands, a window the cache did not carry has
+                    // nowhere to go but its default. Leave it out of the pass so its remembered spot
+                    // is still there to place it once the read completes.
+                    val placeable =
+                        if (cached != null && !spotsLoaded.isCompleted) {
+                            open.filterKeys { it in cached.openWindows }
+                        } else {
+                            open
+                        }
+                    reconcile(state, placeable, ::registerWindow, spots, currentMirrorOrder)
                 }
             }
             // A detached window's own close button is the OS one, which drops the window's contents

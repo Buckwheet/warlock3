@@ -35,12 +35,16 @@ import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.testAppContainer
 import warlockfe.warlock3.core.prefs.SettingsProblems
 import warlockfe.warlock3.core.prefs.config.CharacterConfigStore
+import warlockfe.warlock3.core.prefs.dao.CharacterSettingDao
 import warlockfe.warlock3.core.prefs.dao.WindowSettingsDao
+import warlockfe.warlock3.core.prefs.models.CharacterSettingEntity
 import warlockfe.warlock3.core.prefs.models.WindowSettingsEntity
+import warlockfe.warlock3.core.prefs.repositories.CharacterSettingsRepository
 import warlockfe.warlock3.core.prefs.repositories.WindowSettingsRepository
 import warlockfe.warlock3.core.window.WindowLocation
 import warlockfe.warlock3.core.window.WindowRegistry
 import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -133,12 +137,32 @@ class DockPreRestoreTest {
         viewModel: GameViewModel,
         docked: String = ROOM,
         region: DockRegion = DockRegion.East,
+        mirrors: List<OpenGameWindow> = emptyList(),
     ): PersistedApplicationLayout {
         val state = DockState(initialLayout = gameDockLayout())
-        val open = openGameWindows(viewModel.mainWindowUiState.value, viewModel.windowUiStates.value)
+        val open = openGameWindows(viewModel.mainWindowUiState.value, viewModel.windowUiStates.value, mirrors)
         reconcile(state, open, register(state), DockSpotMemory(), NoMirrorOrder)
         state.dock(DockableId(docked), DockTarget.OnDockable(DockableId(MAIN_WINDOW_NAME)), region, 0.25f)
         return state.captureLayout()
+    }
+
+    /**
+     * Where [name] sat before it was closed: a spots blob that puts it in the east column, so a
+     * restore that reads it can be told from a placement at the window's default centre spot.
+     */
+    private fun savedSpot(
+        viewModel: GameViewModel,
+        name: String,
+    ): String {
+        val spots = DockSpotMemory()
+        val state = DockState(initialLayout = gameDockLayout())
+        val open = openGameWindows(viewModel.mainWindowUiState.value, viewModel.windowUiStates.value)
+        reconcile(state, open, register(state), spots, NoMirrorOrder)
+        state.dock(DockableId(name), DockTarget.OnDockable(DockableId(MAIN_WINDOW_NAME)), DockRegion.East, 0.25f)
+        // Closing the window records where it was; reconcile against the set without it is the
+        // same pass a close goes through.
+        reconcile(state, open - name, register(state), spots, NoMirrorOrder)
+        return spots.encode()
     }
 
     private fun register(state: DockState): (String, AnchorId?) -> Unit =
@@ -241,6 +265,14 @@ class DockPreRestoreTest {
             val session = startSession()
             try {
                 session.restoreRoom()
+                // A disk arrangement that differs from the window's default centre spot, so the
+                // assertion below fails if the async path were bypassed and the timeout reconcile
+                // simply docked the window where it opened.
+                val saved = cachedRoomArrangement(session.viewModel)
+                runBlocking {
+                    session.viewModel.dockLayout.recordLayout { DockingPersistence.encode(saved) }
+                    session.viewModel.dockLayout.flush()
+                }
                 val (state, frame) = composeDock(session.viewModel, cachedLayout = null, docked = ROOM)
 
                 assertFalse(
@@ -248,8 +280,11 @@ class DockPreRestoreTest {
                     "there is nothing to pre-restore without a cached layout, so frame 1 must stay empty",
                 )
 
-                // The ordinary path still restores, once the effect runs.
-                waitUntil(timeoutMillis = 15_000) { state.isOpen(DockableId(ROOM)) }
+                // The ordinary path still restores the disk copy, once the effect runs.
+                waitUntil(timeoutMillis = 15_000) {
+                    state.isOpen(DockableId(ROOM)) &&
+                        currentAnchorOf(state.layout.mainWindow.root!!, ROOM) == WindowLocation.RIGHT.anchor
+                }
             } finally {
                 session.close()
             }
@@ -313,7 +348,7 @@ class DockPreRestoreTest {
 
                 // A mirror is in the dock without being part of the gated window restore, so the
                 // cache naming it is a difference the synchronous pass would show on frame 1.
-                val cached = cachedRoomArrangement(viewModel, docked = MIRROR)
+                val cached = cachedRoomArrangement(viewModel, docked = MIRROR, mirrors = listOf(mirror))
                 val (state, frame) =
                     composeDock(viewModel, cached, MIRROR, MutableStateFlow(listOf(mirror)))
 
@@ -323,8 +358,76 @@ class DockPreRestoreTest {
                 )
 
                 dao.release.complete(Unit)
-                waitUntil(timeoutMillis = 15_000) { state.isOpen(DockableId(MIRROR)) }
+                // The restored cache must be what placed it, not the timeout reconcile's default.
+                waitUntil(timeoutMillis = 15_000) {
+                    state.isOpen(DockableId(MIRROR)) &&
+                        currentAnchorOf(state.layout.mainWindow.root!!, MIRROR) == WindowLocation.RIGHT.anchor
+                }
             } finally {
+                runBlocking { viewModel.close() }
+                container.externalScope.coroutineContext[Job]?.cancel()
+            }
+        }
+
+    @Test
+    fun `a window reopened before the spots read lands keeps its saved spot`() =
+        runComposeUiTest {
+            val settingsDao = GatedCharacterSettingDao(gatedKey = DOCK_SPOTS_KEY)
+            val container = testAppContainer(dir, Dispatchers.IO)
+            val windowRegistry = container.windowRegistryFactory.create()
+            val client = FakeWarlockClient(windowRegistry)
+            val viewModel =
+                gatedViewModel(
+                    container,
+                    client,
+                    windowRegistry,
+                    container.windowSettingRepository,
+                    CharacterSettingsRepository(
+                        settingsDao,
+                        CharacterConfigStore(dir.resolve("gated-spot-config").toString(), SystemFileSystem),
+                        SettingsProblems(dir.toString()),
+                    ),
+                )
+            try {
+                container.windowSettingRepository.openWindow(CHARACTER, ROOM)
+                client.characterId.value = CHARACTER
+                awaitWithin("the character's windows were never restored") { viewModel.isWindowsRestored }
+                awaitWithin("the restored window never reached the dock's list") {
+                    viewModel.windowUiStates.value.any { it.name == ROOM }
+                }
+                // Where the window sat before it was closed: east of main, unlike the centre spot
+                // its announcement defaults to.
+                settingsDao.stored[DOCK_SPOTS_KEY to CHARACTER] = savedSpot(viewModel, ROOM)
+
+                // The cache was taken while ROOM was closed, so a window reopened after frame 1 is
+                // absent from it and can only be placed by the spots read.
+                viewModel.closeWindow(ROOM)
+                awaitWithin("the closed window never left the dock's list") {
+                    viewModel.windowUiStates.value.none { it.name == ROOM }
+                }
+                val cached = DockState(initialLayout = gameDockLayout()).captureLayout()
+                val (state, frame) = composeDock(viewModel, cached, ROOM)
+
+                assertFalse(frame.dockableOpen, "the cached arrangement does not carry the closed window")
+                awaitWithin("the background spots read never started") { settingsDao.requested.isCompleted }
+
+                viewModel.openWindow(ROOM)
+                awaitWithin("the reopened window never reached the view model") {
+                    viewModel.windowUiStates.value.any { it.name == ROOM }
+                }
+                waitForIdle()
+                assertFalse(
+                    state.isOpen(DockableId(ROOM)),
+                    "a window reopened while the spots read is pending must not be docked at its default",
+                )
+
+                settingsDao.release.complete(Unit)
+                waitUntil(timeoutMillis = 15_000) {
+                    state.isOpen(DockableId(ROOM)) &&
+                        currentAnchorOf(state.layout.mainWindow.root!!, ROOM) == WindowLocation.RIGHT.anchor
+                }
+            } finally {
+                settingsDao.release.complete(Unit)
                 runBlocking { viewModel.close() }
                 container.externalScope.coroutineContext[Job]?.cancel()
             }
@@ -339,6 +442,7 @@ class DockPreRestoreTest {
         client: FakeWarlockClient,
         windowRegistry: WindowRegistry,
         repository: WindowSettingsRepository,
+        characterSettingsRepository: CharacterSettingsRepository = container.characterSettingsRepository,
     ): GameViewModel =
         GameViewModel(
             windowSettingsRepository = repository,
@@ -347,7 +451,7 @@ class DockPreRestoreTest {
             variableRepository = container.variableRepository,
             presetRepository = container.presetRepository,
             scriptManager = container.scriptManagerFactory.create(),
-            characterSettingsRepository = container.characterSettingsRepository,
+            characterSettingsRepository = characterSettingsRepository,
             aliasRepository = container.aliasRepository,
             actionRepository = container.actionRepository,
             windowRegistry = windowRegistry,
@@ -393,6 +497,75 @@ class DockPreRestoreTest {
             characterId: String,
             name: String,
         ) = error("not used")
+    }
+
+    /**
+     * Character settings in memory, with one key's read held until [release]. Everything else the
+     * view model reads - the script prefix, fonts, phone tab order - is served from [stored] or its
+     * defaults, so only the dock's spots read is withheld.
+     */
+    private class GatedCharacterSettingDao(
+        private val gatedKey: String?,
+    ) : CharacterSettingDao {
+        val stored = ConcurrentHashMap<Pair<String, String>, String>()
+        val requested = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+
+        override suspend fun getByKey(
+            key: String,
+            characterId: String,
+        ): String? {
+            if (key == gatedKey) {
+                requested.complete(Unit)
+                release.await()
+            }
+            return stored[key to characterId]
+        }
+
+        override fun observeByKey(
+            key: String,
+            characterId: String,
+        ): Flow<String?> = flowOf(stored[key to characterId])
+
+        override suspend fun getByCharacter(characterId: String): List<CharacterSettingEntity> =
+            stored.entries
+                .filter { it.key.second == characterId }
+                .map { (key, value) ->
+                    CharacterSettingEntity(characterId = characterId, key = key.first, value = value)
+                }
+
+        override suspend fun save(characterSetting: CharacterSettingEntity) {
+            stored[characterSetting.key to characterSetting.characterId] = characterSetting.value
+        }
+
+        override suspend fun insertIfAbsent(characterSetting: CharacterSettingEntity): Long =
+            if (stored.putIfAbsent(characterSetting.key to characterSetting.characterId, characterSetting.value) == null) {
+                1L
+            } else {
+                -1L
+            }
+
+        override suspend fun updateIfMatches(
+            characterId: String,
+            key: String,
+            expected: String,
+            value: String,
+        ): Int {
+            if (stored[key to characterId] != expected) return 0
+            stored[key to characterId] = value
+            return 1
+        }
+
+        override suspend fun delete(
+            key: String,
+            characterId: String,
+        ) {
+            stored.remove(key to characterId)
+        }
+
+        override suspend fun deleteByCharacter(characterId: String) {
+            stored.keys.removeAll { it.second == characterId }
+        }
     }
 
     private companion object {
