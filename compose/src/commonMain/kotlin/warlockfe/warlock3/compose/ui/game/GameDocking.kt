@@ -383,14 +383,12 @@ fun rememberGameDockState(
     // Main carries no anchor: it belongs to no area, and a carrier would stop the center's
     // placeholder from ever being restored. Register it in the composition that creates the state,
     // not from an effect: the dock renderer looks the spec up on its first pass, before effects
-    // run, and an effect-registered main leaves that first frame with nothing to draw. A
-    // recomposition keeps the remembered registration; the effect owns only its removal.
-    remember(state) { registerWindow(MAIN_WINDOW_NAME, anchor = null) }
-
-    // On a remount with a cached layout and restored windows, apply the cache synchronously so
-    // frame 1 renders it without a flash. Uncached windows wait for the background spots read.
+    // run, and an effect-registered main leaves that first frame with nothing to draw. On a
+    // remount with a cached layout and restored windows, apply the cache synchronously so frame 1
+    // renders it without a flash. Uncached windows wait for the background spots read.
     val preRestore =
         remember(state) {
+            registerWindow(MAIN_WINDOW_NAME, anchor = null)
             cachedLayout?.takeIf { viewModel.connectedCharacterId.value != null && viewModel.isWindowsRestored }?.let { cached ->
                 openWindows
                     .filterKeys { it in persistedNames(cached) }
