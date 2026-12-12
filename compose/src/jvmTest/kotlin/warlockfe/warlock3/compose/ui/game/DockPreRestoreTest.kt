@@ -195,6 +195,7 @@ class DockPreRestoreTest {
         val encodedLayout: String,
         val dockableOpen: Boolean,
         val dockableAnchor: AnchorId?,
+        val reconcileCalls: Int = 0,
     )
 
     /**
@@ -207,6 +208,7 @@ class DockPreRestoreTest {
         docked: String,
         mirrors: StateFlow<List<OpenGameWindow>> = MutableStateFlow(emptyList()),
         mirrorOrder: MirrorOrder = NoMirrorOrder,
+        reconcileCalls: () -> Int = { 0 },
     ): Pair<DockState, FirstFrame> {
         var composedState: DockState? = null
         var firstFrame: FirstFrame? = null
@@ -231,6 +233,7 @@ class DockPreRestoreTest {
                         dockableAnchor =
                             state.layout.mainWindow.root
                                 ?.let { currentAnchorOf(it, docked) },
+                        reconcileCalls = reconcileCalls(),
                     )
             }
         }
@@ -313,11 +316,31 @@ class DockPreRestoreTest {
                     session.viewModel.dockLayout.recordLayout { DockingPersistence.encode(saved) }
                     session.viewModel.dockLayout.flush()
                 }
-                val (state, frame) = composeDock(session.viewModel, cachedLayout = null, docked = ROOM)
+                var reconcileCalls = 0
+                val observingOrder =
+                    object : MirrorOrder by NoMirrorOrder {
+                        override fun recorded(): List<String> {
+                            reconcileCalls++
+                            return emptyList()
+                        }
+                    }
+                val (state, frame) =
+                    composeDock(
+                        viewModel = session.viewModel,
+                        cachedLayout = null,
+                        docked = ROOM,
+                        mirrorOrder = observingOrder,
+                        reconcileCalls = { reconcileCalls },
+                    )
 
                 assertFalse(
                     frame.dockableOpen,
                     "there is nothing to pre-restore without a cached layout, so frame 1 must stay empty",
+                )
+                assertEquals(
+                    0,
+                    frame.reconcileCalls,
+                    "without a cached layout, frame 1 must not run synchronous reconcile",
                 )
 
                 // The ordinary path still restores the disk copy, once the effect runs.
@@ -530,7 +553,7 @@ class DockPreRestoreTest {
     @Test
     fun `a reopened window reaches its saved spot while the merged spots write is held`() =
         runComposeUiTest {
-            val settingsDao = GatedCharacterSettingDao(gatedKey = DOCK_SPOTS_KEY, gateSpotsWrite = true)
+            val settingsDao = GatedCharacterSettingDao(gatedKey = DOCK_SPOTS_KEY, gatedWriteKey = DOCK_SPOTS_KEY)
             val container = testAppContainer(dir, Dispatchers.IO)
             val windowRegistry = container.windowRegistryFactory.create()
             val client = FakeWarlockClient(windowRegistry)
@@ -995,6 +1018,218 @@ class DockPreRestoreTest {
             }
         }
 
+    @Test
+    fun `cold restore keeps a reopened window placed by an immediate spots read`() =
+        runComposeUiTest {
+            val settingsDao = GatedCharacterSettingDao(gatedKey = null)
+            val container = testAppContainer(dir, Dispatchers.IO)
+            val windowRegistry = container.windowRegistryFactory.create()
+            val client1 = FakeWarlockClient(windowRegistry)
+            val characterSettingsRepository =
+                CharacterSettingsRepository(
+                    settingsDao,
+                    CharacterConfigStore(dir.resolve("immediate-spots-config").toString(), SystemFileSystem),
+                    SettingsProblems(dir.toString()),
+                )
+            val viewModel1 =
+                gatedViewModel(
+                    container,
+                    client1,
+                    windowRegistry,
+                    container.windowSettingRepository,
+                    characterSettingsRepository,
+                )
+            var viewModel2: GameViewModel? = null
+            try {
+                container.windowSettingRepository.openWindow(CHARACTER, ROOM)
+                client1.characterId.value = CHARACTER
+                awaitWithin("the character's windows were never restored") { viewModel1.isWindowsRestored }
+                awaitWithin("the restored window never reached the dock's list") {
+                    viewModel1.windowUiStates.value.any { it.name == ROOM }
+                }
+                val emptyLayout = DockState(initialLayout = gameDockLayout()).captureLayout()
+                settingsDao.stored[DOCK_LAYOUT_KEY to CHARACTER] = DockingPersistence.encode(emptyLayout)
+                settingsDao.stored[DOCK_SPOTS_KEY to CHARACTER] = savedSpot(viewModel1, ROOM, DockRegion.East)
+
+                viewModel1.closeWindow(ROOM)
+                awaitWithin("the closed window never left the dock's list") {
+                    viewModel1.windowUiStates.value.none { it.name == ROOM }
+                }
+                viewModel1.openWindow(ROOM)
+                awaitWithin("the reopened window never reached the view model") {
+                    viewModel1.windowUiStates.value.any { it.name == ROOM }
+                }
+
+                // Mount with an immediate spots read: the background read places ROOM before the
+                // layout collector takes its first sample, so the resulting layout must still be
+                // saved before the spent spot is persisted.
+                val mountId = mutableIntStateOf(1)
+                lateinit var dock1: DockState
+                var dock2: DockState? = null
+                setContent {
+                    when (mountId.value) {
+                        1 -> {
+                            key(1) {
+                                dock1 =
+                                    rememberGameDockState(
+                                        viewModel = viewModel1,
+                                        trailingActions = { _, _ -> },
+                                        windowContent = { _ -> },
+                                        cachedLayout = emptyLayout,
+                                    )
+                            }
+                        }
+
+                        2 -> {
+                            key(2) {
+                                dock2 =
+                                    rememberGameDockState(
+                                        viewModel = viewModel2!!,
+                                        trailingActions = { _, _ -> },
+                                        windowContent = { _ -> },
+                                        cachedLayout = null,
+                                    )
+                            }
+                        }
+                    }
+                }
+                waitUntil(timeoutMillis = 15_000) {
+                    dock1.isOpen(DockableId(ROOM)) &&
+                        currentAnchorOf(dock1.layout.mainWindow.root!!, ROOM) == WindowLocation.RIGHT.anchor
+                }
+                mountId.value = 0
+                waitForIdle()
+                runBlocking { viewModel1.close() }
+
+                // Cold restore in a new view model over the same persisted records.
+                val client2 = FakeWarlockClient(windowRegistry)
+                viewModel2 =
+                    gatedViewModel(
+                        container,
+                        client2,
+                        windowRegistry,
+                        container.windowSettingRepository,
+                        characterSettingsRepository,
+                    )
+                client2.characterId.value = CHARACTER
+                awaitWithin("the cold session's windows were never restored") { viewModel2.isWindowsRestored }
+                awaitWithin("the cold session never got ROOM") {
+                    viewModel2.windowUiStates.value.any { it.name == ROOM }
+                }
+
+                mountId.value = 2
+                waitUntil(timeoutMillis = 15_000) {
+                    val state = dock2 ?: return@waitUntil false
+                    state.isOpen(DockableId(ROOM)) &&
+                        currentAnchorOf(state.layout.mainWindow.root!!, ROOM) == WindowLocation.RIGHT.anchor
+                }
+            } finally {
+                runBlocking {
+                    viewModel1.close()
+                    viewModel2?.close()
+                }
+                container.externalScope.coroutineContext[Job]?.cancel()
+            }
+        }
+
+    @Test
+    fun `a reopened window reaches its saved spot while an earlier layout write is held`() =
+        runComposeUiTest {
+            val settingsDao =
+                GatedCharacterSettingDao(
+                    gatedKey = DOCK_SPOTS_KEY,
+                    gatedWriteKey = DOCK_LAYOUT_KEY,
+                    gateWrites = false,
+                )
+            val container = testAppContainer(dir, Dispatchers.IO)
+            val windowRegistry = container.windowRegistryFactory.create()
+            val client = FakeWarlockClient(windowRegistry)
+            val viewModel =
+                gatedViewModel(
+                    container,
+                    client,
+                    windowRegistry,
+                    container.windowSettingRepository,
+                    CharacterSettingsRepository(
+                        settingsDao,
+                        CharacterConfigStore(dir.resolve("gated-layout-write-config").toString(), SystemFileSystem),
+                        SettingsProblems(dir.toString()),
+                    ),
+                )
+            try {
+                container.windowSettingRepository.openWindow(CHARACTER, ROOM)
+                container.windowSettingRepository.openWindow(CHARACTER, THOUGHTS)
+                client.characterId.value = CHARACTER
+                awaitWithin("the character's windows were never restored") { viewModel.isWindowsRestored }
+                awaitWithin("the restored windows never reached the dock's list") {
+                    viewModel.windowUiStates.value
+                        .map { it.name }
+                        .containsAll(listOf(ROOM, THOUGHTS))
+                }
+                // Disk holds an older West spot; a pending spots write holds the newer East spot.
+                settingsDao.stored[DOCK_SPOTS_KEY to CHARACTER] = savedSpot(viewModel, THOUGHTS, DockRegion.West)
+                val newerEastSpot = savedSpot(viewModel, THOUGHTS, DockRegion.East)
+                viewModel.closeWindow(THOUGHTS)
+                awaitWithin("THOUGHTS never left the dock's list") {
+                    viewModel.windowUiStates.value.none { it.name == THOUGHTS }
+                }
+                val cachedWithRoomEast = cachedRoomArrangement(viewModel, docked = ROOM, region = DockRegion.East)
+
+                val mountId = mutableIntStateOf(1)
+                lateinit var dock1: DockState
+                var dock2: DockState? = null
+                setContent {
+                    when (val id = mountId.value) {
+                        1, 2 -> {
+                            key(id) {
+                                val state =
+                                    rememberGameDockState(
+                                        viewModel = viewModel,
+                                        trailingActions = { _, _ -> },
+                                        windowContent = { _ -> },
+                                        cachedLayout = cachedWithRoomEast,
+                                    )
+                                if (id == 1) dock1 = state else dock2 = state
+                            }
+                        }
+                    }
+                }
+                waitForIdle()
+                awaitWithin("Dock 1 spots read never started") { settingsDao.requested.isCompleted }
+
+                // Queue a layout write (held on unmount) and a newer spots write, then leave Dock 1
+                // before its spots read completes so Dock 2 still reads spots from storage.
+                settingsDao.gateWrites = true
+                dock1.dock(DockableId(ROOM), DockTarget.OnDockable(DockableId(MAIN_WINDOW_NAME)), DockRegion.West, 0.25f)
+                viewModel.dockLayout.recordSpots { newerEastSpot }
+                mountId.value = 0
+                waitForIdle()
+                awaitWithin("Dock 1 layout write never started") { settingsDao.writeRequested.isCompleted }
+
+                // Rapidly switch back while Dock 1's layout write is still held.
+                settingsDao.release.complete(Unit)
+                viewModel.openWindow(THOUGHTS)
+                awaitWithin("THOUGHTS never returned to the dock's list") {
+                    viewModel.windowUiStates.value.any { it.name == THOUGHTS }
+                }
+                mountId.value = 2
+                waitUntil(timeoutMillis = 15_000) {
+                    val state = dock2 ?: return@waitUntil false
+                    state.isOpen(DockableId(THOUGHTS)) &&
+                        currentAnchorOf(state.layout.mainWindow.root!!, THOUGHTS) == WindowLocation.RIGHT.anchor
+                }
+                assertFalse(
+                    settingsDao.writeRelease.isCompleted,
+                    "reopened placement must not wait on an earlier layout write",
+                )
+            } finally {
+                settingsDao.release.complete(Unit)
+                settingsDao.writeRelease.complete(Unit)
+                runBlocking { viewModel.close() }
+                container.externalScope.coroutineContext[Job]?.cancel()
+            }
+        }
+
     /**
      * A [GameViewModel] over [repository], wired like [GameViewModelFactory]'s own construction, so
      * a test can withhold the window rows the restore reads.
@@ -1071,7 +1306,8 @@ class DockPreRestoreTest {
     private class GatedCharacterSettingDao(
         private val gatedKey: String?,
         private val onRead: (suspend GatedCharacterSettingDao.(Int) -> Unit)? = null,
-        private val gateSpotsWrite: Boolean = false,
+        private val gatedWriteKey: String? = null,
+        @Volatile var gateWrites: Boolean = gatedWriteKey != null,
     ) : CharacterSettingDao {
         val stored = ConcurrentHashMap<Pair<String, String>, String>()
         val requested = CompletableDeferred<Unit>()
@@ -1118,7 +1354,7 @@ class DockPreRestoreTest {
                 }
 
         override suspend fun save(characterSetting: CharacterSettingEntity) {
-            if (gateSpotsWrite && characterSetting.key == gatedKey) {
+            if (gateWrites && characterSetting.key == gatedWriteKey) {
                 writeRequested.complete(Unit)
                 writeRelease.await()
             }

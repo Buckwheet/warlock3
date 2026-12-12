@@ -37,8 +37,7 @@ internal class DockLayoutStore(
     // Saved on the same beat as the arrangement, and for the same reason.
     private val spotsWriter = LatestValueWriter<Lazy<String?>> { spots -> spots.value?.let { save(DOCK_SPOTS_KEY, it) } }
 
-    // Held on the store so pending spot edits survive rapid tab switches even while an outgoing
-    // mount's teardown read is still suspended.
+    // Held on the store so pending edits survive rapid tab switches.
     internal val spots = DockSpotMemory()
     var spotsMerged: Boolean = false
         private set
@@ -56,13 +55,13 @@ internal class DockLayoutStore(
      * state that replaces it restores that change too.
      */
     suspend fun loadLayout(): String? {
-        flush()
+        layoutWriter.flush()
         return load(DOCK_LAYOUT_KEY)
     }
 
     /** The saved closed-window spots, or null when none have been saved yet; see [loadLayout]. */
     suspend fun loadSpots(): String? {
-        flush()
+        spotsWriter.flush()
         return load(DOCK_SPOTS_KEY)
     }
 

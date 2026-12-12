@@ -391,14 +391,12 @@ fun rememberGameDockState(
     // frame 1 renders it without a flash. Uncached windows wait for the background spots read.
     val preRestore =
         remember(state) {
-            val cached = cachedLayout
-            if (cached != null && viewModel.connectedCharacterId.value != null && viewModel.isWindowsRestored) {
-                val carried = persistedNames(cached)
-                val cachedOpen = openWindows.filterKeys { it in carried }
-                applyRestoredLayout(state, saved = null, cachedOpen, ::registerWindow, spots, currentMirrorOrder, cached)
-                cachedOpen.keys
-            } else {
-                null
+            cachedLayout?.takeIf { viewModel.connectedCharacterId.value != null && viewModel.isWindowsRestored }?.let { cached ->
+                openWindows
+                    .filterKeys { it in persistedNames(cached) }
+                    .also {
+                        applyRestoredLayout(state, saved = null, it, ::registerWindow, spots, currentMirrorOrder, cached)
+                    }.keys
             }
         }
 
@@ -418,10 +416,13 @@ fun rememberGameDockState(
 
     LaunchedEffect(state, viewModel) {
         val restoreFinished = CompletableDeferred<Unit>()
-        // Completes when the spots read finishes (even on failure, letting waiting windows fall back
-        // to default placement); writes stay gated on dockLayout.spotsMerged until a read succeeds.
+        // Completes when spots read finishes; writes stay gated on spotsMerged until a read succeeds.
         val spotsReady = CompletableDeferred<Unit>()
         if (viewModel.dockLayout.spotsMerged) spotsReady.complete(Unit)
+
+        fun recordLayout() {
+            viewModel.dockLayout.recordLayout { DockingPersistence.encode(state.captureLayout().withoutMirrors()) }
+        }
 
         fun recordSpots() {
             if (viewModel.dockLayout.spotsMerged && spots.isDirty()) {
@@ -456,13 +457,14 @@ fun rememberGameDockState(
                                 val merged = mergeStoredSpots()
                                 // Placeable now; the write runs on its own so it cannot hold the window up.
                                 spotsReady.complete(Unit)
-                                if (merged) launch { saveSpots() }
                                 val open = liveOpenWindows()
                                 if (isActive && (open.keys != reconciledOpenWindows || open.keys != state.dockedNames())) {
                                     reconcile(state, open, ::registerWindow, spots, currentMirrorOrder)
                                     reconciledOpenWindows = open.keys
+                                    recordLayout()
                                     recordSpots()
                                 }
+                                if (merged) launch { saveSpots() }
                             }
                     }
                 } else {
@@ -493,7 +495,7 @@ fun rememberGameDockState(
                     snapshotFlow { state.layout }
                         .drop(1)
                         .onEach {
-                            viewModel.dockLayout.recordLayout { DockingPersistence.encode(state.captureLayout().withoutMirrors()) }
+                            recordLayout()
                             recordSpots()
                         }.recordMirrorsAndFlush(
                             current = { state.layout },
@@ -553,8 +555,10 @@ fun rememberGameDockState(
                     ) {
                         return@collect
                     }
+                    val before = state.layout
                     reconcile(state, placeable, ::registerWindow, spots, currentMirrorOrder)
                     if (cached != null) reconciledOpenWindows = placeable.keys
+                    if (state.layout != before) recordLayout()
                     recordSpots()
                 }
             }
@@ -1113,10 +1117,7 @@ internal suspend fun loadSavedLayout(
     cachedLayout: PersistedApplicationLayout?,
 ): String? = if (cachedLayout == null) readDockState(loadLayout).getOrNull() else null
 
-/**
- * [block]'s result, or a failure when the read throws; cancellation is rethrown, so a tab that
- * unmounts mid-read cannot go on to publish it and reconcile the dock it left.
- */
+/** [block]'s result, or failure when it throws; cancellation rethrows so an unmounted tab cannot publish. */
 private suspend fun <T> readDockState(block: suspend () -> T): Result<T> =
     try {
         Result.success(block())
@@ -1170,10 +1171,7 @@ internal class DockSpotMemory {
     fun peek(name: String): RememberedSpot? = spots[name]
 
     /** Spends a spot: it is good for the reopen that follows the close it came from, and no more. */
-    fun spend(name: String): RememberedSpot? {
-        touched += name
-        return spots.remove(name)?.also { dirty = true }
-    }
+    fun spend(name: String): RememberedSpot? = spots.remove(name)?.also { dirty = true }.also { touched += name }
 
     /**
      * Puts [spot] in as [name]'s remembered spot without marking anything changed. A seed is a copy of a
