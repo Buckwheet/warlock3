@@ -111,15 +111,6 @@ private val EMPTY_AREA_STRIP = 24.dp
 // the character however long identification takes.
 private val CHARACTER_WAIT = 10.seconds
 
-/**
- * The windows a synchronous cache restore put in the dock, recorded by [rememberGameDockState] for
- * the effects that follow it. Anything opened after this frame is absent: it has to wait for the
- * background spots read before it can be placed where it was left.
- */
-private class CachedRestore(
-    val openWindows: Set<String>,
-)
-
 // The three areas windows are arranged into, as compose-docking anchors. An anchor is a named slot:
 // when the last window carrying it leaves, the library restores a placeholder in its place instead
 // of collapsing the split, so an area the user empties is still there for the next window that
@@ -405,7 +396,7 @@ fun rememberGameDockState(
                 val carried = persistedNames(cached)
                 val cachedOpen = openWindows.filterKeys { it in carried }
                 applyRestoredLayout(state, saved = null, cachedOpen, ::registerWindow, spots, currentMirrorOrder, cached)
-                CachedRestore(cachedOpen.keys)
+                cachedOpen.keys
             } else {
                 null
             }
@@ -438,16 +429,19 @@ fun rememberGameDockState(
             }
         }
 
-        suspend fun syncSpots(flush: Boolean = true) {
-            if (viewModel.dockLayout.spotsMerged) return
+        // Read and merge only: the caller signals readiness on return and persists separately.
+        suspend fun mergeStoredSpots(): Boolean {
+            if (viewModel.dockLayout.spotsMerged) return false
             val stored = readDockState { viewModel.dockLayout.loadSpots() }
-            if (stored.isSuccess && viewModel.dockLayout.mergeSpots(stored.getOrNull()) && flush) {
-                recordSpots()
-                viewModel.dockLayout.flush()
-            }
+            return stored.isSuccess && viewModel.dockLayout.mergeSpots(stored.getOrNull())
+        }
+
+        suspend fun saveSpots() {
+            recordSpots()
+            viewModel.dockLayout.flush()
         }
         var spotsRead: Job? = null
-        var reconciledOpenWindows: Set<String>? = preRestore?.openWindows
+        var reconciledOpenWindows: Set<String>? = preRestore
         coroutineScope {
             // Restore the saved arrangement once the character is known, however long
             // identification takes, and keep every later change saved. A session that never
@@ -459,10 +453,12 @@ fun rememberGameDockState(
                     if (!spotsReady.isCompleted) {
                         spotsRead =
                             launch {
-                                syncSpots()
+                                val merged = mergeStoredSpots()
+                                // Placeable now; the write runs on its own so it cannot hold the window up.
                                 spotsReady.complete(Unit)
+                                if (merged) launch { saveSpots() }
                                 val open = liveOpenWindows()
-                                if (isActive && open.keys != reconciledOpenWindows) {
+                                if (isActive && (open.keys != reconciledOpenWindows || open.keys != state.dockedNames())) {
                                     reconcile(state, open, ::registerWindow, spots, currentMirrorOrder)
                                     reconciledOpenWindows = open.keys
                                     recordSpots()
@@ -484,7 +480,7 @@ fun rememberGameDockState(
                     // Before the restore, so the reconcile inside it can already put a window the
                     // character closed in an earlier session back where they left it.
                     if (!spotsReady.isCompleted) {
-                        syncSpots(flush = false)
+                        mergeStoredSpots()
                         spotsReady.complete(Unit)
                     }
                     applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder, cachedLayout)
@@ -519,10 +515,10 @@ fun rememberGameDockState(
                             capture = { currentOnCacheLayout(state.layoutToCache()) },
                         )
                 } finally {
-                    // Merge pending spot edits with the stored record if the mount leaves before a read succeeded.
+                    // No spot edits means nothing to preserve: skip the extra non-cancellable read.
                     withContext(NonCancellable) {
                         spotsRead?.join()
-                        syncSpots()
+                        if (spots.isDirty() && (mergeStoredSpots() || viewModel.dockLayout.spotsMerged)) saveSpots()
                     }
                 }
             }
@@ -547,11 +543,14 @@ fun rememberGameDockState(
                     val open = liveOpenWindows()
                     val placeable =
                         if (cached != null && !spotsReady.isCompleted) {
-                            open.filterKeys { it in cached.openWindows }
+                            open.filterKeys { it in cached }
                         } else {
                             open
                         }
-                    if (openNames != null && cached != null && placeable.keys == reconciledOpenWindows) {
+                    // Chrome undocks at once, so unchanged names do not prove the live dock still holds them.
+                    if (openNames != null && cached != null && placeable.keys == reconciledOpenWindows &&
+                        placeable.keys == state.dockedNames()
+                    ) {
                         return@collect
                     }
                     reconcile(state, placeable, ::registerWindow, spots, currentMirrorOrder)
@@ -1592,6 +1591,9 @@ private fun dockedIds(layout: DockLayout): List<DockableId> =
         .flatMap { window ->
             window.allTrees.flatMap { it.dockableIds() }
         }.distinct()
+
+/** What the dock actually holds right now, to compare against the open names a reconcile is given. */
+private fun DockState.dockedNames(): Set<String> = dockedIds(layout).mapTo(mutableSetOf()) { it.value }
 
 private fun DockNode.dockableIds(): List<DockableId> =
     when (this) {
