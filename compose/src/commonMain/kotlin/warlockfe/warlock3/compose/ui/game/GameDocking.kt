@@ -385,6 +385,27 @@ fun rememberGameDockState(
     // recomposition keeps the remembered registration; the effect owns only its removal.
     remember(state) { registerWindow(MAIN_WINDOW_NAME, anchor = null) }
 
+    // A tab that is remounted while its connection stays up already has everything the restore
+    // needs: the character's windows were restored in an earlier mount, and the arrangement it left
+    // is still in memory. Applying it here, in the composition that creates the state, means the
+    // first frame draws that arrangement instead of the empty default and a flash before the effect
+    // below replaces it. The effect then skips its own restore (see preRestored), so reconcile does
+    // not run a second time for the same arrangement.
+    //
+    // The cache wins over the disk copy exactly as it does in the effect, so saved is null. spots
+    // is still empty on this pass: the open windows' live positions come from the cache, and the
+    // memory only matters when reopening a closed window, which the effect loads in the background.
+    val preRestored =
+        remember(state) {
+            val cached = cachedLayout
+            if (cached != null && viewModel.connectedCharacterId.value != null && viewModel.isWindowsRestored) {
+                applyRestoredLayout(state, saved = null, openWindows, ::registerWindow, spots, currentMirrorOrder, cached)
+                true
+            } else {
+                false
+            }
+        }
+
     DisposableEffect(state) {
         onDispose {
             state.registry.unregister(DockableId(MAIN_WINDOW_NAME))
@@ -406,22 +427,34 @@ fun rememberGameDockState(
             // identification takes, and keep every later change saved. A session that never
             // identifies a character has nothing to restore from or save under.
             launch {
-                viewModel.connectedCharacterId.filterNotNull().first()
-                // The view model restores the character's open windows off that same emission, and
-                // nothing orders the two. Wait for its list before reconciling: the reconcile below
-                // undocks every window the saved arrangement names that is not open, so running it
-                // against a list that has not been filled in yet throws the arrangement away and
-                // then saves the wreckage over it a second later. Bounded like the gate below, so a
-                // restore that never finishes cannot strand the layout unrestored.
-                if (withTimeoutOrNull(CHARACTER_WAIT) { viewModel.awaitWindowsRestored() } == null) {
-                    Logger.w { "Window restore still running after $CHARACTER_WAIT; docking against it" }
+                if (preRestored) {
+                    // The arrangement is already in the state: the composition that created it just
+                    // restored and reconciled it, so there is nothing to read from the character or
+                    // the disk. Release the gate at once - that is what keeps the second launch
+                    // below from reconciling the same arrangement again - and read the closed
+                    // windows' spots in the background, since nothing draws them.
+                    restoreFinished.complete(Unit)
+                    launch {
+                        spots.restore(runCatching { viewModel.dockLayout.loadSpots() }.getOrNull())
+                    }
+                } else {
+                    viewModel.connectedCharacterId.filterNotNull().first()
+                    // The view model restores the character's open windows off that same emission, and
+                    // nothing orders the two. Wait for its list before reconciling: the reconcile below
+                    // undocks every window the saved arrangement names that is not open, so running it
+                    // against a list that has not been filled in yet throws the arrangement away and
+                    // then saves the wreckage over it a second later. Bounded like the gate below, so a
+                    // restore that never finishes cannot strand the layout unrestored.
+                    if (withTimeoutOrNull(CHARACTER_WAIT) { viewModel.awaitWindowsRestored() } == null) {
+                        Logger.w { "Window restore still running after $CHARACTER_WAIT; docking against it" }
+                    }
+                    val saved = loadSavedLayout({ viewModel.dockLayout.loadLayout() }, cachedLayout)
+                    // Before the restore, so the reconcile inside it can already put a window the
+                    // character closed in an earlier session back where they left it.
+                    spots.restore(runCatching { viewModel.dockLayout.loadSpots() }.getOrNull())
+                    applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder, cachedLayout)
+                    restoreFinished.complete(Unit)
                 }
-                val saved = loadSavedLayout({ viewModel.dockLayout.loadLayout() }, cachedLayout)
-                // Before the restore, so the reconcile inside it can already put a window the
-                // character closed in an earlier session back where they left it.
-                spots.restore(runCatching { viewModel.dockLayout.loadSpots() }.getOrNull())
-                applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder, cachedLayout)
-                restoreFinished.complete(Unit)
                 // Record every change right away and save on a debounce: the view model saves what is
                 // recorded when the game closes, so a change made just before is not lost. Only the
                 // save encodes the layout, not each change.
@@ -453,10 +486,13 @@ fun rememberGameDockState(
             // Hold the first layout pass for the restore, so early windows do not flash into
             // default spots only to be replaced - but only for a bounded moment, so a session
             // whose character is identified slowly (or never) still lays out. A restore landing
-            // after the timeout reconciles again above.
+            // after the timeout reconciles again above. When the gate opens normally the restore
+            // already reconciled, so the immediate pass is skipped; only a timed-out restore needs
+            // it to lay windows out against the default spots.
             launch {
-                withTimeoutOrNull(CHARACTER_WAIT) { restoreFinished.await() }
-                reconcile(state, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder)
+                if (withTimeoutOrNull(CHARACTER_WAIT) { restoreFinished.await() } == null) {
+                    reconcile(state, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder)
+                }
                 merge(
                     snapshotFlow { currentOpenWindows.value }.map { },
                     // A drop can re-dock a window the game closed mid-drag; a Docked event is the
