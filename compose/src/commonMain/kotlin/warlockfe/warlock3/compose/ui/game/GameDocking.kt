@@ -49,8 +49,10 @@ import com.seanproctor.docking.state.DockingEvent
 import com.seanproctor.docking.state.DockingSettings
 import com.seanproctor.docking.state.EmptyAnchorVisibility
 import com.seanproctor.docking.ui.platformDockCapabilities
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
@@ -66,6 +68,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -399,19 +402,22 @@ fun rememberGameDockState(
     // is still in memory. Applying it here, in the composition that creates the state, means the
     // first frame draws that arrangement instead of the empty default and a flash before the effect
     // below replaces it. The effect then skips its own restore (see preRestore), so reconcile does
-    // not run a second time for the same arrangement.
-    //
-    // The cache wins over the disk copy exactly as it does in the effect, so saved is null. spots
-    // is still empty on this pass: the open windows' live positions come from the cache, and the
-    // memory only matters when reopening a closed window, which the effect loads in the background.
-    // The names reconciled here are kept so the effects can tell a window the cache carried from one
-    // reopened after this frame: only the latter needs the spots read to place it.
+    // not run a second time for the same arrangement. spots is still empty on this pass: the open
+    // windows' live positions come from the cache, and the memory only matters when reopening a
+    // closed window, which the effect loads in the background. The names reconciled here are kept
+    // so the effects can tell a window the cache carried from one reopened while the tab was
+    // hidden: only the latter needs the spots read to place it.
     val preRestore =
         remember(state) {
             val cached = cachedLayout
             if (cached != null && viewModel.connectedCharacterId.value != null && viewModel.isWindowsRestored) {
-                applyRestoredLayout(state, saved = null, openWindows, ::registerWindow, spots, currentMirrorOrder, cached)
-                CachedRestore(openWindows.keys)
+                // Only the windows the cache actually carries. One reopened while the tab was
+                // hidden is open but has no place there: docking it would put it at its default
+                // spot and the pass after the spots read would leave it there. It waits instead.
+                val carried = persistedNames(cached)
+                val cachedOpen = openWindows.filterKeys { it in carried }
+                applyRestoredLayout(state, saved = null, cachedOpen, ::registerWindow, spots, currentMirrorOrder, cached)
+                CachedRestore(cachedOpen.keys)
             } else {
                 null
             }
@@ -433,10 +439,16 @@ fun rememberGameDockState(
 
     LaunchedEffect(state, viewModel) {
         val restoreFinished = CompletableDeferred<Unit>()
-        // Completes once the closed windows' spots are in memory, in the cached path. A window
-        // reopened before then has no spot to place it, so reconcile leaves it out of the dock
-        // rather than putting it at its default and leaving it there when the spot finally arrives.
+        // Completes once the closed windows' spots are in memory. Until then a reopened window has
+        // no spot to place it, and no spots are written: the record is saved whole, so a save while
+        // the read is pending would replace everything it has not seen with the closes since.
         val spotsLoaded = CompletableDeferred<Unit>()
+
+        fun recordSpots() {
+            if (spotsLoaded.isCompleted) viewModel.dockLayout.recordSpots { dockSpotsToSave(spots) }
+        }
+        // The background spots read, so teardown can wait for it to stop before reading again itself.
+        var spotsRead: Job? = null
         coroutineScope {
             // Restore the saved arrangement once the character is known, however long
             // identification takes, and keep every later change saved. A session that never
@@ -450,16 +462,21 @@ fun rememberGameDockState(
                     // below from reconciling the same arrangement again - and read the closed
                     // windows' spots in the background, since nothing draws them.
                     restoreFinished.complete(Unit)
-                    launch {
-                        spots.restore(runCatching { viewModel.dockLayout.loadSpots() }.getOrNull())
-                        spotsLoaded.complete(Unit)
-                        // Place whatever opened while the read was pending; the reconcile loop
-                        // below could not, so this is the pass that gives it its remembered spot.
-                        val open = liveOpenWindows()
-                        if (open.keys.any { it !in cached.openWindows }) {
-                            reconcile(state, open, ::registerWindow, spots, currentMirrorOrder)
+                    spotsRead =
+                        launch {
+                            spots.restore(readDockState { viewModel.dockLayout.loadSpots() }.getOrNull())
+                            spotsLoaded.complete(Unit)
+                            // The closes recorded while the read was pending were held back; now
+                            // that both are in memory, save the merged record.
+                            recordSpots()
+                            viewModel.dockLayout.flush()
+                            // Place whatever opened while the read was pending; the reconcile loop
+                            // below could not, so this is the pass that gives it its remembered spot.
+                            val open = liveOpenWindows()
+                            if (isActive && open.keys.any { it !in cached.openWindows }) {
+                                reconcile(state, open, ::registerWindow, spots, currentMirrorOrder)
+                            }
                         }
-                    }
                 } else {
                     viewModel.connectedCharacterId.filterNotNull().first()
                     // The view model restores the character's open windows off that same emission, and
@@ -474,37 +491,59 @@ fun rememberGameDockState(
                     val saved = loadSavedLayout({ viewModel.dockLayout.loadLayout() }, cachedLayout)
                     // Before the restore, so the reconcile inside it can already put a window the
                     // character closed in an earlier session back where they left it.
-                    spots.restore(runCatching { viewModel.dockLayout.loadSpots() }.getOrNull())
+                    spots.restore(readDockState { viewModel.dockLayout.loadSpots() }.getOrNull())
+                    spotsLoaded.complete(Unit)
                     applyRestoredLayout(state, saved, liveOpenWindows(), ::registerWindow, spots, currentMirrorOrder, cachedLayout)
                     restoreFinished.complete(Unit)
                 }
-                // Record every change right away and save on a debounce: the view model saves what is
-                // recorded when the game closes, so a change made just before is not lost. Only the
-                // save encodes the layout, not each change.
-                snapshotFlow { state.layout }
-                    .drop(1)
-                    .onEach {
-                        viewModel.dockLayout.recordLayout { DockingPersistence.encode(state.captureLayout().withoutMirrors()) }
-                        viewModel.dockLayout.recordSpots { dockSpotsToSave(spots) }
-                    }.recordMirrorsAndFlush(
-                        current = { state.layout },
-                        mirrors = { currentMirrors.value },
-                        order =
-                            object : MirrorOrder {
-                                override fun recorded() = currentMirrorOrder.recorded()
+                try {
+                    // Record every change right away and save on a debounce: the view model saves what is
+                    // recorded when the game closes, so a change made just before is not lost. Only the
+                    // save encodes the layout, not each change.
+                    snapshotFlow { state.layout }
+                        .drop(1)
+                        .onEach {
+                            viewModel.dockLayout.recordLayout { DockingPersistence.encode(state.captureLayout().withoutMirrors()) }
+                            recordSpots()
+                        }.recordMirrorsAndFlush(
+                            current = { state.layout },
+                            mirrors = { currentMirrors.value },
+                            order =
+                                object : MirrorOrder {
+                                    override fun recorded() = currentMirrorOrder.recorded()
 
-                                override fun record(names: List<String>) = currentMirrorOrder.record(names)
+                                    override fun record(names: List<String>) = currentMirrorOrder.record(names)
 
-                                override fun spotOf(characterName: String) = currentMirrorOrder.spotOf(characterName)
+                                    override fun spotOf(characterName: String) = currentMirrorOrder.spotOf(characterName)
 
-                                override fun recordSpot(
-                                    characterName: String,
-                                    spot: RememberedSpot,
-                                ) = currentMirrorOrder.recordSpot(characterName, spot)
-                            },
-                        flush = { viewModel.dockLayout.flush() },
-                        capture = { currentOnCacheLayout(state.layoutToCache()) },
-                    )
+                                    override fun recordSpot(
+                                        characterName: String,
+                                        spot: RememberedSpot,
+                                    ) = currentMirrorOrder.recordSpot(characterName, spot)
+                                },
+                            flush = { viewModel.dockLayout.flush() },
+                            capture = { currentOnCacheLayout(state.layoutToCache()) },
+                        )
+                } finally {
+                    // The debounce above withholds its spots write until the saved set is in memory,
+                    // and the tab may be leaving before the background read gets there. Read the
+                    // stored set now, merge the closes recorded since the remount into it, and save
+                    // the result; writing those closes alone would replace every other spot stored.
+                    withContext(NonCancellable) {
+                        spotsRead?.join()
+                        if (!spotsLoaded.isCompleted) {
+                            val stored = readDockState { viewModel.dockLayout.loadSpots() }
+                            // An unreadable record is left as it is rather than overwritten with
+                            // one that holds only what this mount happened to close.
+                            if (stored.isSuccess) {
+                                spots.restore(stored.getOrNull())
+                                spotsLoaded.complete(Unit)
+                                recordSpots()
+                                viewModel.dockLayout.flush()
+                            }
+                        }
+                    }
+                }
             }
             // Hold the first layout pass for the restore, so early windows do not flash into
             // default spots only to be replaced - but only for a bounded moment, so a session
@@ -1104,7 +1143,20 @@ internal fun DockState.layoutToCache(): PersistedApplicationLayout = captureLayo
 internal suspend fun loadSavedLayout(
     loadLayout: suspend () -> String?,
     cachedLayout: PersistedApplicationLayout?,
-): String? = if (cachedLayout == null) runCatching { loadLayout() }.getOrNull() else null
+): String? = if (cachedLayout == null) readDockState(loadLayout).getOrNull() else null
+
+/**
+ * [block]'s result, or a failure when the read throws; cancellation is rethrown, so a tab that
+ * unmounts mid-read cannot go on to publish it and reconcile the dock it left.
+ */
+private suspend fun <T> readDockState(block: suspend () -> T): Result<T> =
+    try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
 
 /**
  * Where closed windows were, saved alongside the character's arrangement.
@@ -1630,6 +1682,21 @@ internal fun MirroredWindowContent(
 
 /** Mirror windows never reach the saved layout: a closed mirror must not come back as a placeholder after restart. */
 private fun PersistedApplicationLayout.withoutMirrors() = copy(windows = windows.mapNotNull { it.withoutMirrors() })
+
+/** The windows [layout] carries a place for; one it does not name waits for the spots read to place it. */
+private fun persistedNames(layout: PersistedApplicationLayout): Set<String> =
+    layout.windows
+        .flatMap { listOfNotNull(it.root, it.maximizedSavedRoot) }
+        .flatMap { it.dockableNames() }
+        .toSet()
+
+private fun PersistedNode.dockableNames(): List<String> =
+    when (this) {
+        is PersistedNode.Leaf -> listOf(dockableId)
+        is PersistedNode.Tabs -> tabs.flatMap { it.dockableNames() }
+        is PersistedNode.Split -> first.dockableNames() + second.dockableNames()
+        is PersistedNode.Anchor -> emptyList()
+    }
 
 private fun PersistedWindow.withoutMirrors(): PersistedWindow? {
     val newRoot = root?.withoutMirrors()

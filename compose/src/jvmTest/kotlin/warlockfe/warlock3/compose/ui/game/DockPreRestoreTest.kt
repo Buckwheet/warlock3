@@ -1,5 +1,6 @@
 package warlockfe.warlock3.compose.ui.game
 
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.runComposeUiTest
@@ -45,6 +46,7 @@ import warlockfe.warlock3.core.window.WindowLocation
 import warlockfe.warlock3.core.window.WindowRegistry
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -230,6 +232,39 @@ class DockPreRestoreTest {
         return composedState!! to firstFrame!!
     }
 
+    /**
+     * Composes [rememberGameDockState] over [viewModel] and keeps it mounted until [MountedDock.unmount],
+     * so a test can exercise what the bridge does as its tab leaves.
+     */
+    private fun ComposeUiTest.composeDockUntilUnmount(
+        viewModel: GameViewModel,
+        cachedLayout: PersistedApplicationLayout?,
+    ): MountedDock {
+        val mounted = mutableStateOf(true)
+        lateinit var state: DockState
+        setContent {
+            if (mounted.value) {
+                state =
+                    rememberGameDockState(
+                        viewModel = viewModel,
+                        trailingActions = { _, _ -> },
+                        windowContent = { _ -> },
+                        cachedLayout = cachedLayout,
+                    )
+            }
+        }
+        waitForIdle()
+        return MountedDock(state) { mounted.value = false }
+    }
+
+    /** A mounted dock whose tab a test can leave. */
+    private class MountedDock(
+        val state: DockState,
+        private val unmountDock: () -> Unit,
+    ) {
+        fun unmount() = unmountDock()
+    }
+
     @Test
     fun `the cached arrangement is already in the state on frame 1`() =
         runComposeUiTest {
@@ -370,7 +405,7 @@ class DockPreRestoreTest {
         }
 
     @Test
-    fun `a window reopened before the spots read lands keeps its saved spot`() =
+    fun `a window reopened before the dock mounts keeps its saved spot`() =
         runComposeUiTest {
             val settingsDao = GatedCharacterSettingDao(gatedKey = DOCK_SPOTS_KEY)
             val container = testAppContainer(dir, Dispatchers.IO)
@@ -399,26 +434,26 @@ class DockPreRestoreTest {
                 // its announcement defaults to.
                 settingsDao.stored[DOCK_SPOTS_KEY to CHARACTER] = savedSpot(viewModel, ROOM)
 
-                // The cache was taken while ROOM was closed, so a window reopened after frame 1 is
-                // absent from it and can only be placed by the spots read.
+                // Closed when the cache was taken and reopened while the tab was hidden: open in the
+                // view model, but with no place in the cache, so frame 1 cannot dock it.
                 viewModel.closeWindow(ROOM)
                 awaitWithin("the closed window never left the dock's list") {
                     viewModel.windowUiStates.value.none { it.name == ROOM }
                 }
                 val cached = DockState(initialLayout = gameDockLayout()).captureLayout()
-                val (state, frame) = composeDock(viewModel, cached, ROOM)
-
-                assertFalse(frame.dockableOpen, "the cached arrangement does not carry the closed window")
-                awaitWithin("the background spots read never started") { settingsDao.requested.isCompleted }
-
                 viewModel.openWindow(ROOM)
                 awaitWithin("the reopened window never reached the view model") {
                     viewModel.windowUiStates.value.any { it.name == ROOM }
                 }
+
+                val (state, frame) = composeDock(viewModel, cached, ROOM)
+
+                assertFalse(frame.dockableOpen, "the cached arrangement does not carry the closed window")
+                awaitWithin("the background spots read never started") { settingsDao.requested.isCompleted }
                 waitForIdle()
                 assertFalse(
                     state.isOpen(DockableId(ROOM)),
-                    "a window reopened while the spots read is pending must not be docked at its default",
+                    "a window the cache does not carry must not be docked at its default while the spots read is pending",
                 )
 
                 settingsDao.release.complete(Unit)
@@ -426,6 +461,134 @@ class DockPreRestoreTest {
                     state.isOpen(DockableId(ROOM)) &&
                         currentAnchorOf(state.layout.mainWindow.root!!, ROOM) == WindowLocation.RIGHT.anchor
                 }
+            } finally {
+                settingsDao.release.complete(Unit)
+                runBlocking { viewModel.close() }
+                container.externalScope.coroutineContext[Job]?.cancel()
+            }
+        }
+
+    @Test
+    fun `a close while the spots read is pending keeps the other saved spots`() =
+        runComposeUiTest {
+            val settingsDao = GatedCharacterSettingDao(gatedKey = DOCK_SPOTS_KEY)
+            val container = testAppContainer(dir, Dispatchers.IO)
+            val windowRegistry = container.windowRegistryFactory.create()
+            val client = FakeWarlockClient(windowRegistry)
+            val viewModel =
+                gatedViewModel(
+                    container,
+                    client,
+                    windowRegistry,
+                    container.windowSettingRepository,
+                    CharacterSettingsRepository(
+                        settingsDao,
+                        CharacterConfigStore(dir.resolve("gated-merge-config").toString(), SystemFileSystem),
+                        SettingsProblems(dir.toString()),
+                    ),
+                )
+            try {
+                container.windowSettingRepository.openWindow(CHARACTER, ROOM)
+                container.windowSettingRepository.openWindow(CHARACTER, THOUGHTS)
+                client.characterId.value = CHARACTER
+                awaitWithin("the character's windows were never restored") { viewModel.isWindowsRestored }
+                awaitWithin("the restored windows never reached the dock's list") {
+                    viewModel.windowUiStates.value
+                        .map { it.name }
+                        .containsAll(listOf(ROOM, THOUGHTS))
+                }
+                // The stored record holds the other window's spot, saved in an earlier session.
+                val saved = savedSpot(viewModel, THOUGHTS)
+                settingsDao.stored[DOCK_SPOTS_KEY to CHARACTER] = saved
+                val otherSpot = DockSpotMemory().apply { restore(saved) }.peek(THOUGHTS)
+
+                val dock = composeDockUntilUnmount(viewModel, cachedRoomArrangement(viewModel))
+                awaitWithin("the background spots read never started") { settingsDao.requested.isCompleted }
+                assertTrue(dock.state.isOpen(DockableId(ROOM)), "the cache carries the open window")
+
+                // A close records ROOM's spot while the read that would bring THOUGHTS's is pending.
+                viewModel.closeWindow(ROOM)
+                waitUntil(timeoutMillis = 15_000) { !dock.state.isOpen(DockableId(ROOM)) }
+
+                // The tab leaves before the read lands: the save that runs on the way out must merge
+                // the spot the close recorded with the record it never read, not replace it.
+                dock.unmount()
+                waitForIdle()
+                awaitWithin("the dock never re-read the saved spots as it left") { settingsDao.secondRead.isCompleted }
+                awaitWithin("the close made while the read was pending was never saved") {
+                    val written = settingsDao.stored[DOCK_SPOTS_KEY to CHARACTER]
+                    written != null &&
+                        DockSpotMemory().apply { restore(written) }.let { spots ->
+                            spots.peek(ROOM) != null && spots.peek(THOUGHTS) != null
+                        }
+                }
+                assertEquals(
+                    otherSpot,
+                    DockSpotMemory().apply { restore(settingsDao.stored.getValue(DOCK_SPOTS_KEY to CHARACTER)) }.peek(THOUGHTS),
+                    "the other window's stored spot must survive the save",
+                )
+            } finally {
+                settingsDao.release.complete(Unit)
+                runBlocking { viewModel.close() }
+                container.externalScope.coroutineContext[Job]?.cancel()
+            }
+        }
+
+    @Test
+    fun `unmounting during the spots read does not dock a waiting window in the retired dock`() =
+        runComposeUiTest {
+            val settingsDao = GatedCharacterSettingDao(gatedKey = DOCK_SPOTS_KEY)
+            val container = testAppContainer(dir, Dispatchers.IO)
+            val windowRegistry = container.windowRegistryFactory.create()
+            val client = FakeWarlockClient(windowRegistry)
+            val viewModel =
+                gatedViewModel(
+                    container,
+                    client,
+                    windowRegistry,
+                    container.windowSettingRepository,
+                    CharacterSettingsRepository(
+                        settingsDao,
+                        CharacterConfigStore(dir.resolve("gated-cancel-config").toString(), SystemFileSystem),
+                        SettingsProblems(dir.toString()),
+                    ),
+                )
+            try {
+                container.windowSettingRepository.openWindow(CHARACTER, ROOM)
+                client.characterId.value = CHARACTER
+                awaitWithin("the character's windows were never restored") { viewModel.isWindowsRestored }
+                awaitWithin("the restored window never reached the dock's list") {
+                    viewModel.windowUiStates.value.any { it.name == ROOM }
+                }
+                viewModel.closeWindow(ROOM)
+                awaitWithin("the closed window never left the dock's list") {
+                    viewModel.windowUiStates.value.none { it.name == ROOM }
+                }
+
+                val dock = composeDockUntilUnmount(viewModel, DockState(initialLayout = gameDockLayout()).captureLayout())
+                awaitWithin("the background spots read never started") { settingsDao.requested.isCompleted }
+                // Reopened while the read is pending: it has no place in the cache, so it waits for
+                // the read to place it - which makes it the window a stray reconcile would dock.
+                viewModel.openWindow(ROOM)
+                awaitWithin("the reopened window never reached the view model") {
+                    viewModel.windowUiStates.value.any { it.name == ROOM }
+                }
+                waitForIdle()
+                assertFalse(dock.state.isOpen(DockableId(ROOM)), "it waits for the spots read to place it")
+
+                // The unmount cancels the read. Its cancellation must not be taken for a failed read
+                // that goes on to reconcile the dock the tab just left.
+                dock.unmount()
+                waitForIdle()
+                settingsDao.release.complete(Unit)
+                awaitWithin("neither the re-read nor a reconcile ran as the dock left") {
+                    settingsDao.secondRead.isCompleted || dock.state.isOpen(DockableId(ROOM))
+                }
+                assertFalse(
+                    dock.state.isOpen(DockableId(ROOM)),
+                    "a read cancelled by the unmount must not reconcile the retired dock",
+                )
+                assertTrue(settingsDao.secondRead.isCompleted, "the leaving dock must merge the saved spots itself")
             } finally {
                 settingsDao.release.complete(Unit)
                 runBlocking { viewModel.close() }
@@ -500,9 +663,11 @@ class DockPreRestoreTest {
     }
 
     /**
-     * Character settings in memory, with one key's read held until [release]. Everything else the
-     * view model reads - the script prefix, fonts, phone tab order - is served from [stored] or its
-     * defaults, so only the dock's spots read is withheld.
+     * Character settings in memory, with the first read of [gatedKey] held until [release]. Later
+     * reads - the merge a teardown makes when the tab leaves before that first read lands - go
+     * through, and complete [secondRead]. Everything else the view model reads - the script prefix,
+     * fonts, phone tab order - is served from [stored] or its defaults, so only the dock's spots
+     * read is withheld.
      */
     private class GatedCharacterSettingDao(
         private val gatedKey: String?,
@@ -510,14 +675,24 @@ class DockPreRestoreTest {
         val stored = ConcurrentHashMap<Pair<String, String>, String>()
         val requested = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
+        val secondRead = CompletableDeferred<Unit>()
+        private val reads = AtomicInteger()
 
         override suspend fun getByKey(
             key: String,
             characterId: String,
         ): String? {
             if (key == gatedKey) {
-                requested.complete(Unit)
-                release.await()
+                when (reads.incrementAndGet()) {
+                    1 -> {
+                        requested.complete(Unit)
+                        release.await()
+                    }
+
+                    2 -> {
+                        secondRead.complete(Unit)
+                    }
+                }
             }
             return stored[key to characterId]
         }
@@ -571,6 +746,7 @@ class DockPreRestoreTest {
     private companion object {
         const val CHARACTER = "dr:grhim"
         const val ROOM = "room"
+        const val THOUGHTS = "thoughts"
         const val MIRROR = "group-uberbar-1"
     }
 }
