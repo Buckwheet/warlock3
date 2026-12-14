@@ -1,6 +1,7 @@
 package warlockfe.warlock3.compose
 
 import co.touchlab.kermit.Logger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import warlockfe.warlock3.compose.generated.resources.Res
@@ -25,6 +26,8 @@ fun AppContainer.observeSkin(
                 val bytes = skinFile?.let { readSkinFile(it) } ?: Res.readBytes("files/skin.zip")
                 skin.value = SkinLoader.parse(bytes)
                 skinLoadError.value = null
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 skinLoadError.value = e.message ?: "Failed to load skin"
                 logger.e(e) { "Failed to load skin file" }
