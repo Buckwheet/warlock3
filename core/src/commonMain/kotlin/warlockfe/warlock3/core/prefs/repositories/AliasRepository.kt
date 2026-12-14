@@ -1,6 +1,9 @@
 package warlockfe.warlock3.core.prefs.repositories
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import warlockfe.warlock3.core.prefs.config.AliasConfig
@@ -15,15 +18,25 @@ import kotlin.uuid.Uuid
 class AliasRepository(
     private val store: CharacterConfigStore,
 ) {
+    private val _invalidAliases = MutableStateFlow<List<String>>(emptyList())
+
+    /** Patterns of aliases that failed to compile as a regular expression during observation. */
+    val invalidAliases: StateFlow<List<String>> = _invalidAliases.asStateFlow()
+
     fun observeForCharacter(characterId: String): Flow<List<Alias>> =
         observeConfigs(characterId).map { configs ->
-            configs.mapNotNull {
-                try {
-                    Alias(it.pattern, it.replacement)
-                } catch (_: Exception) {
-                    null // TODO: Find a way to notify the user
+            val invalid = mutableListOf<String>()
+            val aliases =
+                configs.mapNotNull {
+                    try {
+                        Alias(it.pattern, it.replacement)
+                    } catch (_: Exception) {
+                        invalid += it.pattern
+                        null
+                    }
                 }
-            }
+            _invalidAliases.value = invalid
+            aliases
         }
 
     fun observeByCharacter(characterId: String): Flow<List<AliasEntity>> =

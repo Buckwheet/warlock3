@@ -1,0 +1,62 @@
+package warlockfe.warlock3.core.prefs.repositories
+
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.io.files.Path
+import kotlinx.io.files.SystemFileSystem
+import warlockfe.warlock3.core.prefs.config.CharacterConfigStore
+import warlockfe.warlock3.core.prefs.models.AliasEntity
+import java.nio.file.Files
+import kotlin.io.path.deleteRecursively
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+import kotlin.uuid.Uuid
+
+class AliasRepositoryInvalidRegexTest {
+    private val fs = SystemFileSystem
+    private lateinit var dir: Path
+    private lateinit var configDir: String
+
+    @BeforeTest
+    fun setUp() {
+        dir = Path(Files.createTempDirectory("alias-test").toAbsolutePath().toString())
+        configDir = dir.toString()
+    }
+
+    @OptIn(kotlin.io.path.ExperimentalPathApi::class)
+    @AfterTest
+    fun tearDown() {
+        java.nio.file.Path
+            .of(dir.toString())
+            .deleteRecursively()
+    }
+
+    @Test
+    fun invalidAlias_isReportedWhileValidAliasesLoad_andRemovalClearsReport() =
+        runBlocking {
+            val store = CharacterConfigStore(configDir, fs)
+            store.load()
+            val repo = AliasRepository(store)
+            val char = "gs4:tholan"
+            val valid = AliasEntity(Uuid.random(), char, "^(look)$", "examine")
+            val invalidPattern = "([unclosed"
+            val invalid = AliasEntity(Uuid.random(), char, invalidPattern, "nope")
+            repo.save(valid)
+            repo.save(invalid)
+
+            val aliases = repo.observeForCharacter(char).first()
+            assertEquals(1, aliases.size)
+            assertTrue(aliases.single().replace("look") == "examine")
+            assertEquals(listOf(invalidPattern), repo.invalidAliases.value)
+
+            repo.deleteById(invalid.id)
+
+            val afterRemoval = repo.observeForCharacter(char).first()
+            assertEquals(1, afterRemoval.size)
+            assertTrue(afterRemoval.single().replace("look") == "examine")
+            assertEquals(emptyList(), repo.invalidAliases.value)
+        }
+}
