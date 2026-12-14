@@ -4,8 +4,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import warlockfe.warlock3.core.prefs.config.AliasConfig
@@ -27,33 +28,15 @@ class AliasRepository(
     private val invalidByOwner = mutableMapOf<String, List<String>>()
     private val invalidLock = Mutex()
 
-    fun observeForCharacter(characterId: String): Flow<List<Alias>> =
-        observeConfigs(characterId).map { sources ->
-            val aliases = mutableListOf<Alias>()
-            val invalidBySource = mutableMapOf<String, List<String>>()
-            for ((owner, configs) in sources) {
-                val invalid = mutableListOf<String>()
-                for (config in configs) {
-                    try {
-                        aliases += Alias(config.pattern, config.replacement)
-                    } catch (_: Exception) {
-                        invalid += config.pattern
-                    }
-                }
-                invalidBySource[owner] = invalid
-            }
-            invalidLock.withLock {
-                for ((owner, invalid) in invalidBySource) {
-                    if (invalid.isEmpty()) {
-                        invalidByOwner.remove(owner)
-                    } else {
-                        invalidByOwner[owner] = invalid
-                    }
-                }
-                _invalidAliases.value = invalidByOwner.values.flatten()
-            }
-            aliases
-        }
+    fun observeForCharacter(characterId: String): Flow<List<Alias>> {
+        val owners =
+            if (characterId == GLOBAL_CHARACTER_ID) listOf(GLOBAL_CHARACTER_ID) else listOf(characterId, GLOBAL_CHARACTER_ID)
+        return store.configs
+            .onEach { syncInvalidOwners(owners) }
+            .map { allConfigs -> owners.map { owner -> allConfigs[owner]?.aliases.orEmpty() } }
+            .distinctUntilChanged()
+            .map { lists -> lists.flatten().mapNotNull(::tryCompileAlias) }
+    }
 
     fun observeByCharacter(characterId: String): Flow<List<AliasEntity>> =
         store.observe(characterId).map { config -> config.aliases.map { it.toEntity(characterId) } }
@@ -63,6 +46,7 @@ class AliasRepository(
         store.mutate(alias.characterId) { current ->
             current.copy(aliases = current.aliases.upsert(config))
         }
+        syncInvalidOwners()
     }
 
     suspend fun deleteById(id: Uuid) {
@@ -74,15 +58,34 @@ class AliasRepository(
         store.mutate(owner.key) { current ->
             current.copy(aliases = current.aliases.filterNot { it.id == idString })
         }
+        syncInvalidOwners()
     }
 
-    private fun observeConfigs(characterId: String): Flow<List<Pair<String, List<AliasConfig>>>> =
-        if (characterId == GLOBAL_CHARACTER_ID) {
-            store.observe(characterId).map { listOf(GLOBAL_CHARACTER_ID to it.aliases) }
-        } else {
-            combine(store.observe(characterId), store.observe(GLOBAL_CHARACTER_ID)) { own, global ->
-                listOf(characterId to own.aliases, GLOBAL_CHARACTER_ID to global.aliases)
+    private suspend fun syncInvalidOwners(registerOwners: List<String> = emptyList()) {
+        invalidLock.withLock {
+            val snapshot = store.snapshot()
+            for (owner in (invalidByOwner.keys + registerOwners)) {
+                val invalid =
+                    snapshot[owner]
+                        ?.aliases
+                        .orEmpty()
+                        .filter { tryCompileAlias(it) == null }
+                        .map { it.pattern }
+                if (invalid.isEmpty()) {
+                    invalidByOwner.remove(owner)
+                } else {
+                    invalidByOwner[owner] = invalid
+                }
             }
+            _invalidAliases.value = invalidByOwner.values.flatten()
+        }
+    }
+
+    private fun tryCompileAlias(config: AliasConfig): Alias? =
+        try {
+            Alias(config.pattern, config.replacement)
+        } catch (_: Exception) {
+            null
         }
 }
 
