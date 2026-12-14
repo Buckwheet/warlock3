@@ -1,6 +1,9 @@
 package warlockfe.warlock3.core.prefs.repositories
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
@@ -58,5 +61,58 @@ class AliasRepositoryInvalidRegexTest {
             assertEquals(1, afterRemoval.size)
             assertTrue(afterRemoval.single().replace("look") == "examine")
             assertEquals(emptyList(), repo.invalidAliases.value)
+        }
+
+    @Test
+    fun validCharacterEmission_preservesAnotherCharactersInvalidReport() =
+        runBlocking {
+            val store = CharacterConfigStore(configDir, fs)
+            store.load()
+            val repo = AliasRepository(store)
+            val charA = "gs4:tholan"
+            val charB = "gs4:other"
+            val invalidPattern = "([unclosed"
+            val invalid = AliasEntity(Uuid.random(), charA, invalidPattern, "nope")
+            val validB = AliasEntity(Uuid.random(), charB, "^(look)$", "examine")
+            repo.save(invalid)
+            repo.save(validB)
+
+            coroutineScope {
+                val aLoaded = CompletableDeferred<Unit>()
+                val aCleared = CompletableDeferred<Unit>()
+                val bLoaded = CompletableDeferred<Unit>()
+                val bUpdated = CompletableDeferred<Unit>()
+                var aEmissions = 0
+                val aJob =
+                    launch {
+                        repo.observeForCharacter(charA).collect {
+                            aEmissions++
+                            if (aEmissions == 1) aLoaded.complete(Unit)
+                            if (aEmissions == 2) aCleared.complete(Unit)
+                        }
+                    }
+                val bJob =
+                    launch {
+                        repo.observeForCharacter(charB).collect { aliases ->
+                            bLoaded.complete(Unit)
+                            if (aliases.size == 2) bUpdated.complete(Unit)
+                        }
+                    }
+                aLoaded.await()
+                bLoaded.await()
+                assertEquals(listOf(invalidPattern), repo.invalidAliases.value)
+
+                val validB2 = AliasEntity(Uuid.random(), charB, "^(wave)$", "say hi")
+                repo.save(validB2)
+                bUpdated.await()
+                assertEquals(listOf(invalidPattern), repo.invalidAliases.value)
+
+                repo.deleteById(invalid.id)
+                aCleared.await()
+                assertEquals(emptyList(), repo.invalidAliases.value)
+
+                aJob.cancel()
+                bJob.cancel()
+            }
         }
 }

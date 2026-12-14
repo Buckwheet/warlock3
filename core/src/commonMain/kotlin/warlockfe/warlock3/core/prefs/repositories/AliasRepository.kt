@@ -6,6 +6,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import warlockfe.warlock3.core.prefs.config.AliasConfig
 import warlockfe.warlock3.core.prefs.config.CharacterConfigStore
 import warlockfe.warlock3.core.prefs.config.GLOBAL_CHARACTER_ID
@@ -22,6 +24,8 @@ class AliasRepository(
 
     /** Patterns of aliases that failed to compile as a regular expression during observation. */
     val invalidAliases: StateFlow<List<String>> = _invalidAliases.asStateFlow()
+    private val invalidByCharacter = mutableMapOf<String, List<String>>()
+    private val invalidLock = Mutex()
 
     fun observeForCharacter(characterId: String): Flow<List<Alias>> =
         observeConfigs(characterId).map { configs ->
@@ -35,7 +39,14 @@ class AliasRepository(
                         null
                     }
                 }
-            _invalidAliases.value = invalid
+            invalidLock.withLock {
+                if (invalid.isEmpty()) {
+                    invalidByCharacter.remove(characterId)
+                } else {
+                    invalidByCharacter[characterId] = invalid.toList()
+                }
+                _invalidAliases.value = invalidByCharacter.values.flatten()
+            }
             aliases
         }
 
