@@ -52,6 +52,13 @@ class WraythUnknownTagTests {
     }
 
     @Test
+    fun worldEventIsIgnoredRatherThanUnhandled() {
+        val events = WraythProtocolHandler().parseLine("<worldEvent/>")
+
+        assertEquals(emptyList(), unhandled(events))
+    }
+
+    @Test
     fun aTagGeneratorCannotKeepAnnouncingItself() {
         // Past the reporting cap the parser goes quiet, so a server sending a fresh tag name every
         // line cannot fill the stream with them.

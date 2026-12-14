@@ -239,6 +239,7 @@ class WraythProtocolHandler {
             "sep" to IgnoredTagHandler(),
             "switchQuickBar" to IgnoredTagHandler(),
             "timestamp" to IgnoredTagHandler(),
+            "worldEvent" to IgnoredTagHandler(),
             "upDownEditBox" to UpDownEditBoxHandler(),
         )
 
