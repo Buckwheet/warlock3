@@ -67,6 +67,7 @@ import warlockfe.warlock3.wrayth.protocol.elements.StreamWindowHandler
 import warlockfe.warlock3.wrayth.protocol.elements.StyleHandler
 import warlockfe.warlock3.wrayth.protocol.elements.UpDownEditBoxHandler
 import warlockfe.warlock3.wrayth.protocol.elements.UpdateVerbsHandler
+import warlockfe.warlock3.wrayth.protocol.elements.WorldEventHandler
 
 // How many distinct unknown tag names one connection will report before giving up on them. Sized
 // well above the whole known protocol so a real vocabulary can never reach it.
@@ -239,7 +240,7 @@ class WraythProtocolHandler {
             "sep" to IgnoredTagHandler(),
             "switchQuickBar" to IgnoredTagHandler(),
             "timestamp" to IgnoredTagHandler(),
-            "worldEvent" to IgnoredTagHandler(),
+            "worldEvent" to WorldEventHandler(),
             "upDownEditBox" to UpDownEditBoxHandler(),
         )
 

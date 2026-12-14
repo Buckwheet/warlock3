@@ -52,7 +52,7 @@ class WraythUnknownTagTests {
     }
 
     @Test
-    fun worldEventIsIgnoredRatherThanUnhandled() {
+    fun worldEventIsHandledRatherThanUnhandled() {
         val events = WraythProtocolHandler().parseLine("<worldEvent/>")
 
         assertEquals(emptyList(), unhandled(events))

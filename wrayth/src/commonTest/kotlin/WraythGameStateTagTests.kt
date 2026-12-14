@@ -15,6 +15,7 @@ import warlockfe.warlock3.wrayth.protocol.WraythProtocolHandler
 import warlockfe.warlock3.wrayth.protocol.WraythPulseEvent
 import warlockfe.warlock3.wrayth.protocol.WraythRoomMetaEvent
 import warlockfe.warlock3.wrayth.protocol.WraythUnhandledTagEvent
+import warlockfe.warlock3.wrayth.protocol.WraythWorldEvent
 import warlockfe.warlock3.wrayth.util.ObjectiveBuilder
 import warlockfe.warlock3.wrayth.util.applyObjectives
 import kotlin.test.Test
@@ -33,6 +34,45 @@ class WraythGameStateTagTests {
     @Test
     fun navCarriesTheRoomId() {
         assertEquals(WraythNavEvent("4043031"), parse("<nav rm='4043031'/>").filterIsInstance<WraythNavEvent>().single())
+    }
+
+    @Test
+    fun worldEventCarriesRealmExpiresTimeAndText() {
+        val raffleAtRift =
+            parse(
+                "<streamWindow id='worldEvents' title='World Events' ifClosed='' location='center' resident='true'/>" +
+                    "<pushStream id='worldEvents'/>" +
+                    "<worldEvent realm=\"Wehnimer's Landing\" expires=\"10536\" time=\"1797028709\">" +
+                    "A raffle has been placed in [:rmname] for a miniature tart kiln.</worldEvent>" +
+                    "<popStream id='worldEvents'/>",
+            ).filterIsInstance<WraythWorldEvent>().single()
+        assertEquals(
+            WraythWorldEvent(
+                realm = "Wehnimer's Landing",
+                expires = 10536L,
+                time = 1797028709L,
+                text = "A raffle has been placed in [:rmname] for a miniature tart kiln.",
+            ),
+            raffleAtRift,
+        )
+
+        val raffleAtMistHarbor =
+            parse(
+                "<streamWindow id='worldEvents' title='World Events' ifClosed='' location='center' resident='true'/>" +
+                    "<pushStream id='worldEvents'/>" +
+                    "<worldEvent realm=\"Mist Harbor\" expires=\"11948\" time=\"1797067965\">" +
+                    "A raffle has been placed in [Gardenia Lane] for a minor demon sorcerer rune teaching.</worldEvent>" +
+                    "<popStream id='worldEvents'/>",
+            ).filterIsInstance<WraythWorldEvent>().single()
+        assertEquals(
+            WraythWorldEvent(
+                realm = "Mist Harbor",
+                expires = 11948L,
+                time = 1797067965L,
+                text = "A raffle has been placed in [Gardenia Lane] for a minor demon sorcerer rune teaching.",
+            ),
+            raffleAtMistHarbor,
+        )
     }
 
     @Test
