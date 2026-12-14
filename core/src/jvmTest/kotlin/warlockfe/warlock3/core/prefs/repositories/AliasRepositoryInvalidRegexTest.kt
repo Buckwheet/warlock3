@@ -1,6 +1,7 @@
 package warlockfe.warlock3.core.prefs.repositories
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -8,6 +9,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.core.prefs.config.CharacterConfigStore
+import warlockfe.warlock3.core.prefs.config.GLOBAL_CHARACTER_ID
 import warlockfe.warlock3.core.prefs.models.AliasEntity
 import java.nio.file.Files
 import kotlin.io.path.deleteRecursively
@@ -113,6 +115,52 @@ class AliasRepositoryInvalidRegexTest {
 
                 aJob.cancel()
                 bJob.cancel()
+            }
+        }
+
+    @Test
+    fun removedGlobalInvalidAlias_clearsReport_afterAnotherCollectorStops() =
+        runBlocking {
+            val store = CharacterConfigStore(configDir, fs)
+            store.load()
+            val repo = AliasRepository(store)
+            val charA = "gs4:tholan"
+            val charB = "gs4:other"
+            val invalidPattern = "([unclosed"
+            val globalInvalid = AliasEntity(Uuid.random(), GLOBAL_CHARACTER_ID, invalidPattern, "nope")
+            repo.save(globalInvalid)
+
+            coroutineScope {
+                val aLoaded = CompletableDeferred<Unit>()
+                val bLoaded = CompletableDeferred<Unit>()
+                val bCleared = CompletableDeferred<Unit>()
+                var bEmissions = 0
+                val aJob =
+                    launch {
+                        repo.observeForCharacter(charA).collect {
+                            aLoaded.complete(Unit)
+                        }
+                    }
+                val bJob =
+                    launch {
+                        repo.observeForCharacter(charB).collect {
+                            bEmissions++
+                            if (bEmissions == 1) bLoaded.complete(Unit)
+                            if (bEmissions == 2) bCleared.complete(Unit)
+                        }
+                    }
+                aLoaded.await()
+                bLoaded.await()
+                assertEquals(listOf(invalidPattern), repo.invalidAliases.value)
+
+                aJob.cancelAndJoin()
+                assertEquals(listOf(invalidPattern), repo.invalidAliases.value)
+
+                repo.deleteById(globalInvalid.id)
+                bCleared.await()
+                assertEquals(emptyList(), repo.invalidAliases.value)
+
+                bJob.cancelAndJoin()
             }
         }
 }

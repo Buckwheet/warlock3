@@ -24,28 +24,33 @@ class AliasRepository(
 
     /** Patterns of aliases that failed to compile as a regular expression during observation. */
     val invalidAliases: StateFlow<List<String>> = _invalidAliases.asStateFlow()
-    private val invalidByCharacter = mutableMapOf<String, List<String>>()
+    private val invalidByOwner = mutableMapOf<String, List<String>>()
     private val invalidLock = Mutex()
 
     fun observeForCharacter(characterId: String): Flow<List<Alias>> =
-        observeConfigs(characterId).map { configs ->
-            val invalid = mutableListOf<String>()
-            val aliases =
-                configs.mapNotNull {
+        observeConfigs(characterId).map { sources ->
+            val aliases = mutableListOf<Alias>()
+            val invalidBySource = mutableMapOf<String, List<String>>()
+            for ((owner, configs) in sources) {
+                val invalid = mutableListOf<String>()
+                for (config in configs) {
                     try {
-                        Alias(it.pattern, it.replacement)
+                        aliases += Alias(config.pattern, config.replacement)
                     } catch (_: Exception) {
-                        invalid += it.pattern
-                        null
+                        invalid += config.pattern
                     }
                 }
+                invalidBySource[owner] = invalid
+            }
             invalidLock.withLock {
-                if (invalid.isEmpty()) {
-                    invalidByCharacter.remove(characterId)
-                } else {
-                    invalidByCharacter[characterId] = invalid.toList()
+                for ((owner, invalid) in invalidBySource) {
+                    if (invalid.isEmpty()) {
+                        invalidByOwner.remove(owner)
+                    } else {
+                        invalidByOwner[owner] = invalid
+                    }
                 }
-                _invalidAliases.value = invalidByCharacter.values.flatten()
+                _invalidAliases.value = invalidByOwner.values.flatten()
             }
             aliases
         }
@@ -71,12 +76,12 @@ class AliasRepository(
         }
     }
 
-    private fun observeConfigs(characterId: String): Flow<List<AliasConfig>> =
+    private fun observeConfigs(characterId: String): Flow<List<Pair<String, List<AliasConfig>>>> =
         if (characterId == GLOBAL_CHARACTER_ID) {
-            store.observe(characterId).map { it.aliases }
+            store.observe(characterId).map { listOf(GLOBAL_CHARACTER_ID to it.aliases) }
         } else {
             combine(store.observe(characterId), store.observe(GLOBAL_CHARACTER_ID)) { own, global ->
-                own.aliases + global.aliases
+                listOf(characterId to own.aliases, GLOBAL_CHARACTER_ID to global.aliases)
             }
         }
 }
