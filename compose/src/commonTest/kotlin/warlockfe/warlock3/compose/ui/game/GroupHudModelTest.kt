@@ -1,0 +1,113 @@
+package warlockfe.warlock3.compose.ui.game
+
+import warlockfe.warlock3.core.client.PanelJustify
+import warlockfe.warlock3.core.client.PanelObject
+import warlockfe.warlock3.core.client.Percentage
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+class GroupHudModelTest {
+    private fun bar(
+        id: String,
+        pct: Int,
+        text: String,
+    ) = PanelObject.ProgressBar(
+        id = id,
+        left = null,
+        top = null,
+        width = null,
+        height = null,
+        align = null,
+        topAnchor = null,
+        leftAnchor = null,
+        tooltip = null,
+        value = Percentage(pct),
+        text = text,
+    )
+
+    private fun label(
+        id: String,
+        value: String,
+    ) = PanelObject.Label(
+        id = id,
+        left = null,
+        top = null,
+        width = null,
+        height = null,
+        align = null,
+        topAnchor = null,
+        leftAnchor = null,
+        tooltip = null,
+        value = value,
+        justify = PanelJustify.Left,
+    )
+
+    private fun image(
+        id: String,
+        name: String,
+    ) = PanelObject.Image(
+        id = id,
+        left = null,
+        top = null,
+        width = null,
+        height = null,
+        align = null,
+        topAnchor = null,
+        leftAnchor = null,
+        tooltip = null,
+        name = name,
+        cmd = null,
+        echo = null,
+    )
+
+    @Test
+    fun extractsAllUberBarFieldsAndInjuries() {
+        val objects =
+            listOf(
+                bar("ubhea", 100, "252/252"),
+                bar("ubman", 80, "280/359"),
+                bar("ubsta", 100, "143/143"),
+                bar("ubspi", 100, "11/11"),
+                bar("ubmind", 90, "must rest (1130/1246)"),
+                bar("ubnext", 65, "395 until TP"),
+                bar("ubatp", 10, "50000 until next ATP [ 0 ]"),
+                label("ubroom", "Room: 29881"),
+                label("ubtoday", "44744"),
+                label("ubavg", "2330"),
+                label("ubpulse", "44"),
+                label("ubsilv", "987,165"),
+                label("ubbounty", "0"),
+                label("ubfavor", "18,495,480"),
+                image("head", "Injury2"),
+                image("leftArm", "Scar1"),
+                image("chest", "Health"),
+            )
+
+        val member = extractGroupHudMember(id = "tab-1", name = "Prisym", uberBar = objects, isLeader = true)
+
+        assertEquals("Prisym", member.name)
+        assertTrue(member.isLeader)
+        assertEquals(HudVitalBar(100, "252/252"), member.health)
+        assertEquals(HudVitalBar(80, "280/359"), member.mana)
+        assertEquals(HudVitalBar(100, "143/143"), member.stamina)
+        assertEquals(HudVitalBar(100, "11/11"), member.spirit)
+        assertEquals("must rest (1130/1246)", member.mind?.text)
+        assertEquals("29881", member.room)
+        assertEquals("44744", member.todayXp)
+        assertEquals("2330", member.avgHrXp)
+        assertEquals("44", member.pulseXp)
+        assertEquals("987,165", member.silver)
+        assertEquals("0", member.bounty)
+        assertEquals("18,495,480", member.favor)
+        assertEquals(
+            listOf(HudInjuryBadge("head", "W2"), HudInjuryBadge("leftArm", "S1")),
+            member.injuries,
+        )
+    }
+
+    @Test
+    fun allUberBarColumnsDefaultToVisible() {
+        assertEquals(GroupHudColumn.entries.toSet(), GroupHudColumn.defaultSet)
+    }
+}

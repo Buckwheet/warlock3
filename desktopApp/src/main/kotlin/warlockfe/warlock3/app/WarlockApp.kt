@@ -121,6 +121,8 @@ internal fun DecoratedWindowScope.WarlockApp(
     viewModelStoreProvider: ViewModelStoreProvider? = null,
     // The tab's "Group leader" item; built by the caller where the group is in scope.
     leaderItem: LeaderItem? = null,
+    // Toggles the group's compact single-window Group HUD.
+    onToggleGroupHud: (() -> Unit)? = null,
     // Mounts the title bar's window actions through a test renderer instead of the native window chrome, which Jewel's class file needs a
     // newer JVM than the tests run on. It is handed production's own bindings, so clicking them exercises the real wiring.
     titleBarContent: (@Composable (menus: List<AppMenu>, goToDashboard: () -> Unit) -> Unit)? = null,
@@ -247,7 +249,7 @@ internal fun DecoratedWindowScope.WarlockApp(
         }
     // The title bar's menus, built with the group-scoped actions so a test renderer clicks the very item production shows.
     val menus =
-        listOf(
+        listOfNotNull(
             fileMenu(
                 isConnected = gameState.screen is GameScreen.ConnectedGameState,
                 disconnected = disconnected,
@@ -268,6 +270,12 @@ internal fun DecoratedWindowScope.WarlockApp(
                 },
                 disconnect = disconnect,
             ),
+            onToggleGroupHud?.let { toggle ->
+                AppMenu(
+                    title = "Group",
+                    items = listOf(AppMenuItem("Group HUD", onClick = toggle)),
+                )
+            },
             AppMenu(
                 title = "Help",
                 items =
