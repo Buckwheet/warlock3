@@ -153,6 +153,7 @@ class AppContainer private constructor(
     // The loaded skin and current dark-mode are pushed here by the platform entry points; the
     // skin's "presets" section (resolved for the mode) becomes the default text styles.
     val skin = MutableStateFlow<Map<String, SkinObject>>(emptyMap())
+    val skinLoadError = MutableStateFlow<String?>(null)
     val darkMode = MutableStateFlow(false)
     val skinPresets: StateFlow<Map<String, StyleDefinition>> =
         combine(skin, darkMode) { skinMap, isDark -> skinMap.toPresets(isDark) }

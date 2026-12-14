@@ -21,11 +21,12 @@ fun AppContainer.observeSkin(
     clientSettings
         .observeSkinFile()
         .onEach { skinFile ->
-            val bytes = skinFile?.let { readSkinFile(it) } ?: Res.readBytes("files/skin.zip")
             try {
+                val bytes = skinFile?.let { readSkinFile(it) } ?: Res.readBytes("files/skin.zip")
                 skin.value = SkinLoader.parse(bytes)
+                skinLoadError.value = null
             } catch (e: Exception) {
-                // TODO: notify user of error
+                skinLoadError.value = e.message ?: "Failed to load skin"
                 logger.e(e) { "Failed to load skin file" }
             }
         }.launchIn(externalScope)
