@@ -123,10 +123,18 @@ fun extractGroupHudMember(
 
     fun labelBy(vararg keys: String): String? {
         for (k in keys) {
-            val match = labels[k] ?: labels.entries.firstOrNull { it.key.contains(k) }?.value
-            if (match != null) {
-                // Strip leading "Room: " / "Today: " prefixes if the label embeds its own caption.
-                return match.substringAfter(':', match).trim().ifEmpty { match }
+            val exact = labels[k] ?: continue
+            cleanLabelValue(exact)?.let { return it }
+        }
+        for (k in keys) {
+            val wantsValueLabel = k.endsWith("v")
+            for ((labelKey, raw) in labels) {
+                if (labelKey == k) continue
+                if (!labelKey.contains(k)) continue
+                // An un-suffixed key must not match a v-suffixed value label, or caption
+                // lookups like "ubroom" would silently pick up "ubroomv".
+                if (labelKey.endsWith("v") && !wantsValueLabel) continue
+                cleanLabelValue(raw)?.let { return it }
             }
         }
         return null
@@ -142,17 +150,31 @@ fun extractGroupHudMember(
         stamina = barBy("ubsta", "stamina", "pbarstamina"),
         spirit = barBy("ubspi", "spirit", "pbarspirit"),
         mind = barBy("ubmind", "mindstate", "mind"),
-        room = labelBy("ubroom", "room"),
+        room = labelBy("ubroomv", "ubroom", "room"),
         injuries = injuries.distinctBy { it.location },
-        todayXp = labelBy("ubtoday", "today"),
-        avgHrXp = labelBy("ubavg", "avghr", "avg"),
-        pulseXp = labelBy("ubpulse", "pulse"),
+        todayXp = labelBy("ublogv", "ublog", "ubtodayv", "ubtoday", "today"),
+        avgHrXp = labelBy("ubhourv", "ubhour", "ubavgv", "ubavg", "avghr", "avg"),
+        pulseXp = labelBy("ublastv", "ublast", "ubpulsev", "ubpulse", "pulse"),
         tp = barBy("ubnext", "ubtp", "nextlvl", "tp"),
         atp = barBy("ubatp", "atp"),
-        silver = labelBy("ubsilv", "silver"),
-        bounty = labelBy("ubbounty", "bounty"),
-        favor = labelBy("ubfavor", "favor"),
+        silver = labelBy("ubsilv", "ubsil", "silver"),
+        bounty = labelBy("ubbountyv", "ubbounty", "bounty"),
+        favor = labelBy("ubfavorv", "ubfavor", "favor"),
     )
+}
+
+/** Captions used by `uberbar_eo.lic` labels that carry no stat value on their own. */
+private val UBERBAR_CAPTION_VALUES =
+    setOf("room", "favor", "today", "avg/hr", "pulse", "silver", "bounty")
+
+private fun cleanLabelValue(raw: String): String? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    // Strip leading "Room: " / "Today: " prefixes if the label embeds its own caption.
+    val stripped = trimmed.substringAfter(':', trimmed).trim().ifEmpty { trimmed }
+    val normalized = stripped.trimEnd(':').trim().lowercase()
+    if (normalized.isEmpty() || normalized in UBERBAR_CAPTION_VALUES) return null
+    return stripped
 }
 
 private val INJURY_IMAGE_REGEX = Regex("^(Injury|Scar)([1-3])$", RegexOption.IGNORE_CASE)
