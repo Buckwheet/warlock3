@@ -83,6 +83,9 @@ internal class SelectionRowPins(
      */
     var containerFocused by mutableStateOf(false)
 
+    /** Whether a primary-button drag is in progress, pinning newly composed rows synchronously. */
+    var dragging: Boolean = false
+
     /** Rows currently pinned, by serial number. */
     val pinnedSerials: Set<Long>
         get() = pinned.keys
@@ -97,6 +100,9 @@ internal class SelectionRowPins(
     ) {
         retired.remove(serial)
         composed[serial] = container
+        if (dragging && serial !in pinned) {
+            pinned[serial] = container?.pin()
+        }
     }
 
     /**
@@ -165,6 +171,7 @@ internal class SelectionRowPins(
     fun releaseAll() {
         pinned.values.forEach { it?.release() }
         pinned.clear()
+        dragging = false
     }
 
     fun clearSelection() {
@@ -239,6 +246,7 @@ internal fun Modifier.pinSelectionRows(rowPins: SelectionRowPins): Modifier =
                         event.changes.all { it.type == PointerType.Mouse && !it.isConsumed } &&
                             event.buttons.isPrimaryPressed &&
                             !event.keyboardModifiers.isShiftPressed
+                    rowPins.dragging = event.buttons.isPrimaryPressed
                     if (freshMouseSelection) {
                         rowPins.selectionReplaced()
                     } else {
@@ -246,8 +254,16 @@ internal fun Modifier.pinSelectionRows(rowPins: SelectionRowPins): Modifier =
                     }
                 }
 
+                PointerEventType.Move -> {
+                    if (event.buttons.isPrimaryPressed) {
+                        rowPins.dragging = true
+                        rowPins.pinComposedRows()
+                    }
+                }
+
                 PointerEventType.Release -> {
                     if (event.changes.none { it.pressed }) {
+                        rowPins.dragging = false
                         rowPins.releaseUnlessAnchored()
                     }
                 }

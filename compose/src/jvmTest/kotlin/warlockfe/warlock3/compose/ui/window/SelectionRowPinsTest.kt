@@ -323,6 +323,35 @@ class SelectionRowPinsTest {
         assertEquals(0, container.pins)
     }
 
+    @Test
+    fun aRowComposedDuringADragIsPinnedSynchronously() {
+        val pins = SelectionRowPins(SelectionState()) { emptySet() }
+        pins.dragging = true
+        val container = FakeContainer()
+        pins.rowComposed(1L, container)
+        assertTrue(1L in pins.pinnedSerials, "a row composed mid-drag must be pinned at once")
+        assertEquals(1, container.pins)
+        assertTrue(pins.rowDisposed(1L), "its disposal must be reported so the selection can be cleared")
+    }
+
+    @Test
+    fun aRowComposedOutsideADragIsNotPinnedSynchronously() {
+        val pins = SelectionRowPins(SelectionState()) { emptySet() }
+        assertFalse(pins.dragging)
+        val container = FakeContainer()
+        pins.rowComposed(1L, container)
+        assertEquals(0, container.pins)
+        assertFalse(1L in pins.pinnedSerials)
+    }
+
+    @Test
+    fun releaseAllResetsDragging() {
+        val pins = SelectionRowPins(SelectionState()) { emptySet() }
+        pins.dragging = true
+        pins.releaseAll()
+        assertFalse(pins.dragging)
+    }
+
     private class FakeContainer : PinnableContainer {
         var pins = 0
 
