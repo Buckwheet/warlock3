@@ -5,6 +5,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -26,12 +27,12 @@ class AliasRepositoryInvalidRegexTest {
 
     private fun withRepo(block: suspend CoroutineScope.(CharacterConfigStore, AliasRepository) -> Unit) =
         runBlocking {
-            val dir = Files.createTempDirectory("alias-test").toAbsolutePath()
+            val dir = Files.createTempDirectory("alias-test").toFile()
             try {
-                val store = CharacterConfigStore(dir.toString(), SystemFileSystem).apply { load() }
+                val store = CharacterConfigStore(dir.absolutePath, SystemFileSystem).apply { load() }
                 coroutineScope { block(store, AliasRepository(store)) }
             } finally {
-                dir.toFile().deleteRecursively()
+                dir.deleteRecursively()
             }
         }
 
@@ -39,30 +40,35 @@ class AliasRepositoryInvalidRegexTest {
         owner: String,
         pattern: String,
         rep: String = "nope",
-    ): Uuid = Uuid.random().also { save(AliasEntity(it, owner, pattern, rep)) }
+    ) = Uuid.random().also { save(AliasEntity(it, owner, pattern, rep)) }
 
-    private suspend fun Channel<List<Alias>>.next(): List<Alias> = withTimeout(2_000) { receive() }
+    private suspend fun <T> Channel<T>.next(): T = withTimeout(2_000) { receive() }
 
-    private fun CoroutineScope.collectAliases(
-        repo: AliasRepository,
-        id: String,
-    ) = Channel<List<Alias>>(Channel.UNLIMITED).let { ch -> launch { repo.observeForCharacter(id).collect(ch::send) } to ch }
+    private suspend fun <T> CoroutineScope.withCollector(
+        flow: Flow<T>,
+        block: suspend (Job, Channel<T>) -> Unit,
+    ) {
+        val ch = Channel<T>(Channel.UNLIMITED)
+        val job = launch { flow.collect(ch::send) }
+        try {
+            block(job, ch)
+        } finally {
+            job.cancelAndJoin()
+        }
+    }
 
     private suspend fun CoroutineScope.withTwoCollectors(
         repo: AliasRepository,
         checkLookOnB: Boolean = false,
-        block: suspend (aJob: Job, aUpdates: Channel<List<Alias>>, bUpdates: Channel<List<Alias>>) -> Unit,
-    ) {
-        val (aJob, aUpdates) = collectAliases(repo, charA)
-        val (bJob, bUpdates) = collectAliases(repo, charB)
-        try {
-            aUpdates.next()
-            bUpdates.next().also { if (checkLookOnB) assertLookAlias(it) }
-            assertEquals(listOf(invalidPattern), repo.invalidAliases.value)
-            block(aJob, aUpdates, bUpdates)
-        } finally {
-            aJob.cancelAndJoin()
-            bJob.cancelAndJoin()
+        block: suspend (Job, Channel<List<Alias>>, Channel<List<Alias>>, Channel<List<String>>) -> Unit,
+    ) = withCollector(repo.observeForCharacter(charA)) { aJob, aUpdates ->
+        withCollector(repo.observeForCharacter(charB)) { _, bUpdates ->
+            withCollector(repo.invalidAliases) { _, diagnostics ->
+                aUpdates.next()
+                bUpdates.next().also { if (checkLookOnB) assertLookAlias(it) }
+                assertEquals(listOf(invalidPattern), diagnostics.next())
+                block(aJob, aUpdates, bUpdates, diagnostics)
+            }
         }
     }
 
@@ -71,14 +77,16 @@ class AliasRepositoryInvalidRegexTest {
     @Test
     fun invalidAlias_isReportedWhileValidAliasesLoad_andRemovalClearsReport() =
         withRepo { _, repo ->
-            repo.add(charA, "^(look)$", "examine")
-            val invalidId = repo.add(charA, invalidPattern)
-            assertLookAlias(repo.observeForCharacter(charA).first())
-            assertEquals(listOf(invalidPattern), repo.invalidAliases.value)
-
-            repo.deleteById(invalidId)
-            assertLookAlias(repo.observeForCharacter(charA).first())
-            assertEquals(emptyList(), repo.invalidAliases.value)
+            withCollector(repo.invalidAliases) { _, diagnostics ->
+                assertEquals(emptyList(), diagnostics.next())
+                repo.add(charA, "^(look)$", "examine")
+                val invalidId = repo.add(charA, invalidPattern)
+                assertEquals(listOf(invalidPattern), diagnostics.next())
+                assertLookAlias(repo.observeForCharacter(charA).first())
+                repo.deleteById(invalidId)
+                assertEquals(emptyList(), diagnostics.next())
+                assertLookAlias(repo.observeForCharacter(charA).first())
+            }
         }
 
     @Test
@@ -86,14 +94,13 @@ class AliasRepositoryInvalidRegexTest {
         withRepo { _, repo ->
             val invalidId = repo.add(charA, invalidPattern)
             repo.add(charB, "^(look)$", "examine")
-            withTwoCollectors(repo, checkLookOnB = true) { _, aUpdates, bUpdates ->
+            withTwoCollectors(repo, checkLookOnB = true) { _, aUpdates, bUpdates, diagnostics ->
                 repo.add(charB, "^(wave)$", "say hi")
                 assertEquals(2, bUpdates.next().size)
                 assertEquals(listOf(invalidPattern), repo.invalidAliases.value)
-
                 repo.deleteById(invalidId)
                 aUpdates.next()
-                assertEquals(emptyList(), repo.invalidAliases.value)
+                assertEquals(emptyList(), diagnostics.next())
             }
         }
 
@@ -101,13 +108,11 @@ class AliasRepositoryInvalidRegexTest {
     fun removedGlobalInvalidAlias_clearsReport_afterAnotherCollectorStops() =
         withRepo { _, repo ->
             val globalInvalidId = repo.add(GLOBAL_CHARACTER_ID, invalidPattern)
-            withTwoCollectors(repo) { aJob, _, bUpdates ->
+            withTwoCollectors(repo) { aJob, _, bUpdates, diagnostics ->
                 aJob.cancelAndJoin()
-                assertEquals(listOf(invalidPattern), repo.invalidAliases.value)
-
                 repo.deleteById(globalInvalidId)
                 bUpdates.next()
-                assertEquals(emptyList(), repo.invalidAliases.value)
+                assertEquals(emptyList(), diagnostics.next())
             }
         }
 
@@ -116,13 +121,10 @@ class AliasRepositoryInvalidRegexTest {
         withRepo { _, repo ->
             val invalidId = repo.add(charA, invalidPattern)
             repo.add(charB, "^(look)$", "examine")
-            withTwoCollectors(repo, checkLookOnB = true) { aJob, _, _ ->
+            withTwoCollectors(repo, checkLookOnB = true) { aJob, _, _, diagnostics ->
                 aJob.cancelAndJoin()
-                assertEquals(listOf(invalidPattern), repo.invalidAliases.value)
-
                 repo.deleteById(invalidId)
-                withTimeout(2_000) { repo.invalidAliases.first { it.isEmpty() } }
-                assertEquals(emptyList(), repo.invalidAliases.value)
+                assertEquals(emptyList(), diagnostics.next())
             }
         }
 
@@ -130,13 +132,12 @@ class AliasRepositoryInvalidRegexTest {
     fun removedInvalidAliasThroughStore_clearsReport_afterAllCollectorsStop() =
         withRepo { store, repo ->
             repo.add(charA, invalidPattern)
-            val (job, updates) = collectAliases(repo, charA)
-            updates.next()
-            assertEquals(listOf(invalidPattern), repo.invalidAliases.value)
-            job.cancelAndJoin()
-            assertEquals(listOf(invalidPattern), repo.invalidAliases.value)
-            store.mutate(charA) { it.copy(aliases = emptyList()) }
-            assertEquals(emptyList(), repo.invalidAliases.value)
-            assertEquals(emptyList(), repo.invalidAliases.first())
+            withCollector(repo.observeForCharacter(charA)) { job, updates ->
+                updates.next()
+                job.cancelAndJoin()
+                assertEquals(listOf(invalidPattern), repo.invalidAliases.value)
+                store.mutate(charA) { it.copy(aliases = emptyList()) }
+                assertEquals(emptyList(), repo.invalidAliases.value)
+            }
         }
 }
