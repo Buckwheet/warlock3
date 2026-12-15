@@ -138,6 +138,46 @@ class GroupHudModelTest {
     }
 
     @Test
+    fun prefersValueLabelsWhenCaptionKeysAlsoHoldValidValues() {
+        val objects =
+            listOf(
+                label("ubroom", "11111"),
+                label("ubroomv", "29881"),
+                label("ubfavor", "22222"),
+                label("ubfavorv", "18,495,480"),
+            )
+
+        val member = extractGroupHudMember(id = "tab-1", name = "Prisym", uberBar = objects)
+
+        assertEquals("29881", member.room)
+        assertEquals("18,495,480", member.favor)
+    }
+
+    @Test
+    fun ignoresCaptionOnlyLabels() {
+        val objects =
+            listOf(
+                label("ubroom", "Room:"),
+                label("ubfavor", "Favor"),
+                label("ublog", "Today:"),
+                label("ubhour", "AVG/Hr:"),
+                label("ublast", "Pulse:"),
+                label("ubsil", "Silver:"),
+                label("ubbounty", "Bounty:"),
+            )
+
+        val member = extractGroupHudMember(id = "tab-1", name = "Prisym", uberBar = objects)
+
+        assertEquals(null, member.room)
+        assertEquals(null, member.favor)
+        assertEquals(null, member.todayXp)
+        assertEquals(null, member.avgHrXp)
+        assertEquals(null, member.pulseXp)
+        assertEquals(null, member.silver)
+        assertEquals(null, member.bounty)
+    }
+
+    @Test
     fun allUberBarColumnsDefaultToVisible() {
         assertEquals(GroupHudColumn.entries.toSet(), GroupHudColumn.defaultSet)
     }
