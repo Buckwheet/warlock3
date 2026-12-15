@@ -5,6 +5,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.unit.DpSize
@@ -28,6 +29,14 @@ internal fun GroupHudWindow(
 ) {
     val windowState = remember { WindowState(width = 980.dp, height = 260.dp) }
     var visibleColumns by remember { mutableStateOf(GroupHudColumn.defaultSet) }
+    val currentOnCloseRequest = rememberUpdatedState(onCloseRequest)
+    val controls =
+        remember {
+            GroupHudWindowControls(
+                onMinimizeAction = { windowState.isMinimized = true },
+                onCloseAction = { currentOnCloseRequest.value() },
+            )
+        }
 
     DecoratedWindow(
         title = "Warlock - Group HUD",
@@ -35,6 +44,7 @@ internal fun GroupHudWindow(
         icon = appIcon,
         onCloseRequest = onCloseRequest,
         minimumSize = DpSize(420.dp, 140.dp),
+        alwaysOnTop = controls.alwaysOnTop,
     ) {
         val activeTab = group.activeTab
         val leaderTab = group.leaderTab
@@ -72,6 +82,10 @@ internal fun GroupHudWindow(
             onSelectMember = { id ->
                 tabById[id]?.let { group.selectTab(it) }
             },
+            alwaysOnTop = controls.alwaysOnTop,
+            onToggleAlwaysOnTop = controls::toggleAlwaysOnTop,
+            onMinimize = controls::minimize,
+            onClose = controls::close,
         )
     }
 }
