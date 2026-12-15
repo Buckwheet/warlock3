@@ -16,10 +16,6 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
-/**
- * The header controls of [GroupHudView] are optional: each renders only when its callback is
- * supplied, and the Pin control exposes whether the window is pinned always-on-top.
- */
 @OptIn(ExperimentalTestApi::class)
 class GroupHudViewHeaderControlsTest {
     private fun hud(
