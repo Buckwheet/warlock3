@@ -402,11 +402,11 @@ class SelectionRowPinsTest {
         // Unchanged or grown text is not a shrink.
         assertFalse(pins.rowTextLengthChanged(1L, 40))
         assertFalse(pins.rowTextLengthChanged(1L, 45))
-        // Shrinking in place is.
-        assertTrue(pins.rowTextLengthChanged(1L, 20))
+        // Shrinking in place is, measured against the grown baseline.
+        assertTrue(pins.rowTextLengthChanged(1L, 42))
         // And the shorter length is the new baseline.
-        assertFalse(pins.rowTextLengthChanged(1L, 20))
-        assertFalse(pins.rowTextLengthChanged(1L, 30))
+        assertFalse(pins.rowTextLengthChanged(1L, 42))
+        assertFalse(pins.rowTextLengthChanged(1L, 50))
     }
 
     @Test
@@ -420,7 +420,7 @@ class SelectionRowPinsTest {
 
         // Pinning it now still starts from the first reported length.
         pins.pinComposedRows()
-        assertFalse(pins.rowTextLengthChanged(1L, 10))
+        assertFalse(pins.rowTextLengthChanged(1L, 8))
         assertTrue(pins.rowTextLengthChanged(1L, 5))
     }
 
