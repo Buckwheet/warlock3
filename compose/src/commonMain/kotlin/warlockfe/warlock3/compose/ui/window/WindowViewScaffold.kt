@@ -273,27 +273,28 @@ private fun WindowViewContent(
         }
     }
 
+    // Keyed because the phone runs every tab through this one call site: a shared state would
+    // carry a selection into the next window, anchored in rows that are already gone.
+    val state = key(windowName) { rememberWindowSelectionState() }
+    // Keeps the rows a selection may be anchored in composed while it lives, and drops the
+    // selection when one of them goes anyway; see [SelectionRowPins] for why Compose's own
+    // pinning is not enough. The indices line up because this lambda is replaced on every
+    // recomposition: the lines it reads are the ones the last measure laid out, and a trim
+    // that has arrived since sits in the flow until a recomposition that also re-measures
+    // before the next pointer event reaches anyone.
+    val rowPins =
+        rememberSelectionRowPins(state) {
+            scrollState.layoutInfo.visibleItemsInfo.mapNotNull { item ->
+                lines.getOrNull(item.index)?.serialNumber
+            }
+        }
+
     Box(
         modifier.fillMaxSize().onPress(PointerEventPass.Initial) { event ->
             Logger.d { "Click: $event" }
             clickOffset = event.changes.firstOrNull()?.position
         },
     ) {
-        // Keyed because the phone runs every tab through this one call site: a shared state would
-        // carry a selection into the next window, anchored in rows that are already gone.
-        val state = key(windowName) { rememberWindowSelectionState() }
-        // Keeps the rows a selection may be anchored in composed while it lives, and drops the
-        // selection when one of them goes anyway; see [SelectionRowPins] for why Compose's own
-        // pinning is not enough. The indices line up because this lambda is replaced on every
-        // recomposition: the lines it reads are the ones the last measure laid out, and a trim
-        // that has arrived since sits in the flow until a recomposition that also re-measures
-        // before the next pointer event reaches anyone.
-        val rowPins =
-            rememberSelectionRowPins(state) {
-                scrollState.layoutInfo.visibleItemsInfo.mapNotNull { item ->
-                    lines.getOrNull(item.index)?.serialNumber
-                }
-            }
         // So {copy} and {selectall} can reach this window. The clipboard is a composition local.
         val selectionController = LocalWindowSelectionController.current
         val clipboard = LocalClipboard.current
