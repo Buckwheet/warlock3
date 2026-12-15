@@ -67,12 +67,21 @@ class GroupHudViewHeaderControlsTest {
             )
 
             onNodeWithContentDescription("Always on top").assertIsDisplayed().performClick()
+            waitForIdle()
+            assertEquals(1, pinClicks.get(), "Pin should invoke onToggleAlwaysOnTop")
+            assertEquals(0, minimizeClicks.get(), "Pin must not invoke onMinimize")
+            assertEquals(0, closeClicks.get(), "Pin must not invoke onClose")
+
             onNodeWithContentDescription("Minimize").assertIsDisplayed().performClick()
+            waitForIdle()
+            assertEquals(1, pinClicks.get(), "Minimize must not invoke onToggleAlwaysOnTop")
+            assertEquals(1, minimizeClicks.get(), "Minimize should invoke onMinimize")
+            assertEquals(0, closeClicks.get(), "Minimize must not invoke onClose")
+
             onNodeWithContentDescription("Close").assertIsDisplayed().performClick()
             waitForIdle()
-
-            assertEquals(1, pinClicks.get(), "Pin should invoke onToggleAlwaysOnTop")
-            assertEquals(1, minimizeClicks.get(), "Minimize should invoke onMinimize")
+            assertEquals(1, pinClicks.get(), "Close must not invoke onToggleAlwaysOnTop")
+            assertEquals(1, minimizeClicks.get(), "Close must not invoke onMinimize")
             assertEquals(1, closeClicks.get(), "Close should invoke onClose")
         }
 
