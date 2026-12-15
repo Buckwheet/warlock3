@@ -1,5 +1,6 @@
 package warlockfe.warlock3.app
 
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -7,11 +8,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowState
 import dev.nucleusframework.application.DecoratedWindow
+import org.jetbrains.jewel.ui.component.Text
+import warlockfe.warlock3.compose.desktop.theme.WarlockTitleBar
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.game.GroupHudColumn
 import warlockfe.warlock3.compose.ui.game.GroupHudView
@@ -46,6 +51,13 @@ internal fun GroupHudWindow(
         minimumSize = DpSize(420.dp, 140.dp),
         alwaysOnTop = controls.alwaysOnTop,
     ) {
+        WarlockTitleBar {
+            Text(
+                text = "Group HUD",
+                modifier = Modifier.align(Alignment.CenterStart).padding(start = 12.dp),
+            )
+        }
+
         val activeTab = group.activeTab
         val leaderTab = group.leaderTab
         val connectedTabs = group.tabs.mapNotNull { tab -> defaultPanelSource(tab)?.let { tab to it } }
