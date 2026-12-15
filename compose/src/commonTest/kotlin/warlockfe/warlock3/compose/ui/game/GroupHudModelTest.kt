@@ -107,6 +107,77 @@ class GroupHudModelTest {
     }
 
     @Test
+    fun extractsValueLabelsRatherThanCaptions() {
+        val objects =
+            listOf(
+                label("ubroom", "Room:"),
+                label("ubfavor", "Favor"),
+                label("ublog", "Today:"),
+                label("ubhour", "AVG/Hr:"),
+                label("ublast", "Pulse:"),
+                label("ubsil", "Silver:"),
+                label("ubbounty", "Bounty:"),
+                label("ubroomv", "29881"),
+                label("ubfavorv", "18,495,480"),
+                label("ublogv", "12,345"),
+                label("ubhourv", "5,000"),
+                label("ublastv", "150"),
+                label("ubsilv", "250,000"),
+                label("ubbountyv", "1,200"),
+            )
+
+        val member = extractGroupHudMember(id = "tab-1", name = "Prisym", uberBar = objects)
+
+        assertEquals("29881", member.room)
+        assertEquals("12,345", member.todayXp)
+        assertEquals("5,000", member.avgHrXp)
+        assertEquals("150", member.pulseXp)
+        assertEquals("250,000", member.silver)
+        assertEquals("1,200", member.bounty)
+        assertEquals("18,495,480", member.favor)
+    }
+
+    @Test
+    fun prefersValueLabelsWhenCaptionKeysAlsoHoldValidValues() {
+        val objects =
+            listOf(
+                label("ubroom", "11111"),
+                label("ubroomv", "29881"),
+                label("ubfavor", "22222"),
+                label("ubfavorv", "18,495,480"),
+            )
+
+        val member = extractGroupHudMember(id = "tab-1", name = "Prisym", uberBar = objects)
+
+        assertEquals("29881", member.room)
+        assertEquals("18,495,480", member.favor)
+    }
+
+    @Test
+    fun ignoresCaptionOnlyLabels() {
+        val objects =
+            listOf(
+                label("ubroom", "Room:"),
+                label("ubfavor", "Favor"),
+                label("ublog", "Today:"),
+                label("ubhour", "AVG/Hr:"),
+                label("ublast", "Pulse:"),
+                label("ubsil", "Silver:"),
+                label("ubbounty", "Bounty:"),
+            )
+
+        val member = extractGroupHudMember(id = "tab-1", name = "Prisym", uberBar = objects)
+
+        assertEquals(null, member.room)
+        assertEquals(null, member.favor)
+        assertEquals(null, member.todayXp)
+        assertEquals(null, member.avgHrXp)
+        assertEquals(null, member.pulseXp)
+        assertEquals(null, member.silver)
+        assertEquals(null, member.bounty)
+    }
+
+    @Test
     fun allUberBarColumnsDefaultToVisible() {
         assertEquals(GroupHudColumn.entries.toSet(), GroupHudColumn.defaultSet)
     }
