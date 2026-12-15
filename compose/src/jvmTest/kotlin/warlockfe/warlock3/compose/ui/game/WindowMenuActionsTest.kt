@@ -94,6 +94,18 @@ class WindowMenuActionsTest {
         return assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel
     }
 
+    private suspend fun TestScope.withViewModel(
+        container: AppContainer,
+        block: suspend (GameViewModel) -> Unit,
+    ) {
+        val vm = startViewModel(container)
+        try {
+            block(vm)
+        } finally {
+            vm.close()
+        }
+    }
+
     @Test
     fun copyWindowSelectionUsesTheClickedWindowEvenWhenTheEntryIsFocused() =
         runContainerTest { container ->
@@ -118,55 +130,55 @@ class WindowMenuActionsTest {
     @Test
     fun copySelectionSurvivesAThrowingClipboardWrite() =
         runContainerTest { container ->
-            val vm = startViewModel(container)
-            val clipboard = ThrowingClipboard()
-            vm.windowSelectionController.register("main", FakeSelection("copy me"))
-            vm.windowSelectionController.clipboard = clipboard
+            withViewModel(container) { vm ->
+                val clipboard = ThrowingClipboard()
+                vm.windowSelectionController.register("main", FakeSelection("copy me"))
+                vm.windowSelectionController.clipboard = clipboard
 
-            vm.copySelection()
+                vm.copySelection()
 
-            assertEquals(1, clipboard.writes)
-            vm.close()
+                assertEquals(1, clipboard.writes)
+            }
         }
 
     @Test
     fun copyWindowSelectionSurvivesAThrowingClipboardWrite() =
         runContainerTest { container ->
-            val vm = startViewModel(container)
-            val clipboard = ThrowingClipboard()
-            vm.windowSelectionController.register("story", FakeSelection("copy me"))
+            withViewModel(container) { vm ->
+                val clipboard = ThrowingClipboard()
+                vm.windowSelectionController.register("story", FakeSelection("copy me"))
 
-            vm.copyWindowSelection("story", clipboard)
+                vm.copyWindowSelection("story", clipboard)
 
-            assertEquals(1, clipboard.writes)
-            vm.close()
+                assertEquals(1, clipboard.writes)
+            }
         }
 
     @Test
     fun copySelectionSurvivesAThrowingSelectionRead() =
         runContainerTest { container ->
-            val vm = startViewModel(container)
-            val clipboard = FakeClipboard()
-            vm.windowSelectionController.register("main", ThrowingSelection)
-            vm.windowSelectionController.clipboard = clipboard
+            withViewModel(container) { vm ->
+                val clipboard = FakeClipboard()
+                vm.windowSelectionController.register("main", ThrowingSelection)
+                vm.windowSelectionController.clipboard = clipboard
 
-            vm.copySelection()
+                vm.copySelection()
 
-            assertEquals(0, clipboard.writes)
-            vm.close()
+                assertEquals(0, clipboard.writes)
+            }
         }
 
     @Test
     fun copyWindowSelectionSurvivesAThrowingSelectionRead() =
         runContainerTest { container ->
-            val vm = startViewModel(container)
-            val clipboard = FakeClipboard()
-            vm.windowSelectionController.register("story", ThrowingSelection)
+            withViewModel(container) { vm ->
+                val clipboard = FakeClipboard()
+                vm.windowSelectionController.register("story", ThrowingSelection)
 
-            vm.copyWindowSelection("story", clipboard)
+                vm.copyWindowSelection("story", clipboard)
 
-            assertEquals(0, clipboard.writes)
-            vm.close()
+                assertEquals(0, clipboard.writes)
+            }
         }
 
     @Test
