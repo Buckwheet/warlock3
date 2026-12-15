@@ -12,6 +12,7 @@ import kotlinx.coroutines.launch
 import warlockfe.warlock3.compose.ui.window.LocalBackgroundFlashes
 import warlockfe.warlock3.compose.ui.window.LocalProgressBarSettings
 import warlockfe.warlock3.compose.ui.window.LocalWindowFindController
+import warlockfe.warlock3.compose.ui.window.LocalWindowScrollController
 import warlockfe.warlock3.compose.ui.window.LocalWindowSelectionController
 import warlockfe.warlock3.compose.ui.window.ProgressBarSettingsState
 import warlockfe.warlock3.compose.ui.window.WindowSelectionRegistry
@@ -73,6 +74,7 @@ fun GameWindowStyles(
         LocalWindowFindController provides viewModel.windowFindController,
         LocalWindowSelectionController provides viewModel.windowSelectionController,
         LocalWindowMenuActions provides menuActions,
+        LocalWindowScrollController provides viewModel.windowScrollController,
         LocalStyleMap provides presets,
         LocalBaseStyle provides baseStyle,
         LocalPanelDefaults provides panelDefaults,

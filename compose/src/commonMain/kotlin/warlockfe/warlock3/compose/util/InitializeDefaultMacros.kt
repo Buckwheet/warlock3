@@ -53,6 +53,13 @@ val defaultGlobalMacros: List<DefaultMacro> =
         DefaultMacro(MacroKeyCombo(Key.V.keyCode, ctrl = true), "{Paste}", 4),
         DefaultMacro(MacroKeyCombo(Key.X.keyCode, ctrl = true), "{Cut}", 4),
         DefaultMacro(MacroKeyCombo(Key.A.keyCode, ctrl = true), "{SelectAll}", 4),
+        // The rest of Wrayth's default scrolling keys.
+        DefaultMacro(MacroKeyCombo(Key.PageUp.keyCode, shift = true), "{LineUp}", 5),
+        DefaultMacro(MacroKeyCombo(Key.PageDown.keyCode, shift = true), "{LineDown}", 5),
+        DefaultMacro(MacroKeyCombo(Key.PageUp.keyCode, ctrl = true), "{BufferTop}", 5),
+        DefaultMacro(MacroKeyCombo(Key.PageDown.keyCode, ctrl = true), "{BufferBottom}", 5),
+        DefaultMacro(MacroKeyCombo(Key.MoveHome.keyCode, ctrl = true), "{BufferTop}", 5),
+        DefaultMacro(MacroKeyCombo(Key.MoveEnd.keyCode, ctrl = true), "{BufferBottom}", 5),
     )
 
 // Apple platforms use Command, not Control, for the standard clipboard shortcuts. The Ctrl bindings

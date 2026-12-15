@@ -11,8 +11,6 @@ import androidx.compose.ui.text.TextRange
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import co.touchlab.kermit.Logger
-import kotlinx.collections.immutable.PersistentList
-import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -41,7 +39,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.io.files.Path
 import warlockfe.warlock3.compose.components.DEFAULT_PANEL_SCALE
@@ -49,6 +46,7 @@ import warlockfe.warlock3.compose.model.CommandBroadcast
 import warlockfe.warlock3.compose.ui.window.ComposePanelState
 import warlockfe.warlock3.compose.ui.window.StreamWindowData
 import warlockfe.warlock3.compose.ui.window.WindowFindController
+import warlockfe.warlock3.compose.ui.window.WindowScrollController
 import warlockfe.warlock3.compose.ui.window.WindowSelectionController
 import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.compose.util.SafeClipboard
@@ -136,9 +134,6 @@ class GameViewModel(
 
     override val entryText: CharSequence
         get() = entryTextState.text
-
-    private val _scrollEvents = MutableStateFlow<PersistentList<ScrollEvent>>(persistentListOf())
-    val scrollEvents = _scrollEvents.asStateFlow()
 
     private val _compassState = MutableStateFlow(emptySet<Direction>())
     val compassState = _compassState.asStateFlow()
@@ -646,6 +641,12 @@ class GameViewModel(
     val windowSelectionController = WindowSelectionController()
 
     /**
+     * The composed stream windows' scroll handlers, so the scroll macros reach the window the user is
+     * looking at; see [WindowScrollController].
+     */
+    val windowScrollController = WindowScrollController()
+
+    /**
      * Puts [text] on [clipboard], reporting whether it got there. Defaults to the shared clipboard
      * a window's composition supplied, which may not exist yet.
      */
@@ -892,12 +893,10 @@ class GameViewModel(
     }
 
     override fun scroll(event: ScrollEvent) {
-        _scrollEvents.update { it.adding(event) }
-    }
-
-    fun handledScrollEvent(event: ScrollEvent) {
-        _scrollEvents.update { oldList ->
-            oldList.removing(event)
+        // A selected panel, or a selected window that is no longer showing, has nothing to scroll,
+        // so the keys fall back to the main window rather than doing nothing.
+        if (!windowScrollController.scroll(selectedWindow.value, event)) {
+            windowScrollController.scroll(MAIN_WINDOW_NAME, event)
         }
     }
 
