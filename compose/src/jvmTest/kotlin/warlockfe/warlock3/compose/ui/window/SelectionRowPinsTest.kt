@@ -392,6 +392,87 @@ class SelectionRowPinsTest {
     }
 
     @Test
+    fun rowTextLengthSeedsOnFirstSightingAndOnlyReportsAShrink() {
+        val pins = SelectionRowPins(SelectionState()) { emptySet() }
+        pins.rowComposed(1L, FakeContainer())
+        pins.pinComposedRows()
+
+        // First sighting of a pinned row establishes the baseline, not a change.
+        assertFalse(pins.rowTextLengthChanged(1L, 40))
+        // Unchanged or grown text is not a shrink.
+        assertFalse(pins.rowTextLengthChanged(1L, 40))
+        assertFalse(pins.rowTextLengthChanged(1L, 45))
+        // Shrinking in place is, measured against the grown baseline.
+        assertTrue(pins.rowTextLengthChanged(1L, 42))
+        // And the shorter length is the new baseline.
+        assertFalse(pins.rowTextLengthChanged(1L, 42))
+        assertFalse(pins.rowTextLengthChanged(1L, 50))
+    }
+
+    @Test
+    fun rowTextLengthIgnoresUnpinnedSerials() {
+        val pins = SelectionRowPins(SelectionState()) { emptySet() }
+        pins.rowComposed(1L, FakeContainer())
+
+        // Composed but not pinned: never tracked, so a smaller length is still a first sighting.
+        assertFalse(pins.rowTextLengthChanged(1L, 40))
+        assertFalse(pins.rowTextLengthChanged(1L, 10))
+
+        // Pinning it now still starts from the first reported length.
+        pins.pinComposedRows()
+        assertFalse(pins.rowTextLengthChanged(1L, 8))
+        assertTrue(pins.rowTextLengthChanged(1L, 5))
+    }
+
+    @Test
+    fun rowDisposedForgetsTheRecordedTextLength() {
+        val pins = SelectionRowPins(SelectionState()) { emptySet() }
+        pins.rowComposed(1L, FakeContainer())
+        pins.pinComposedRows()
+        assertFalse(pins.rowTextLengthChanged(1L, 40))
+
+        assertTrue(pins.rowDisposed(1L))
+        // Re-pinned later, the row must seed again instead of comparing against the old length.
+        pins.rowComposed(1L, FakeContainer())
+        pins.pinComposedRows()
+        assertFalse(pins.rowTextLengthChanged(1L, 10))
+        assertTrue(pins.rowTextLengthChanged(1L, 5))
+    }
+
+    @Test
+    fun releaseAllForgetsRecordedTextLengths() {
+        val pins = SelectionRowPins(SelectionState()) { emptySet() }
+        pins.rowComposed(1L, FakeContainer())
+        pins.pinComposedRows()
+        assertFalse(pins.rowTextLengthChanged(1L, 40))
+
+        pins.releaseAll()
+        pins.pinComposedRows()
+        assertFalse(pins.rowTextLengthChanged(1L, 10))
+        assertTrue(pins.rowTextLengthChanged(1L, 5))
+    }
+
+    @Test
+    fun rowUnpinnedBySelectionReplacedForgetsItsRecordedTextLength() {
+        var visible = setOf(1L)
+        val pins = SelectionRowPins(SelectionState()) { visible }
+        val containers = (1L..2L).associateWith { FakeContainer() }
+        containers.forEach { (serial, container) -> pins.rowComposed(serial, container) }
+        pins.pinComposedRows()
+        assertFalse(pins.rowTextLengthChanged(1L, 40))
+
+        visible = setOf(2L)
+        pins.selectionReplaced()
+        assertFalse(1L in pins.pinnedSerials)
+        // Unpinned is ignored; once pinned again it seeds afresh.
+        assertFalse(pins.rowTextLengthChanged(1L, 10))
+        pins.rowComposed(1L, containers.getValue(1L))
+        pins.pinComposedRows()
+        assertFalse(pins.rowTextLengthChanged(1L, 10))
+        assertTrue(pins.rowTextLengthChanged(1L, 5))
+    }
+
+    @Test
     fun releaseAllResetsDragging() {
         val pins = SelectionRowPins(SelectionState()) { emptySet() }
         pins.dragging = true

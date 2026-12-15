@@ -69,6 +69,13 @@ internal class SelectionRowPins(
     private val pinned = mutableMapOf<Long, PinnableContainer.PinnedHandle?>()
 
     /**
+     * Last reported text length of each pinned row, keyed by serial. Only entries for serials in
+     * [pinned] are retained, so a re-pinned row seeds afresh rather than comparing against length
+     * from an earlier pin.
+     */
+    private val lastTextLength = mutableMapOf<Long, Int>()
+
+    /**
      * Rows released by [selectionReplaced] while still composed. A pinned row stays composed, and
      * pinning "everything composed" would resurrect it before the next measure gets to dispose it -
      * the [follow] collector or a drag's first move can land in that gap - so these are off limits
@@ -112,9 +119,25 @@ internal class SelectionRowPins(
     fun rowDisposed(serial: Long): Boolean {
         retired.remove(serial)
         composed.remove(serial)
+        lastTextLength.remove(serial)
         if (serial !in pinned) return false
         pinned.remove(serial)?.release()
         return true
+    }
+
+    /**
+     * Reports a pinned row's text length. The first sighting for a pinned row seeds the baseline
+     * and returns false; afterwards returns true only when the row shrank in place. An unpinned
+     * serial is not tracked and returns false.
+     */
+    fun rowTextLengthChanged(
+        serial: Long,
+        newLength: Int,
+    ): Boolean {
+        if (serial !in pinned) return false
+        val previousLength = lastTextLength.put(serial, newLength)
+        if (previousLength == null) return false
+        return newLength < previousLength
     }
 
     /** Pins every composed row that is not pinned already, except the [retired]. */
@@ -144,6 +167,7 @@ internal class SelectionRowPins(
         }
         pinned.keys.filter { it !in visible }.forEach { serial ->
             pinned.remove(serial)?.release()
+            lastTextLength.remove(serial)
             retired += serial
         }
         visible.forEach { serial ->
@@ -171,6 +195,7 @@ internal class SelectionRowPins(
     fun releaseAll() {
         pinned.values.forEach { it?.release() }
         pinned.clear()
+        lastTextLength.clear()
         dragging = false
     }
 
