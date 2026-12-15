@@ -7,6 +7,7 @@ import androidx.compose.foundation.text.input.selectAll
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.platform.Clipboard
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -49,7 +50,7 @@ import warlockfe.warlock3.compose.ui.window.WindowFindController
 import warlockfe.warlock3.compose.ui.window.WindowScrollController
 import warlockfe.warlock3.compose.ui.window.WindowSelectionController
 import warlockfe.warlock3.compose.ui.window.WindowUiState
-import warlockfe.warlock3.compose.util.SafeClipboard
+import warlockfe.warlock3.compose.util.asSafeClipboard
 import warlockfe.warlock3.compose.util.clipEntryOf
 import warlockfe.warlock3.compose.util.insertReplacingSelection
 import warlockfe.warlock3.compose.util.openUrl
@@ -654,14 +655,27 @@ class GameViewModel(
         text: String,
         clipboard: Clipboard? = windowSelectionController.clipboard,
     ): Boolean {
-        val entry = clipEntryOf(text) ?: return false
+        val entry =
+            runCatching { clipEntryOf(text) }.getOrElse { e ->
+                if (e is CancellationException) throw e
+                logger.w(e) { "Could not create clipboard entry" }
+                return false
+            } ?: return false
         val target = clipboard ?: return false
         // A SafeClipboard has swallowed a failed write by the time setClipEntry returns, so ask it
-        // for the outcome rather than assume one: {cut} deletes what this copies.
-        if (target is SafeClipboard) return target.trySetClipEntry(entry)
-        target.setClipEntry(entry)
-        return true
+        // for the outcome rather than assume one: {cut} deletes what this copies. Wrapping here
+        // covers every caller, including clipboards the composition did not protect.
+        return target.asSafeClipboard().trySetClipEntry(entry)
     }
+
+    /** The selected texts of [windowName], treating an unreadable selection as empty. */
+    private fun selectedTextsFor(windowName: String?): List<AnnotatedString> =
+        runCatching { windowSelectionController.selectionFor(windowName)?.selectedTexts }
+            .getOrElse { e ->
+                if (e is CancellationException) throw e
+                logger.w(e) { "Could not read window selection" }
+                emptyList()
+            }.orEmpty()
 
     override suspend fun copySelection() {
         // The entry comes first while it holds focus. These macros run in onPreviewKeyEvent and
@@ -671,11 +685,18 @@ class GameViewModel(
         if (entryFocused.value) {
             val selection = entryTextState.selection
             if (!selection.collapsed) {
-                copyToClipboard(entryTextState.text.substring(selection.min, selection.max))
+                val text =
+                    runCatching { entryTextState.text.substring(selection.min, selection.max) }
+                        .getOrElse { e ->
+                            if (e is CancellationException) throw e
+                            logger.w(e) { "Could not read entry selection" }
+                            return
+                        }
+                copyToClipboard(text)
                 return
             }
         }
-        val texts = windowSelectionController.selectionFor(selectedWindow.value)?.selectedTexts.orEmpty()
+        val texts = selectedTextsFor(selectedWindow.value)
         if (texts.isEmpty()) return
         // One entry per selected text composable, which for a stream is one per line. Compose's own
         // copy puts a newline between them, so this is what ctrl-c in the window already produces.
@@ -703,7 +724,7 @@ class GameViewModel(
         windowName: String,
         clipboard: Clipboard,
     ) {
-        val texts = windowSelectionController.selectionFor(windowName)?.selectedTexts.orEmpty()
+        val texts = selectedTextsFor(windowName)
         if (texts.isEmpty()) return
         copyToClipboard(texts.joinToString("\n"), clipboard)
     }

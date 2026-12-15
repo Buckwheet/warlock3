@@ -66,6 +66,7 @@ import coil3.compose.LocalPlatformContext
 import coil3.compose.rememberAsyncImagePainter
 import coil3.request.ImageRequest
 import coil3.size.Size
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import warlockfe.warlock3.compose.util.ClearContextMenuItemKey
@@ -301,7 +302,13 @@ private fun WindowViewContent(
             selectionController.register(
                 windowName,
                 object : WindowSelection {
-                    override val selectedTexts get() = state.selectedTexts
+                    override val selectedTexts
+                        get() =
+                            runCatching { state.selectedTexts }.getOrElse { e ->
+                                if (e is CancellationException) throw e
+                                Logger.w(e) { "Could not read window selection" }
+                                emptyList()
+                            }
 
                     override fun selectAll() = rowPins.selectAll()
 
@@ -633,11 +640,17 @@ internal fun Modifier.addTextContextMenuOptions(
             it.key != TextContextMenuKeys.CopyKey && it.key != TextContextMenuKeys.SelectAllKey
         }.appendTextContextMenuComponents {
             val hasSelection =
-                selectionController
-                    .selectionFor(windowName)
-                    ?.selectedTexts
-                    .orEmpty()
-                    .isNotEmpty()
+                runCatching {
+                    selectionController
+                        .selectionFor(windowName)
+                        ?.selectedTexts
+                        .orEmpty()
+                        .isNotEmpty()
+                }.getOrElse { e ->
+                    if (e is CancellationException) throw e
+                    Logger.w(e) { "Could not read window selection for menu" }
+                    false
+                }
             for (item in storyWindowMenuItems(
                 hasSelection,
                 actions,

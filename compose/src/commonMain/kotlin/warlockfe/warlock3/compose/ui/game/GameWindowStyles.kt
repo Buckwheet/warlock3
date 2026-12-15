@@ -7,6 +7,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import co.touchlab.kermit.Logger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import warlockfe.warlock3.compose.ui.window.LocalBackgroundFlashes
@@ -39,7 +41,17 @@ internal fun windowMenuActions(
     scope: CoroutineScope,
 ): WindowMenuActions =
     WindowMenuActions(
-        copy = { windowName, clipboard -> scope.launch { viewModel.copyWindowSelection(windowName, clipboard) } },
+        copy = { windowName, clipboard ->
+            scope.launch {
+                try {
+                    viewModel.copyWindowSelection(windowName, clipboard)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Logger.w(e) { "Copying window selection failed" }
+                }
+            }
+        },
         selectAll = { windowName -> viewModel.selectAllInWindow(windowName) },
     )
 

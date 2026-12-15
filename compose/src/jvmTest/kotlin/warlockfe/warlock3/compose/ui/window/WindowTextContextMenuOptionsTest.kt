@@ -18,6 +18,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.rightClick
 import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.text.AnnotatedString
 import warlockfe.warlock3.compose.util.SelectAllContextMenuItemKey
 import warlockfe.warlock3.compose.util.WindowMenuActions
 import kotlin.test.AfterTest
@@ -58,6 +59,43 @@ class WindowTextContextMenuOptionsTest {
             assertFalse(TextContextMenuKeys.CopyKey in keys || TextContextMenuKeys.SelectAllKey in keys)
             assertTrue(SelectAllContextMenuItemKey in keys)
         }
+
+    @Test
+    fun throwingSelectionStillBuildsTheContextMenu() =
+        runComposeUiTest {
+            ComposeFoundationFlags.isNewContextMenuEnabled = true
+            val provider = CapturingMenuProvider()
+            val controller = WindowSelectionController()
+            controller.register("main", ThrowingSelection)
+            setContent {
+                val clipboard = LocalClipboard.current
+                CompositionLocalProvider(LocalTextContextMenuDropdownProvider provides provider) {
+                    Box(
+                        Modifier.addTextContextMenuOptions(
+                            canHide = false,
+                            showSettingsDialog = {},
+                            onClearClick = {},
+                            onCloseClick = {},
+                            selectionController = controller,
+                            windowName = "main",
+                            actions = WindowMenuActions(copy = { _, _ -> }, selectAll = {}),
+                            clipboard = clipboard,
+                        ),
+                    ) { SelectionContainer { BasicText("hello world") } }
+                }
+            }
+            onNodeWithText("hello world").performMouseInput { rightClick() }
+            waitForIdle()
+            val keys = provider.data!!.components.map { it.key }
+            assertTrue(SelectAllContextMenuItemKey in keys)
+        }
+
+    private object ThrowingSelection : WindowSelection {
+        override val selectedTexts: List<AnnotatedString>
+            get() = throw IllegalStateException("selection unavailable")
+
+        override fun selectAll() = Unit
+    }
 }
 
 private class CapturingMenuProvider : TextContextMenuProvider {

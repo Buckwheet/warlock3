@@ -30,6 +30,7 @@ import warlockfe.warlock3.compose.ui.window.WindowSelection
 import warlockfe.warlock3.compose.util.LocalWindowMenuActions
 import warlockfe.warlock3.compose.util.WindowMenuActions
 import warlockfe.warlock3.compose.util.plainText
+import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.Executors
 import kotlin.test.AfterTest
@@ -115,6 +116,60 @@ class WindowMenuActionsTest {
         }
 
     @Test
+    fun copySelectionSurvivesAThrowingClipboardWrite() =
+        runContainerTest { container ->
+            val vm = startViewModel(container)
+            val clipboard = ThrowingClipboard()
+            vm.windowSelectionController.register("main", FakeSelection("copy me"))
+            vm.windowSelectionController.clipboard = clipboard
+
+            vm.copySelection()
+
+            assertEquals(1, clipboard.writes)
+            vm.close()
+        }
+
+    @Test
+    fun copyWindowSelectionSurvivesAThrowingClipboardWrite() =
+        runContainerTest { container ->
+            val vm = startViewModel(container)
+            val clipboard = ThrowingClipboard()
+            vm.windowSelectionController.register("story", FakeSelection("copy me"))
+
+            vm.copyWindowSelection("story", clipboard)
+
+            assertEquals(1, clipboard.writes)
+            vm.close()
+        }
+
+    @Test
+    fun copySelectionSurvivesAThrowingSelectionRead() =
+        runContainerTest { container ->
+            val vm = startViewModel(container)
+            val clipboard = FakeClipboard()
+            vm.windowSelectionController.register("main", ThrowingSelection)
+            vm.windowSelectionController.clipboard = clipboard
+
+            vm.copySelection()
+
+            assertEquals(0, clipboard.writes)
+            vm.close()
+        }
+
+    @Test
+    fun copyWindowSelectionSurvivesAThrowingSelectionRead() =
+        runContainerTest { container ->
+            val vm = startViewModel(container)
+            val clipboard = FakeClipboard()
+            vm.windowSelectionController.register("story", ThrowingSelection)
+
+            vm.copyWindowSelection("story", clipboard)
+
+            assertEquals(0, clipboard.writes)
+            vm.close()
+        }
+
+    @Test
     fun selectAllInWindowSelectsTheClickedWindowEvenWhenTheEntryIsFocused() =
         runContainerTest { container ->
             val vm = startViewModel(container)
@@ -180,6 +235,28 @@ class WindowMenuActionsTest {
         var selectAllCalls = 0
 
         override fun selectAll() = run { selectAllCalls += 1 }
+    }
+
+    private object ThrowingSelection : WindowSelection {
+        override val selectedTexts: List<AnnotatedString>
+            get() = throw IllegalStateException("selection unavailable")
+
+        override fun selectAll() = Unit
+    }
+
+    private class ThrowingClipboard : Clipboard {
+        var writes = 0
+
+        override suspend fun getClipEntry(): ClipEntry? = null
+
+        override suspend fun setClipEntry(clipEntry: ClipEntry?) {
+            writes++
+            throw IOException("clipboard unavailable")
+        }
+
+        @Suppress("OVERRIDE_DEPRECATION")
+        override val nativeClipboard: NativeClipboard
+            get() = Any() as NativeClipboard
     }
 
     private class FakeClipboard : Clipboard {

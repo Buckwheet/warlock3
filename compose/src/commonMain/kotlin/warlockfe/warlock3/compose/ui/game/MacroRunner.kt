@@ -12,6 +12,8 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.TextRange
+import co.touchlab.kermit.Logger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
@@ -91,7 +93,7 @@ internal class MacroRunner(
             val tokens = parseMacro(macroString)
 
             if (tokens == null) {
-                scope.launch {
+                launchGuarded("Could not report invalid macro") {
                     client.print(StyledString("Invalid macro: $macroString"))
                 }
                 return false
@@ -110,8 +112,23 @@ internal class MacroRunner(
         return false
     }
 
-    private fun execute(tokens: List<MacroToken>) {
+    private fun launchGuarded(
+        failureMessage: String,
+        block: suspend CoroutineScope.() -> Unit,
+    ) {
         scope.launch {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Logger.w(e) { failureMessage }
+            }
+        }
+    }
+
+    private fun execute(tokens: List<MacroToken>) {
+        launchGuarded("Macro execution failed") {
             var moveCursor: Int? = null
             tokens.forEach { token ->
                 when (token) {
