@@ -84,8 +84,6 @@ class WindowStreamMenuAnchorTest {
                         onSelect = {},
                         onOpenWindowSettings = {},
                         clearStream = {},
-                        scrollEvents = emptyList(),
-                        handledScrollEvent = {},
                         defaultFontSize = 20.sp,
                         surface = { modifier, content -> Box(modifier) { content() } },
                         header = { _, _ -> Box(Modifier.height(48.dp)) },

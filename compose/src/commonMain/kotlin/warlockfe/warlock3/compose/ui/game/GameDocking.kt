@@ -1641,8 +1641,6 @@ internal fun MirroredWindowContent(
         onCloseClick = {},
         onOpenWindowSettings = {},
         onSelect = {},
-        scrollEvents = emptyList(),
-        handledScrollEvent = {},
         showHeader = false,
         clearStream = {},
     )
