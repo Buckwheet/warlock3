@@ -358,6 +358,7 @@ private class WarlockCommand : CliktCommand() {
                 windowGroups.forEach { group ->
                     key(group.id) {
                         val activeTab = group.activeTab
+                        var showGroupHud by remember { mutableStateOf(false) }
                         val bounds = group.bounds
                         val launchBounds = group.launchBounds
                         val windowState =
@@ -448,6 +449,7 @@ private class WarlockCommand : CliktCommand() {
                                             sgeSettings = tab.sgeSettings ?: sgeSettings,
                                             viewModelStoreProvider = group.navigationProvider(tab),
                                             leaderItem = group.leaderItemFor(tab),
+                                            onToggleGroupHud = { showGroupHud = !showGroupHud },
                                             performanceMonitor = performanceMonitor,
                                             performanceLogPath = perfLogFile.absolutePath,
                                             windowCount = windowGroups.size,
@@ -492,6 +494,13 @@ private class WarlockCommand : CliktCommand() {
                                 dockHost = dockHost,
                                 viewModel = viewModel,
                                 skin = skin,
+                            )
+                        }
+                        if (showGroupHud) {
+                            GroupHudWindow(
+                                group = group,
+                                appIcon = appIcon,
+                                onCloseRequest = { showGroupHud = false },
                             )
                         }
                     }

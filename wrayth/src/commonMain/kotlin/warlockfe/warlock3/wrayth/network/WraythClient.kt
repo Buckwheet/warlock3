@@ -136,6 +136,7 @@ import warlockfe.warlock3.wrayth.protocol.WraythStyleEvent
 import warlockfe.warlock3.wrayth.protocol.WraythTimeEvent
 import warlockfe.warlock3.wrayth.protocol.WraythUnhandledTagEvent
 import warlockfe.warlock3.wrayth.protocol.WraythUpdateVerbsEvent
+import warlockfe.warlock3.wrayth.protocol.WraythWorldEvent
 import warlockfe.warlock3.wrayth.util.CmdDefinition
 import warlockfe.warlock3.wrayth.util.CommandListStore
 import warlockfe.warlock3.wrayth.util.ObjectiveBuilder
@@ -803,6 +804,10 @@ class WraythClient(
             }
 
             is WraythDataReceivedEvent -> {
+                bufferText(StyledString(event.text))
+            }
+
+            is WraythWorldEvent -> {
                 bufferText(StyledString(event.text))
             }
 

@@ -1,0 +1,91 @@
+package warlockfe.warlock3.app
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.WindowState
+import dev.nucleusframework.application.DecoratedWindow
+import warlockfe.warlock3.compose.model.GameState
+import warlockfe.warlock3.compose.ui.game.GroupHudColumn
+import warlockfe.warlock3.compose.ui.game.GroupHudView
+import warlockfe.warlock3.compose.ui.game.extractGroupHudMember
+
+/**
+ * Floating single-window Group HUD for [group]: shows one compact row per connected tab with
+ * everything UberBar offers enabled by default and individually toggleable.
+ */
+@Composable
+internal fun GroupHudWindow(
+    group: GameWindowGroup,
+    appIcon: Painter,
+    onCloseRequest: () -> Unit,
+) {
+    val windowState = remember { WindowState(width = 980.dp, height = 260.dp) }
+    var visibleColumns by remember { mutableStateOf(GroupHudColumn.defaultSet) }
+    val currentOnCloseRequest = rememberUpdatedState(onCloseRequest)
+    val controls =
+        remember {
+            GroupHudWindowControls(
+                onMinimizeAction = { windowState.isMinimized = true },
+                onCloseAction = { currentOnCloseRequest.value() },
+            )
+        }
+
+    DecoratedWindow(
+        title = "Warlock - Group HUD",
+        state = windowState,
+        icon = appIcon,
+        onCloseRequest = onCloseRequest,
+        minimumSize = DpSize(420.dp, 140.dp),
+        alwaysOnTop = controls.alwaysOnTop,
+    ) {
+        val activeTab = group.activeTab
+        val leaderTab = group.leaderTab
+        val connectedTabs = group.tabs.mapNotNull { tab -> defaultPanelSource(tab)?.let { tab to it } }
+        val tabById = mutableMapOf<String, GameState>()
+
+        val members =
+            connectedTabs.mapIndexed { index, (tab, source) ->
+                val id = "tab-$index-${System.identityHashCode(tab)}"
+                tabById[id] = tab
+                val name by source.characterName.collectAsState()
+                val uberBar by remember(source) { source.panelObjects("UberBar") }.collectAsState()
+                val miniVitals by remember(source) { source.panelObjects("minivitals") }.collectAsState()
+                extractGroupHudMember(
+                    id = id,
+                    name = name?.takeIf { it.isNotBlank() } ?: "Tab ${index + 1}",
+                    uberBar = uberBar,
+                    miniVitals = miniVitals,
+                    isLeader = tab === leaderTab,
+                    isActive = tab === activeTab,
+                )
+            }
+
+        GroupHudView(
+            members = members,
+            visibleColumns = visibleColumns,
+            onToggleColumn = { col ->
+                visibleColumns =
+                    if (col in visibleColumns) {
+                        visibleColumns - col
+                    } else {
+                        visibleColumns + col
+                    }
+            },
+            onSelectMember = { id ->
+                tabById[id]?.let { group.selectTab(it) }
+            },
+            alwaysOnTop = controls.alwaysOnTop,
+            onToggleAlwaysOnTop = controls::toggleAlwaysOnTop,
+            onMinimize = controls::minimize,
+            onClose = controls::close,
+        )
+    }
+}

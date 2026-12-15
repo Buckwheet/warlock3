@@ -84,6 +84,14 @@ data class WraythRoundTimeEvent(
     val time: String,
 ) : WraythEvent
 
+/** `<worldEvent realm="…" expires="…" time="…">text</worldEvent>`: a world event announcement. */
+data class WraythWorldEvent(
+    val realm: String?,
+    val expires: Long?,
+    val time: Long?,
+    val text: String,
+) : WraythEvent
+
 data class WraythCastTimeEvent(
     val time: String,
 ) : WraythEvent
