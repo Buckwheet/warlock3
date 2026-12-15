@@ -30,6 +30,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -60,6 +65,10 @@ fun GroupHudView(
     onToggleColumn: (GroupHudColumn) -> Unit,
     onSelectMember: (String) -> Unit,
     modifier: Modifier = Modifier,
+    alwaysOnTop: Boolean = false,
+    onToggleAlwaysOnTop: (() -> Unit)? = null,
+    onMinimize: (() -> Unit)? = null,
+    onClose: (() -> Unit)? = null,
 ) {
     var showColumnPicker by remember { mutableStateOf(false) }
     val leaderRoom = remember(members) { members.firstOrNull { it.isLeader }?.room ?: members.firstOrNull()?.room }
@@ -81,15 +90,43 @@ fun GroupHudView(
                 text = "Group HUD (${members.size})",
                 style = TextStyle(color = HudText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
             )
-            BasicText(
-                text = if (showColumnPicker) "Hide Columns" else "Columns (${orderedColumns.size}/${GroupHudColumn.entries.size})",
-                style = TextStyle(color = HudAccent, fontSize = 12.sp, fontWeight = FontWeight.Medium),
-                modifier =
-                    Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .clickable { showColumnPicker = !showColumnPicker }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                BasicText(
+                    text = if (showColumnPicker) "Hide Columns" else "Columns (${orderedColumns.size}/${GroupHudColumn.entries.size})",
+                    style = TextStyle(color = HudAccent, fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                    modifier =
+                        Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable { showColumnPicker = !showColumnPicker }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+                if (onToggleAlwaysOnTop != null) {
+                    HudHeaderControl(
+                        label = "Pin",
+                        contentDescription = "Always on top",
+                        stateDescription = if (alwaysOnTop) "On" else "Off",
+                        highlighted = alwaysOnTop,
+                        onClick = onToggleAlwaysOnTop,
+                    )
+                }
+                if (onMinimize != null) {
+                    HudHeaderControl(
+                        label = "_",
+                        contentDescription = "Minimize",
+                        onClick = onMinimize,
+                    )
+                }
+                if (onClose != null) {
+                    HudHeaderControl(
+                        label = "×",
+                        contentDescription = "Close",
+                        onClick = onClose,
+                    )
+                }
+            }
         }
 
         if (showColumnPicker) {
@@ -183,6 +220,43 @@ fun GroupHudView(
             }
         }
     }
+}
+
+@Composable
+private fun HudHeaderControl(
+    label: String,
+    contentDescription: String,
+    onClick: () -> Unit,
+    stateDescription: String? = null,
+    highlighted: Boolean = false,
+) {
+    BasicText(
+        text = label,
+        style =
+            TextStyle(
+                color = if (highlighted) HudText else HudAccent,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+        modifier =
+            Modifier
+                .clip(RoundedCornerShape(4.dp))
+                .background(if (highlighted) HudAccent.copy(alpha = 0.25f) else Color.Transparent)
+                .then(
+                    if (highlighted) {
+                        Modifier.border(Dp.Hairline, HudAccent, RoundedCornerShape(4.dp))
+                    } else {
+                        Modifier
+                    },
+                ).clickable(onClick = onClick)
+                .semantics {
+                    role = Role.Button
+                    this.contentDescription = contentDescription
+                    if (stateDescription != null) {
+                        this.stateDescription = stateDescription
+                    }
+                }.padding(horizontal = 6.dp, vertical = 4.dp),
+    )
 }
 
 @Composable
