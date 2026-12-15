@@ -1,9 +1,14 @@
 package warlockfe.warlock3.core.prefs.repositories
 
+import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import warlockfe.warlock3.core.prefs.config.AliasConfig
+import warlockfe.warlock3.core.prefs.config.CharacterConfig
 import warlockfe.warlock3.core.prefs.config.CharacterConfigStore
 import warlockfe.warlock3.core.prefs.config.GLOBAL_CHARACTER_ID
 import warlockfe.warlock3.core.prefs.config.toConfig
@@ -15,16 +20,13 @@ import kotlin.uuid.Uuid
 class AliasRepository(
     private val store: CharacterConfigStore,
 ) {
+    /** Patterns of aliases in [store] that fail to compile as a regular expression. */
+    val invalidAliases: StateFlow<List<String>> = DerivedStateFlow(store.configs, ::findInvalidAliases)
+
     fun observeForCharacter(characterId: String): Flow<List<Alias>> =
-        observeConfigs(characterId).map { configs ->
-            configs.mapNotNull {
-                try {
-                    Alias(it.pattern, it.replacement)
-                } catch (_: Exception) {
-                    null // TODO: Find a way to notify the user
-                }
-            }
-        }
+        observeConfigs(characterId)
+            .distinctUntilChanged()
+            .map { configs -> configs.mapNotNull(::tryCompileAlias) }
 
     fun observeByCharacter(characterId: String): Flow<List<AliasEntity>> =
         store.observe(characterId).map { config -> config.aliases.map { it.toEntity(characterId) } }
@@ -55,6 +57,43 @@ class AliasRepository(
                 own.aliases + global.aliases
             }
         }
+}
+
+private fun findInvalidAliases(configs: Map<String, CharacterConfig>): List<String> =
+    configs.values
+        .flatMap { it.aliases }
+        .mapNotNull { if (tryCompileAlias(it) == null) it.pattern else null }
+
+private fun tryCompileAlias(config: AliasConfig): Alias? =
+    try {
+        Alias(config.pattern, config.replacement)
+    } catch (_: Exception) {
+        null
+    }
+
+@OptIn(ExperimentalForInheritanceCoroutinesApi::class)
+private class DerivedStateFlow<T, R>(
+    private val source: StateFlow<T>,
+    private val transform: (T) -> R,
+) : StateFlow<R> {
+    override val value: R
+        get() = transform(source.value)
+
+    override val replayCache: List<R>
+        get() = listOf(value)
+
+    override suspend fun collect(collector: FlowCollector<R>): Nothing {
+        var hasLast = false
+        var last: R? = null
+        source.collect { upstream ->
+            val next = transform(upstream)
+            if (!hasLast || next != last) {
+                hasLast = true
+                last = next
+                collector.emit(next)
+            }
+        }
+    }
 }
 
 // Mirror the old table's uniqueness (id primary key): replace a matching alias in place (so an edit
