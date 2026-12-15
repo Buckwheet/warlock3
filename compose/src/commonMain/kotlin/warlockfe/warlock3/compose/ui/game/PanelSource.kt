@@ -1,5 +1,6 @@
 package warlockfe.warlock3.compose.ui.game
 
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.core.client.PanelObject
@@ -21,7 +22,13 @@ interface PanelSource {
     val menuData: StateFlow<WarlockMenuData?>
 
     fun onWindowAction(action: WarlockAction): Int?
+
+    /** Active character indicators (e.g. `"dead"`). */
+    val indicators: StateFlow<Set<String>>
+        get() = EMPTY_INDICATORS
 }
+
+private val EMPTY_INDICATORS = MutableStateFlow<Set<String>>(emptySet())
 
 /** The name prefix of a window the group mirrors into the leader's dock; never a name the game announces. */
 const val GROUP_MIRROR_PREFIX = "group-uberbar-"

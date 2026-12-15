@@ -60,6 +60,7 @@ data class GroupHudMember(
     val silver: String? = null,
     val bounty: String? = null,
     val favor: String? = null,
+    val isDead: Boolean = false,
 )
 
 /**
@@ -74,6 +75,7 @@ fun extractGroupHudMember(
     miniVitals: List<PanelObject> = emptyList(),
     isLeader: Boolean = false,
     isActive: Boolean = false,
+    isDead: Boolean = false,
 ): GroupHudMember {
     val bars = mutableMapOf<String, PanelObject.ProgressBar>()
     val labels = mutableMapOf<String, String>()
@@ -160,6 +162,7 @@ fun extractGroupHudMember(
         silver = labelBy("ubsilv", "ubsil", "silver"),
         bounty = labelBy("ubbountyv", "ubbounty", "bounty"),
         favor = labelBy("ubfavorv", "ubfavor", "favor"),
+        isDead = isDead,
     )
 }
 

@@ -178,6 +178,15 @@ class GroupHudModelTest {
     }
 
     @Test
+    fun extractsDeadIndicator() {
+        val dead = extractGroupHudMember(id = "tab-1", name = "Prisym", uberBar = emptyList(), isDead = true)
+        val alive = extractGroupHudMember(id = "tab-1", name = "Prisym", uberBar = emptyList())
+
+        assertTrue(dead.isDead)
+        assertEquals(false, alive.isDead)
+    }
+
+    @Test
     fun allUberBarColumnsDefaultToVisible() {
         assertEquals(GroupHudColumn.entries.toSet(), GroupHudColumn.defaultSet)
     }

@@ -175,7 +175,7 @@ class GameViewModel(
                 initialValue = emptyList(),
             )
 
-    val indicators = client.indicators
+    override val indicators = client.indicators
     val leftHand = client.leftHand
     val rightHand = client.rightHand
     val spellHand = client.spellHand
