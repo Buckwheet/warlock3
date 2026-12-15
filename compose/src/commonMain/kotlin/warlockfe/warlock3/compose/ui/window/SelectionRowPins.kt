@@ -207,6 +207,22 @@ internal class SelectionRowPins(
 }
 
 /**
+ * Resolves the viewport's visible item indices to row serials, or returns empty when the layout
+ * has not re-measured since the lines changed ([lineCount] disagrees with [totalItemsCount]).
+ * Empty tells [SelectionRowPins.selectionReplaced] to fall back to [SelectionRowPins.pinComposedRows]
+ * rather than trust stale indices that would retire the true anchor row.
+ */
+internal fun visibleRowSerials(
+    visibleIndices: List<Int>,
+    totalItemsCount: Int,
+    lineCount: Int,
+    serialAt: (Int) -> Long?,
+): List<Long> {
+    if (lineCount != totalItemsCount) return emptyList()
+    return visibleIndices.mapNotNull(serialAt)
+}
+
+/**
  * The pins for [state]'s selection, following it while this is in the composition. [visibleRows]
  * is the serials of the rows in the lazy list's viewport, read when a fresh press replaces the
  * selection; see [SelectionRowPins.selectionReplaced].

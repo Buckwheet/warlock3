@@ -307,6 +307,53 @@ class SelectionRowPinsTest {
     }
 
     @Test
+    fun visibleRowSerialsIsEmptyWhenTheLineCountDisagreesWithTheMeasuredItemCount() {
+        val lines = listOf(2L, 3L, 4L)
+        val serialAt = { index: Int -> lines.getOrNull(index) }
+
+        assertEquals(
+            emptyList(),
+            visibleRowSerials(listOf(0, 1), totalItemsCount = 5, lineCount = lines.size, serialAt = serialAt),
+        )
+        assertEquals(
+            listOf(2L, 3L),
+            visibleRowSerials(listOf(0, 1), totalItemsCount = 3, lineCount = lines.size, serialAt = serialAt),
+        )
+        assertEquals(
+            listOf(2L, 4L),
+            visibleRowSerials(listOf(0, 2), totalItemsCount = 3, lineCount = lines.size, serialAt = serialAt),
+        )
+    }
+
+    @Test
+    fun aStaleViewportKeepsTheAnchorRowPinnedUntilTheListReMeasures() {
+        val lines = listOf(2L, 3L, 4L)
+        var visible = emptyList<Long>()
+        val pins = SelectionRowPins(SelectionState()) { visible }
+        val containers = (1L..3L).associateWith { FakeContainer() }
+        containers.forEach { (serial, container) -> pins.rowComposed(serial, container) }
+        pins.pinComposedRows()
+
+        // The lines changed before the list re-measured: indices 1 and 2 still describe the old
+        // five-row list, and the anchor row (serial 1) no longer sits under either of them. Without
+        // the line-count guard they would resolve to 3 and 4, retiring the true anchor.
+        visible =
+            visibleRowSerials(
+                visibleIndices = listOf(1, 2),
+                totalItemsCount = 5,
+                lineCount = lines.size,
+                serialAt = { lines.getOrNull(it) },
+            )
+        pins.selectionReplaced()
+        assertEquals(
+            setOf(1L, 2L, 3L),
+            pins.pinnedSerials,
+            "an unmeasurable viewport must guard every composed row, anchor included",
+        )
+        assertEquals(1, containers.getValue(1L).pins)
+    }
+
+    @Test
     fun nothingAnchoredMeansNothingHeld() {
         val pins = SelectionRowPins(SelectionState()) { emptySet() }
         val container = FakeContainer()

@@ -284,15 +284,18 @@ private fun WindowViewContent(
         val state = key(windowName) { rememberWindowSelectionState() }
         // Keeps the rows a selection may be anchored in composed while it lives, and drops the
         // selection when one of them goes anyway; see [SelectionRowPins] for why Compose's own
-        // pinning is not enough. The indices line up because this lambda is replaced on every
-        // recomposition: the lines it reads are the ones the last measure laid out, and a trim
-        // that has arrived since sits in the flow until a recomposition that also re-measures
-        // before the next pointer event reaches anyone.
+        // pinning is not enough. The indices only line up once the list has re-measured the
+        // current lines; a trim that has arrived since leaves totalItemsCount stale, and
+        // visibleRowSerials reports no viewport so the pins guard every composed row instead.
         val rowPins =
             rememberSelectionRowPins(state) {
-                scrollState.layoutInfo.visibleItemsInfo.mapNotNull { item ->
-                    lines.getOrNull(item.index)?.serialNumber
-                }
+                val layoutInfo = scrollState.layoutInfo
+                visibleRowSerials(
+                    visibleIndices = layoutInfo.visibleItemsInfo.map { it.index },
+                    totalItemsCount = layoutInfo.totalItemsCount,
+                    lineCount = lines.size,
+                    serialAt = { lines.getOrNull(it)?.serialNumber },
+                )
             }
         // So {copy} and {selectall} can reach this window. The clipboard is a composition local.
         val selectionController = LocalWindowSelectionController.current
