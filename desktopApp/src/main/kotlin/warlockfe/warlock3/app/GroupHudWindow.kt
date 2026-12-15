@@ -54,7 +54,7 @@ internal fun GroupHudWindow(
         WarlockTitleBar {
             Text(
                 text = "Group HUD",
-                modifier = Modifier.align(Alignment.CenterStart).padding(start = 12.dp),
+                modifier = Modifier.align(Alignment.Start).padding(start = 12.dp),
             )
         }
 
