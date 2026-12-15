@@ -1,5 +1,11 @@
 package warlockfe.warlock3.compose.ui.game
 
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -56,6 +62,7 @@ private val TpColor = Color(0xFF6B849E)
 private val AtpColor = Color(0xFF4A4E59)
 private val HealthyGreen = Color(0xFF4CAF50)
 private val WarningAmber = Color(0xFFFFB300)
+private val DeadRed = Color(0xFFE53935)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -168,6 +175,24 @@ fun GroupHudView(
 
         val hScroll = rememberScrollState()
         val vScroll = rememberScrollState()
+        val deadPulseAlpha =
+            if (members.any { it.isDead }) {
+                val transition = rememberInfiniteTransition(label = "deadPulse")
+                val alpha by
+                    transition.animateFloat(
+                        initialValue = 0.12f,
+                        targetValue = 0.38f,
+                        animationSpec =
+                            infiniteRepeatable(
+                                animation = tween(durationMillis = 1400, easing = FastOutSlowInEasing),
+                                repeatMode = RepeatMode.Reverse,
+                            ),
+                        label = "deadPulseAlpha",
+                    )
+                alpha
+            } else {
+                0.12f
+            }
 
         Column(
             modifier =
@@ -189,7 +214,12 @@ fun GroupHudView(
 
             members.forEach { member ->
                 key(member.id) {
-                    val rowBg = if (member.isActive) HudAccent.copy(alpha = 0.12f) else Color.Transparent
+                    val rowBg =
+                        when {
+                            member.isDead -> DeadRed.copy(alpha = deadPulseAlpha)
+                            member.isActive -> HudAccent.copy(alpha = 0.12f)
+                            else -> Color.Transparent
+                        }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier =
@@ -199,18 +229,40 @@ fun GroupHudView(
                                 .padding(vertical = 4.dp),
                     ) {
                         val namePrefix = if (member.isLeader) "★ " else "  "
-                        BasicText(
-                            text = "$namePrefix${member.name}",
-                            style =
-                                TextStyle(
-                                    color = HudText,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (member.isActive || member.isLeader) FontWeight.SemiBold else FontWeight.Normal,
-                                ),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.width(110.dp).padding(end = 6.dp),
-                        )
+                        ) {
+                            BasicText(
+                                text = "$namePrefix${member.name}",
+                                style =
+                                    TextStyle(
+                                        color = HudText,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (member.isActive || member.isLeader) FontWeight.SemiBold else FontWeight.Normal,
+                                    ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (member.isDead) {
+                                Spacer(Modifier.width(3.dp))
+                                BasicText(
+                                    text = "DEAD",
+                                    style =
+                                        TextStyle(
+                                            color = Color.White,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        ),
+                                    modifier =
+                                        Modifier
+                                            .clip(RoundedCornerShape(3.dp))
+                                            .background(DeadRed)
+                                            .padding(horizontal = 4.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
                         orderedColumns.forEach { col ->
                             MemberCell(member = member, column = col, leaderRoom = leaderRoom)
                         }
