@@ -1,6 +1,8 @@
 package warlockfe.warlock3.wrayth.util
 
 import co.touchlab.kermit.Logger
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.io.buffered
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
@@ -24,6 +26,10 @@ class CommandListStore(
     private val baseDir: String,
 ) {
     private val logger = Logger.withTag("CommandListStore")
+    private val cache = mutableMapOf<String, CachedList>()
+    private val mutex = Mutex()
+    internal var afterReadingFromDiskForTest: (suspend () -> Unit)? = null
+    internal var atomicMoveForTest: (Path, Path) -> Unit = { from, to -> SystemFileSystem.atomicMove(from, to) }
 
     data class CachedList(
         val serial: String,
@@ -34,7 +40,15 @@ class CommandListStore(
      * Reads the list cached for [listName], or null when there is none, it cannot be read, or it has
      * no serial - all of which just mean asking the server for the list from scratch.
      */
-    fun load(listName: String): CachedList? {
+    suspend fun load(listName: String): CachedList? =
+        mutex.withLock {
+            cache[listName] ?: readFromDisk(listName)?.also {
+                afterReadingFromDiskForTest?.invoke()
+                cache[listName] = it
+            }
+        }
+
+    private fun readFromDisk(listName: String): CachedList? {
         val path = pathFor(listName)
         return try {
             if (!SystemFileSystem.exists(path)) return null
@@ -70,20 +84,22 @@ class CommandListStore(
     }
 
     /** Writes [commands] and the [serial] the server gave them, replacing whatever was there. */
-    fun save(
+    suspend fun save(
         listName: String,
         serial: String,
         commands: Collection<CmdDefinition>,
-    ) {
+    ) = mutex.withLock {
         val path = pathFor(listName)
         // Written beside the real file and moved over it, so an interrupted write leaves the previous
         // list in place rather than a half of this one.
         val partial = Path(path.parent!!, path.name + ".partial")
         try {
+            val snapshot = mutableListOf<CmdDefinition>()
             SystemFileSystem.createDirectories(Path(baseDir, DIRECTORY))
             SystemFileSystem.sink(partial).buffered().use { sink ->
                 sink.writeString("<cmdlist timestamp=\"${serial.escaped()}\" count=\"${commands.size}\">\n")
                 commands.forEach { cmd ->
+                    snapshot.add(cmd)
                     sink.writeString(
                         "<cli coord=\"${cmd.coord.escaped()}\"" +
                             " menu=\"${cmd.menu.escaped()}\"" +
@@ -94,7 +110,8 @@ class CommandListStore(
                 sink.writeString("</cmdlist>\n")
                 sink.flush()
             }
-            SystemFileSystem.atomicMove(partial, path)
+            atomicMoveForTest(partial, path)
+            cache[listName] = CachedList(serial, snapshot)
         } catch (e: Exception) {
             // Same again: failing to cache costs a re-send next time, nothing more.
             logger.w(e) { "Could not write the cached command list for $listName" }
