@@ -187,10 +187,7 @@ private class DragFixture(
     vararg names: String,
 ) {
     val tabs = List(names.size) { GameState() }
-    val titles =
-        tabs.zip(names.asList()).associate { (tab, name) ->
-            tab to MutableSharedFlow<String>(replay = 1).apply { tryEmit(name) }
-        }
+    val titles = tabs.zip(names).associate { (t, n) -> t to MutableSharedFlow<String>(replay = 1).apply { tryEmit(n) } }
     val open = mutableStateListOf(*tabs.toTypedArray())
     val moves = mutableListOf<Pair<GameState, Int>>()
     val onMove: (GameState, Int) -> Unit = { tab, toIndex ->
@@ -208,14 +205,14 @@ private class DragFixture(
     ) {
         Column(modifier.width(400.dp)) {
             GameWindowTabStrip(
-                tabs = tabs,
-                activeTab = tabs.first(),
-                onSelect = {},
-                onClose = {},
-                onAddTab = {},
-                background = Color.Black,
-                contentColor = Color.Black,
-                textStyle = TextStyle.Default,
+                tabs,
+                tabs.first(),
+                {},
+                {},
+                {},
+                Color.Black,
+                Color.Black,
+                TextStyle.Default,
                 titles = { titles.getValue(it) },
                 onMoveTab = onMoveTab,
             )
@@ -223,6 +220,8 @@ private class DragFixture(
         }
     }
 }
+
+private fun ComposeUiTest.tabBounds(title: String) = onNodeWithText(title).fetchSemanticsNode().boundsInRoot
 
 private fun ComposeUiTest.dragTab(
     title: String,
@@ -1496,35 +1495,42 @@ class WindowGroupTabsTest {
             val drag = DragFixture("Alpha", "Beta", "Gamma")
             val (alpha, beta, gamma) = drag.tabs
 
-            fun alphaTextLeft() = onNodeWithText("Alpha", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot.left
+            fun textLeft(name: String) = onNodeWithText(name, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot.left
             setContent { drag.Strip() }
             waitForIdle()
-            val alphaTabStart = onNodeWithText("Alpha").fetchSemanticsNode().boundsInRoot
-            val alphaTextStart = alphaTextLeft()
-            val betaOld = onNodeWithText("Beta").fetchSemanticsNode().boundsInRoot
-            onNodeWithText("Alpha").performTouchInput {
-                down(center)
-                moveBy(Offset(25f, 0f))
+            listOf(
+                Triple("Alpha", "Beta with a much longer title", 25f),
+                Triple("Gamma", "Alpha wider", -25f),
+            ).forEachIndexed { idx, (tabName, widenTitle, startDx) ->
+                val tabStart = tabBounds(tabName)
+                val textStart = textLeft(tabName)
+                val widenTab = drag.open[1]
+                val oldNeighbor = tabBounds(if (startDx > 0f) "Beta" else "Alpha")
+                val prevMoves = drag.moves.toList()
+                onNodeWithText(tabName).performTouchInput {
+                    down(center)
+                    moveBy(Offset(startDx, 0f))
+                }
+                waitForIdle()
+                val beforeWidenLeft = textLeft(tabName)
+                drag.titles.getValue(widenTab).tryEmit(widenTitle)
+                waitForIdle()
+                assertEquals(beforeWidenLeft, textLeft(tabName), 1f)
+                val newNeighbor = tabBounds(widenTitle)
+                val centerNow = { tabStart.center.x + textLeft(tabName) - textStart }
+                val beforeX = if (startDx > 0f) (oldNeighbor.center.x + newNeighbor.center.x) * 0.5f else newNeighbor.center.x + 5f
+                onNodeWithText(tabName).performTouchInput { moveBy(Offset(beforeX - centerNow(), 0f)) }
+                waitForIdle()
+                assertEquals(prevMoves, drag.moves)
+                val targetX = newNeighbor.center.x + if (startDx > 0f) 15f else -10f
+                onNodeWithText(tabName).performTouchInput { moveBy(Offset(targetX - centerNow(), 0f)) }
+                waitForIdle()
+                assertEquals(textStart + targetX - tabStart.center.x, textLeft(tabName), 1f)
+                onNodeWithText(tabName).performTouchInput { up() }
+                waitForIdle()
+                assertEquals(prevMoves + (drag.tabs[if (idx == 0) 0 else 2] to 1), drag.moves)
+                assertEquals(if (idx == 0) listOf(beta, alpha, gamma) else listOf(beta, gamma, alpha), drag.open)
             }
-            waitForIdle()
-            drag.titles.getValue(beta).tryEmit("Beta with a much longer title")
-            waitForIdle()
-            val betaNew = onNodeWithText("Beta with a much longer title").fetchSemanticsNode().boundsInRoot
-            val beforeMid = (betaOld.center.x + betaNew.center.x) * 0.5f - (alphaTabStart.center.x + alphaTextLeft() - alphaTextStart)
-            onNodeWithText("Alpha").performTouchInput { moveBy(Offset(beforeMid, 0f)) }
-            waitForIdle()
-            assertEquals(emptyList(), drag.moves)
-            assertEquals(drag.tabs, drag.open)
-
-            val pastMid = betaNew.center.x + 15f - (alphaTabStart.center.x + alphaTextLeft() - alphaTextStart)
-            onNodeWithText("Alpha").performTouchInput { moveBy(Offset(pastMid, 0f)) }
-            waitForIdle()
-            assertEquals(listOf(alpha to 1), drag.moves)
-            assertEquals(listOf(beta, alpha, gamma), drag.open)
-            assertEquals(alphaTextStart + betaNew.center.x + 15f - alphaTabStart.center.x, alphaTextLeft(), 1f)
-            onNodeWithText("Alpha").performTouchInput { up() }
-            waitForIdle()
-            assertEquals(listOf(beta, alpha, gamma), drag.open)
         }
 
     @Test

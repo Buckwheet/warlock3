@@ -16,6 +16,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -61,8 +62,8 @@ internal fun GameWindowTabStrip(
 ) {
     val textColor = ColorProducer { contentColor }
     var draggedTab by remember { mutableStateOf<GameState?>(null) }
-    var dragOffsetX by remember { mutableFloatStateOf(0f) }
-    val tabBounds = remember { mutableMapOf<GameState, Rect>() }
+    var draggedLeft by remember { mutableFloatStateOf(0f) }
+    val tabBounds = remember { mutableStateMapOf<GameState, Rect>() }
     Row(
         Modifier
             .fillMaxWidth()
@@ -81,7 +82,7 @@ internal fun GameWindowTabStrip(
                     onDispose {
                         tabBounds.remove(tab)
                         draggedTab = null
-                        dragOffsetX = 0f
+                        draggedLeft = 0f
                     }
                 }
                 Row(
@@ -93,67 +94,61 @@ internal fun GameWindowTabStrip(
                             var order = emptyList<GameState>()
                             var bounds = emptyMap<GameState, Rect>()
                             var fromIndex = -1
+                            var grabOffsetX = Float.NaN
 
                             fun finishDrag() {
                                 order = emptyList()
                                 bounds = emptyMap()
                                 fromIndex = -1
+                                grabOffsetX = Float.NaN
                                 if (draggedTab === tab) {
                                     draggedTab = null
-                                    dragOffsetX = 0f
+                                    draggedLeft = 0f
                                 }
                             }
 
-                            fun canRefreshBounds() =
-                                order.size == currentTabs.size &&
-                                    order.indices.all { order[it] === currentTabs[it] } &&
-                                    order.all { it in tabBounds } &&
-                                    order.zipWithNext().all { (left, right) ->
-                                        tabBounds.getValue(left).left < tabBounds.getValue(right).left
-                                    }
-
-                            fun moveAcross(
-                                neighborIndex: Int,
-                                neighbor: GameState,
-                                neighborBounds: Rect,
-                                toRight: Boolean,
-                            ) {
-                                val draggedBounds = bounds[tab] ?: neighborBounds
-                                currentOnMoveTab(tab, neighborIndex)
-                                val neighborLeft = if (toRight) draggedBounds.left else neighborBounds.left + draggedBounds.width
-                                val draggedLeft = if (toRight) draggedBounds.left + neighborBounds.width else neighborBounds.left
-                                bounds = bounds + (neighbor to neighborBounds.atLeft(neighborLeft))
-                                bounds = bounds + (tab to draggedBounds.atLeft(draggedLeft))
-                                order = order.toMutableList().apply { add(neighborIndex, removeAt(fromIndex)) }
-                                fromIndex = neighborIndex
-                                dragOffsetX += if (toRight) -neighborBounds.width else neighborBounds.width
-                            }
                             try {
                                 detectHorizontalDragGestures(
                                     onDragStart = {
                                         order = currentTabs.toList()
                                         bounds = tabBounds.toMap()
                                         fromIndex = order.indexOf(tab)
-                                        dragOffsetX = 0f
+                                        grabOffsetX = Float.NaN
+                                        draggedLeft = bounds[tab]?.left ?: 0f
                                         draggedTab = tab
                                     },
-                                    onHorizontalDrag = { _, dragAmount ->
+                                    onHorizontalDrag = { change, dragAmount ->
                                         if (draggedTab !== tab || currentTabs.size != order.size || currentTabs.any { it !in order }) {
                                             finishDrag()
                                             return@detectHorizontalDragGestures
                                         }
-                                        if (canRefreshBounds()) bounds = tabBounds.toMap()
-                                        dragOffsetX += dragAmount
-                                        if (fromIndex !in order.indices) return@detectHorizontalDragGestures
-                                        val step = dragAmount.compareTo(0f).coerceIn(-1, 1)
-                                        if (step == 0) return@detectHorizontalDragGestures
+                                        if (order == currentTabs &&
+                                            order.all { it in tabBounds } &&
+                                            order.zipWithNext().all { (l, r) -> tabBounds.getValue(l).left < tabBounds.getValue(r).left }
+                                        ) {
+                                            bounds = tabBounds.toMap()
+                                        }
+                                        if (grabOffsetX.isNaN()) grabOffsetX = change.position.x - dragAmount
+                                        val layoutLeft = tabBounds[tab]?.left ?: bounds[tab]?.left ?: 0f
+                                        val nextLeft = layoutLeft + change.position.x - grabOffsetX
+                                        val step = (nextLeft - draggedLeft).compareTo(0f).coerceIn(-1, 1)
+                                        draggedLeft = nextLeft
+                                        if (fromIndex !in order.indices || step == 0) return@detectHorizontalDragGestures
                                         while (fromIndex + step in order.indices) {
                                             val draggedBounds = bounds[tab] ?: break
-                                            val centerX = draggedBounds.center.x + dragOffsetX
-                                            val neighbor = order[fromIndex + step]
+                                            val centerX = draggedLeft + draggedBounds.width * 0.5f
+                                            val neighborIndex = fromIndex + step
+                                            val neighbor = order[neighborIndex]
                                             val neighborBounds = bounds[neighbor] ?: break
                                             if ((centerX - neighborBounds.center.x) * step <= 0f) break
-                                            moveAcross(fromIndex + step, neighbor, neighborBounds, toRight = step > 0)
+                                            currentOnMoveTab(tab, neighborIndex)
+                                            val toRight = step > 0
+                                            val nLeft = if (toRight) draggedBounds.left else neighborBounds.left + draggedBounds.width
+                                            val dLeft = if (toRight) draggedBounds.left + neighborBounds.width else neighborBounds.left
+                                            bounds = bounds + (neighbor to neighborBounds.atLeft(nLeft))
+                                            bounds = bounds + (tab to draggedBounds.atLeft(dLeft))
+                                            order = order.toMutableList().apply { add(neighborIndex, removeAt(fromIndex)) }
+                                            fromIndex = neighborIndex
                                         }
                                     },
                                     onDragEnd = { finishDrag() },
@@ -168,8 +163,9 @@ internal fun GameWindowTabStrip(
                 ) {
                     Row(
                         Modifier
-                            .graphicsLayer { translationX = if (isDragged) dragOffsetX else 0f }
-                            .background(contentColor.copy(alpha = if (tab === activeTab) 0.12f else 0f))
+                            .graphicsLayer {
+                                translationX = if (isDragged) draggedLeft - (tabBounds[tab]?.left ?: draggedLeft) else 0f
+                            }.background(contentColor.copy(alpha = if (tab === activeTab) 0.12f else 0f))
                             .padding(horizontal = 6.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
