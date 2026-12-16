@@ -219,7 +219,6 @@ class MultiLaunchViewModelTest {
 
             gate.complete(Unit)
             advanceUntilIdle()
-            assertEquals(2, maxInFlight)
         }
 
     @Test

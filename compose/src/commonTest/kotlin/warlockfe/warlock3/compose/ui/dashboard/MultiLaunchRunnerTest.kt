@@ -189,7 +189,6 @@ class MultiLaunchRunnerTest {
             assertEquals(listOf(a, b), fake.calls)
             assertEquals(setOf(a), record.connected.toSet())
             assertTrue(record.failed.isEmpty())
-            assertFalse(fake.calls.any { it.id == "c" })
         }
 
     @Test

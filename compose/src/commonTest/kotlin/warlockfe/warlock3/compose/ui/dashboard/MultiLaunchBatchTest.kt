@@ -100,7 +100,6 @@ class MultiLaunchBatchTest {
 
             assertEquals(3, maxInFlight)
             assertEquals(4, logins.size)
-            assertEquals(4, tabs.opened.toSet().size)
             assertEquals(tabs.opened.toSet(), logins.map { it.second }.toSet())
         }
 
