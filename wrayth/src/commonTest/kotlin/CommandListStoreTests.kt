@@ -138,7 +138,38 @@ class CommandListStoreTests {
         val truncated = whole.lineSequence().take(2).joinToString("\n") + "\n"
         SystemFileSystem.sink(path).buffered().use { it.writeString(truncated) }
 
-        assertNull(store.load("GS4"))
+        // A fresh store, since this one has the untruncated list in memory and would not read the file.
+        assertNull(CommandListStore(dir.toString()).load("GS4"))
+    }
+
+    @Test
+    fun aSecondLoadReturnsTheCachedCopyAfterTheFileIsGone() {
+        val dir = tempDir()
+        val store = CommandListStore(dir.toString())
+        val commands = listOf(cmd("2524,1"))
+        store.save("GS4", "1.1.1.1", commands)
+        assertEquals(commands, store.load("GS4")?.commands)
+
+        SystemFileSystem.delete(Path(dir, "cmdlists", "GS4.xml"))
+
+        assertEquals("1.1.1.1", store.load("GS4")?.serial)
+        assertEquals(commands, store.load("GS4")?.commands)
+    }
+
+    @Test
+    fun saveUpdatesTheCachedCopy() {
+        val dir = tempDir()
+        val store = CommandListStore(dir.toString())
+        store.save("GS4", "1.1.1.1", listOf(cmd("2524,1")))
+        assertEquals("1.1.1.1", store.load("GS4")?.serial)
+
+        store.save("GS4", "2.1.1.1", listOf(cmd("2524,2")))
+        // Remove the file so the load below can only be answered from memory.
+        SystemFileSystem.delete(Path(dir, "cmdlists", "GS4.xml"))
+
+        val loaded = store.load("GS4")
+        assertEquals("2.1.1.1", loaded?.serial)
+        assertEquals(listOf(cmd("2524,2")), loaded?.commands)
     }
 
     @Test

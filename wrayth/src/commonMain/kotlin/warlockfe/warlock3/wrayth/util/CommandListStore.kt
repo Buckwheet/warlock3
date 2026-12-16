@@ -24,6 +24,7 @@ class CommandListStore(
     private val baseDir: String,
 ) {
     private val logger = Logger.withTag("CommandListStore")
+    private val cache = mutableMapOf<String, CachedList>()
 
     data class CachedList(
         val serial: String,
@@ -35,6 +36,7 @@ class CommandListStore(
      * no serial - all of which just mean asking the server for the list from scratch.
      */
     fun load(listName: String): CachedList? {
+        cache[listName]?.let { return it }
         val path = pathFor(listName)
         return try {
             if (!SystemFileSystem.exists(path)) return null
@@ -61,7 +63,7 @@ class CommandListStore(
                 }
                 return null
             }
-            CachedList(serial, commands)
+            CachedList(serial, commands).also { cache[listName] = it }
         } catch (e: Exception) {
             // A cache that cannot be read is only a slower login, so log it and move on.
             logger.w(e) { "Could not read the cached command list for $listName" }
@@ -95,6 +97,7 @@ class CommandListStore(
                 sink.flush()
             }
             SystemFileSystem.atomicMove(partial, path)
+            cache[listName] = CachedList(serial, commands.toList())
         } catch (e: Exception) {
             // Same again: failing to cache costs a re-send next time, nothing more.
             logger.w(e) { "Could not write the cached command list for $listName" }
