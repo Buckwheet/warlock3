@@ -1,8 +1,10 @@
 package warlockfe.warlock3.compose.ui.dashboard
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
@@ -40,7 +42,7 @@ private class RecordingTabs : MultiLaunchTabs {
 
 class MultiLaunchBatchTest {
     @Test
-    fun `a three-launch batch opens three tabs in list order`() =
+    fun `a three-launch batch opens three tabs`() =
         runTest {
             val tabs = RecordingTabs()
             val logins = mutableListOf<Pair<StoredConnection, GameState>>()
@@ -58,17 +60,18 @@ class MultiLaunchBatchTest {
             runner.run(MultiLaunchPlan(listOf(a, b, c), emptyList()), MultiLaunchRecord())
             dial.finish()
 
-            assertEquals(listOf("a", "b", "c"), logins.map { it.first.id })
+            assertEquals(setOf("a", "b", "c"), logins.map { it.first.id }.toSet())
             assertEquals(3, tabs.opened.size)
         }
 
     @Test
-    fun `logins run one at a time, each on its own opened tab`() =
+    fun `logins run with bounded concurrency, each on its own opened tab`() =
         runTest {
             val tabs = RecordingTabs()
             val logins = mutableListOf<Pair<StoredConnection, GameState>>()
             var inFlight = 0
             var maxInFlight = 0
+            val gate = CompletableDeferred<Unit>()
             val dial =
                 MultiLaunchDial(tabs) { connection, tab ->
                     logins += connection to tab
@@ -76,7 +79,7 @@ class MultiLaunchBatchTest {
                     inFlight++
                     if (inFlight > maxInFlight) maxInFlight = inFlight
                     try {
-                        kotlinx.coroutines.yield()
+                        gate.await()
                         LaunchOutcome.Connected
                     } finally {
                         inFlight--
@@ -84,14 +87,20 @@ class MultiLaunchBatchTest {
                 }
             val runner = MultiLaunchRunner(dial::launch, pause = { })
 
-            val a = conn("a")
-            val b = conn("b")
-            val c = conn("c")
-            runner.run(MultiLaunchPlan(listOf(a, b, c), emptyList()), MultiLaunchRecord())
+            val connections = listOf(conn("a"), conn("b"), conn("c"), conn("d"))
+            val job = launch { runner.run(MultiLaunchPlan(connections, emptyList()), MultiLaunchRecord()) }
+            runCurrent()
+
+            assertEquals(3, inFlight)
+            assertEquals(3, maxInFlight)
+
+            gate.complete(Unit)
+            job.join()
             dial.finish()
 
-            assertEquals(tabs.opened, logins.map { it.second })
-            assertEquals(1, maxInFlight)
+            assertEquals(3, maxInFlight)
+            assertEquals(4, logins.size)
+            assertEquals(tabs.opened.toSet(), logins.map { it.second }.toSet())
         }
 
     @Test
@@ -135,7 +144,9 @@ class MultiLaunchBatchTest {
             runner.run(MultiLaunchPlan(listOf(a, b, c), emptyList()), MultiLaunchRecord())
             dial.finish()
 
-            assertEquals(listOf("login:a", "login:b", "login:c", "select"), tabs.events)
+            assertEquals(setOf("login:a", "login:b", "login:c"), tabs.events.dropLast(1).toSet())
+            assertEquals("select", tabs.events.last())
+            assertEquals(4, tabs.events.size)
             assertEquals(listOf(tabs.opened[0]), tabs.selected)
             assertEquals(1, tabs.selected.size)
         }
@@ -164,8 +175,8 @@ class MultiLaunchBatchTest {
             runner.run(MultiLaunchPlan(listOf(a, b, c), emptyList()), record)
             dial.finish()
 
-            assertEquals(listOf(a, c), record.connected)
-            assertEquals(listOf(b to "wrong password"), record.failed)
+            assertEquals(setOf(a, c), record.connected.toSet())
+            assertEquals(setOf(b to "wrong password"), record.failed.toSet())
             assertEquals(3, logins.size)
             assertEquals(3, tabs.opened.size)
         }
@@ -182,7 +193,7 @@ class MultiLaunchBatchTest {
                     tabs.events += "login:${connection.id}"
                     if (connection.id == "b") never.await() else LaunchOutcome.Connected
                 }
-            val runner = MultiLaunchRunner(dial::launch, pause = { })
+            val runner = MultiLaunchRunner(dial::launch, pause = { delay(it) })
             val record = MultiLaunchRecord()
 
             val a = conn("a")
@@ -196,7 +207,8 @@ class MultiLaunchBatchTest {
                         dial.finish()
                     }
                 }
-            advanceUntilIdle()
+            advanceTimeBy(MULTI_LAUNCH_GAP_MS)
+            runCurrent()
             job.cancel()
             job.join()
 

@@ -187,15 +187,17 @@ class MultiLaunchViewModelTest {
             assertTrue("c" in calls)
             assertNotNull(viewModel.connectError)
             assertTrue(viewModel.connectError!!.contains("Failed: B (wrong password)"))
-            assertTrue(viewModel.connectError!!.contains("Launched: A, C"))
+            val launched = viewModel.connectError!!.lines().single { it.startsWith("Launched: ") }
+            assertEquals(setOf("A", "C"), launched.removePrefix("Launched: ").split(", ").toSet())
         }
 
     @Test
-    fun `only one dial is in flight at any time`() =
+    fun `both dials can be in flight at once`() =
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))
             val a = conn("a")
             val b = conn("b")
+            val gate = CompletableDeferred<Unit>()
             var inFlight = 0
             var maxInFlight = 0
             val (_, viewModel) = dashboard(GameState(), StandardTestDispatcher(testScheduler))
@@ -203,15 +205,20 @@ class MultiLaunchViewModelTest {
                 inFlight++
                 if (inFlight > maxInFlight) maxInFlight = inFlight
                 try {
-                    delay(10)
+                    gate.await()
                     LaunchOutcome.Connected
                 } finally {
                     inFlight--
                 }
             }
-            advanceUntilIdle()
+            advanceTimeBy(MULTI_LAUNCH_GAP_MS)
+            runCurrent()
 
-            assertEquals(1, maxInFlight)
+            assertEquals(2, inFlight)
+            assertEquals(2, maxInFlight)
+
+            gate.complete(Unit)
+            advanceUntilIdle()
         }
 
     @Test

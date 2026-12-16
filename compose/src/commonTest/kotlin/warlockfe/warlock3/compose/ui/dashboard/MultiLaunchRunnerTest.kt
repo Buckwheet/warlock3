@@ -1,10 +1,13 @@
 package warlockfe.warlock3.compose.ui.dashboard
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
 import warlockfe.warlock3.core.sge.StoredConnection
 import kotlin.test.Test
@@ -62,44 +65,63 @@ class MultiLaunchRunnerTest {
             runner.run(MultiLaunchPlan(listOf(a, b, c), emptyList()), record)
 
             assertEquals(listOf(a, b, c), fake.calls)
-            assertEquals(listOf(a, b, c), record.connected)
+            assertEquals(setOf(a, b, c), record.connected.toSet())
             assertTrue(record.failed.isEmpty())
         }
 
     @Test
-    fun `only one launch is in flight at any time`() =
+    fun `at most three launches are in flight at any time`() =
         runTest {
-            val a = conn("a")
-            val b = conn("b")
-            val c = conn("c")
+            val connections = (1..6).map { conn("c$it") }
+            val gate = CompletableDeferred<Unit>()
             val fake =
                 FakeLaunch {
-                    delay(10)
+                    gate.await()
                     LaunchOutcome.Connected
                 }
             val record = MultiLaunchRecord()
             val runner = MultiLaunchRunner(fake::invoke, { })
 
-            runner.run(MultiLaunchPlan(listOf(a, b, c), emptyList()), record)
+            val job = launch { runner.run(MultiLaunchPlan(connections, emptyList()), record) }
+            runCurrent()
 
-            assertEquals(1, fake.maxInFlight)
+            assertEquals(3, fake.maxInFlight)
+            assertEquals(3, fake.inFlight)
+            assertEquals(3, fake.calls.size)
+
+            gate.complete(Unit)
+            job.join()
+
+            assertEquals(3, fake.maxInFlight)
+            assertEquals(connections.toSet(), record.connected.toSet())
         }
 
     @Test
     fun `the gap is waited between launches and not after the last`() =
         runTest {
-            assertEquals(2000L, MULTI_LAUNCH_GAP_MS)
+            assertEquals(200L, MULTI_LAUNCH_GAP_MS)
+            assertEquals(3, MULTI_LAUNCH_CONCURRENCY)
             val a = conn("a")
             val b = conn("b")
             val c = conn("c")
-            val fake = FakeLaunch { LaunchOutcome.Connected }
+            val starts = mutableListOf<Long>()
+            val fake =
+                FakeLaunch {
+                    starts += testScheduler.currentTime
+                    LaunchOutcome.Connected
+                }
             val record = MultiLaunchRecord()
             val pauses = mutableListOf<Long>()
-            val runner = MultiLaunchRunner(fake::invoke, { pauses += it })
+            val runner =
+                MultiLaunchRunner(fake::invoke, {
+                    pauses += it
+                    delay(it)
+                })
 
             runner.run(MultiLaunchPlan(listOf(a, b, c), emptyList()), record)
 
             assertEquals(listOf(MULTI_LAUNCH_GAP_MS, MULTI_LAUNCH_GAP_MS), pauses)
+            assertEquals(listOf(0L, 200L, 400L), starts)
 
             val pauses2 = mutableListOf<Long>()
             val runner2 = MultiLaunchRunner(fake::invoke, { pauses2 += it })
@@ -127,8 +149,8 @@ class MultiLaunchRunnerTest {
             runner.run(MultiLaunchPlan(listOf(a, b, c), emptyList()), record)
 
             assertEquals(listOf(a, b, c), fake.calls)
-            assertEquals(listOf(a to "wrong password", b to "Error: boom"), record.failed)
-            assertEquals(listOf(c), record.connected)
+            assertEquals(setOf(a to "wrong password", b to "Error: boom"), record.failed.toSet())
+            assertEquals(setOf(c), record.connected.toSet())
         }
 
     @Test
@@ -138,22 +160,99 @@ class MultiLaunchRunnerTest {
             val b = conn("b")
             val c = conn("c")
             val never = CompletableDeferred<LaunchOutcome>()
+            val bStarted = CompletableDeferred<Unit>()
             val fake =
                 FakeLaunch { conn ->
-                    if (conn.id == "a") LaunchOutcome.Connected else never.await()
+                    when (conn.id) {
+                        "a" -> {
+                            LaunchOutcome.Connected
+                        }
+
+                        "b" -> {
+                            bStarted.complete(Unit)
+                            never.await()
+                        }
+
+                        else -> {
+                            never.await()
+                        }
+                    }
                 }
             val record = MultiLaunchRecord()
-            val runner = MultiLaunchRunner(fake::invoke, { })
+            val runner = MultiLaunchRunner(fake::invoke, { delay(it) })
 
             val job = launch { runner.run(MultiLaunchPlan(listOf(a, b, c), emptyList()), record) }
-            advanceUntilIdle()
+            bStarted.await()
             job.cancel()
             job.join()
 
             assertEquals(listOf(a, b), fake.calls)
-            assertEquals(listOf(a), record.connected)
+            assertEquals(setOf(a), record.connected.toSet())
             assertTrue(record.failed.isEmpty())
-            assertFalse(fake.calls.any { it.id == "c" })
+        }
+
+    @Test
+    fun `a dial cancelled by exception cancels the batch and stops siblings and pending launches`() =
+        runTest {
+            val a = conn("a")
+            val b = conn("b")
+            val c = conn("c")
+            val aGate = CompletableDeferred<Unit>()
+            var aCleanedUp = false
+            val fake =
+                FakeLaunch { connection ->
+                    when (connection.id) {
+                        "a" -> {
+                            try {
+                                aGate.await()
+                            } finally {
+                                aCleanedUp = true
+                            }
+                            LaunchOutcome.Connected
+                        }
+
+                        "b" -> {
+                            throw CancellationException("dial cancelled")
+                        }
+
+                        else -> {
+                            LaunchOutcome.Connected
+                        }
+                    }
+                }
+            val record = MultiLaunchRecord()
+            val runner = MultiLaunchRunner(fake::invoke, { delay(it) })
+            val failure = CompletableDeferred<Throwable>()
+            val job =
+                launch {
+                    try {
+                        runner.run(MultiLaunchPlan(listOf(a, b, c), emptyList()), record)
+                        failure.complete(IllegalStateException("batch completed normally"))
+                    } catch (e: CancellationException) {
+                        failure.complete(e)
+                    }
+                }
+            runCurrent()
+            assertEquals(listOf(a), fake.calls)
+            assertEquals(1, fake.inFlight)
+
+            advanceTimeBy(MULTI_LAUNCH_GAP_MS)
+            runCurrent()
+            try {
+                withTimeout(1_000) { job.join() }
+            } finally {
+                aGate.complete(Unit)
+                job.cancel()
+            }
+
+            val cancelled = failure.await()
+            assertTrue(cancelled is CancellationException)
+            assertEquals("dial cancelled", cancelled.message)
+            assertEquals(listOf(a, b), fake.calls)
+            assertTrue(aCleanedUp)
+            assertEquals(0, fake.inFlight)
+            assertTrue(record.connected.isEmpty())
+            assertTrue(record.failed.isEmpty())
         }
 
     @Test
