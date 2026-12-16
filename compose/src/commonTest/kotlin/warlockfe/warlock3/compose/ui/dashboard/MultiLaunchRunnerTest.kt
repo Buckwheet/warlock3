@@ -1,10 +1,13 @@
 package warlockfe.warlock3.compose.ui.dashboard
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
 import warlockfe.warlock3.core.sge.StoredConnection
 import kotlin.test.Test
@@ -187,6 +190,70 @@ class MultiLaunchRunnerTest {
             assertEquals(setOf(a), record.connected.toSet())
             assertTrue(record.failed.isEmpty())
             assertFalse(fake.calls.any { it.id == "c" })
+        }
+
+    @Test
+    fun `a dial cancelled by exception cancels the batch and stops siblings and pending launches`() =
+        runTest {
+            val a = conn("a")
+            val b = conn("b")
+            val c = conn("c")
+            val aGate = CompletableDeferred<Unit>()
+            var aCleanedUp = false
+            val fake =
+                FakeLaunch { connection ->
+                    when (connection.id) {
+                        "a" -> {
+                            try {
+                                aGate.await()
+                            } finally {
+                                aCleanedUp = true
+                            }
+                            LaunchOutcome.Connected
+                        }
+
+                        "b" -> {
+                            throw CancellationException("dial cancelled")
+                        }
+
+                        else -> {
+                            LaunchOutcome.Connected
+                        }
+                    }
+                }
+            val record = MultiLaunchRecord()
+            val runner = MultiLaunchRunner(fake::invoke, { delay(it) })
+            val failure = CompletableDeferred<Throwable>()
+            val job =
+                launch {
+                    try {
+                        runner.run(MultiLaunchPlan(listOf(a, b, c), emptyList()), record)
+                        failure.complete(IllegalStateException("batch completed normally"))
+                    } catch (e: CancellationException) {
+                        failure.complete(e)
+                    }
+                }
+            runCurrent()
+            assertEquals(listOf(a), fake.calls)
+            assertEquals(1, fake.inFlight)
+
+            advanceTimeBy(MULTI_LAUNCH_GAP_MS)
+            runCurrent()
+            try {
+                withTimeout(1_000) { job.join() }
+            } finally {
+                aGate.complete(Unit)
+                job.cancel()
+            }
+
+            val cancelled = failure.await()
+            assertTrue(cancelled is CancellationException)
+            assertEquals("dial cancelled", cancelled.message)
+            assertEquals(listOf(a, b), fake.calls)
+            assertTrue(aCleanedUp)
+            assertEquals(0, fake.inFlight)
+            assertTrue(record.connected.isEmpty())
+            assertTrue(record.failed.isEmpty())
         }
 
     @Test

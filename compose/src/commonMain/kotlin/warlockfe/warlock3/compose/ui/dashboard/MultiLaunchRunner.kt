@@ -1,6 +1,7 @@
 package warlockfe.warlock3.compose.ui.dashboard
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -43,13 +44,23 @@ internal class MultiLaunchRunner(
         record: MultiLaunchRecord,
     ) {
         coroutineScope {
+            val batchScope = this
             val semaphore = Semaphore(MULTI_LAUNCH_CONCURRENCY)
             val recordLock = Mutex()
             plan.launches.forEachIndexed { index, connection ->
                 if (index > 0) pause(MULTI_LAUNCH_GAP_MS)
                 launch {
                     semaphore.withPermit {
-                        when (val outcome = launchOrFail(connection)) {
+                        val outcome =
+                            try {
+                                launchOrFail(connection)
+                            } catch (e: CancellationException) {
+                                // A child coroutine that ends cancelled does not cancel its parent, so cancel the
+                                // whole batch with the same cause: siblings stop and pending launches never start.
+                                batchScope.cancel(e)
+                                throw e
+                            }
+                        when (outcome) {
                             LaunchOutcome.Connected -> {
                                 recordLock.withLock { record.connected += connection }
                             }
