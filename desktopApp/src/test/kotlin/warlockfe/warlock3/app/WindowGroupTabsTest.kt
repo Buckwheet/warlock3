@@ -1491,6 +1491,43 @@ class WindowGroupTabsTest {
         }
 
     @Test
+    fun `widening a neighbour mid-drag uses its new midpoint and offset`() =
+        runComposeUiTest {
+            val drag = DragFixture("Alpha", "Beta", "Gamma")
+            val (alpha, beta, gamma) = drag.tabs
+
+            fun alphaTextLeft() = onNodeWithText("Alpha", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot.left
+            setContent { drag.Strip() }
+            waitForIdle()
+            val alphaTabStart = onNodeWithText("Alpha").fetchSemanticsNode().boundsInRoot
+            val alphaTextStart = alphaTextLeft()
+            val betaOld = onNodeWithText("Beta").fetchSemanticsNode().boundsInRoot
+            onNodeWithText("Alpha").performTouchInput {
+                down(center)
+                moveBy(Offset(25f, 0f))
+            }
+            waitForIdle()
+            drag.titles.getValue(beta).tryEmit("Beta with a much longer title")
+            waitForIdle()
+            val betaNew = onNodeWithText("Beta with a much longer title").fetchSemanticsNode().boundsInRoot
+            val beforeMid = (betaOld.center.x + betaNew.center.x) * 0.5f - (alphaTabStart.center.x + alphaTextLeft() - alphaTextStart)
+            onNodeWithText("Alpha").performTouchInput { moveBy(Offset(beforeMid, 0f)) }
+            waitForIdle()
+            assertEquals(emptyList(), drag.moves)
+            assertEquals(drag.tabs, drag.open)
+
+            val pastMid = betaNew.center.x + 15f - (alphaTabStart.center.x + alphaTextLeft() - alphaTextStart)
+            onNodeWithText("Alpha").performTouchInput { moveBy(Offset(pastMid, 0f)) }
+            waitForIdle()
+            assertEquals(listOf(alpha to 1), drag.moves)
+            assertEquals(listOf(beta, alpha, gamma), drag.open)
+            assertEquals(alphaTextStart + betaNew.center.x + 15f - alphaTabStart.center.x, alphaTextLeft(), 1f)
+            onNodeWithText("Alpha").performTouchInput { up() }
+            waitForIdle()
+            assertEquals(listOf(beta, alpha, gamma), drag.open)
+        }
+
+    @Test
     fun `a New tab action opens a second tab and reveals the strip`() =
         androidx.compose.ui.test.v2.runComposeUiTest {
             Dispatchers.setMain(Edt)
