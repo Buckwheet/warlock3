@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -65,21 +66,23 @@ internal fun GroupHudWindow(
 
         val members =
             connectedTabs.mapIndexed { index, (tab, source) ->
-                val id = "tab-$index-${System.identityHashCode(tab)}"
-                tabById[id] = tab
-                val name by source.characterName.collectAsState()
-                val uberBar by remember(source) { source.panelObjects("UberBar") }.collectAsState()
-                val miniVitals by remember(source) { source.panelObjects("minivitals") }.collectAsState()
-                val indicators by source.indicators.collectAsState()
-                extractGroupHudMember(
-                    id = id,
-                    name = name?.takeIf { it.isNotBlank() } ?: "Tab ${index + 1}",
-                    uberBar = uberBar,
-                    miniVitals = miniVitals,
-                    isLeader = tab === leaderTab,
-                    isActive = tab === activeTab,
-                    isDead = "dead" in indicators,
-                )
+                key(tab) {
+                    val id = "tab-${group.tabIdOf(tab)}"
+                    tabById[id] = tab
+                    val name by source.characterName.collectAsState()
+                    val uberBar by remember(source) { source.panelObjects("UberBar") }.collectAsState()
+                    val miniVitals by remember(source) { source.panelObjects("minivitals") }.collectAsState()
+                    val indicators by source.indicators.collectAsState()
+                    extractGroupHudMember(
+                        id = id,
+                        name = name?.takeIf { it.isNotBlank() } ?: "Tab ${index + 1}",
+                        uberBar = uberBar,
+                        miniVitals = miniVitals,
+                        isLeader = tab === leaderTab,
+                        isActive = tab === activeTab,
+                        isDead = "dead" in indicators,
+                    )
+                }
             }
 
         GroupHudView(

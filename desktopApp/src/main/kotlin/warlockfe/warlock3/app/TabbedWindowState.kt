@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
@@ -114,7 +115,7 @@ internal class GameWindowGroup(
     }
 
     /** The stable id of [game], a tab of this group: the first tab is 0 and each later tab takes the next. */
-    private fun tabIdOf(game: GameState): Int = tabIds.getValue(game)
+    internal fun tabIdOf(game: GameState): Int = tabIds.getValue(game)
 
     /** The name a sibling is keyed under while its character name is blank or unknown: `Tab <n>` (1-based), from its stable id. */
     private fun placeholderNameOf(tab: GameState): String = "Tab ${tabIdOf(tab) + 1}"
@@ -235,6 +236,20 @@ internal class GameWindowGroup(
     fun selectTab(game: GameState) {
         if (game in tabs && !game.closing) activeTab = game
     }
+
+    /** Moves [tab] to [toIndex] in one snapshot, keeping its identity and stored state. False when refused or a no-op. */
+    fun moveTab(
+        tab: GameState,
+        toIndex: Int,
+    ): Boolean =
+        Snapshot.withMutableSnapshot {
+            if (closing) return@withMutableSnapshot false
+            val fromIndex = tabs.indexOf(tab)
+            if (fromIndex < 0 || toIndex !in tabs.indices || fromIndex == toIndex) return@withMutableSnapshot false
+            tabs.removeAt(fromIndex)
+            tabs.add(toIndex, tab)
+            true
+        }
 
     // MultiLaunchTabs
     override fun alreadyConnected(): Set<String> =
