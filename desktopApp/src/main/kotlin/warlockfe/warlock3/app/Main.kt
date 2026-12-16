@@ -442,6 +442,7 @@ private class WarlockCommand : CliktCommand() {
                                                         JewelTheme.globalColors.panelBackground,
                                                         LocalContentColor.current,
                                                         JewelTheme.defaultTextStyle,
+                                                        onMoveTab = { movedTab, toIndex -> group.moveTab(movedTab, toIndex) },
                                                     )
                                                 }
                                             },
