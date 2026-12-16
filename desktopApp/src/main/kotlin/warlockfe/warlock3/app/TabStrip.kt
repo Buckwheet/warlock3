@@ -80,10 +80,8 @@ internal fun GameWindowTabStrip(
                 DisposableEffect(tab) {
                     onDispose {
                         tabBounds.remove(tab)
-                        if (draggedTab === tab) {
-                            draggedTab = null
-                            dragOffsetX = 0f
-                        }
+                        draggedTab = null
+                        dragOffsetX = 0f
                     }
                 }
                 Row(
@@ -103,11 +101,6 @@ internal fun GameWindowTabStrip(
                                     draggedTab = null
                                     dragOffsetX = 0f
                                 }
-                                order = emptyList()
-                                bounds = emptyMap()
-                                fromIndex = -1
-                                startCenterX = 0f
-                                totalDragX = 0f
                             }
 
                             fun moveAcross(
@@ -116,13 +109,12 @@ internal fun GameWindowTabStrip(
                                 neighborBounds: Rect,
                                 toRight: Boolean,
                             ) {
+                                val draggedBounds = bounds[tab] ?: neighborBounds
                                 currentOnMoveTab(tab, neighborIndex)
-                                val draggedBounds = bounds[tab]
-                                bounds =
-                                    bounds.toMutableMap().apply {
-                                        if (draggedBounds != null) put(neighbor, draggedBounds)
-                                        put(tab, neighborBounds)
-                                    }
+                                val neighborLeft = if (toRight) draggedBounds.left else neighborBounds.left + draggedBounds.width
+                                val draggedLeft = if (toRight) draggedBounds.left + neighborBounds.width else neighborBounds.left
+                                bounds = bounds + (neighbor to neighborBounds.atLeft(neighborLeft))
+                                bounds = bounds + (tab to draggedBounds.atLeft(draggedLeft))
                                 order = order.toMutableList().apply { add(neighborIndex, removeAt(fromIndex)) }
                                 fromIndex = neighborIndex
                                 dragOffsetX += if (toRight) -neighborBounds.width else neighborBounds.width
@@ -134,29 +126,25 @@ internal fun GameWindowTabStrip(
                                         bounds = tabBounds.toMap()
                                         fromIndex = order.indexOf(tab)
                                         startCenterX = bounds[tab]?.center?.x ?: 0f
-                                        totalDragX = 0f
                                         dragOffsetX = 0f
+                                        totalDragX = 0f
                                         draggedTab = tab
                                     },
                                     onHorizontalDrag = { _, dragAmount ->
+                                        if (draggedTab !== tab || currentTabs.size != order.size || currentTabs.any { it !in order }) {
+                                            finishDrag()
+                                            return@detectHorizontalDragGestures
+                                        }
                                         dragOffsetX += dragAmount
                                         totalDragX += dragAmount
                                         if (fromIndex !in order.indices) return@detectHorizontalDragGestures
                                         val centerX = startCenterX + totalDragX
-                                        if (dragAmount > 0) {
-                                            while (fromIndex + 1 in order.indices) {
-                                                val next = order[fromIndex + 1]
-                                                val nextBounds = bounds[next] ?: break
-                                                if (centerX <= nextBounds.center.x) break
-                                                moveAcross(fromIndex + 1, next, nextBounds, toRight = true)
-                                            }
-                                        } else if (dragAmount < 0) {
-                                            while (fromIndex - 1 in order.indices) {
-                                                val prev = order[fromIndex - 1]
-                                                val prevBounds = bounds[prev] ?: break
-                                                if (centerX >= prevBounds.center.x) break
-                                                moveAcross(fromIndex - 1, prev, prevBounds, toRight = false)
-                                            }
+                                        val step = dragAmount.compareTo(0f).coerceIn(-1, 1)
+                                        while (fromIndex + step in order.indices) {
+                                            val neighbor = order[fromIndex + step]
+                                            val neighborBounds = bounds[neighbor] ?: break
+                                            if ((centerX - neighborBounds.center.x) * step <= 0f) break
+                                            moveAcross(fromIndex + step, neighbor, neighborBounds, toRight = step > 0)
                                         }
                                     },
                                     onDragEnd = { finishDrag() },
@@ -185,6 +173,8 @@ internal fun GameWindowTabStrip(
         BasicText("+", Modifier.padding(4.dp).clickable(onClick = onAddTab), style = textStyle, color = textColor)
     }
 }
+
+private fun Rect.atLeft(left: Float) = copy(left = left, right = left + width)
 
 internal fun GameState.getTitle(): Flow<String> =
     when (val screen = this.screen) {

@@ -14,6 +14,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -39,7 +40,6 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.runComposeUiTest
-import androidx.compose.ui.test.swipe
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowState
@@ -182,6 +182,56 @@ private fun ActionBox(
     modifier: Modifier = Modifier,
     action: () -> Unit,
 ) = Box(modifier.testTag(tag).clickable { action() })
+
+private class DragFixture(
+    vararg names: String,
+) {
+    val tabs = List(names.size) { GameState() }
+    val titles =
+        tabs.zip(names.asList()).associate { (tab, name) ->
+            tab to MutableSharedFlow<String>(replay = 1).apply { tryEmit(name) }
+        }
+    val open = mutableStateListOf(*tabs.toTypedArray())
+    val moves = mutableListOf<Pair<GameState, Int>>()
+    val onMove: (GameState, Int) -> Unit = { tab, toIndex ->
+        moves += tab to toIndex
+        open.remove(tab)
+        open.add(toIndex, tab)
+    }
+
+    @Composable
+    fun Strip(
+        modifier: Modifier = Modifier,
+        tabs: List<GameState> = open,
+        onMoveTab: (GameState, Int) -> Unit = onMove,
+        content: @Composable () -> Unit = {},
+    ) {
+        Column(modifier.width(400.dp)) {
+            GameWindowTabStrip(
+                tabs = tabs,
+                activeTab = tabs.first(),
+                onSelect = {},
+                onClose = {},
+                onAddTab = {},
+                background = Color.Black,
+                contentColor = Color.Black,
+                textStyle = TextStyle.Default,
+                titles = { titles.getValue(it) },
+                onMoveTab = onMoveTab,
+            )
+            content()
+        }
+    }
+}
+
+private fun ComposeUiTest.dragTab(
+    title: String,
+    vararg steps: Float,
+) = onNodeWithText(title).performTouchInput {
+    down(center)
+    steps.forEach { moveBy(Offset(it, 0f)) }
+    up()
+}
 
 /** Renders production's own File > New tab item as a plain clickable test surface. */
 @Composable
@@ -1361,29 +1411,13 @@ class WindowGroupTabsTest {
     @Test
     fun `dragging a tab past its neighbour moves it without remounting content`() =
         runComposeUiTest {
-            val (group, tabs) = twoTabs()
-            val (first, second) = tabs
-            val titles = tabs.associateWith { MutableSharedFlow<String>(replay = 1) }
-            val moves = mutableListOf<Pair<GameState, Int>>()
+            val drag = DragFixture("Alpha", "Beta")
+            val (first, second) = drag.tabs
+            val group = GameWindowGroup(1, first, TabWindowBounds { _, _ -> }).apply { addTab(second, select = false) }
             var mounted = 0
             val unmounted = mutableListOf<GameState>()
             setContent {
-                Column(Modifier.width(400.dp)) {
-                    GameWindowTabStrip(
-                        tabs = group.tabs,
-                        activeTab = group.activeTab,
-                        onSelect = group::selectTab,
-                        onClose = {},
-                        onAddTab = {},
-                        background = Color.Black,
-                        contentColor = Color.Black,
-                        textStyle = TextStyle.Default,
-                        titles = { titles.getValue(it) },
-                        onMoveTab = { tab, toIndex ->
-                            moves += tab to toIndex
-                            group.moveTab(tab, toIndex)
-                        },
-                    )
+                drag.Strip(tabs = group.tabs, onMoveTab = { tab, toIndex -> group.moveTab(tab, toIndex) }) {
                     TabbedContent(group.activeTab, group::viewModelStoreOwner) { shown ->
                         DisposableEffect(shown) {
                             mounted++
@@ -1393,18 +1427,11 @@ class WindowGroupTabsTest {
                     }
                 }
             }
-            titles.getValue(first).tryEmit("Alpha")
-            titles.getValue(second).tryEmit("Beta")
             waitForIdle()
-            assertEquals(1, mounted)
             val alphaBounds = onNodeWithText("Alpha").fetchSemanticsNode().boundsInRoot
             val betaBounds = onNodeWithText("Beta").fetchSemanticsNode().boundsInRoot
-            val dx = alphaBounds.left - betaBounds.center.x - 20f
-            onNodeWithText("Beta").performTouchInput {
-                swipe(start = center, end = center + Offset(dx, 0f), durationMillis = 300)
-            }
+            dragTab("Beta", -10f, alphaBounds.left - betaBounds.center.x - 10f)
             waitForIdle()
-            assertEquals(listOf(second to 0), moves)
             assertEquals(listOf(second, first), group.tabs.toList())
             assertEquals(1, mounted)
             assertTrue(unmounted.isEmpty())
@@ -1414,112 +1441,53 @@ class WindowGroupTabsTest {
     @Test
     fun `a fast drag across two neighbours moves the tab through both before release`() =
         runComposeUiTest {
-            val tabs = List(3) { GameState() }
-            val titles = tabs.associateWith { MutableSharedFlow<String>(replay = 1) }
-            val open = mutableStateOf(tabs)
-            val moves = mutableListOf<Pair<GameState, Int>>()
-            setContent {
-                Column(Modifier.width(400.dp)) {
-                    GameWindowTabStrip(
-                        tabs = open.value,
-                        activeTab = tabs[0],
-                        onSelect = {},
-                        onClose = {},
-                        onAddTab = {},
-                        background = Color.Black,
-                        contentColor = Color.Black,
-                        textStyle = TextStyle.Default,
-                        titles = { titles.getValue(it) },
-                        onMoveTab = { tab, toIndex ->
-                            moves += tab to toIndex
-                            open.value =
-                                open.value.toMutableList().apply {
-                                    remove(tab)
-                                    add(toIndex, tab)
-                                }
-                        },
-                    )
-                }
-            }
-            titles.getValue(tabs[0]).tryEmit("Alpha")
-            titles.getValue(tabs[1]).tryEmit("Beta")
-            titles.getValue(tabs[2]).tryEmit("Gamma")
+            val drag = DragFixture("Alpha", "Beta", "Gamma")
+            setContent { drag.Strip() }
             waitForIdle()
-            val alphaCenter =
-                onNodeWithText("Alpha")
-                    .fetchSemanticsNode()
-                    .boundsInRoot.center.x
-            val gammaCenter =
-                onNodeWithText("Gamma")
-                    .fetchSemanticsNode()
-                    .boundsInRoot.center.x
-            val totalDx = gammaCenter - alphaCenter + 35f
-            onNodeWithText("Alpha").performTouchInput {
-                down(center)
-                moveBy(Offset(10f, 0f))
-                moveBy(Offset(totalDx - 10f, 0f))
-                up()
-            }
+            val alphaBounds = onNodeWithText("Alpha").fetchSemanticsNode().boundsInRoot
+            val gammaBounds = onNodeWithText("Gamma").fetchSemanticsNode().boundsInRoot
+            val totalDx = gammaBounds.center.x - alphaBounds.center.x + 35f
+            dragTab("Alpha", 10f, totalDx - 10f)
             waitForIdle()
-            assertEquals(listOf(tabs[0] to 1, tabs[0] to 2), moves)
-            assertEquals(listOf(tabs[1], tabs[2], tabs[0]), open.value)
+            assertEquals(listOf(drag.tabs[0] to 1, drag.tabs[0] to 2), drag.moves)
+            assertEquals(listOf(drag.tabs[1], drag.tabs[2], drag.tabs[0]), drag.open)
         }
 
     @Test
     fun `reversing after a reorder uses the swapped neighbour geometry`() =
         runComposeUiTest {
-            val tabs = List(3) { GameState() }
-            val titles = tabs.associateWith { MutableSharedFlow<String>(replay = 1) }
-            val open = mutableStateOf(tabs)
-            val moves = mutableListOf<Pair<GameState, Int>>()
-            setContent {
-                Column(Modifier.width(400.dp)) {
-                    GameWindowTabStrip(
-                        tabs = open.value,
-                        activeTab = tabs[0],
-                        onSelect = {},
-                        onClose = {},
-                        onAddTab = {},
-                        background = Color.Black,
-                        contentColor = Color.Black,
-                        textStyle = TextStyle.Default,
-                        titles = { titles.getValue(it) },
-                        onMoveTab = { tab, toIndex ->
-                            moves += tab to toIndex
-                            open.value =
-                                open.value.toMutableList().apply {
-                                    remove(tab)
-                                    add(toIndex, tab)
-                                }
-                        },
-                    )
-                }
-            }
-            titles.getValue(tabs[0]).tryEmit("Alpha")
-            titles.getValue(tabs[1]).tryEmit("Beta")
-            titles.getValue(tabs[2]).tryEmit("Gamma")
+            val drag = DragFixture("A", "The second tab has a much longer title", "C")
+            setContent { drag.Strip() }
             waitForIdle()
-            val alphaCenter =
-                onNodeWithText("Alpha")
-                    .fetchSemanticsNode()
-                    .boundsInRoot.center.x
-            val betaCenter =
-                onNodeWithText("Beta")
-                    .fetchSemanticsNode()
-                    .boundsInRoot.center.x
-            val spacing = betaCenter - alphaCenter
-            val crossDx = spacing + 35f
-            val reverseDx = spacing * 0.85f
-            onNodeWithText("Alpha").performTouchInput {
+            val alphaBounds = onNodeWithText("A").fetchSemanticsNode().boundsInRoot
+            val betaBounds = onNodeWithText("The second tab has a much longer title").fetchSemanticsNode().boundsInRoot
+            val crossDx = betaBounds.center.x - alphaBounds.center.x + 35f
+            val reverseDx = (betaBounds.width - alphaBounds.width) * 0.25f
+            dragTab("A", 10f, crossDx - 10f, reverseDx - crossDx)
+            waitForIdle()
+            assertEquals(listOf(drag.tabs[0] to 1, drag.tabs[0] to 0), drag.moves)
+            assertEquals(drag.tabs, drag.open)
+        }
+
+    @Test
+    fun `closing a tab mid-drag cancels the drag rather than using stale indices`() =
+        runComposeUiTest {
+            val drag = DragFixture("Alpha", "Beta", "Gamma", "Delta")
+            setContent { drag.Strip() }
+            waitForIdle()
+            onNodeWithText("Beta").performTouchInput {
                 down(center)
-                moveBy(Offset(10f, 0f))
-                moveBy(Offset(crossDx - 10f, 0f))
-                moveBy(Offset(reverseDx - crossDx, 0f))
+                moveBy(Offset(45f, 0f))
+            }
+            drag.open.removeAt(0)
+            waitForIdle()
+            onNodeWithText("Beta").performTouchInput {
+                moveBy(Offset(400f, 0f))
                 up()
             }
             waitForIdle()
-            assertEquals(listOf(tabs[0] to 1), moves)
-            assertEquals(listOf(tabs[1], tabs[0], tabs[2]), open.value)
+            assertEquals(emptyList(), drag.moves)
+            assertEquals(listOf(drag.tabs[1], drag.tabs[2], drag.tabs[3]), drag.open)
         }
 
     @Test
