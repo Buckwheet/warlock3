@@ -93,55 +93,79 @@ internal fun GameWindowTabStrip(
                         .clickable { onSelect(tab) }
                         .pointerInput(tab) {
                             var order = emptyList<GameState>()
+                            var bounds = emptyMap<GameState, Rect>()
                             var fromIndex = -1
                             var startCenterX = 0f
                             var totalDragX = 0f
 
                             fun finishDrag() {
-                                draggedTab = null
-                                dragOffsetX = 0f
+                                if (draggedTab === tab) {
+                                    draggedTab = null
+                                    dragOffsetX = 0f
+                                }
                                 order = emptyList()
+                                bounds = emptyMap()
                                 fromIndex = -1
                                 startCenterX = 0f
                                 totalDragX = 0f
                             }
-                            detectHorizontalDragGestures(
-                                onDragStart = {
-                                    order = currentTabs.toList()
-                                    fromIndex = order.indexOf(tab)
-                                    startCenterX = tabBounds[tab]?.center?.x ?: 0f
-                                    totalDragX = 0f
-                                    dragOffsetX = 0f
-                                    draggedTab = tab
-                                },
-                                onHorizontalDrag = { _, dragAmount ->
-                                    dragOffsetX += dragAmount
-                                    totalDragX += dragAmount
-                                    if (fromIndex !in order.indices) return@detectHorizontalDragGestures
-                                    val centerX = startCenterX + totalDragX
-                                    if (dragAmount > 0) {
-                                        val next = order.getOrNull(fromIndex + 1) ?: return@detectHorizontalDragGestures
-                                        val nextBounds = tabBounds[next] ?: return@detectHorizontalDragGestures
-                                        if (centerX > nextBounds.center.x) {
-                                            currentOnMoveTab(tab, fromIndex + 1)
-                                            order = order.toMutableList().apply { add(fromIndex + 1, removeAt(fromIndex)) }
-                                            fromIndex += 1
-                                            dragOffsetX -= nextBounds.width
-                                        }
-                                    } else {
-                                        val prev = order.getOrNull(fromIndex - 1) ?: return@detectHorizontalDragGestures
-                                        val prevBounds = tabBounds[prev] ?: return@detectHorizontalDragGestures
-                                        if (centerX < prevBounds.center.x) {
-                                            currentOnMoveTab(tab, fromIndex - 1)
-                                            order = order.toMutableList().apply { add(fromIndex - 1, removeAt(fromIndex)) }
-                                            fromIndex -= 1
-                                            dragOffsetX += prevBounds.width
-                                        }
+
+                            fun moveAcross(
+                                neighborIndex: Int,
+                                neighbor: GameState,
+                                neighborBounds: Rect,
+                                toRight: Boolean,
+                            ) {
+                                currentOnMoveTab(tab, neighborIndex)
+                                val draggedBounds = bounds[tab]
+                                bounds =
+                                    bounds.toMutableMap().apply {
+                                        if (draggedBounds != null) put(neighbor, draggedBounds)
+                                        put(tab, neighborBounds)
                                     }
-                                },
-                                onDragEnd = { finishDrag() },
-                                onDragCancel = { finishDrag() },
-                            )
+                                order = order.toMutableList().apply { add(neighborIndex, removeAt(fromIndex)) }
+                                fromIndex = neighborIndex
+                                dragOffsetX += if (toRight) -neighborBounds.width else neighborBounds.width
+                            }
+                            try {
+                                detectHorizontalDragGestures(
+                                    onDragStart = {
+                                        order = currentTabs.toList()
+                                        bounds = tabBounds.toMap()
+                                        fromIndex = order.indexOf(tab)
+                                        startCenterX = bounds[tab]?.center?.x ?: 0f
+                                        totalDragX = 0f
+                                        dragOffsetX = 0f
+                                        draggedTab = tab
+                                    },
+                                    onHorizontalDrag = { _, dragAmount ->
+                                        dragOffsetX += dragAmount
+                                        totalDragX += dragAmount
+                                        if (fromIndex !in order.indices) return@detectHorizontalDragGestures
+                                        val centerX = startCenterX + totalDragX
+                                        if (dragAmount > 0) {
+                                            while (fromIndex + 1 in order.indices) {
+                                                val next = order[fromIndex + 1]
+                                                val nextBounds = bounds[next] ?: break
+                                                if (centerX <= nextBounds.center.x) break
+                                                moveAcross(fromIndex + 1, next, nextBounds, toRight = true)
+                                            }
+                                        } else if (dragAmount < 0) {
+                                            while (fromIndex - 1 in order.indices) {
+                                                val prev = order[fromIndex - 1]
+                                                val prevBounds = bounds[prev] ?: break
+                                                if (centerX >= prevBounds.center.x) break
+                                                moveAcross(fromIndex - 1, prev, prevBounds, toRight = false)
+                                            }
+                                        }
+                                    },
+                                    onDragEnd = { finishDrag() },
+                                    onDragCancel = { finishDrag() },
+                                )
+                            } finally {
+                                // A density change can cancel this coroutine without onDragCancel or disposal.
+                                finishDrag()
+                            }
                         },
                     verticalAlignment = Alignment.CenterVertically,
                 ) {

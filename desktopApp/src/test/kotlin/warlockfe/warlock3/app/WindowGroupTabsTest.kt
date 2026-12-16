@@ -1412,6 +1412,117 @@ class WindowGroupTabsTest {
         }
 
     @Test
+    fun `a fast drag across two neighbours moves the tab through both before release`() =
+        runComposeUiTest {
+            val tabs = List(3) { GameState() }
+            val titles = tabs.associateWith { MutableSharedFlow<String>(replay = 1) }
+            val open = mutableStateOf(tabs)
+            val moves = mutableListOf<Pair<GameState, Int>>()
+            setContent {
+                Column(Modifier.width(400.dp)) {
+                    GameWindowTabStrip(
+                        tabs = open.value,
+                        activeTab = tabs[0],
+                        onSelect = {},
+                        onClose = {},
+                        onAddTab = {},
+                        background = Color.Black,
+                        contentColor = Color.Black,
+                        textStyle = TextStyle.Default,
+                        titles = { titles.getValue(it) },
+                        onMoveTab = { tab, toIndex ->
+                            moves += tab to toIndex
+                            open.value =
+                                open.value.toMutableList().apply {
+                                    remove(tab)
+                                    add(toIndex, tab)
+                                }
+                        },
+                    )
+                }
+            }
+            titles.getValue(tabs[0]).tryEmit("Alpha")
+            titles.getValue(tabs[1]).tryEmit("Beta")
+            titles.getValue(tabs[2]).tryEmit("Gamma")
+            waitForIdle()
+            val alphaCenter =
+                onNodeWithText("Alpha")
+                    .fetchSemanticsNode()
+                    .boundsInRoot.center.x
+            val gammaCenter =
+                onNodeWithText("Gamma")
+                    .fetchSemanticsNode()
+                    .boundsInRoot.center.x
+            val totalDx = gammaCenter - alphaCenter + 35f
+            onNodeWithText("Alpha").performTouchInput {
+                down(center)
+                moveBy(Offset(10f, 0f))
+                moveBy(Offset(totalDx - 10f, 0f))
+                up()
+            }
+            waitForIdle()
+            assertEquals(listOf(tabs[0] to 1, tabs[0] to 2), moves)
+            assertEquals(listOf(tabs[1], tabs[2], tabs[0]), open.value)
+        }
+
+    @Test
+    fun `reversing after a reorder uses the swapped neighbour geometry`() =
+        runComposeUiTest {
+            val tabs = List(3) { GameState() }
+            val titles = tabs.associateWith { MutableSharedFlow<String>(replay = 1) }
+            val open = mutableStateOf(tabs)
+            val moves = mutableListOf<Pair<GameState, Int>>()
+            setContent {
+                Column(Modifier.width(400.dp)) {
+                    GameWindowTabStrip(
+                        tabs = open.value,
+                        activeTab = tabs[0],
+                        onSelect = {},
+                        onClose = {},
+                        onAddTab = {},
+                        background = Color.Black,
+                        contentColor = Color.Black,
+                        textStyle = TextStyle.Default,
+                        titles = { titles.getValue(it) },
+                        onMoveTab = { tab, toIndex ->
+                            moves += tab to toIndex
+                            open.value =
+                                open.value.toMutableList().apply {
+                                    remove(tab)
+                                    add(toIndex, tab)
+                                }
+                        },
+                    )
+                }
+            }
+            titles.getValue(tabs[0]).tryEmit("Alpha")
+            titles.getValue(tabs[1]).tryEmit("Beta")
+            titles.getValue(tabs[2]).tryEmit("Gamma")
+            waitForIdle()
+            val alphaCenter =
+                onNodeWithText("Alpha")
+                    .fetchSemanticsNode()
+                    .boundsInRoot.center.x
+            val betaCenter =
+                onNodeWithText("Beta")
+                    .fetchSemanticsNode()
+                    .boundsInRoot.center.x
+            val spacing = betaCenter - alphaCenter
+            val crossDx = spacing + 35f
+            val reverseDx = spacing * 0.85f
+            onNodeWithText("Alpha").performTouchInput {
+                down(center)
+                moveBy(Offset(10f, 0f))
+                moveBy(Offset(crossDx - 10f, 0f))
+                moveBy(Offset(reverseDx - crossDx, 0f))
+                up()
+            }
+            waitForIdle()
+            assertEquals(listOf(tabs[0] to 1), moves)
+            assertEquals(listOf(tabs[1], tabs[0], tabs[2]), open.value)
+        }
+
+    @Test
     fun `a New tab action opens a second tab and reveals the strip`() =
         androidx.compose.ui.test.v2.runComposeUiTest {
             Dispatchers.setMain(Edt)
