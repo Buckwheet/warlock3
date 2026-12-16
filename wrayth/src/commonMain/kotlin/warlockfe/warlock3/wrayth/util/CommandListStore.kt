@@ -1,13 +1,13 @@
 package warlockfe.warlock3.wrayth.util
 
 import co.touchlab.kermit.Logger
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.io.buffered
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import kotlinx.io.readLine
 import kotlinx.io.writeString
-import kotlin.concurrent.atomics.AtomicBoolean
-import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 /**
  * The command list a server sends in response to `_menu update`, kept between runs.
@@ -22,23 +22,16 @@ import kotlin.concurrent.atomics.ExperimentalAtomicApi
  * file that can be diffed against that one is worth more than a tidier format. It is written and read
  * here rather than by the protocol parser, so the escaping only has to agree with itself.
  */
-@OptIn(ExperimentalAtomicApi::class)
 class CommandListStore(
     private val baseDir: String,
 ) {
     private val logger = Logger.withTag("CommandListStore")
     private val cache = mutableMapOf<String, CachedList>()
 
-    // One shared store can be asked to read by one login while another login is saving a list.
-    // Both disk work and the cache update happen under this lock, so an in-flight read of the old
-    // file cannot finish after a save and publish the stale list over the new one.
-    private val locked = AtomicBoolean(false)
+    private val mutex = Mutex()
 
-    /**
-     * Test seam run after a successful disk read and before its result is cached, while the lock is
-     * held - the point where a concurrent save used to be able to slip in between the two.
-     */
-    internal var afterReadingFromDiskForTest: (() -> Unit)? = null
+    internal var afterReadingFromDiskForTest: (suspend () -> Unit)? = null
+    internal var atomicMoveForTest: (Path, Path) -> Unit = { from, to -> SystemFileSystem.atomicMove(from, to) }
 
     data class CachedList(
         val serial: String,
@@ -49,10 +42,9 @@ class CommandListStore(
      * Reads the list cached for [listName], or null when there is none, it cannot be read, or it has
      * no serial - all of which just mean asking the server for the list from scratch.
      */
-    fun load(listName: String): CachedList? =
-        withLock {
-            cache[listName]?.let { return@withLock it }
-            readFromDisk(listName)?.also {
+    suspend fun load(listName: String): CachedList? =
+        mutex.withLock {
+            cache[listName] ?: readFromDisk(listName)?.also {
                 afterReadingFromDiskForTest?.invoke()
                 cache[listName] = it
             }
@@ -94,11 +86,11 @@ class CommandListStore(
     }
 
     /** Writes [commands] and the [serial] the server gave them, replacing whatever was there. */
-    fun save(
+    suspend fun save(
         listName: String,
         serial: String,
         commands: Collection<CmdDefinition>,
-    ) = withLock {
+    ) = mutex.withLock {
         val path = pathFor(listName)
         // Written beside the real file and moved over it, so an interrupted write leaves the previous
         // list in place rather than a half of this one.
@@ -118,24 +110,12 @@ class CommandListStore(
                 sink.writeString("</cmdlist>\n")
                 sink.flush()
             }
-            SystemFileSystem.atomicMove(partial, path)
+            atomicMoveForTest(partial, path)
             cache[listName] = CachedList(serial, commands.toList())
         } catch (e: Exception) {
             // Same again: failing to cache costs a re-send next time, nothing more.
             logger.w(e) { "Could not write the cached command list for $listName" }
             runCatching { SystemFileSystem.delete(partial, mustExist = false) }
-        }
-    }
-
-    private inline fun <T> withLock(block: () -> T): T {
-        while (!locked.compareAndSet(false, true)) {
-            // The critical section is a single file read or write of a list that changes only on a
-            // server's menu update, so a waiter is never held long.
-        }
-        try {
-            return block()
-        } finally {
-            locked.store(false)
         }
     }
 

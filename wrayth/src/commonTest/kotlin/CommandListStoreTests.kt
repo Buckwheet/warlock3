@@ -1,9 +1,9 @@
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import kotlinx.io.buffered
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
@@ -43,12 +43,16 @@ class CommandListStoreTests {
     ) = CmdDefinition(coord = coord, command = command, menu = menu, category = category)
 
     @Test
-    fun nothingCachedYet() {
+    fun nothingCachedYet() = runBlocking { nothingCachedYetBody() }
+
+    private suspend fun nothingCachedYetBody() {
         assertNull(store().load("GS4"))
     }
 
     @Test
-    fun aSavedListComesBackWithItsSerial() {
+    fun aSavedListComesBackWithItsSerial() = runBlocking { aSavedListComesBackWithItsSerialBody() }
+
+    private suspend fun aSavedListComesBackWithItsSerialBody() {
         val store = store()
         val commands = listOf(cmd("2524,1587"), cmd("2524,2462", command = "stab # left leg"))
 
@@ -60,7 +64,9 @@ class CommandListStoreTests {
     }
 
     @Test
-    fun everyFieldSurvivesTheRoundTrip() {
+    fun everyFieldSurvivesTheRoundTrip() = runBlocking { everyFieldSurvivesTheRoundTripBody() }
+
+    private suspend fun everyFieldSurvivesTheRoundTripBody() {
         val dir = tempDir()
         val command = cmd(coord = "2524,12632", command = "cman dislodge #", menu = "dislodge @", category = "6_combat maneuvers")
 
@@ -70,7 +76,9 @@ class CommandListStoreTests {
     }
 
     @Test
-    fun markupInACommandSurvivesTheRoundTrip() {
+    fun markupInACommandSurvivesTheRoundTrip() = runBlocking { markupInACommandSurvivesTheRoundTripBody() }
+
+    private suspend fun markupInACommandSurvivesTheRoundTripBody() {
         // Menu text is server-supplied and does reach for punctuation - "swear at @ thornily" is real.
         // Anything that would end an attribute early has to come back as it went in.
         val dir = tempDir()
@@ -88,7 +96,9 @@ class CommandListStoreTests {
     }
 
     @Test
-    fun savingAgainReplacesWhatWasThere() {
+    fun savingAgainReplacesWhatWasThere() = runBlocking { savingAgainReplacesWhatWasThereBody() }
+
+    private suspend fun savingAgainReplacesWhatWasThereBody() {
         val store = store()
         store.save("GS4", "1.1.1.1", listOf(cmd("2524,1"), cmd("2524,2")))
 
@@ -100,7 +110,9 @@ class CommandListStoreTests {
     }
 
     @Test
-    fun listsAreKeptApartByName() {
+    fun listsAreKeptApartByName() = runBlocking { listsAreKeptApartByNameBody() }
+
+    private suspend fun listsAreKeptApartByNameBody() {
         val store = store()
         store.save("GS4", "1.1.1.1", listOf(cmd("2524,1")))
         store.save("DR", "2.1.1.1", listOf(cmd("9999,1")))
@@ -110,7 +122,9 @@ class CommandListStoreTests {
     }
 
     @Test
-    fun aListNameCannotEscapeTheCacheDirectory() {
+    fun aListNameCannotEscapeTheCacheDirectory() = runBlocking { aListNameCannotEscapeTheCacheDirectoryBody() }
+
+    private suspend fun aListNameCannotEscapeTheCacheDirectoryBody() {
         val store = store()
 
         store.save("../../escaped", "1.1.1.1", listOf(cmd("2524,1")))
@@ -121,7 +135,9 @@ class CommandListStoreTests {
     }
 
     @Test
-    fun anEmptyListStillRecordsItsSerial() {
+    fun anEmptyListStillRecordsItsSerial() = runBlocking { anEmptyListStillRecordsItsSerialBody() }
+
+    private suspend fun anEmptyListStillRecordsItsSerialBody() {
         // "You are up to date" is worth remembering; otherwise the next login asks from scratch.
         val store = store()
 
@@ -132,7 +148,9 @@ class CommandListStoreTests {
     }
 
     @Test
-    fun aTruncatedCacheIsRefusedRatherThanTrusted() {
+    fun aTruncatedCacheIsRefusedRatherThanTrusted() = runBlocking { aTruncatedCacheIsRefusedRatherThanTrustedBody() }
+
+    private suspend fun aTruncatedCacheIsRefusedRatherThanTrustedBody() {
         // The nastiest shape this can take: a header carrying the serial, and only some of the
         // commands it promises. Trusting it would tell the server we are up to date while the
         // commands missing from it stayed missing, for as long as the serial did not change.
@@ -144,40 +162,33 @@ class CommandListStoreTests {
         val truncated = whole.lineSequence().take(2).joinToString("\n") + "\n"
         SystemFileSystem.sink(path).buffered().use { it.writeString(truncated) }
 
-        // A fresh store, since this one has the untruncated list in memory and would not read the file.
         assertNull(CommandListStore(dir.toString()).load("GS4"))
     }
 
     @Test
-    fun aSecondLoadReturnsTheCachedCopyAfterTheFileIsGone() {
+    fun aSecondLoadReturnsTheCachedCopyAfterTheFileIsGone() = runBlocking { aSecondLoadReturnsTheCachedCopyAfterTheFileIsGoneBody() }
+
+    private suspend fun aSecondLoadReturnsTheCachedCopyAfterTheFileIsGoneBody() {
         val dir = tempDir()
         val commands = listOf(cmd("2524,1"))
-        // Seed the file through a separate store, so this store's first load has to read from disk.
         CommandListStore(dir.toString()).save("GS4", "1.1.1.1", commands)
         val store = CommandListStore(dir.toString())
-        assertEquals("1.1.1.1", store.load("GS4")?.serial)
-        assertEquals(commands, store.load("GS4")?.commands)
-
+        assertEquals(CommandListStore.CachedList("1.1.1.1", commands), store.load("GS4"))
         SystemFileSystem.delete(Path(dir, "cmdlists", "GS4.xml"))
-
-        assertEquals("1.1.1.1", store.load("GS4")?.serial)
-        assertEquals(commands, store.load("GS4")?.commands)
+        assertEquals(CommandListStore.CachedList("1.1.1.1", commands), store.load("GS4"))
     }
 
     @Test
-    fun saveUpdatesTheCachedCopy() {
+    fun saveUpdatesTheCachedCopy() = runBlocking { saveUpdatesTheCachedCopyBody() }
+
+    private suspend fun saveUpdatesTheCachedCopyBody() {
         val dir = tempDir()
         val store = CommandListStore(dir.toString())
         store.save("GS4", "1.1.1.1", listOf(cmd("2524,1")))
-        assertEquals("1.1.1.1", store.load("GS4")?.serial)
-
+        assertEquals(CommandListStore.CachedList("1.1.1.1", listOf(cmd("2524,1"))), store.load("GS4"))
         store.save("GS4", "2.1.1.1", listOf(cmd("2524,2")))
-        // Remove the file so the load below can only be answered from memory.
         SystemFileSystem.delete(Path(dir, "cmdlists", "GS4.xml"))
-
-        val loaded = store.load("GS4")
-        assertEquals("2.1.1.1", loaded?.serial)
-        assertEquals(listOf(cmd("2524,2")), loaded?.commands)
+        assertEquals(CommandListStore.CachedList("2.1.1.1", listOf(cmd("2524,2"))), store.load("GS4"))
     }
 
     @Test
@@ -190,33 +201,22 @@ class CommandListStoreTests {
             val releaseRead = CompletableDeferred<Unit>()
             store.afterReadingFromDiskForTest = {
                 readOldFile.complete(Unit)
-                runBlocking { withTimeoutOrNull(5_000) { releaseRead.await() } }
+                releaseRead.await()
             }
-
-            val load = async(Dispatchers.Default) { store.load("GS4") }
-            readOldFile.await()
-
-            val saveDone = CompletableDeferred<Unit>()
-            val save =
-                launch(Dispatchers.Default) {
-                    store.save("GS4", "2.1.1.1", listOf(cmd("2524,2")))
-                    saveDone.complete(Unit)
-                }
-            // With read and save serialized, the save cannot finish while the load holds the lock.
-            // Without that, it completes here and caches the new list, which the load then overwrites
-            // with the old one it has already read from disk.
-            withTimeoutOrNull(500) { saveDone.await() }
+            val load = async { store.load("GS4") }
+            withTimeout(5_000) { readOldFile.await() }
+            val save = launch { store.save("GS4", "2.1.1.1", listOf(cmd("2524,2"))) }
+            yield()
             releaseRead.complete(Unit)
             load.await()
             save.join()
-
-            val loaded = store.load("GS4")
-            assertEquals("2.1.1.1", loaded?.serial)
-            assertEquals(listOf(cmd("2524,2")), loaded?.commands)
+            assertEquals(CommandListStore.CachedList("2.1.1.1", listOf(cmd("2524,2"))), store.load("GS4"))
         }
 
     @Test
-    fun aCacheWithNoCountIsRefused() {
+    fun aCacheWithNoCountIsRefused() = runBlocking { aCacheWithNoCountIsRefusedBody() }
+
+    private suspend fun aCacheWithNoCountIsRefusedBody() {
         val dir = tempDir()
         val store = CommandListStore(dir.toString())
         SystemFileSystem.createDirectories(Path(dir, "cmdlists"))
@@ -228,7 +228,9 @@ class CommandListStoreTests {
     }
 
     @Test
-    fun anInterruptedWriteLeavesThePreviousListInPlace() {
+    fun anInterruptedWriteLeavesThePreviousListInPlace() = runBlocking { anInterruptedWriteLeavesThePreviousListInPlaceBody() }
+
+    private suspend fun anInterruptedWriteLeavesThePreviousListInPlaceBody() {
         // Tears the write for real: save() iterates the collection it is given, and this one stops
         // partway. Writing straight to the cache file would leave the header and two entries of a
         // list claiming four - which is exactly the shape load() must never be handed.
@@ -242,10 +244,14 @@ class CommandListStoreTests {
         assertEquals("1.1.1.1", loaded?.serial)
         assertEquals(listOf(cmd("2524,1")), loaded?.commands)
 
-        // And the file on disk still holds the previous list, not a damaged one.
         val fromDisk = CommandListStore(dir.toString()).load("GS4")
         assertEquals("1.1.1.1", fromDisk?.serial)
         assertEquals(listOf(cmd("2524,1")), fromDisk?.commands)
+
+        store.atomicMoveForTest = { _, _ -> throw IllegalStateException("move interrupted") }
+        store.save("GS4", "9.9.9.9", listOf(cmd("2524,2")))
+        assertEquals("1.1.1.1", store.load("GS4")?.serial)
+        assertEquals(listOf(cmd("2524,1")), store.load("GS4")?.commands)
     }
 
     /** A collection that yields [failAfter] entries and then gives up, reporting [size] all along. */
@@ -269,7 +275,9 @@ class CommandListStoreTests {
     }
 
     @Test
-    fun aSaveOverAnExistingListReplacesItWholesale() {
+    fun aSaveOverAnExistingListReplacesItWholesale() = runBlocking { aSaveOverAnExistingListReplacesItWholesaleBody() }
+
+    private suspend fun aSaveOverAnExistingListReplacesItWholesaleBody() {
         val dir = tempDir()
         val store = CommandListStore(dir.toString())
         store.save("GS4", "1.1.1.1", List(5) { cmd("2524,$it") })
