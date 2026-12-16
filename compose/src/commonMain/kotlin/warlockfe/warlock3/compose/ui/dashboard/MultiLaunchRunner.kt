@@ -1,10 +1,19 @@
 package warlockfe.warlock3.compose.ui.dashboard
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import warlockfe.warlock3.core.sge.StoredConnection
 
-/** Milliseconds to wait between one launch finishing and the next one starting. */
-internal const val MULTI_LAUNCH_GAP_MS = 2000L
+/** Milliseconds to wait between one launch starting and the next one starting. */
+internal const val MULTI_LAUNCH_GAP_MS = 200L
+
+/** How many launches may be in flight at the same time. */
+internal const val MULTI_LAUNCH_CONCURRENCY = 3
 
 /** How one launch ended. [launch] must not return until that launch's login has finished. */
 internal sealed interface LaunchOutcome {
@@ -25,16 +34,32 @@ internal class MultiLaunchRunner(
     private val launch: suspend (StoredConnection) -> LaunchOutcome,
     private val pause: suspend (Long) -> Unit,
 ) {
-    /** Launches each of [plan]'s launches in order, one after another. A cancellation propagates and stops the rest. */
+    /**
+     * Launches each of [plan]'s launches in order, staggered by [MULTI_LAUNCH_GAP_MS], with at most
+     * [MULTI_LAUNCH_CONCURRENCY] in flight at once. A cancellation propagates and stops the rest.
+     */
     suspend fun run(
         plan: MultiLaunchPlan,
         record: MultiLaunchRecord,
     ) {
-        plan.launches.forEachIndexed { index, connection ->
-            if (index > 0) pause(MULTI_LAUNCH_GAP_MS)
-            when (val outcome = launchOrFail(connection)) {
-                LaunchOutcome.Connected -> record.connected += connection
-                is LaunchOutcome.Failed -> record.failed += connection to outcome.reason
+        coroutineScope {
+            val semaphore = Semaphore(MULTI_LAUNCH_CONCURRENCY)
+            val recordLock = Mutex()
+            plan.launches.forEachIndexed { index, connection ->
+                if (index > 0) pause(MULTI_LAUNCH_GAP_MS)
+                launch {
+                    semaphore.withPermit {
+                        when (val outcome = launchOrFail(connection)) {
+                            LaunchOutcome.Connected -> {
+                                recordLock.withLock { record.connected += connection }
+                            }
+
+                            is LaunchOutcome.Failed -> {
+                                recordLock.withLock { record.failed += connection to outcome.reason }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
