@@ -2,6 +2,7 @@ package warlockfe.warlock3.app
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -9,16 +10,28 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorProducer
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInParent
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flow
@@ -44,8 +57,12 @@ internal fun GameWindowTabStrip(
     contentColor: Color,
     textStyle: TextStyle,
     titles: (GameState) -> Flow<String> = { it.getTitle() },
+    onMoveTab: (tab: GameState, toIndex: Int) -> Unit = { _, _ -> },
 ) {
     val textColor = ColorProducer { contentColor }
+    var draggedTab by remember { mutableStateOf<GameState?>(null) }
+    var dragOffsetX by remember { mutableFloatStateOf(0f) }
+    val tabBounds = remember { mutableMapOf<GameState, Rect>() }
     Row(
         Modifier
             .fillMaxWidth()
@@ -57,15 +74,87 @@ internal fun GameWindowTabStrip(
         tabs.forEach { tab ->
             key(tab) {
                 val title by rememberTabSubtitle(tab, titles)
+                val currentTabs by rememberUpdatedState(tabs)
+                val currentOnMoveTab by rememberUpdatedState(onMoveTab)
+                val isDragged = draggedTab === tab
+                DisposableEffect(tab) {
+                    onDispose {
+                        tabBounds.remove(tab)
+                        if (draggedTab === tab) {
+                            draggedTab = null
+                            dragOffsetX = 0f
+                        }
+                    }
+                }
                 Row(
                     Modifier
-                        .background(contentColor.copy(alpha = if (tab === activeTab) 0.12f else 0f))
+                        .zIndex(if (isDragged) 1f else 0f)
+                        .onGloballyPositioned { tabBounds[tab] = it.boundsInParent() }
                         .clickable { onSelect(tab) }
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                        .pointerInput(tab) {
+                            var order = emptyList<GameState>()
+                            var fromIndex = -1
+                            var startCenterX = 0f
+                            var totalDragX = 0f
+
+                            fun finishDrag() {
+                                draggedTab = null
+                                dragOffsetX = 0f
+                                order = emptyList()
+                                fromIndex = -1
+                                startCenterX = 0f
+                                totalDragX = 0f
+                            }
+                            detectHorizontalDragGestures(
+                                onDragStart = {
+                                    order = currentTabs.toList()
+                                    fromIndex = order.indexOf(tab)
+                                    startCenterX = tabBounds[tab]?.center?.x ?: 0f
+                                    totalDragX = 0f
+                                    dragOffsetX = 0f
+                                    draggedTab = tab
+                                },
+                                onHorizontalDrag = { _, dragAmount ->
+                                    dragOffsetX += dragAmount
+                                    totalDragX += dragAmount
+                                    if (fromIndex !in order.indices) return@detectHorizontalDragGestures
+                                    val centerX = startCenterX + totalDragX
+                                    if (dragAmount > 0) {
+                                        val next = order.getOrNull(fromIndex + 1) ?: return@detectHorizontalDragGestures
+                                        val nextBounds = tabBounds[next] ?: return@detectHorizontalDragGestures
+                                        if (centerX > nextBounds.center.x) {
+                                            currentOnMoveTab(tab, fromIndex + 1)
+                                            order = order.toMutableList().apply { add(fromIndex + 1, removeAt(fromIndex)) }
+                                            fromIndex += 1
+                                            dragOffsetX -= nextBounds.width
+                                        }
+                                    } else {
+                                        val prev = order.getOrNull(fromIndex - 1) ?: return@detectHorizontalDragGestures
+                                        val prevBounds = tabBounds[prev] ?: return@detectHorizontalDragGestures
+                                        if (centerX < prevBounds.center.x) {
+                                            currentOnMoveTab(tab, fromIndex - 1)
+                                            order = order.toMutableList().apply { add(fromIndex - 1, removeAt(fromIndex)) }
+                                            fromIndex -= 1
+                                            dragOffsetX += prevBounds.width
+                                        }
+                                    }
+                                },
+                                onDragEnd = { finishDrag() },
+                                onDragCancel = { finishDrag() },
+                            )
+                        },
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    BasicText(title, Modifier, style = textStyle, color = textColor, maxLines = 1)
-                    BasicText("×", Modifier.padding(start = 6.dp).clickable { onClose(tab) }, style = textStyle, color = textColor)
+                    Row(
+                        Modifier
+                            .graphicsLayer { translationX = if (isDragged) dragOffsetX else 0f }
+                            .background(contentColor.copy(alpha = if (tab === activeTab) 0.12f else 0f))
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        BasicText(title, Modifier, style = textStyle, color = textColor, maxLines = 1)
+                        BasicText("×", Modifier.padding(start = 6.dp).clickable { onClose(tab) }, style = textStyle, color = textColor)
+                    }
                 }
             }
         }

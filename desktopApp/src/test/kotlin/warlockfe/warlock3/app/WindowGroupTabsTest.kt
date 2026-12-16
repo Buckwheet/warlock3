@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ComposeUiTest
@@ -36,7 +37,9 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.test.swipe
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowState
@@ -1353,6 +1356,59 @@ class WindowGroupTabsTest {
             open.value = listOf(tabs[1])
             waitForIdle()
             onNodeWithText("×").assertDoesNotExist()
+        }
+
+    @Test
+    fun `dragging a tab past its neighbour moves it without remounting content`() =
+        runComposeUiTest {
+            val (group, tabs) = twoTabs()
+            val (first, second) = tabs
+            val titles = tabs.associateWith { MutableSharedFlow<String>(replay = 1) }
+            val moves = mutableListOf<Pair<GameState, Int>>()
+            var mounted = 0
+            val unmounted = mutableListOf<GameState>()
+            setContent {
+                Column(Modifier.width(400.dp)) {
+                    GameWindowTabStrip(
+                        tabs = group.tabs,
+                        activeTab = group.activeTab,
+                        onSelect = group::selectTab,
+                        onClose = {},
+                        onAddTab = {},
+                        background = Color.Black,
+                        contentColor = Color.Black,
+                        textStyle = TextStyle.Default,
+                        titles = { titles.getValue(it) },
+                        onMoveTab = { tab, toIndex ->
+                            moves += tab to toIndex
+                            group.moveTab(tab, toIndex)
+                        },
+                    )
+                    TabbedContent(group.activeTab, group::viewModelStoreOwner) { shown ->
+                        DisposableEffect(shown) {
+                            mounted++
+                            onDispose { unmounted += shown }
+                        }
+                        BasicText(if (shown === first) "first" else "second", Modifier.testTag("content"))
+                    }
+                }
+            }
+            titles.getValue(first).tryEmit("Alpha")
+            titles.getValue(second).tryEmit("Beta")
+            waitForIdle()
+            assertEquals(1, mounted)
+            val alphaBounds = onNodeWithText("Alpha").fetchSemanticsNode().boundsInRoot
+            val betaBounds = onNodeWithText("Beta").fetchSemanticsNode().boundsInRoot
+            val dx = alphaBounds.left - betaBounds.center.x - 20f
+            onNodeWithText("Beta").performTouchInput {
+                swipe(start = center, end = center + Offset(dx, 0f), durationMillis = 300)
+            }
+            waitForIdle()
+            assertEquals(listOf(second to 0), moves)
+            assertEquals(listOf(second, first), group.tabs.toList())
+            assertEquals(1, mounted)
+            assertTrue(unmounted.isEmpty())
+            onNodeWithTag("content").assertIsDisplayed()
         }
 
     @Test
