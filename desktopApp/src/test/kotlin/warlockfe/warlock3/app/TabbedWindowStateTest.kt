@@ -15,6 +15,7 @@ import androidx.lifecycle.ViewModelProvider
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
@@ -71,6 +72,73 @@ class TabbedWindowStateTest {
         assertEquals(listOf(first, second, third), group.tabs.toList())
         assertSame(first, group.activeTab)
     }
+
+    @Test
+    fun `moveTab reorders tabs`() {
+        val (first, second) = List(2) { GameState() }
+        val group = GameWindowGroup(id = 1, initialTab = first)
+        group.addTab(second, select = false)
+
+        assertTrue(group.moveTab(first, 1))
+        assertEquals(listOf(second, first), group.tabs.toList())
+    }
+
+    @Test
+    fun `moveTab refuses no-ops, out of bounds, absent tabs, and a closing group`() {
+        val (first, second, outsider) = List(3) { GameState() }
+        val group = GameWindowGroup(id = 1, initialTab = first)
+        group.addTab(second, select = false)
+
+        assertFalse(group.moveTab(first, 0))
+        assertFalse(group.moveTab(first, -1))
+        assertFalse(group.moveTab(first, 2))
+        assertFalse(group.moveTab(outsider, 1))
+        assertEquals(listOf(first, second), group.tabs.toList())
+
+        runBlocking {
+            val gate = CompletableDeferred<Unit>()
+            val job =
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    group.closeTabs { gate.await() }
+                }
+            assertTrue(group.closing)
+            assertFalse(group.moveTab(first, 1))
+            assertEquals(listOf(first, second), group.tabs.toList())
+            gate.complete(Unit)
+            job.join()
+        }
+    }
+
+    @Test
+    fun `moveTab keeps tab identities and stored state`() =
+        runBlocking {
+            val (first, second) = List(2) { GameState() }
+            val sources = mapOf(first to FakePanelSource("A"), second to FakePanelSource("B"))
+            val group =
+                GameWindowGroup(id = 1, initialTab = first, panelSourceOf = { sources[it] }).apply {
+                    addTab(second, select = false)
+                    selectTab(second)
+                }
+            try {
+                group.setLeader(first)
+                val activeBefore = group.activeTab
+                val leaderBefore = group.leaderTab
+                val firstOwner = group.viewModelStoreOwner(first)
+                val secondOwner = group.viewModelStoreOwner(second)
+                assertSame(second, activeBefore)
+                assertSame(first, leaderBefore)
+
+                assertTrue(group.moveTab(first, 1))
+
+                assertSame(activeBefore, group.activeTab)
+                assertSame(leaderBefore, group.leaderTab)
+                assertSame(firstOwner, group.viewModelStoreOwner(first))
+                assertSame(secondOwner, group.viewModelStoreOwner(second))
+            } finally {
+                group.closeTabs { }
+                group.mirrorScope.coroutineContext[Job]?.join()
+            }
+        }
 
     @Test
     fun `closing an inactive tab keeps the active tab`() {
