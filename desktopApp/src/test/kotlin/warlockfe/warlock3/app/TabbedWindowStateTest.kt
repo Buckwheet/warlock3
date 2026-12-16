@@ -15,6 +15,7 @@ import androidx.lifecycle.ViewModelProvider
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
@@ -109,29 +110,35 @@ class TabbedWindowStateTest {
     }
 
     @Test
-    fun `moveTab keeps tab identities and stored state`() {
-        val (first, second) = List(2) { GameState() }
-        val sources = mapOf(first to FakePanelSource("A"), second to FakePanelSource("B"))
-        val group =
-            GameWindowGroup(id = 1, initialTab = first, panelSourceOf = { sources[it] }).apply {
-                addTab(second, select = false)
-                selectTab(second)
-                setLeader(first)
+    fun `moveTab keeps tab identities and stored state`() =
+        runBlocking {
+            val (first, second) = List(2) { GameState() }
+            val sources = mapOf(first to FakePanelSource("A"), second to FakePanelSource("B"))
+            val group =
+                GameWindowGroup(id = 1, initialTab = first, panelSourceOf = { sources[it] }).apply {
+                    addTab(second, select = false)
+                    selectTab(second)
+                }
+            try {
+                group.setLeader(first)
+                val activeBefore = group.activeTab
+                val leaderBefore = group.leaderTab
+                val firstOwner = group.viewModelStoreOwner(first)
+                val secondOwner = group.viewModelStoreOwner(second)
+                assertSame(second, activeBefore)
+                assertSame(first, leaderBefore)
+
+                assertTrue(group.moveTab(first, 1))
+
+                assertSame(activeBefore, group.activeTab)
+                assertSame(leaderBefore, group.leaderTab)
+                assertSame(firstOwner, group.viewModelStoreOwner(first))
+                assertSame(secondOwner, group.viewModelStoreOwner(second))
+            } finally {
+                group.closeTabs { }
+                group.mirrorScope.coroutineContext[Job]?.join()
             }
-        val activeBefore = group.activeTab
-        val leaderBefore = group.leaderTab
-        val firstOwner = group.viewModelStoreOwner(first)
-        val secondOwner = group.viewModelStoreOwner(second)
-        assertSame(second, activeBefore)
-        assertSame(first, leaderBefore)
-
-        assertTrue(group.moveTab(first, 1))
-
-        assertSame(activeBefore, group.activeTab)
-        assertSame(leaderBefore, group.leaderTab)
-        assertSame(firstOwner, group.viewModelStoreOwner(first))
-        assertSame(secondOwner, group.viewModelStoreOwner(second))
-    }
+        }
 
     @Test
     fun `closing an inactive tab keeps the active tab`() {
