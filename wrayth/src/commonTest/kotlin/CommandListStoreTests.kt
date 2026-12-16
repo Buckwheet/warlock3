@@ -1,5 +1,4 @@
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -166,30 +165,28 @@ class CommandListStoreTests {
     }
 
     @Test
-    fun aSecondLoadReturnsTheCachedCopyAfterTheFileIsGone() = runBlocking { aSecondLoadReturnsTheCachedCopyAfterTheFileIsGoneBody() }
-
-    private suspend fun aSecondLoadReturnsTheCachedCopyAfterTheFileIsGoneBody() {
-        val dir = tempDir()
-        val commands = listOf(cmd("2524,1"))
-        CommandListStore(dir.toString()).save("GS4", "1.1.1.1", commands)
-        val store = CommandListStore(dir.toString())
-        assertEquals(CommandListStore.CachedList("1.1.1.1", commands), store.load("GS4"))
-        SystemFileSystem.delete(Path(dir, "cmdlists", "GS4.xml"))
-        assertEquals(CommandListStore.CachedList("1.1.1.1", commands), store.load("GS4"))
-    }
+    fun aSecondLoadReturnsTheCachedCopyAfterTheFileIsGone() =
+        runBlocking {
+            val dir = tempDir()
+            val commands = listOf(cmd("2524,1"))
+            CommandListStore(dir.toString()).save("GS4", "1.1.1.1", commands)
+            val store = CommandListStore(dir.toString())
+            assertEquals(CommandListStore.CachedList("1.1.1.1", commands), store.load("GS4"))
+            SystemFileSystem.delete(Path(dir, "cmdlists", "GS4.xml"))
+            assertEquals(CommandListStore.CachedList("1.1.1.1", commands), store.load("GS4"))
+        }
 
     @Test
-    fun saveUpdatesTheCachedCopy() = runBlocking { saveUpdatesTheCachedCopyBody() }
-
-    private suspend fun saveUpdatesTheCachedCopyBody() {
-        val dir = tempDir()
-        val store = CommandListStore(dir.toString())
-        store.save("GS4", "1.1.1.1", listOf(cmd("2524,1")))
-        assertEquals(CommandListStore.CachedList("1.1.1.1", listOf(cmd("2524,1"))), store.load("GS4"))
-        store.save("GS4", "2.1.1.1", listOf(cmd("2524,2")))
-        SystemFileSystem.delete(Path(dir, "cmdlists", "GS4.xml"))
-        assertEquals(CommandListStore.CachedList("2.1.1.1", listOf(cmd("2524,2"))), store.load("GS4"))
-    }
+    fun saveUpdatesTheCachedCopy() =
+        runBlocking {
+            val dir = tempDir()
+            val store = CommandListStore(dir.toString())
+            store.save("GS4", "1.1.1.1", listOf(cmd("2524,1")))
+            assertEquals(CommandListStore.CachedList("1.1.1.1", listOf(cmd("2524,1"))), store.load("GS4"))
+            store.save("GS4", "2.1.1.1", failingCollection(size = 1, failAfter = 2))
+            SystemFileSystem.delete(Path(dir, "cmdlists", "GS4.xml"))
+            assertEquals(CommandListStore.CachedList("2.1.1.1", listOf(cmd("2524,0"))), store.load("GS4"))
+        }
 
     @Test
     fun anInFlightLoadDoesNotOverwriteANewerSavedList() =
@@ -203,12 +200,12 @@ class CommandListStoreTests {
                 readOldFile.complete(Unit)
                 releaseRead.await()
             }
-            val load = async { store.load("GS4") }
+            val load = launch { store.load("GS4") }
             withTimeout(5_000) { readOldFile.await() }
             val save = launch { store.save("GS4", "2.1.1.1", listOf(cmd("2524,2"))) }
             yield()
             releaseRead.complete(Unit)
-            load.await()
+            load.join()
             save.join()
             assertEquals(CommandListStore.CachedList("2.1.1.1", listOf(cmd("2524,2"))), store.load("GS4"))
         }
@@ -244,14 +241,10 @@ class CommandListStoreTests {
         assertEquals("1.1.1.1", loaded?.serial)
         assertEquals(listOf(cmd("2524,1")), loaded?.commands)
 
-        val fromDisk = CommandListStore(dir.toString()).load("GS4")
-        assertEquals("1.1.1.1", fromDisk?.serial)
-        assertEquals(listOf(cmd("2524,1")), fromDisk?.commands)
-
+        assertEquals(CommandListStore.CachedList("1.1.1.1", listOf(cmd("2524,1"))), CommandListStore(dir.toString()).load("GS4"))
         store.atomicMoveForTest = { _, _ -> throw IllegalStateException("move interrupted") }
         store.save("GS4", "9.9.9.9", listOf(cmd("2524,2")))
-        assertEquals("1.1.1.1", store.load("GS4")?.serial)
-        assertEquals(listOf(cmd("2524,1")), store.load("GS4")?.commands)
+        assertEquals(CommandListStore.CachedList("1.1.1.1", listOf(cmd("2524,1"))), store.load("GS4"))
     }
 
     /** A collection that yields [failAfter] entries and then gives up, reporting [size] all along. */
@@ -260,9 +253,14 @@ class CommandListStoreTests {
         failAfter: Int,
     ) = object : AbstractCollection<CmdDefinition>() {
         override val size = size
+        private var calls = 0
 
         override fun iterator() =
             object : Iterator<CmdDefinition> {
+                init {
+                    check(calls++ == 0) { "iterated twice" }
+                }
+
                 private var yielded = 0
 
                 override fun hasNext() = yielded < size
@@ -284,7 +282,7 @@ class CommandListStoreTests {
 
         store.save("GS4", "2.1.1.1", listOf(cmd("2524,99")))
 
-        val loaded = store.load("GS4")
+        val loaded = CommandListStore(dir.toString()).load("GS4")
         assertEquals("2.1.1.1", loaded?.serial)
         assertEquals(listOf(cmd("2524,99")), loaded?.commands)
     }

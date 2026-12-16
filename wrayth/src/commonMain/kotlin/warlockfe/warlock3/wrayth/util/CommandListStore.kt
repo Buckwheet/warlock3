@@ -27,9 +27,7 @@ class CommandListStore(
 ) {
     private val logger = Logger.withTag("CommandListStore")
     private val cache = mutableMapOf<String, CachedList>()
-
     private val mutex = Mutex()
-
     internal var afterReadingFromDiskForTest: (suspend () -> Unit)? = null
     internal var atomicMoveForTest: (Path, Path) -> Unit = { from, to -> SystemFileSystem.atomicMove(from, to) }
 
@@ -96,10 +94,12 @@ class CommandListStore(
         // list in place rather than a half of this one.
         val partial = Path(path.parent!!, path.name + ".partial")
         try {
+            val snapshot = mutableListOf<CmdDefinition>()
             SystemFileSystem.createDirectories(Path(baseDir, DIRECTORY))
             SystemFileSystem.sink(partial).buffered().use { sink ->
                 sink.writeString("<cmdlist timestamp=\"${serial.escaped()}\" count=\"${commands.size}\">\n")
                 commands.forEach { cmd ->
+                    snapshot.add(cmd)
                     sink.writeString(
                         "<cli coord=\"${cmd.coord.escaped()}\"" +
                             " menu=\"${cmd.menu.escaped()}\"" +
@@ -111,7 +111,7 @@ class CommandListStore(
                 sink.flush()
             }
             atomicMoveForTest(partial, path)
-            cache[listName] = CachedList(serial, commands.toList())
+            cache[listName] = CachedList(serial, snapshot)
         } catch (e: Exception) {
             // Same again: failing to cache costs a re-send next time, nothing more.
             logger.w(e) { "Could not write the cached command list for $listName" }
