@@ -6,6 +6,8 @@ import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import kotlinx.io.readLine
 import kotlinx.io.writeString
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 /**
  * The command list a server sends in response to `_menu update`, kept between runs.
@@ -20,11 +22,23 @@ import kotlinx.io.writeString
  * file that can be diffed against that one is worth more than a tidier format. It is written and read
  * here rather than by the protocol parser, so the escaping only has to agree with itself.
  */
+@OptIn(ExperimentalAtomicApi::class)
 class CommandListStore(
     private val baseDir: String,
 ) {
     private val logger = Logger.withTag("CommandListStore")
     private val cache = mutableMapOf<String, CachedList>()
+
+    // One shared store can be asked to read by one login while another login is saving a list.
+    // Both disk work and the cache update happen under this lock, so an in-flight read of the old
+    // file cannot finish after a save and publish the stale list over the new one.
+    private val locked = AtomicBoolean(false)
+
+    /**
+     * Test seam run after a successful disk read and before its result is cached, while the lock is
+     * held - the point where a concurrent save used to be able to slip in between the two.
+     */
+    internal var afterReadingFromDiskForTest: (() -> Unit)? = null
 
     data class CachedList(
         val serial: String,
@@ -35,8 +49,16 @@ class CommandListStore(
      * Reads the list cached for [listName], or null when there is none, it cannot be read, or it has
      * no serial - all of which just mean asking the server for the list from scratch.
      */
-    fun load(listName: String): CachedList? {
-        cache[listName]?.let { return it }
+    fun load(listName: String): CachedList? =
+        withLock {
+            cache[listName]?.let { return@withLock it }
+            readFromDisk(listName)?.also {
+                afterReadingFromDiskForTest?.invoke()
+                cache[listName] = it
+            }
+        }
+
+    private fun readFromDisk(listName: String): CachedList? {
         val path = pathFor(listName)
         return try {
             if (!SystemFileSystem.exists(path)) return null
@@ -63,7 +85,7 @@ class CommandListStore(
                 }
                 return null
             }
-            CachedList(serial, commands).also { cache[listName] = it }
+            CachedList(serial, commands)
         } catch (e: Exception) {
             // A cache that cannot be read is only a slower login, so log it and move on.
             logger.w(e) { "Could not read the cached command list for $listName" }
@@ -76,7 +98,7 @@ class CommandListStore(
         listName: String,
         serial: String,
         commands: Collection<CmdDefinition>,
-    ) {
+    ) = withLock {
         val path = pathFor(listName)
         // Written beside the real file and moved over it, so an interrupted write leaves the previous
         // list in place rather than a half of this one.
@@ -102,6 +124,18 @@ class CommandListStore(
             // Same again: failing to cache costs a re-send next time, nothing more.
             logger.w(e) { "Could not write the cached command list for $listName" }
             runCatching { SystemFileSystem.delete(partial, mustExist = false) }
+        }
+    }
+
+    private inline fun <T> withLock(block: () -> T): T {
+        while (!locked.compareAndSet(false, true)) {
+            // The critical section is a single file read or write of a list that changes only on a
+            // server's menu update, so a waiter is never held long.
+        }
+        try {
+            return block()
+        } finally {
+            locked.store(false)
         }
     }
 
