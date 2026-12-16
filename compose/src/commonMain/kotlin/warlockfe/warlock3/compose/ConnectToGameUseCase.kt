@@ -69,6 +69,7 @@ class ConnectToGameUseCase(
             val address = "${target.host}:${target.port}"
             val deadline = TimeSource.Monotonic.markNow() + 30.seconds
             var result: GameConnectResult? = null
+            var retryAttempt = 0
             try {
                 while (result == null) {
                     val socket = NetworkSocket(ioDispatcher, selectorManager)
@@ -109,7 +110,8 @@ class ConnectToGameUseCase(
                             }
 
                             else -> {
-                                delay(500.milliseconds)
+                                delay(nextProxyRetryDelayMs(retryAttempt).milliseconds)
+                                retryAttempt += 1
                                 null
                             }
                         }
@@ -160,3 +162,16 @@ private fun String.substitute(substitutions: Map<String, String>): String {
     }
     return result
 }
+
+/**
+ * Delay before the next attempt to dial a proxy that is still starting up. [attempt] is
+ * 0-based, so the first retry waits 50ms and later retries back off up to 500ms.
+ */
+internal fun nextProxyRetryDelayMs(attempt: Int): Long =
+    when {
+        attempt <= 0 -> 50L
+        attempt == 1 -> 100L
+        attempt == 2 -> 200L
+        attempt == 3 -> 400L
+        else -> 500L
+    }
