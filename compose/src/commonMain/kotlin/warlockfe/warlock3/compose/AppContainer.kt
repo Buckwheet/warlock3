@@ -19,7 +19,9 @@ import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -239,8 +241,7 @@ class AppContainer private constructor(
         // settings -- and kotlinx-io is not always specific about why a read failed. Stopping is
         // the safe default; guessing is not.
         try {
-            characterConfigStore.load()
-            clientConfigStore.load()
+            loadConfigStores(characterConfigStore::load, clientConfigStore::load)
         } catch (e: CancellationException) {
             // The caller went away; the files are fine.
             throw e
@@ -668,4 +669,17 @@ private fun readSchemaVersion(
         }
     }.onFailure { snapshotLogger.w(it) { "Failed to read the schema version of ${path.name}" } }
         .getOrNull()
+}
+
+/** Loads both config stores concurrently; they share no state, so each waits on its own file. */
+internal suspend fun loadConfigStores(
+    loadCharacter: suspend () -> Unit,
+    loadClient: suspend () -> Unit,
+) {
+    coroutineScope {
+        val character = async { loadCharacter() }
+        val client = async { loadClient() }
+        character.await()
+        client.await()
+    }
 }
