@@ -112,39 +112,47 @@ object LichWebUiCodec {
             encodeDefaults = true
             explicitNulls = false
         }
-    private val number = Regex("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?")
-    private val token =
-        Regex("""\"(?:\\.|[^"\\\x00-\x1f])*\"|true|false|null|${number.pattern}|[ \t\r\n{}\[\]:,]""")
+    private val integer = Regex("-?(0|[1-9][0-9]*)")
+    private val literal = Regex("""true|false|null|${integer.pattern}(\.[0-9]+)?([eE][+-]?[0-9]+)?""")
 
     /** kotlinx's tree parser accepts bare tokens and raw control characters; validate the raw tokens strictly first. */
     private fun validateTokens(raw: String) {
         var i = 0
         while (i < raw.length) {
-            val match = token.matchAt(raw, i) ?: throw IllegalArgumentException("Invalid JSON token at $i")
-            i = match.range.last + 1
-            if (match.value.last().isLetterOrDigit()) {
+            val ch = raw[i]
+            if (ch == '"') {
+                i++
+                while (i < raw.length && raw[i] != '"') {
+                    val c = raw[i++]
+                    require(c >= ' ') { "Invalid JSON string character" }
+                    if (c == '\\') require(i < raw.length && raw[i++] >= ' ') { "Invalid JSON escape" }
+                }
+                require(i++ < raw.length) { "Unterminated JSON string" }
+            } else if (ch in " \t\r\n{}[]:,") {
+                i++
+            } else {
+                val match = literal.matchAt(raw, i) ?: throw IllegalArgumentException("Invalid JSON token at $i")
+                i = match.range.last + 1
                 require(i == raw.length || raw[i] in " \t\r\n{}[]:,") { "Invalid JSON token boundary" }
             }
         }
     }
 
-    private fun JsonObject.withJsonNumber(key: String): JsonObject {
-        val value = this[key] as? JsonPrimitive
-        require(value != null && !value.isString && number.matches(value.content)) { "\"$key\" must be a JSON number" }
+    private fun JsonObject.withJsonInt(key: String): JsonObject {
+        val v = this[key] as? JsonPrimitive
+        require(v != null && !v.isString && integer.matches(v.content) && v.content.toIntOrNull() != null) { "Bad $key" }
         return this
     }
 
     fun decodeServerMessage(raw: String): WebUiServerMessage {
         validateTokens(raw)
-        val element = json.parseToJsonElement(raw)
-        val obj = element as? JsonObject ?: throw IllegalArgumentException("WebUI message is not a JSON object")
-        val type =
-            (obj["type"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-                ?: throw IllegalArgumentException("WebUI message is missing a string \"type\" field")
+        val obj = json.parseToJsonElement(raw) as? JsonObject ?: throw IllegalArgumentException("Not a JSON object")
+        val type = (obj["type"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        require(type != null) { "WebUI message is missing a string \"type\" field" }
         return when (type) {
-            "hello" -> json.decodeFromJsonElement(WebUiServerMessage.Hello.serializer(), obj.withJsonNumber("contract_version"))
+            "hello" -> json.decodeFromJsonElement(WebUiServerMessage.Hello.serializer(), obj.withJsonInt("contract_version"))
             "pages" -> json.decodeFromJsonElement(WebUiServerMessage.Pages.serializer(), obj)
-            "render" -> json.decodeFromJsonElement(WebUiServerMessage.Render.serializer(), obj.withJsonNumber("generation"))
+            "render" -> json.decodeFromJsonElement(WebUiServerMessage.Render.serializer(), obj.withJsonInt("generation"))
             "page_closed" -> json.decodeFromJsonElement(WebUiServerMessage.PageClosed.serializer(), obj)
             "refusal" -> json.decodeFromJsonElement(WebUiServerMessage.Refusal.serializer(), obj)
             else -> throw IllegalArgumentException("Unknown WebUI message type: $type")
