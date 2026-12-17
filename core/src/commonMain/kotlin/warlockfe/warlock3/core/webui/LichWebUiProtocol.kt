@@ -4,16 +4,13 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonClassDiscriminator
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 
-/**
- * Models and strict JSON codec for the `Lich::WebUI` wire protocol
- * (Lich 5 `lib/webui/protocol.rb`).
- */
 @Serializable
 data class WebUiPageDescriptor(
     val address: String,
@@ -29,7 +26,6 @@ data class WebUiNode(
     val children: List<WebUiNode> = emptyList(),
 )
 
-/** Messages sent from the Lich server to the client, dispatched by top-level `"type"`. */
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
 @JsonClassDiscriminator("type")
@@ -78,7 +74,6 @@ sealed interface WebUiServerMessage {
     ) : WebUiServerMessage
 }
 
-/** Messages sent from the client to the Lich server, tagged with top-level `"type"`. */
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
 @JsonClassDiscriminator("type")
@@ -118,11 +113,17 @@ object LichWebUiCodec {
             encodeDefaults = true
             explicitNulls = false
         }
+    private val number = Regex("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?")
 
-    /**
-     * Decodes one server message, dispatching on the top-level `"type"` string. Missing, non-string
-     * and unknown types throw [IllegalArgumentException].
-     */
+    /** `parseToJsonElement` keeps bare tokens as unsuffixed primitives; reject them as JSON. */
+    private fun JsonElement.requireValidLiterals() {
+        when (this) {
+            is JsonPrimitive -> require(isString || content == "true" || content == "false" || content == "null" || number.matches(content))
+            is JsonObject -> values.forEach { it.requireValidLiterals() }
+            is JsonArray -> forEach { it.requireValidLiterals() }
+        }
+    }
+
     fun decodeServerMessage(raw: String): WebUiServerMessage {
         val element = json.parseToJsonElement(raw)
         val type =
@@ -130,6 +131,7 @@ object LichWebUiCodec {
                 ?.takeIf { it.isString }
                 ?.content
                 ?: throw IllegalArgumentException("WebUI message is missing a string \"type\" field")
+        element.requireValidLiterals()
         return when (type) {
             "hello" -> json.decodeFromJsonElement(WebUiServerMessage.Hello.serializer(), element)
             "pages" -> json.decodeFromJsonElement(WebUiServerMessage.Pages.serializer(), element)
@@ -140,9 +142,5 @@ object LichWebUiCodec {
         }
     }
 
-    /**
-     * Encodes one client message. The top-level `"type"` field is always emitted and null optional
-     * fields are omitted.
-     */
     fun encodeClientMessage(message: WebUiClientMessage): String = json.encodeToString(WebUiClientMessage.serializer(), message)
 }
