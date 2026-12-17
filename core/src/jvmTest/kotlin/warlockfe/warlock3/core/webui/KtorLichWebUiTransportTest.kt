@@ -6,7 +6,6 @@ import io.ktor.websocket.WebSocketSession
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.channels.SendChannel
@@ -140,13 +139,14 @@ class KtorLichWebUiTransportTest {
         runBlocking {
             val sendStarted = CompletableDeferred<Unit>()
             val sendReleased = CompletableDeferred<Unit>()
+            val sendGate = CompletableDeferred<Unit>()
             val stored = Channel<Frame>(Channel.UNLIMITED)
             val outgoing =
                 object : SendChannel<Frame> by stored {
                     override suspend fun send(element: Frame) {
                         sendStarted.complete(Unit)
                         try {
-                            awaitCancellation()
+                            sendGate.await()
                         } finally {
                             sendReleased.complete(Unit)
                         }
@@ -162,13 +162,17 @@ class KtorLichWebUiTransportTest {
                 )
 
             val closeJob = launch { transport.close() }
-            withTimeout(5_000) { sendStarted.await() }
-            withTimeout(5_000) { closeJob.join() }
+            try {
+                withTimeout(5_000) { sendStarted.await() }
+                withTimeout(5_000) { closeJob.join() }
 
-            assertTrue(sendReleased.isCompleted)
-            assertTrue(requestJob.isCancelled)
-            assertTrue(session.job.isCancelled)
-            transport.close()
-            assertTrue(stored.tryReceive().isFailure)
+                assertTrue(sendReleased.isCompleted)
+                assertTrue(requestJob.isCancelled)
+                assertTrue(session.job.isCancelled)
+                transport.close()
+                assertTrue(stored.tryReceive().isFailure)
+            } finally {
+                sendGate.complete(Unit)
+            }
         }
 }
