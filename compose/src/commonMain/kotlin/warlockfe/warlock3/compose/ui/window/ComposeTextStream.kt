@@ -99,6 +99,12 @@ class ComposeTextStream(
 
     private var applyStyling: Boolean = true
 
+    // True when at least one highlight has a sound configured, so doAppendLine can skip the highlight
+    // scan entirely on the common case where no sounds are set up. Recomputed on the work queue from the
+    // same collector that triggers a rerender, so writes and reads are serialized on the queue.
+    internal var hasSoundHighlights: Boolean = highlights.value.highlights.any { it.sound != null }
+        private set
+
     // When true, only lines that match a name in the names list are shown
     private var nameFilter: Boolean = false
 
@@ -146,6 +152,7 @@ class ComposeTextStream(
             alterations.map { },
         ).onEach {
             workQueue.submit("rerender") {
+                hasSoundHighlights = highlights.value.highlights.any { it.sound != null }
                 rerenderAllLines()
             }
         }.launchIn(scope)
@@ -235,7 +242,9 @@ class ComposeTextStream(
         val line = cachedLineToStreamLine(cachedLine, serialNumber)
         finishedLines.add(line)
         removeLines()
-        line.text?.let { playSound(it.text) }
+        if (hasSoundHighlights) {
+            line.text?.let { playSound(it.text) }
+        }
         appendLineToView(line)
     }
 

@@ -488,6 +488,60 @@ class ComposeTextStreamTest {
             }
         }
 
+    private class RecordingSoundPlayer : SoundPlayer {
+        val played = java.util.concurrent.CopyOnWriteArrayList<String>()
+        private val first = kotlinx.coroutines.CompletableDeferred<String>()
+
+        override suspend fun playSound(filename: String): String? {
+            played.add(filename)
+            first.complete(filename)
+            return null
+        }
+
+        suspend fun awaitFirst(): String = withTimeout(5.seconds) { first.await() }
+    }
+
+    @Test
+    fun noSoundHighlightsSkipsPlayback() =
+        runBlocking {
+            val recorder = RecordingSoundPlayer()
+            // A highlight that matches the line but carries no sound: without the fast path, playSound
+            // would still scan the list for it.
+            val silent = LiteralHighlight(literal = "orc", matchPartialWord = true, ignoreCase = true, style = null, sound = null)
+            withFixture(
+                highlights = MutableStateFlow(HighlightIndex(listOf(silent))),
+                soundPlayer = recorder,
+            ) { f ->
+                f.drain()
+                assertFalse(f.stream.hasSoundHighlights)
+
+                f.stream.appendLine(text("an orc appears"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.drain()
+                // Give any launched sound playback a chance to run before asserting none happened.
+                delay(50)
+                assertTrue(recorder.played.isEmpty())
+            }
+        }
+
+    @Test
+    fun soundHighlightsEnablePlayback() =
+        runBlocking {
+            val recorder = RecordingSoundPlayer()
+            val beeper = LiteralHighlight(literal = "orc", matchPartialWord = true, ignoreCase = true, style = null, sound = "beep.wav")
+            withFixture(
+                highlights = MutableStateFlow(HighlightIndex(listOf(beeper))),
+                soundPlayer = recorder,
+            ) { f ->
+                assertTrue(f.stream.hasSoundHighlights)
+
+                f.stream.appendLine(text("an orc appears"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.drain()
+
+                assertEquals("beep.wav", recorder.awaitFirst())
+                assertEquals(listOf("beep.wav"), recorder.played.toList())
+            }
+        }
+
     @Test
     fun partialLineAccumulatesOnASingleSerial() =
         runBlocking {
