@@ -109,25 +109,28 @@ class LichWebUiClient(
             }
 
         var installed = false
-        mutex.withLock {
-            if (epoch == attempt) {
-                transport = opened
-                receiveJob = scope.launch { receiveLoop(opened, attempt) }
-                installed = true
+        try {
+            mutex.withLock {
+                if (epoch == attempt) {
+                    transport = opened
+                    receiveJob = scope.launch { receiveLoop(opened, attempt) }
+                    installed = true
+                }
             }
-        }
-        if (!installed) {
-            closeReplacedTransport(opened)
+        } finally {
+            if (!installed) {
+                closeReplacedTransport(opened)
+            }
         }
     }
 
     private suspend fun closeReplacedTransport(transport: LichWebUiTransport) {
-        try {
-            transport.close()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // The transport is being discarded; its close failure does not affect the current connection.
+        withContext(NonCancellable) {
+            try {
+                transport.close()
+            } catch (_: Exception) {
+                // The transport is being discarded; its close failure does not affect the current connection.
+            }
         }
     }
 
@@ -162,8 +165,9 @@ class LichWebUiClient(
         withContext(NonCancellable) {
             val job: Job?
             val currentTransport: LichWebUiTransport?
+            val resetEpoch: Long
             mutex.withLock {
-                epoch++
+                resetEpoch = ++epoch
                 job = receiveJob
                 receiveJob = null
                 currentTransport = transport
@@ -176,8 +180,10 @@ class LichWebUiClient(
                     currentTransport?.close()
                 } finally {
                     mutex.withLock {
-                        _connectionState.value = LichWebUiConnectionState.Disconnected
-                        _activeRender.value = null
+                        if (epoch == resetEpoch) {
+                            _connectionState.value = LichWebUiConnectionState.Disconnected
+                            _activeRender.value = null
+                        }
                     }
                 }
             }
