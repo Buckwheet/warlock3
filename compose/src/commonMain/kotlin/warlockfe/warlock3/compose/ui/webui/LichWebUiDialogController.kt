@@ -46,6 +46,7 @@ class LichWebUiDialogController(
         CoroutineScope(scope.coroutineContext.minusKey(Job) + SupervisorJob())
 
     private val clientLock = Mutex()
+    private val pageSwitchLock = Mutex()
     private var observerJob: Job? = null
     private var connectJob: Job? = null
     private var lastDetached: Pair<String, Int>? = null
@@ -91,23 +92,27 @@ class LichWebUiDialogController(
         }
         val currentSession = session.value
         scope.launch {
-            if (!isActiveSession(currentSession)) return@launch
-            try {
-                val render = client.activeRender.value
-                if (render != null && render.page != address) {
-                    val key = render.page to render.generation
-                    if (lastDetached != key) {
-                        lastDetached = key
-                        if (!isActiveSession(currentSession)) return@launch
-                        client.detach(render.page, render.generation)
+            pageSwitchLock.withLock {
+                if (!isActiveSession(currentSession)) return@withLock
+                if (_state.value.selectedPageAddress != address) return@withLock
+                try {
+                    val render = client.activeRender.value
+                    if (render != null && render.page != address) {
+                        val key = render.page to render.generation
+                        if (lastDetached != key) {
+                            lastDetached = key
+                            if (!isActiveSession(currentSession)) return@withLock
+                            client.detach(render.page, render.generation)
+                        }
                     }
+                    if (!isActiveSession(currentSession)) return@withLock
+                    if (_state.value.selectedPageAddress != address) return@withLock
+                    client.attach(address)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: IllegalStateException) {
+                    // The transport disconnected while switching pages.
                 }
-                if (!isActiveSession(currentSession)) return@launch
-                client.attach(address)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: IllegalStateException) {
-                // The transport disconnected while switching pages.
             }
         }
     }
@@ -235,10 +240,14 @@ class LichWebUiDialogController(
         if (!isActiveSession(observerSession)) return
         if (!_state.value.isOpen) return
         if (snapshot.connectionState !is LichWebUiConnectionState.Connected) return
-        val pages = snapshot.pages
-        if (pages.isEmpty()) return
+        if (snapshot.pages.isEmpty()) return
+        // The combined snapshot can lag behind a replacement connection: recheck the live
+        // connection and pages so we never record a stale selection while it is still Connecting.
+        if (client.connectionState.value !is LichWebUiConnectionState.Connected) return
+        val livePages = client.pages.value
+        if (livePages.isEmpty()) return
         val selected = _state.value.selectedPageAddress
-        if (selected != null && pages.any { it.address == selected }) return
-        selectPage(pages.first().address)
+        if (selected != null && livePages.any { it.address == selected }) return
+        selectPage(livePages.first().address)
     }
 }

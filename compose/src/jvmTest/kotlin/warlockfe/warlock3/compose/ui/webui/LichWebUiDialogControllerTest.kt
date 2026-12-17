@@ -44,8 +44,21 @@ class LichWebUiDialogControllerTest {
         val closed: StateFlow<Boolean> = _closed.asStateFlow()
         val closeStarted = CompletableDeferred<Unit>()
         var closeGate: CompletableDeferred<Unit>? = null
+        var holdSendType: String? = null
+        var sendGate: CompletableDeferred<Unit>? = null
+        val sendReached = CompletableDeferred<String>()
 
         override suspend fun send(text: String) {
+            val type =
+                Json
+                    .parseToJsonElement(text)
+                    .jsonObject["type"]
+                    ?.jsonPrimitive
+                    ?.content
+            if (holdSendType != null && type == holdSendType) {
+                sendReached.complete(text)
+                sendGate?.await()
+            }
             _sent.update { it + text }
         }
 
@@ -287,29 +300,36 @@ class LichWebUiDialogControllerTest {
         runBlocking {
             val fake = FakeTransport()
             val client = LichWebUiClient { fake }
-            val controller = LichWebUiDialogController(client, this)
+            val dispatcher = QueuedDispatcher()
+            val controllerScope = CoroutineScope(SupervisorJob() + dispatcher)
+            val controller = LichWebUiDialogController(client, controllerScope)
 
             controller.open("ws://example")
             fake.emit(helloJson(pages = listOf("/a", "/b")))
-            fake.awaitSentCount(1)
+            dispatcher.runUntil { fake.sent.value.size == 1 && controller.state.value.selectedPageAddress == "/a" }
             controller.selectPage("/b")
-            fake.awaitSentCount(2)
+            dispatcher.runUntil { fake.sent.value.size == 2 && controller.state.value.selectedPageAddress == "/b" }
 
             fake.emit(
                 """{"type":"pages","pages":[{"address":"/a","title":"A2"},{"address":"/b","title":"B2"}]}""",
             )
-            controller.awaitState {
-                it.pages.map { page -> page.title } == listOf("A2", "B2")
+            dispatcher.runUntil {
+                controller.state.value.pages
+                    .map { page -> page.title } == listOf("A2", "B2")
             }
+            dispatcher.drain()
+            assertTrue(controller.state.value.isOpen)
+            assertEquals("/b", controller.state.value.selectedPageAddress)
 
             controller.close()
-            fake.awaitClosed()
+            dispatcher.drain()
             val frames = fake.decoded()
             assertEquals(2, frames.size)
             assertEquals("attach", frames[0].string("type"))
             assertEquals("/a", frames[0].string("page"))
             assertEquals("attach", frames[1].string("type"))
             assertEquals("/b", frames[1].string("page"))
+            controllerScope.cancel()
         }
 
     @Test
@@ -335,6 +355,84 @@ class LichWebUiDialogControllerTest {
 
             controller.close()
             fake.awaitClosed()
+        }
+
+    @Test
+    fun `rapid page switches serialize detach and attach`() =
+        runBlocking {
+            val fake = FakeTransport()
+            fake.holdSendType = "detach"
+            val detachGate = CompletableDeferred<Unit>()
+            fake.sendGate = detachGate
+            val client = LichWebUiClient { fake }
+            val controller = LichWebUiDialogController(client, this)
+
+            controller.open("ws://example")
+            fake.emit(helloJson(pages = listOf("/a", "/b", "/c")))
+            fake.awaitSentCount(1)
+            fake.emit("""{"type":"render","page":"/a","generation":7,"tree":{"type":"text"}}""")
+            withTimeout(5_000) { client.activeRender.first { it?.page == "/a" } }
+
+            controller.selectPage("/b")
+            withTimeout(5_000) { fake.sendReached.await() }
+            controller.selectPage("/c")
+            repeat(20) { yield() }
+            assertEquals("/c", controller.state.value.selectedPageAddress)
+            assertEquals(1, fake.sent.value.size)
+
+            detachGate.complete(Unit)
+            fake.awaitSentCount(3)
+
+            val frames = fake.decoded()
+            assertEquals("attach", frames[0].string("type"))
+            assertEquals("/a", frames[0].string("page"))
+            assertEquals("detach", frames[1].string("type"))
+            assertEquals("/a", frames[1].string("page"))
+            assertEquals("7", frames[1].string("generation"))
+            assertEquals("attach", frames[2].string("type"))
+            assertEquals("/c", frames[2].string("page"))
+            assertEquals("/c", controller.state.value.selectedPageAddress)
+
+            controller.close()
+            fake.awaitClosed()
+        }
+
+    @Test
+    fun `reopen does not select old page before replacement handshake arrives`() =
+        runBlocking {
+            val first = FakeTransport()
+            val second = FakeTransport()
+            val transports = mutableListOf(first, second)
+            val client = LichWebUiClient { transports.removeAt(0) }
+            val controller = LichWebUiDialogController(client, this)
+
+            controller.open("ws://first")
+            first.emit(helloJson(pages = listOf("/a", "/b")))
+            first.awaitSentCount(1)
+            controller.awaitState {
+                it.connectionState is LichWebUiConnectionState.Connected &&
+                    it.selectedPageAddress == "/a"
+            }
+
+            controller.open("ws://second")
+            withTimeout(5_000) { client.connectionState.first { it is LichWebUiConnectionState.Connecting } }
+            repeat(50) { yield() }
+            assertNull(controller.state.value.selectedPageAddress)
+            assertTrue(second.sent.value.isEmpty())
+
+            second.emit(helloJson(pages = listOf("/a")))
+            second.awaitSentCount(1)
+            controller.awaitState {
+                it.connectionState is LichWebUiConnectionState.Connected &&
+                    it.selectedPageAddress == "/a"
+            }
+            val attach = second.decoded().single()
+            assertEquals("attach", attach.string("type"))
+            assertEquals("/a", attach.string("page"))
+
+            controller.close()
+            second.awaitClosed()
+            Unit
         }
 
     @Test
