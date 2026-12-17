@@ -9,7 +9,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -21,6 +20,7 @@ import warlockfe.warlock3.compose.model.LiteralIgnore
 import warlockfe.warlock3.compose.model.ViewHighlight
 import warlockfe.warlock3.compose.model.ViewIgnore
 import warlockfe.warlock3.compose.ui.window.ComposeTextStream
+import warlockfe.warlock3.compose.ui.window.LineRenderCache
 import warlockfe.warlock3.compose.ui.window.StreamImageLine
 import warlockfe.warlock3.compose.ui.window.StreamLine
 import warlockfe.warlock3.compose.ui.window.StreamTextLine
@@ -32,6 +32,7 @@ import warlockfe.warlock3.compose.util.HighlightIndex
 import warlockfe.warlock3.compose.util.getEntireLineStyles
 import warlockfe.warlock3.core.prefs.models.AlterationEntity
 import warlockfe.warlock3.core.prefs.models.IgnoreMatchMode
+import warlockfe.warlock3.core.text.FontConfig
 import warlockfe.warlock3.core.text.StyleDefinition
 import warlockfe.warlock3.core.text.StyleLayer
 import warlockfe.warlock3.core.text.StyledString
@@ -73,17 +74,23 @@ class ComposeTextStreamTest {
         suppressPrompts: Boolean = false,
         showImages: Boolean = true,
         names: List<ViewHighlight> = emptyList(),
-        presets: StateFlow<Map<String, StyleLayer>> = MutableStateFlow(emptyMap()),
-        highlights: StateFlow<HighlightIndex> = MutableStateFlow(HighlightIndex(emptyList())),
+        val presets: MutableStateFlow<Map<String, StyleLayer>> = MutableStateFlow(emptyMap()),
+        val highlights: MutableStateFlow<HighlightIndex> = MutableStateFlow(HighlightIndex(emptyList())),
         // MutableStateFlow (not a plain list) so tests can change the ignore list mid-test and observe
         // the retroactive re-filter.
         val ignores: MutableStateFlow<List<ViewIgnore>> = MutableStateFlow(emptyList()),
-        alterations: StateFlow<List<CompiledAlteration>> = MutableStateFlow(emptyList()),
+        val alterations: MutableStateFlow<List<CompiledAlteration>> = MutableStateFlow(emptyList()),
         soundPlayer: SoundPlayer = SilentSoundPlayer,
         dispatcher: CoroutineDispatcher = Dispatchers.Default,
     ) {
         private val scope = CoroutineScope(SupervisorJob() + dispatcher)
         private val workQueue = StreamWorkQueue(scope)
+
+        val namesFlow = MutableStateFlow(names)
+        val monoFontFlow = MutableStateFlow<FontConfig?>(null)
+        val presetsFlow = presets
+        val highlightsFlow = highlights
+        val alterationsFlow = alterations
 
         val stream =
             ComposeTextStream(
@@ -93,16 +100,25 @@ class ComposeTextStreamTest {
                 showImages = showImages,
                 showTimestamps = false,
                 suppressPrompts = suppressPrompts,
-                highlights = highlights,
-                names = MutableStateFlow(names),
+                highlights = highlightsFlow,
+                names = namesFlow,
                 ignores = ignores,
-                alterations = alterations,
-                presets = presets,
-                monoFont = MutableStateFlow(null),
+                alterations = alterationsFlow,
+                presets = presetsFlow,
+                monoFont = monoFontFlow,
                 soundPlayer = soundPlayer,
                 workQueue = workQueue,
                 scope = scope,
             )
+
+        // The merge() collector re-renders the buffer whenever a styling flow replays its current
+        // value at subscription, so wait for every styling collector to subscribe (and drain those
+        // replays) before a test measures cache state.
+        suspend fun awaitStylingCollectors() {
+            listOf(presetsFlow, monoFontFlow, highlightsFlow, alterationsFlow).forEach { flow ->
+                flow.subscriptionCount.first { it > 0 }
+            }
+        }
 
         // FIFO barrier: awaits a marker queued after the prior direct submits, and (since publishing
         // is coalesced per drain batch) only returns once their output has been published, so reading
@@ -213,10 +229,10 @@ class ComposeTextStreamTest {
         suppressPrompts: Boolean = false,
         showImages: Boolean = true,
         names: List<ViewHighlight> = emptyList(),
-        presets: StateFlow<Map<String, StyleLayer>> = MutableStateFlow(emptyMap()),
-        highlights: StateFlow<HighlightIndex> = MutableStateFlow(HighlightIndex(emptyList())),
+        presets: MutableStateFlow<Map<String, StyleLayer>> = MutableStateFlow(emptyMap()),
+        highlights: MutableStateFlow<HighlightIndex> = MutableStateFlow(HighlightIndex(emptyList())),
         ignores: MutableStateFlow<List<ViewIgnore>> = MutableStateFlow(emptyList()),
-        alterations: StateFlow<List<CompiledAlteration>> = MutableStateFlow(emptyList()),
+        alterations: MutableStateFlow<List<CompiledAlteration>> = MutableStateFlow(emptyList()),
         soundPlayer: SoundPlayer = SilentSoundPlayer,
         dispatcher: CoroutineDispatcher = Dispatchers.Default,
         block: (Fixture) -> Unit,
@@ -666,6 +682,8 @@ class ComposeTextStreamTest {
         runBlocking {
             val presets = MutableStateFlow(emptyMap<String, StyleLayer>())
             withFixture(presets = presets) { f ->
+                f.awaitStylingCollectors()
+                f.drain()
                 f.stream.appendLine(styledWithStyle("a room", "roomName"), ignoreWhenBlank = false, showWhenClosed = null)
                 f.drain()
                 assertEquals(
@@ -982,6 +1000,126 @@ class ComposeTextStreamTest {
                         .first { it == 0 }
                 }
                 assertFalse(f.stream.hasSubscribers)
+            }
+        }
+
+    // Appending must not eagerly render or retain an AnnotatedString per buffered line.
+    @Test
+    fun appendingManyLinesDoesNotRenderOrCacheContent() =
+        runBlocking {
+            withFixture { f ->
+                repeat(300) { i ->
+                    f.stream.appendLine(text("line$i"), ignoreWhenBlank = false, showWhenClosed = null)
+                }
+                f.drain()
+
+                assertEquals(300, f.stream.lines.value.size)
+                assertEquals(0, f.stream.renderCacheSize)
+            }
+        }
+
+    // Reading rendered text is cached, but the cache stays bounded by LineRenderCache's capacity.
+    @Test
+    fun renderingManyLinesKeepsTheRenderCacheBounded() =
+        runBlocking {
+            withFixture { f ->
+                repeat(200) { i ->
+                    f.stream.appendLine(text("line$i"), ignoreWhenBlank = false, showWhenClosed = null)
+                }
+                f.drain()
+
+                val lines = f.stream.lines.value
+                lines.forEachIndexed { i, line ->
+                    assertEquals("line$i", (line as StreamTextLine).text?.text)
+                }
+                val size = f.stream.renderCacheSize
+                assertTrue(size > 0, "rendering lines should populate the cache")
+                assertTrue(
+                    size <= LineRenderCache.DEFAULT_MAX_ENTRIES,
+                    "render cache size $size must not exceed ${LineRenderCache.DEFAULT_MAX_ENTRIES}",
+                )
+            }
+        }
+
+    // A preset change invalidates cached renders so the next read of an existing line picks up the
+    // new styling, rather than serving the previously cached (unstyled) result.
+    @Test
+    fun presetChangeInvalidatesRenderCacheAndRerendersExistingLine() =
+        runBlocking {
+            val presets = MutableStateFlow(emptyMap<String, StyleLayer>())
+            withFixture(presets = presets) { f ->
+                f.awaitStylingCollectors()
+                f.drain()
+                f.stream.appendLine(styledWithStyle("a room", "roomName"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.drain()
+                val first =
+                    f.stream.lines.value
+                        .single() as StreamTextLine
+                assertNull(first.entireLineStyle)
+                assertEquals(1, f.stream.renderCacheSize)
+
+                presets.awaitSubscriber()
+                presets.value = mapOf("roomName" to StyleLayer(entireLine = true, weight = 700))
+                val updated =
+                    f
+                        .awaitLines { lines -> lines.singleOrNull() !== first }
+                        .single() as StreamTextLine
+                assertEquals(0, f.stream.renderCacheSize, "a styling change should invalidate cached renders")
+                assertTrue(updated.entireLineStyle?.entireLine == true)
+                assertEquals("a room", updated.text?.text)
+                assertTrue(
+                    updated.text!!.spanStyles.any { it.item.fontWeight?.weight == 700 },
+                    "the re-rendered line should carry the updated preset weight",
+                )
+            }
+        }
+
+    // A highlight change likewise invalidates cached renders and re-renders existing lines.
+    @Test
+    fun highlightChangeInvalidatesRenderCacheAndRerendersExistingLine() =
+        runBlocking {
+            val highlights = MutableStateFlow(HighlightIndex(emptyList()))
+            withFixture(highlights = highlights) { f ->
+                f.awaitStylingCollectors()
+                f.drain()
+                f.stream.appendLine(text("an orc appears"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.drain()
+                val first =
+                    f.stream.lines.value
+                        .single() as StreamTextLine
+                assertNull(first.entireLineStyle)
+                assertEquals(1, f.stream.renderCacheSize)
+
+                highlights.awaitSubscriber()
+                highlights.value = HighlightIndex(listOf(entireLineHighlight("orc")))
+                val updated =
+                    f
+                        .awaitLines { lines -> lines.singleOrNull() !== first }
+                        .single() as StreamTextLine
+                assertEquals(0, f.stream.renderCacheSize, "a highlight change should invalidate cached renders")
+                assertTrue(updated.entireLineStyle?.entireLine == true)
+                assertEquals("an orc appears", updated.text?.text)
+            }
+        }
+
+    // Sound highlights still match and play from the line's plain source text, without rendering an
+    // AnnotatedString for the line.
+    @Test
+    fun soundHighlightPlaysWithoutRenderingCachedContent() =
+        runBlocking {
+            val recorder = RecordingSoundPlayer()
+            val beeper = LiteralHighlight(literal = "orc", matchPartialWord = true, ignoreCase = true, style = null, sound = "beep.wav")
+            withFixture(
+                highlights = MutableStateFlow(HighlightIndex(listOf(beeper))),
+                soundPlayer = recorder,
+            ) { f ->
+                assertTrue(f.stream.hasSoundHighlights)
+                f.stream.appendLine(text("an orc appears"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.drain()
+
+                assertEquals("beep.wav", recorder.awaitFirst())
+                assertEquals(listOf("beep.wav"), recorder.played.toList())
+                assertEquals(0, f.stream.renderCacheSize)
             }
         }
 
