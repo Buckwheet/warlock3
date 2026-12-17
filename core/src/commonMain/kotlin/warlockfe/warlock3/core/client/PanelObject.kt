@@ -39,6 +39,11 @@ sealed class PanelObject {
         override val tooltip: String?,
         val value: Percentage,
         val text: String?,
+        val fieldExp: Long? = null,
+        val maxFieldExp: Long? = null,
+        val exp: Long? = null,
+        val ascensionExp: Long? = null,
+        val untilNext: Long? = null,
     ) : PanelObject()
 
     data class Label(

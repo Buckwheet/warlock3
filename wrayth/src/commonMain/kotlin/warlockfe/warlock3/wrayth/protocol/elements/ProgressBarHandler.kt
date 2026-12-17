@@ -24,6 +24,11 @@ class ProgressBarHandler : BaseElementListener() {
                 topAnchor = element.attributes["anchor_top"],
                 leftAnchor = element.attributes["anchor_left"],
                 tooltip = element.attributes["tooltip"],
+                fieldExp = element.attributes["field_exp"]?.toLongOrNull(),
+                maxFieldExp = element.attributes["max_field_exp"]?.toLongOrNull(),
+                exp = element.attributes["exp"]?.toLongOrNull(),
+                ascensionExp = element.attributes["ascension_exp"]?.toLongOrNull(),
+                untilNext = element.attributes["until_next"]?.toLongOrNull(),
             ),
         )
     }
