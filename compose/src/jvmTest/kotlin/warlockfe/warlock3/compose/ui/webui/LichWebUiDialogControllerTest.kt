@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
@@ -243,37 +244,62 @@ class LichWebUiDialogControllerTest {
         runBlocking {
             val fake = FakeTransport()
             val client = LichWebUiClient { fake }
-            val controller = LichWebUiDialogController(client, this)
+            val dispatcher = QueuedDispatcher()
+            val controllerScope = CoroutineScope(SupervisorJob() + dispatcher)
+            val controller = LichWebUiDialogController(client, controllerScope)
 
             controller.open("ws://example")
             fake.emit(helloJson(pages = listOf("/a")))
-            fake.awaitSentCount(1)
+            dispatcher.runUntil { fake.sent.value.size == 1 && controller.state.value.selectedPageAddress == "/a" }
+            dispatcher.drain()
             assertNull(controller.state.value.activeRender)
 
             controller.dispatchEvent("cid-1", "click", null)
-
-            controller.close()
-            fake.awaitClosed()
+            dispatcher.drain()
             assertEquals(1, fake.decoded().size)
             assertEquals("attach", fake.decoded().single().string("type"))
+
+            controller.close()
+            dispatcher.drain()
+            controllerScope.cancel()
         }
 
     @Test
     fun `auto-attach does not send attach while closed`() =
         runBlocking {
-            val fake = FakeTransport()
-            val client = LichWebUiClient { fake }
-            val controller = LichWebUiDialogController(client, this)
+            val first = FakeTransport()
+            val second = FakeTransport()
+            val transports = mutableListOf(first, second)
+            val client = LichWebUiClient { transports.removeAt(0) }
+            val dispatcher = QueuedDispatcher()
+            val controllerScope = CoroutineScope(SupervisorJob() + dispatcher)
+            val controller = LichWebUiDialogController(client, controllerScope)
 
-            client.connect(this, "ws://example")
-            fake.emit(helloJson(pages = listOf("/a")))
-            withTimeout(5_000) {
-                client.pages.first { pages -> pages.map { it.address } == listOf("/a") }
+            controller.open("ws://example")
+            first.emit(helloJson(pages = emptyList()))
+            dispatcher.runUntil {
+                controller.state.value.connectionState is LichWebUiConnectionState.Connected &&
+                    controller.state.value.pages
+                        .isEmpty()
             }
-            // Give the controller's observer a chance to act if it were running.
+            dispatcher.drain()
+
             controller.close()
-            fake.awaitClosed()
-            assertTrue(fake.sent.value.isEmpty())
+            dispatcher.drain()
+            assertTrue(first.closed.value)
+
+            client.connect(controllerScope, "ws://example-2")
+            second.emit(helloJson(pages = listOf("/a")))
+            dispatcher.runUntil { client.pages.value.map { it.address } == listOf("/a") }
+            dispatcher.drain()
+
+            assertFalse(controller.state.value.isOpen)
+            assertNull(controller.state.value.selectedPageAddress)
+            assertTrue(second.sent.value.isEmpty())
+
+            controllerScope.launch { client.disconnect() }
+            dispatcher.drain()
+            controllerScope.cancel()
         }
 
     @Test
@@ -281,18 +307,25 @@ class LichWebUiDialogControllerTest {
         runBlocking {
             val fake = FakeTransport()
             val client = LichWebUiClient { fake }
-            val controller = LichWebUiDialogController(client, this)
+            val dispatcher = QueuedDispatcher()
+            val controllerScope = CoroutineScope(SupervisorJob() + dispatcher)
+            val controller = LichWebUiDialogController(client, controllerScope)
 
             controller.open("ws://example")
             fake.emit(helloJson(pages = emptyList()))
-            controller.awaitState {
-                it.connectionState is LichWebUiConnectionState.Connected && it.pages.isEmpty()
+            dispatcher.runUntil {
+                controller.state.value.connectionState is LichWebUiConnectionState.Connected &&
+                    controller.state.value.pages
+                        .isEmpty()
             }
+            dispatcher.drain()
             assertNull(controller.state.value.selectedPageAddress)
+            assertTrue(fake.sent.value.isEmpty())
 
             controller.close()
-            fake.awaitClosed()
+            dispatcher.drain()
             assertTrue(fake.sent.value.isEmpty())
+            controllerScope.cancel()
         }
 
     @Test
@@ -337,16 +370,22 @@ class LichWebUiDialogControllerTest {
         runBlocking {
             val fake = FakeTransport()
             val client = LichWebUiClient { fake }
-            val controller = LichWebUiDialogController(client, this)
+            val dispatcher = QueuedDispatcher()
+            val controllerScope = CoroutineScope(SupervisorJob() + dispatcher)
+            val controller = LichWebUiDialogController(client, controllerScope)
 
             controller.open("ws://example")
             fake.emit(helloJson(pages = listOf("/a", "/b")))
-            fake.awaitSentCount(1)
-            assertEquals("/a", controller.state.value.selectedPageAddress)
+            dispatcher.runUntil { fake.sent.value.size == 1 && controller.state.value.selectedPageAddress == "/a" }
+            dispatcher.drain()
 
             controller.selectPage("/a")
+            dispatcher.drain()
+            assertEquals(1, fake.decoded().size)
+
             controller.selectPage("/b")
-            fake.awaitSentCount(2)
+            dispatcher.runUntil { fake.sent.value.size == 2 && controller.state.value.selectedPageAddress == "/b" }
+            dispatcher.drain()
 
             val frames = fake.decoded()
             assertEquals(2, frames.size)
@@ -354,7 +393,8 @@ class LichWebUiDialogControllerTest {
             assertEquals("/b", frames[1].string("page"))
 
             controller.close()
-            fake.awaitClosed()
+            dispatcher.drain()
+            controllerScope.cancel()
         }
 
     @Test
@@ -601,6 +641,72 @@ class LichWebUiDialogControllerTest {
             assertTrue(fake.sent.value.isEmpty())
             assertTrue(client.connectionState.value is LichWebUiConnectionState.Disconnected)
             controllerScope.cancel()
+        }
+
+    @Test
+    fun `reopen with empty page list on multithreaded scope does not attach stale page`() =
+        runBlocking {
+            repeat(20) { iteration ->
+                val first = FakeTransport()
+                val second = FakeTransport()
+                val transports = mutableListOf(first, second)
+                val client = LichWebUiClient { transports.removeAt(0) }
+                val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                val controller = LichWebUiDialogController(client, controllerScope)
+                try {
+                    controller.open("ws://first-$iteration")
+                    first.emit(helloJson(pages = listOf("/a", "/b")))
+                    first.awaitSentCount(1)
+                    controller.awaitState {
+                        it.connectionState is LichWebUiConnectionState.Connected &&
+                            it.selectedPageAddress == "/a"
+                    }
+
+                    controller.open("ws://second-$iteration")
+                    second.emit(helloJson(pages = emptyList()))
+                    second.emit("""{"type":"refusal","reason":"probe-$iteration","message":"probe"}""")
+                    controller.awaitState {
+                        it.connectionState is LichWebUiConnectionState.Connected &&
+                            it.pages.isEmpty() &&
+                            it.lastRefusal?.reason == "probe-$iteration"
+                    }
+
+                    assertNull(controller.state.value.selectedPageAddress)
+                    assertTrue(second.sent.value.isEmpty())
+
+                    controller.close()
+                    second.awaitClosed()
+                    first.awaitClosed()
+                    controller.awaitState { it.connectionState is LichWebUiConnectionState.Disconnected }
+                } finally {
+                    controllerScope.cancel()
+                }
+            }
+        }
+
+    @Test
+    fun `close racing with auto-attach never restores selection on closed dialog`() =
+        runBlocking {
+            repeat(20) { iteration ->
+                val fake = FakeTransport()
+                val client = LichWebUiClient { fake }
+                val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                val controller = LichWebUiDialogController(client, controllerScope)
+                try {
+                    controller.open("ws://race-$iteration")
+                    fake.emit(helloJson(pages = listOf("/a", "/b")))
+                    withTimeout(5_000) {
+                        client.connectionState.first { it is LichWebUiConnectionState.Connected }
+                    }
+                    controller.close()
+                    fake.awaitClosed()
+                    controller.awaitState { it.connectionState is LichWebUiConnectionState.Disconnected }
+                    assertFalse(controller.state.value.isOpen)
+                    assertNull(controller.state.value.selectedPageAddress)
+                } finally {
+                    controllerScope.cancel()
+                }
+            }
         }
 
     private fun helloJson(pages: List<String>): String {
