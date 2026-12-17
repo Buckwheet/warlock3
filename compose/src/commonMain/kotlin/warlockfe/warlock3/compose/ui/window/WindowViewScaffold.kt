@@ -291,6 +291,8 @@ private fun WindowViewContent(
                 serialAt = { lines.getOrNull(it)?.serialNumber },
             )
         }
+    var keyModulus by remember { mutableStateOf(lazyItemKeyModulus(lines.serialSpan())) }
+    keyModulus = nextKeyModulus(keyModulus, lines.serialSpan(), rowPins.dragging)
 
     Box(
         modifier.fillMaxSize().onPress(PointerEventPass.Initial) { event ->
@@ -395,7 +397,6 @@ private fun WindowViewContent(
                         // ever-increasing serials retained an entry per line displayed - ~45k a
                         // minute under a heavy stream. Keys only have to be unique among the rows
                         // present at once; see [lazyItemKeyModulus].
-                        val keyModulus = lazyItemKeyModulus(lines.serialSpan())
                         items(
                             count = lines.size,
                             key = { index -> lines[index].serialNumber % keyModulus },
@@ -713,3 +714,15 @@ internal fun lazyItemKeyModulus(serialSpan: Long): Long {
 
 // Comfortably above the default scrollback, so the common case never re-keys after warmup.
 private const val MIN_LAZY_ITEM_KEY_MODULUS = 4096L
+
+/**
+ * The modulus to key the lazy list with now, given the one it was keyed with before. While the user
+ * is dragging a selection, holding a modulus that still exceeds the current span avoids re-keying
+ * every row mid-gesture; a span that catches up forces the growth anyway, since keys must stay
+ * distinct among the rows present at once.
+ */
+internal fun nextKeyModulus(
+    currentModulus: Long,
+    serialSpan: Long,
+    dragging: Boolean,
+): Long = if (dragging && currentModulus > serialSpan) currentModulus else lazyItemKeyModulus(serialSpan)

@@ -1,6 +1,7 @@
 import warlockfe.warlock3.compose.ui.window.StreamLine
 import warlockfe.warlock3.compose.ui.window.StreamTextLine
 import warlockfe.warlock3.compose.ui.window.lazyItemKeyModulus
+import warlockfe.warlock3.compose.ui.window.nextKeyModulus
 import warlockfe.warlock3.compose.ui.window.serialSpan
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -76,6 +77,31 @@ class LazyItemKeyTest {
                 "buffer of $bufferSize produced ${keys.size} distinct keys at modulus $modulus",
             )
         }
+    }
+
+    // Dragging a selection holds the modulus it started with, so rows are not re-keyed mid-gesture.
+    @Test
+    fun modulusIsFrozenWhileDraggingWhenStillSafe() {
+        assertEquals(4_096L, nextKeyModulus(currentModulus = 4_096L, serialSpan = 2_048L, dragging = true))
+        // The modulus would otherwise jump at this span.
+        assertEquals(8_192L, lazyItemKeyModulus(2_048L))
+    }
+
+    // Freezing never allows a key collision: a span that reaches the modulus forces growth.
+    @Test
+    fun modulusGrowsWhileDraggingWhenSpanCatchesUp() {
+        assertEquals(
+            lazyItemKeyModulus(4_096L),
+            nextKeyModulus(currentModulus = 4_096L, serialSpan = 4_096L, dragging = true),
+        )
+        val grown = nextKeyModulus(currentModulus = 4_096L, serialSpan = 4_096L, dragging = true)
+        assertTrue(grown > 4_096L, "modulus $grown must exceed span 4,096 even while dragging")
+    }
+
+    // Once the drag ends, the modulus follows the span normally.
+    @Test
+    fun modulusUpdatesNormallyWhenNotDragging() {
+        assertEquals(8_192L, nextKeyModulus(currentModulus = 4_096L, serialSpan = 2_048L, dragging = false))
     }
 
     // Keys have to be reused once a line is gone - that reuse is what bounds the cache.
