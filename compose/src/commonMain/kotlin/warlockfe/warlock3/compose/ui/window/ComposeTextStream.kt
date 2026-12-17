@@ -31,6 +31,7 @@ import warlockfe.warlock3.core.client.WarlockAction
 import warlockfe.warlock3.core.text.FontConfig
 import warlockfe.warlock3.core.text.StyleLayer
 import warlockfe.warlock3.core.text.StyledString
+import warlockfe.warlock3.core.text.StyledStringSubstring
 import warlockfe.warlock3.core.text.StyledStringVariable
 import warlockfe.warlock3.core.text.flattenStyles
 import warlockfe.warlock3.core.util.SoundPlayer
@@ -48,9 +49,9 @@ import kotlin.time.TimeSource
 class ComposeTextStream(
     override val id: String,
     private var maxLines: Int,
-    private var markLinks: Boolean,
+    @Volatile private var markLinks: Boolean,
     private var showImages: Boolean,
-    private var showTimestamps: Boolean,
+    @Volatile private var showTimestamps: Boolean,
     private var suppressPrompts: Boolean,
     private val highlights: StateFlow<HighlightIndex>,
     private val names: StateFlow<List<ViewHighlight>>,
@@ -89,7 +90,21 @@ class ComposeTextStream(
     // compacted once the dropped prefix grows large, amortizing that to O(1) per line.
     private var displayBacking: PersistentList<StreamLine> = persistentListOf()
     private var displayStart: Int = 0
-    private val components = mutableMapOf<String, StyledString>()
+
+    // Immutable snapshot replaced on each update: line rendering now runs on the UI thread (on a
+    // cache miss), so it must not walk a map the work queue is mutating.
+    @Volatile private var components: Map<String, StyledString> = emptyMap()
+
+    // Lazily rendered line content, keyed by a per-line-version token so a replaced line (partial
+    // update or component refresh) cannot reuse a stale entry. Guarded by [renderLock] because
+    // [LineRenderCache] mutates its access-ordered map on reads while the work queue clears it.
+    // Only brief map operations run under the lock; rendering happens outside it.
+    private val renderCache = LineRenderCache<Any, StreamLineContent>()
+    private val renderLock = RenderLock()
+
+    // Bumped whenever [renderCache] is invalidated, so a render that started before a styling change
+    // does not insert its now-stale result back into the cache. Guarded by [renderLock].
+    private var renderGeneration = 0L
 
     private var nextSerialNumber = 0L
     private var removedLines = 0L
@@ -98,7 +113,7 @@ class ComposeTextStream(
     // queue coalesces this into a single publish per drain batch (see publishLines/flush).
     private var pendingPublish = false
 
-    private var applyStyling: Boolean = true
+    @Volatile private var applyStyling: Boolean = true
 
     // The HighlightIndex that [hasSoundHighlights] was computed from, so an append that reaches the
     // work queue before the highlights collector's rerender still checks the current index instead
@@ -114,6 +129,17 @@ class ComposeTextStream(
 
     // Observational test seam: invoked when playSound scans the highlight list.
     @Volatile internal var onSoundScan: (() -> Unit)? = null
+
+    /** Number of lazily rendered line contents currently cached. */
+    internal val renderCacheSize: Int
+        get() = renderLock.withLock { renderCache.size }
+
+    private fun invalidateRenderCache() {
+        renderLock.withLock {
+            renderGeneration++
+            renderCache.clear()
+        }
+    }
 
     // Must be called on the work queue (or during construction).
     private fun refreshSoundHighlights(index: HighlightIndex) {
@@ -221,7 +247,8 @@ class ComposeTextStream(
             finishedLines.clear()
             partialLine = null
             componentLocations.clear()
-            components.clear()
+            components = emptyMap()
+            invalidateRenderCache()
             // Serial numbers deliberately keep counting. They are how the view tells a line that is
             // gone from a different line: a restart would put a fresh line below rows still
             // composed from the old buffer, which is what the selection clear and the height cache
@@ -262,7 +289,7 @@ class ComposeTextStream(
         val highlightIndex = highlights.value
         refreshSoundHighlights(highlightIndex)
         if (hasSoundHighlights) {
-            line.text?.let { playSound(it.text, highlightIndex) }
+            playSound(line.plainText, highlightIndex)
         }
         appendLineToView(line)
     }
@@ -386,7 +413,7 @@ class ComposeTextStream(
         name: String,
         value: StyledString,
     ) {
-        components[name] = value
+        components = components + (name to value)
         // A component can appear on many lines; re-render them all, then publish once instead
         // of emitting a fresh snapshot per affected line.
         var change = ViewChange.NONE
@@ -406,6 +433,7 @@ class ComposeTextStream(
     // no cached source (null) and are kept as-is. cacheLines and finishedLines are index-parallel, so
     // a serial-preserving in-place rebuild is enough.
     private fun rerenderAllLines() {
+        invalidateRenderCache()
         for (i in finishedLines.indices) {
             val cachedLine = cacheLines[i] ?: continue
             val serialNumber = finishedLines[i].serialNumber
@@ -579,11 +607,57 @@ class ComposeTextStream(
     private fun cachedLineToStreamLine(
         cachedLine: CachedLine,
         serialNumber: Long,
-    ): StreamTextLine =
-        cachedLine.toStreamLine(
+    ): StreamTextLine {
+        // A token per rebuilt line version: replacing a line (partial update, component refresh,
+        // or a full re-render) gets a fresh key so it never observes the outgoing line's cached
+        // content. The publication generation binds this line's cache eligibility to the cache
+        // lifetime it was published into: after an invalidation, a reader still holding an older
+        // line must neither read nor refill the cache.
+        val renderKey = Any()
+        val publishedGeneration = renderLock.withLock { renderGeneration }
+        return StreamTextLine(
+            contentProvider = { renderLineContent(renderKey, cachedLine, serialNumber, publishedGeneration) },
+            plainTextProvider = { plainTextOf(cachedLine) },
+            serialNumber = serialNumber,
+            showWhenClosed = cachedLine.showWhenClosed,
+            isPrompt = cachedLine.isPrompt,
+        )
+    }
+
+    private fun renderLineContent(
+        renderKey: Any,
+        cachedLine: CachedLine,
+        serialNumber: Long,
+        publishedGeneration: Long,
+    ): StreamLineContent {
+        val cached =
+            renderLock.withLock {
+                if (renderGeneration == publishedGeneration) renderCache.get(renderKey) else null
+            }
+        if (cached != null) return cached
+        // Render outside the lock: a miss can run regex matching and slow-line diagnostics, and
+        // holding a spin lock through it would stall a concurrent clear.
+        val rendered = renderCachedLine(cachedLine, serialNumber)
+        renderLock.withLock {
+            // Only cache while the cache is still the one this line was published into: a styling
+            // change that invalidated it mid-render must not receive this stale result.
+            if (renderGeneration == publishedGeneration) {
+                renderCache.put(renderKey, rendered)
+            }
+        }
+        return rendered
+    }
+
+    private fun renderCachedLine(
+        cachedLine: CachedLine,
+        serialNumber: Long,
+    ): StreamLineContent =
+        cachedLine.text.renderStreamLineContent(
             streamName = id,
             showTimestamp = showTimestamps,
+            ignoreWhenBlank = cachedLine.ignoreWhenBlank,
             serialNumber = serialNumber,
+            timestamp = cachedLine.timestamp,
             highlightIndex = highlights.value,
             alterations = alterations.value,
             presets = presets.value,
@@ -595,6 +669,11 @@ class ComposeTextStream(
             markLinks = markLinks,
             applyStyling = applyStyling,
         )
+
+    private fun plainTextOf(cachedLine: CachedLine): String =
+        // Source text only: the generated timestamp is display-only, so whole-line filters and
+        // anchored sound highlights match the line's actual content whether or not it is shown.
+        cachedLine.text.resolvePlainText(components)
 
     private fun playSound(
         line: String,
@@ -624,7 +703,9 @@ class ComposeTextStream(
         get() = componentLocations.values.sumOf { it.size }
 
     fun setMarkLinks(markLinks: Boolean) {
+        if (this.markLinks == markLinks) return
         this.markLinks = markLinks
+        scheduleRerender()
     }
 
     fun setShowImages(showImages: Boolean) {
@@ -658,7 +739,7 @@ class ComposeTextStream(
             !lineIsIgnored(line)
 
     private fun lineMatchesName(line: StreamLine): Boolean {
-        val text = (line as? StreamTextLine)?.text?.text ?: return false
+        val text = (line as? StreamTextLine)?.plainText ?: return false
         if (text.isEmpty()) return false
         return names.value.any { it.containsMatchIn(text) }
     }
@@ -669,16 +750,31 @@ class ComposeTextStream(
     private fun lineIsIgnored(line: StreamLine): Boolean {
         val active = ignores.value
         if (active.isEmpty()) return false
-        val text = (line as? StreamTextLine)?.text?.text ?: return false
+        val text = (line as? StreamTextLine)?.plainText ?: return false
         return active.any { it.matches(text) }
     }
 
     override fun showTimestamps(value: Boolean) {
+        if (showTimestamps == value) return
         showTimestamps = value
+        scheduleRerender()
     }
 
     override fun setApplyStyling(value: Boolean) {
+        if (applyStyling == value) return
         applyStyling = value
+        scheduleRerender()
+    }
+
+    // Re-run the buffer through the current render settings on the work queue. Used by the render
+    // settings (timestamps, link marking, styling) that are baked into rendered lines, exactly like
+    // presets/highlights/alterations. Callable from any thread.
+    private fun scheduleRerender() {
+        scope.launch {
+            workQueue.submit("rerender") {
+                rerenderAllLines()
+            }
+        }
     }
 
     override fun setNameFilter(value: Boolean) {
@@ -813,9 +909,53 @@ internal fun StyledString.toStreamLineWithObserver(
     applyStyling: Boolean,
     onHighlighted: ((AnnotatedString) -> Unit)? = null,
 ): StreamTextLine {
+    val content =
+        renderStreamLineContent(
+            streamName = streamName,
+            showTimestamp = showTimestamp,
+            ignoreWhenBlank = ignoreWhenBlank,
+            serialNumber = serialNumber,
+            timestamp = timestamp,
+            highlightIndex = highlightIndex,
+            alterations = alterations,
+            presets = presets,
+            monoFont = monoFont,
+            components = components,
+            actionHandler = actionHandler,
+            markLinks = markLinks,
+            applyStyling = applyStyling,
+            onHighlighted = onHighlighted,
+        )
+    return StreamTextLine(
+        text = content.text,
+        entireLineStyle = content.entireLineStyle,
+        serialNumber = serialNumber,
+        showWhenClosed = showWhenClosed,
+        isPrompt = isPrompt,
+    )
+}
+
+// Runs the full per-line transform and returns the rendered content (annotated text + entire-line
+// style) without binding it to a stream line, so the stream can compute it lazily on a cache miss.
+internal fun StyledString.renderStreamLineContent(
+    streamName: String,
+    showTimestamp: Boolean,
+    ignoreWhenBlank: Boolean,
+    serialNumber: Long,
+    timestamp: Instant,
+    highlightIndex: HighlightIndex,
+    alterations: List<CompiledAlteration>,
+    presets: Map<String, StyleLayer>,
+    monoFont: FontConfig?,
+    components: Map<String, StyledString>,
+    actionHandler: (WarlockAction) -> Unit,
+    markLinks: Boolean,
+    applyStyling: Boolean,
+    onHighlighted: ((AnnotatedString) -> Unit)? = null,
+): StreamLineContent {
     val source = this
 
-    // Runs the full per-line transform once and returns the line plus a per-stage timing breakdown.
+    // Runs the full per-line transform once and returns the content plus a per-stage timing breakdown.
     fun render(observer: ((AnnotatedString) -> Unit)?): RenderedLine {
         val t0 = TimeSource.Monotonic.markNow()
         val text =
@@ -867,8 +1007,8 @@ internal fun StyledString.toStreamLineWithObserver(
         val componentLineStyles = getEntireLineStyles(variables = components, styleMap = presets)
         val hasEntireLineStyles = highlightedLineStyles.isNotEmpty() || componentLineStyles.isNotEmpty()
         val lineStyle = if (hasEntireLineStyles) flattenStyles(highlightedLineStyles + componentLineStyles) else null
-        val line =
-            StreamTextLine(
+        val content =
+            StreamLineContent(
                 text =
                     highlightedResult?.let { result ->
                         lineStyle?.toSpanStyle(monoFont)?.let { style ->
@@ -879,13 +1019,10 @@ internal fun StyledString.toStreamLineWithObserver(
                         } ?: result.text
                     },
                 entireLineStyle = lineStyle,
-                serialNumber = serialNumber,
-                showWhenClosed = showWhenClosed,
-                isPrompt = isPrompt,
             )
         val tEnd = TimeSource.Monotonic.markNow()
         return RenderedLine(
-            line = line,
+            content = content,
             total = tEnd - t0,
             annotate = tAnnotated - t0,
             alter = tAltered - tAnnotated,
@@ -913,7 +1050,7 @@ internal fun StyledString.toStreamLineWithObserver(
             )
         }
     }
-    return rendered.line
+    return rendered.content
 }
 
 // Warn about a reproducibly slow line with a per-stage timing breakdown and the inputs that drive the
@@ -935,11 +1072,11 @@ private fun logSlowLine(
     // How many of the highlights the index actually checked this line (the rest were excluded by
     // probe token). Separates real highlight-matching cost from the total, which on word-rich lines
     // pulls more candidates than a short line does.
-    val candidates = highlightIndex.candidateCount(wordTokensOf(first.line.text?.text ?: ""))
+    val candidates = highlightIndex.candidateCount(wordTokensOf(first.content.text?.text ?: ""))
     streamLineLogger.w {
         val before = source.toText().take(200).replace("\n", "\\n")
         val after =
-            first.line.text
+            first.content.text
                 ?.text
                 ?.take(200)
                 ?.replace("\n", "\\n") ?: "<filtered>"
@@ -959,9 +1096,9 @@ private fun logSlowLine(
     }
 }
 
-// A rendered stream line plus the per-stage timing of the transform that produced it.
+// A rendered line's content plus the per-stage timing of the transform that produced it.
 private class RenderedLine(
-    val line: StreamTextLine,
+    val content: StreamLineContent,
     val total: Duration,
     val annotate: Duration,
     val alter: Duration,
@@ -969,6 +1106,22 @@ private class RenderedLine(
     val highlight: Duration,
     val build: Duration,
 )
+
+// Plain text for filtering and sound matching: component variables substituted, styles ignored.
+private fun StyledString.resolvePlainText(components: Map<String, StyledString>): String {
+    val builder = StringBuilder()
+
+    fun append(source: StyledString) {
+        source.substrings.forEach { leaf ->
+            when (leaf) {
+                is StyledStringSubstring -> builder.append(leaf.text)
+                is StyledStringVariable -> components[leaf.name]?.let(::append)
+            }
+        }
+    }
+    append(this)
+    return builder.toString()
+}
 
 private fun AnnotatedString.alter(
     alterations: List<CompiledAlteration>,
