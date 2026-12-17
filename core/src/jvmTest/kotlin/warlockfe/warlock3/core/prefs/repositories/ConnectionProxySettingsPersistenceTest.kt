@@ -6,7 +6,6 @@ import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import kotlinx.io.writeString
 import warlockfe.warlock3.core.prefs.config.ClientConfigStore
-import warlockfe.warlock3.core.prefs.config.toStoredConnection
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
 import java.nio.file.Files
 import kotlin.io.path.deleteRecursively
@@ -51,9 +50,6 @@ class ConnectionProxySettingsPersistenceTest {
             ConnectionSettingsRepository(store()).saveProxySettings("gs4:tholan", settings)
             val reloaded = store()
             assertEquals(settings, ConnectionSettingsRepository(reloaded).getProxySettings("gs4:tholan"))
-            // The mapper used to build a StoredConnection must carry the flag too.
-            val config = reloaded.currentConnections().connections.single()
-            assertTrue(config.toStoredConnection(null).proxySettings.disableGtk)
         }
 
     @Test

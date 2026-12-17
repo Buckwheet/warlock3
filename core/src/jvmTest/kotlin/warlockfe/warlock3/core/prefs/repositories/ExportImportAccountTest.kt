@@ -124,27 +124,12 @@ class ExportImportAccountTest {
     @Test
     fun importDefaultsDisableGtkToFalseWhenOmitted() =
         runBlocking {
-            val export =
-                WarlockExport(
-                    characters = emptyList(),
-                    connections =
-                        listOf(
-                            ConnectionExport(
-                                id = "gs4:tholan",
-                                name = "Tholan",
-                                username = "tholan",
-                                gameCode = "GS4",
-                                character = "Tholan",
-                                settings = mapOf("proxyEnabled" to "true", "proxyLaunchCommand" to "lich"),
-                            ),
-                        ),
-                    settings = emptyMap(),
-                )
+            val export = exportWithConnections("tholan")
             val targetDir = Path(dir, "target")
             fs.createDirectories(targetDir)
             newRepository(loadedStore(targetDir.toString())).importFull(export, resolutions = emptyMap())
 
-            val imported = ConnectionSettingsRepository(loadedStore(targetDir.toString())).getProxySettings("gs4:tholan")
+            val imported = ConnectionSettingsRepository(loadedStore(targetDir.toString())).getProxySettings("gs4:char0")
             assertTrue(imported.enabled)
             assertEquals("lich", imported.launchCommand)
             assertFalse(imported.disableGtk)
@@ -174,7 +159,7 @@ class ExportImportAccountTest {
                         username = username,
                         gameCode = "GS4",
                         character = "Char$index",
-                        settings = emptyMap(),
+                        settings = mapOf("proxyEnabled" to "true", "proxyLaunchCommand" to "lich"),
                     )
                 },
             settings = emptyMap(),
