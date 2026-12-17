@@ -537,7 +537,7 @@ private fun WindowViewContent(
     var sticky by remember { mutableStateOf(true) }
     val lastSerial = lines.lastOrNull()?.serialNumber
     LaunchedEffect(lastSerial) {
-        if (lastSerial != null && sticky && activeFind == null) {
+        if (lastSerial != null && shouldFollowLatest(sticky = sticky, hasActiveFind = activeFind != null, dragging = rowPins.dragging)) {
             lines.lastIndex.takeIf { it > -1 }?.let { index ->
                 scrollState.scrollToItem(index)
             }
@@ -553,6 +553,16 @@ private fun WindowViewContent(
         }
     }
 }
+
+/**
+ * Whether newly-arriving text should scroll to the latest line. Paused while a find is active or
+ * while a selection drag is in progress, so neither gets yanked away from what was chosen.
+ */
+internal fun shouldFollowLatest(
+    sticky: Boolean,
+    hasActiveFind: Boolean,
+    dragging: Boolean,
+): Boolean = sticky && !hasActiveFind && !dragging
 
 /** The story window menu's item keys in order. Copy needs [hasActions] and a selection; Select all needs [hasActions]. */
 internal fun storyWindowMenuItemKeys(
