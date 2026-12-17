@@ -64,7 +64,12 @@ fun LichWebUiDialogContent(
             BasicText(text = "Lich WebUI")
             BasicText(
                 text = state.connectionState.statusLabel(),
-                modifier = Modifier.weight(1f),
+                modifier =
+                    Modifier
+                        .weight(1f)
+                        .background(Color(0xFFD6E4F0))
+                        .border(1.dp, Color(0xFF7A9CC6))
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
             )
             Box(
                 modifier =
