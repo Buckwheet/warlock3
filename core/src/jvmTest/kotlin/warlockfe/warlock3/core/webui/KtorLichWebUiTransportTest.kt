@@ -6,6 +6,7 @@ import io.ktor.websocket.WebSocketSession
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.channels.SendChannel
@@ -25,7 +26,7 @@ class KtorLichWebUiTransportTest {
     ) : WebSocketSession {
         val incomingChannel = Channel<Frame>(Channel.UNLIMITED)
         val outgoingChannel = Channel<Frame>(Channel.UNLIMITED)
-        private val job = Job()
+        val job = Job()
 
         override val coroutineContext: CoroutineContext
             get() = job
@@ -130,6 +131,43 @@ class KtorLichWebUiTransportTest {
             val frame = withTimeout(5_000) { stored.receive() }
             assertIs<Frame.Close>(frame)
             closeJob.join()
+            transport.close()
+            assertTrue(stored.tryReceive().isFailure)
+        }
+
+    @Test
+    fun closeTimesOutBlockedSendAndCancelsSessionAndRequest() =
+        runBlocking {
+            val sendStarted = CompletableDeferred<Unit>()
+            val sendReleased = CompletableDeferred<Unit>()
+            val stored = Channel<Frame>(Channel.UNLIMITED)
+            val outgoing =
+                object : SendChannel<Frame> by stored {
+                    override suspend fun send(element: Frame) {
+                        sendStarted.complete(Unit)
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            sendReleased.complete(Unit)
+                        }
+                    }
+                }
+            val session = FakeWebSocketSession(outgoingOverride = outgoing)
+            val requestJob = Job()
+            val transport =
+                KtorLichWebUiTransport(
+                    session = session,
+                    requestContext = requestJob,
+                    closeTimeoutMillis = 100,
+                )
+
+            val closeJob = launch { transport.close() }
+            withTimeout(5_000) { sendStarted.await() }
+            withTimeout(5_000) { closeJob.join() }
+
+            assertTrue(sendReleased.isCompleted)
+            assertTrue(requestJob.isCancelled)
+            assertTrue(session.job.isCancelled)
             transport.close()
             assertTrue(stored.tryReceive().isFailure)
         }

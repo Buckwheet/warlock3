@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * A [LichWebUiTransport] that carries Lich WebUI messages over a WebSocket connection.
@@ -28,6 +29,8 @@ import kotlinx.coroutines.withContext
  */
 class KtorLichWebUiTransport internal constructor(
     private val session: WebSocketSession,
+    private val requestContext: Job? = null,
+    private val closeTimeoutMillis: Long = CLOSE_TIMEOUT_MILLIS,
 ) : LichWebUiTransport {
     private val closeMutex = Mutex()
     private var closed = false
@@ -48,17 +51,27 @@ class KtorLichWebUiTransport internal constructor(
     override suspend fun close() {
         // Claiming the close and sending the close frame must not be interrupted by caller
         // cancellation: Ktor swallows a failed send, and marking the transport closed would stop
-        // any later call from retrying.
+        // any later call from retrying. The timeout still bounds the shielded network I/O, so a
+        // peer that stops reading cannot make close (or the next close waiting on the mutex) hang.
         withContext(NonCancellable) {
             closeMutex.withLock {
                 if (closed) {
                     return@withLock
                 }
                 closed = true
-                try {
-                    session.close(CloseReason(CloseReason.Codes.NORMAL, ""))
-                } catch (_: Exception) {
-                    // The connection may already be closed; closing is best effort.
+                val graceful =
+                    withTimeoutOrNull(closeTimeoutMillis) {
+                        try {
+                            session.close(CloseReason(CloseReason.Codes.NORMAL, ""))
+                        } catch (_: Exception) {
+                            // The connection may already be closed; closing is best effort.
+                        }
+                        true
+                    }
+                if (graceful == null) {
+                    val reason = CancellationException("Timed out closing WebSocket")
+                    requestContext?.cancel(reason)
+                    session.cancel(reason)
                 }
             }
         }
@@ -95,7 +108,9 @@ class KtorLichWebUiTransport internal constructor(
                 session.cancel(e)
                 throw e
             }
-            return KtorLichWebUiTransport(session)
+            return KtorLichWebUiTransport(session, requestContext)
         }
+
+        private const val CLOSE_TIMEOUT_MILLIS = 5_000L
     }
 }
