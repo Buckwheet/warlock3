@@ -1180,8 +1180,9 @@ class ComposeTextStreamTest {
     @Test
     fun showTimestampsChangeInvalidatesCacheAndRerendersExistingLine() =
         runBlocking {
-            withFixture { f ->
-                f.awaitStylingCollectors()
+            val scheduler = TestCoroutineScheduler()
+            withFixture(dispatcher = StandardTestDispatcher(scheduler)) { f ->
+                scheduler.runCurrent()
                 f.drain()
                 f.stream.appendLine(text("hello"), ignoreWhenBlank = false, showWhenClosed = null)
                 f.drain()
@@ -1192,11 +1193,12 @@ class ComposeTextStreamTest {
                 assertEquals(1, f.stream.renderCacheSize)
 
                 f.stream.showTimestamps(true)
+                scheduler.runCurrent()
+                f.drain()
                 val updated =
-                    f
-                        .awaitLines { lines ->
-                            lines.singleOrNull() !== first
-                        }.single() as StreamTextLine
+                    f.stream.lines.value
+                        .single() as StreamTextLine
+                assertTrue(updated !== first)
                 assertEquals(0, f.stream.renderCacheSize, "a timestamp toggle should invalidate cached renders")
                 assertTrue(updated.text?.text?.startsWith("hello [") == true)
             }
@@ -1207,8 +1209,9 @@ class ComposeTextStreamTest {
     @Test
     fun markLinksChangeInvalidatesCacheAndRerendersExistingLine() =
         runBlocking {
-            withFixture { f ->
-                f.awaitStylingCollectors()
+            val scheduler = TestCoroutineScheduler()
+            withFixture(dispatcher = StandardTestDispatcher(scheduler)) { f ->
+                scheduler.runCurrent()
                 f.drain()
                 f.stream.appendLine(text("visit http://example.com now"), ignoreWhenBlank = false, showWhenClosed = null)
                 f.drain()
@@ -1219,11 +1222,12 @@ class ComposeTextStreamTest {
                 assertEquals(1, f.stream.renderCacheSize)
 
                 f.stream.setMarkLinks(true)
+                scheduler.runCurrent()
+                f.drain()
                 val updated =
-                    f
-                        .awaitLines { lines ->
-                            lines.singleOrNull() !== first
-                        }.single() as StreamTextLine
+                    f.stream.lines.value
+                        .single() as StreamTextLine
+                assertTrue(updated !== first)
                 assertEquals(0, f.stream.renderCacheSize, "a link marking toggle should invalidate cached renders")
                 assertTrue(updated.text!!.getLinkAnnotations(0, updated.text!!.length).isNotEmpty())
             }
@@ -1234,9 +1238,10 @@ class ComposeTextStreamTest {
     @Test
     fun applyStylingChangeInvalidatesCacheAndRerendersExistingLine() =
         runBlocking {
+            val scheduler = TestCoroutineScheduler()
             val alterations = MutableStateFlow(listOf(replaceAlteration(pattern = "world", result = "kotlin")))
-            withFixture(alterations = alterations) { f ->
-                f.awaitStylingCollectors()
+            withFixture(alterations = alterations, dispatcher = StandardTestDispatcher(scheduler)) { f ->
+                scheduler.runCurrent()
                 f.drain()
                 f.stream.appendLine(text("hello world"), ignoreWhenBlank = false, showWhenClosed = null)
                 f.drain()
@@ -1247,11 +1252,12 @@ class ComposeTextStreamTest {
                 assertEquals(1, f.stream.renderCacheSize)
 
                 f.stream.setApplyStyling(false)
+                scheduler.runCurrent()
+                f.drain()
                 val updated =
-                    f
-                        .awaitLines { lines ->
-                            lines.singleOrNull() !== first
-                        }.single() as StreamTextLine
+                    f.stream.lines.value
+                        .single() as StreamTextLine
+                assertTrue(updated !== first)
                 assertEquals(0, f.stream.renderCacheSize, "a styling toggle should invalidate cached renders")
                 assertEquals("hello world", updated.text?.text)
             }
