@@ -3,8 +3,11 @@ package warlockfe.warlock3.compose.ui.webui
 import androidx.compose.foundation.layout.Column
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.runComposeUiTest
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
@@ -71,10 +74,15 @@ class LichWebUiRendererTest {
             onNodeWithText("Press me").performClick()
             onNodeWithText("Enabled").performClick()
 
+            onNode(hasSetTextAction() and hasText("Alice"))
+                .assertIsDisplayed()
+                .performTextReplacement("Bob")
+
             assertEquals(
                 listOf(
                     Event("btn-1", "click", null),
                     Event("chk-1", "change", JsonPrimitive(true)),
+                    Event("inp-1", "change", JsonPrimitive("Bob")),
                 ),
                 events,
             )
