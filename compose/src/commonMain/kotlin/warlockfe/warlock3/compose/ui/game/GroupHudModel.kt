@@ -73,6 +73,9 @@ fun extractGroupHudMember(
     name: String,
     uberBar: List<PanelObject>,
     miniVitals: List<PanelObject> = emptyList(),
+    injuriesPanel: List<PanelObject> = emptyList(),
+    exprPanel: List<PanelObject> = emptyList(),
+    nativeRoomId: String? = null,
     isLeader: Boolean = false,
     isActive: Boolean = false,
     isDead: Boolean = false,
@@ -107,20 +110,26 @@ fun extractGroupHudMember(
 
     indexObjects(uberBar)
     indexObjects(miniVitals)
+    indexObjects(injuriesPanel)
+    indexObjects(exprPanel)
 
-    fun barBy(vararg keys: String): HudVitalBar? {
+    fun barText(match: PanelObject.ProgressBar): String =
+        match.text
+            ?.trim()
+            .orEmpty()
+            .ifEmpty { "${match.value.value}%" }
+
+    fun progressBarBy(vararg keys: String): PanelObject.ProgressBar? {
         for (k in keys) {
             val match = bars[k] ?: bars.entries.firstOrNull { it.key.contains(k) }?.value
-            if (match != null) {
-                val text =
-                    match.text
-                        ?.trim()
-                        .orEmpty()
-                        .ifEmpty { "${match.value.value}%" }
-                return HudVitalBar(percent = match.value.value.coerceIn(0, 100), text = text)
-            }
+            if (match != null) return match
         }
         return null
+    }
+
+    fun barBy(vararg keys: String): HudVitalBar? {
+        val match = progressBarBy(*keys) ?: return null
+        return HudVitalBar(percent = match.value.value.coerceIn(0, 100), text = barText(match))
     }
 
     fun labelBy(vararg keys: String): String? {
@@ -142,6 +151,29 @@ fun extractGroupHudMember(
         return null
     }
 
+    val mindBar = progressBarBy("ubmind", "mindstate", "mind")
+    val mindStateBar = bars["mindstate"] ?: mindBar
+    val mind =
+        mindBar?.let { m ->
+            val text = barText(m)
+            val fieldExp = mindStateBar?.fieldExp
+            val maxFieldExp = mindStateBar?.maxFieldExp
+            val display =
+                if (fieldExp != null && maxFieldExp != null && '(' !in text) {
+                    "$text ($fieldExp/$maxFieldExp)"
+                } else {
+                    text
+                }
+            HudVitalBar(percent = m.value.value.coerceIn(0, 100), text = display)
+        }
+    val atp =
+        barBy("ubascnext", "ubatp", "atp")
+            ?: mindStateBar?.ascensionExp?.let { axp ->
+                val untilNextAtp = 50_000L - (axp % 50_000L)
+                val percent = (((50_000L - untilNextAtp) * 100L) / 50_000L).toInt().coerceIn(0, 100)
+                HudVitalBar(percent = percent, text = "$untilNextAtp until next ATP")
+            }
+
     return GroupHudMember(
         id = id,
         name = name,
@@ -151,14 +183,14 @@ fun extractGroupHudMember(
         mana = barBy("ubman", "mana", "pbarmana"),
         stamina = barBy("ubsta", "stamina", "pbarstamina"),
         spirit = barBy("ubspi", "spirit", "pbarspirit"),
-        mind = barBy("ubmind", "mindstate", "mind"),
-        room = labelBy("ubroomv", "ubroom", "room"),
+        mind = mind,
+        room = labelBy("ubroomv", "ubroom", "room") ?: nativeRoomId?.let { "u$it" },
         injuries = injuries.distinctBy { it.location },
         todayXp = labelBy("ublogv", "ublog", "ubtodayv", "ubtoday", "today"),
         avgHrXp = labelBy("ubhourv", "ubhour", "ubavgv", "ubavg", "avghr", "avg"),
         pulseXp = labelBy("ublastv", "ublast", "ubpulsev", "ubpulse", "pulse"),
         tp = barBy("ubnext", "ubtp", "nextlvl", "tp"),
-        atp = barBy("ubatp", "atp"),
+        atp = atp,
         silver = labelBy("ubsilv", "ubsil", "silver"),
         bounty = labelBy("ubbountyv", "ubbounty", "bounty"),
         favor = labelBy("ubfavorv", "ubfavor", "favor"),
@@ -180,14 +212,19 @@ private fun cleanLabelValue(raw: String): String? {
     return stripped
 }
 
-private val INJURY_IMAGE_REGEX = Regex("^(Injury|Scar)([1-3])$", RegexOption.IGNORE_CASE)
+private val INJURY_IMAGE_REGEX = Regex("^(Injury|Scar|Nsys)([1-3])$", RegexOption.IGNORE_CASE)
 
 private fun parseInjuryImage(image: PanelObject.Image): HudInjuryBadge? {
     val rawName = image.name?.trim() ?: return null
     val match = INJURY_IMAGE_REGEX.matchEntire(rawName) ?: return null
     val kind = match.groupValues[1].lowercase()
     val rank = match.groupValues[2]
-    val prefix = if (kind == "scar") "S" else "W"
+    val prefix =
+        when (kind) {
+            "scar" -> "S"
+            "nsys" -> "N"
+            else -> "W"
+        }
     val loc =
         image.id
             .removePrefix("ub")

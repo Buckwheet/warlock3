@@ -12,6 +12,9 @@ class GroupHudModelTest {
         id: String,
         pct: Int,
         text: String,
+        fieldExp: Long? = null,
+        maxFieldExp: Long? = null,
+        ascensionExp: Long? = null,
     ) = PanelObject.ProgressBar(
         id = id,
         left = null,
@@ -24,6 +27,9 @@ class GroupHudModelTest {
         tooltip = null,
         value = Percentage(pct),
         text = text,
+        fieldExp = fieldExp,
+        maxFieldExp = maxFieldExp,
+        ascensionExp = ascensionExp,
     )
 
     private fun label(
@@ -175,6 +181,55 @@ class GroupHudModelTest {
         assertEquals(null, member.pulseXp)
         assertEquals(null, member.silver)
         assertEquals(null, member.bounty)
+    }
+
+    @Test
+    fun extractsNativeWraythPanelsWithoutUberBar() {
+        val miniVitals =
+            listOf(
+                bar("health", 95, "180/190"),
+                bar("mana", 70, "350/500"),
+                bar("stamina", 88, "120/136"),
+                bar("spirit", 60, "9/15"),
+                bar(
+                    "mindState",
+                    100,
+                    "clear as a bell",
+                    fieldExp = 1200,
+                    maxFieldExp = 1500,
+                    ascensionExp = 125_000L,
+                ),
+            )
+        val injuriesPanel =
+            listOf(
+                image("head", "Injury2"),
+                image("nsys", "Nsys2"),
+            )
+        val exprPanel = listOf(bar("nextLvlPB", 40, "2365 until next level"))
+
+        val member =
+            extractGroupHudMember(
+                id = "tab-1",
+                name = "Prisym",
+                uberBar = emptyList(),
+                miniVitals = miniVitals,
+                injuriesPanel = injuriesPanel,
+                exprPanel = exprPanel,
+                nativeRoomId = "29881",
+            )
+
+        assertEquals(HudVitalBar(95, "180/190"), member.health)
+        assertEquals(HudVitalBar(70, "350/500"), member.mana)
+        assertEquals(HudVitalBar(88, "120/136"), member.stamina)
+        assertEquals(HudVitalBar(60, "9/15"), member.spirit)
+        assertEquals(HudVitalBar(100, "clear as a bell (1200/1500)"), member.mind)
+        assertEquals("u29881", member.room)
+        assertEquals(
+            listOf(HudInjuryBadge("head", "W2"), HudInjuryBadge("nsys", "N2")),
+            member.injuries,
+        )
+        assertEquals(HudVitalBar(40, "2365 until next level"), member.tp)
+        assertEquals(HudVitalBar(50, "25000 until next ATP"), member.atp)
     }
 
     @Test

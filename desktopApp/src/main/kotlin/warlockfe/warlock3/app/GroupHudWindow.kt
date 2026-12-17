@@ -72,12 +72,18 @@ internal fun GroupHudWindow(
                     val name by source.characterName.collectAsState()
                     val uberBar by remember(source) { source.panelObjects("UberBar") }.collectAsState()
                     val miniVitals by remember(source) { source.panelObjects("minivitals") }.collectAsState()
+                    val injuriesPanel by remember(source) { source.panelObjects("injuries") }.collectAsState()
+                    val exprPanel by remember(source) { source.panelObjects("expr") }.collectAsState()
+                    val nativeRoomId by source.roomId.collectAsState()
                     val indicators by source.indicators.collectAsState()
                     extractGroupHudMember(
                         id = id,
                         name = name?.takeIf { it.isNotBlank() } ?: "Tab ${index + 1}",
                         uberBar = uberBar,
                         miniVitals = miniVitals,
+                        injuriesPanel = injuriesPanel,
+                        exprPanel = exprPanel,
+                        nativeRoomId = nativeRoomId,
                         isLeader = tab === leaderTab,
                         isActive = tab === activeTab,
                         isDead = "dead" in indicators,
