@@ -13,7 +13,8 @@ class LineRenderCache<K, V>(
         require(maxEntries > 0) { "maxEntries must be positive" }
     }
 
-    private val entries = LinkedHashMap<K, V>()
+    @PublishedApi
+    internal val entries = LinkedHashMap<K, V>()
 
     val size: Int
         get() = entries.size
@@ -41,8 +42,10 @@ class LineRenderCache<K, V>(
         key: K,
         compute: () -> V,
     ): V {
-        val cached = get(key)
-        if (cached != null) return cached
+        if (entries.containsKey(key)) {
+            @Suppress("UNCHECKED_CAST")
+            return get(key) as V
+        }
         val value = compute()
         put(key, value)
         return value

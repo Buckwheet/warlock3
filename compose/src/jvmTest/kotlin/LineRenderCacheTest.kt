@@ -55,6 +55,20 @@ class LineRenderCacheTest {
     }
 
     @Test
+    fun getOrPutCachesNullValuesAndSkipsRecompute() {
+        val cache = LineRenderCache<String, String?>()
+        var computations = 0
+        val compute = {
+            computations++
+            null
+        }
+        assertNull(cache.getOrPut("key", compute))
+        assertNull(cache.getOrPut("key", compute))
+        assertEquals(1, computations)
+        assertEquals(1, cache.size)
+    }
+
+    @Test
     fun clearResetsSizeAndForcesRecomputation() {
         val cache = LineRenderCache<String, Int>()
         cache.put("key", 1)
