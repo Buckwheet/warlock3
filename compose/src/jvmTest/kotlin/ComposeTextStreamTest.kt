@@ -512,10 +512,18 @@ class ComposeTextStreamTest {
         runBlocking {
             val recorder = RecordingSoundPlayer()
             val scheduler = TestCoroutineScheduler()
-            // A highlight that matches the line but carries no sound: without the fast path, playSound
-            // would still scan the list for it.
+            // Matches "orc" with no sound; without the guard, playSound would still scan the list.
             val silent = LiteralHighlight(literal = "orc", matchPartialWord = true, ignoreCase = true, style = null, sound = null)
-            val highlightsList = mutableListOf<ViewHighlight>(silent)
+            val reads =
+                java.util.concurrent.atomic
+                    .AtomicInteger(0)
+            val backing = listOf(silent)
+            val highlightsList =
+                object : AbstractList<ViewHighlight>() {
+                    override val size: Int get() = backing.size
+
+                    override fun get(index: Int): ViewHighlight = backing[index].also { reads.incrementAndGet() }
+                }
             withFixture(
                 highlights = MutableStateFlow(HighlightIndex(highlightsList)),
                 soundPlayer = recorder,
@@ -524,17 +532,12 @@ class ComposeTextStreamTest {
                 scheduler.runCurrent()
                 f.drain()
                 assertFalse(f.stream.hasSoundHighlights)
-
-                // Add a sound highlight to the already-published index behind the flag's back: if the
-                // append still scanned the list through playSound, it would play this.
-                highlightsList.add(
-                    LiteralHighlight(literal = "orc", matchPartialWord = true, ignoreCase = true, style = null, sound = "beep.wav"),
-                )
+                reads.set(0)
                 f.stream.appendLine(text("an orc appears"), ignoreWhenBlank = false, showWhenClosed = null)
                 f.drain()
-                // Playback launches on the stream scope, so run its pending tasks after the queue
-                // barrier before asserting none happened.
+                // Run pending playback tasks launched on scope before asserting none occurred.
                 scheduler.runCurrent()
+                assertEquals(0, reads.get())
                 assertTrue(recorder.played.isEmpty())
             }
         }
