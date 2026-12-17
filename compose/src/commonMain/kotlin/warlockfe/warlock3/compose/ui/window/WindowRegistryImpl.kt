@@ -83,9 +83,9 @@ class WindowRegistryImpl(
     private val maxLines =
         settingRepository
             .observeMaxScrollLines()
-            .onEach {
-                streams.load().values.forEach { stream ->
-                    stream.setMaxLines(it)
+            .onEach { configured ->
+                streams.load().forEach { (name, stream) ->
+                    stream.setMaxLines(effectiveMaxScrollLines(name, configured))
                 }
             }.stateIn(
                 scope = scope,
@@ -323,7 +323,7 @@ class WindowRegistryImpl(
         val candidate =
             ComposeTextStream(
                 id = name,
-                maxLines = maxLines.value,
+                maxLines = effectiveMaxScrollLines(name, maxLines.value),
                 highlights = highlights,
                 names = names,
                 ignores = ignores,
@@ -465,3 +465,22 @@ internal fun resolveBaseStyle(
         ),
     )
 }
+
+/**
+ * Secondary streams (`thoughts`, `speech`, `combat`, ...) keep their scrollback far smaller than
+ * the story window: a user scrollback setting applies in full only to `main`, and every other
+ * stream is capped so a character with a dozen streams doesn't hold a dozen full buffers in heap.
+ * A non-positive configured value follows the "no explicit limit" convention used by
+ * [effectiveMaxLines], so secondary streams still fall back to the cap rather than the hard maximum.
+ */
+internal const val SECONDARY_MAX_SCROLL_LINES = 500
+
+internal fun effectiveMaxScrollLines(
+    streamName: String,
+    configuredMaxLines: Int,
+): Int =
+    when {
+        streamName == "main" -> configuredMaxLines
+        configuredMaxLines <= 0 -> SECONDARY_MAX_SCROLL_LINES
+        else -> minOf(configuredMaxLines, SECONDARY_MAX_SCROLL_LINES)
+    }
