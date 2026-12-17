@@ -12,6 +12,9 @@ class GroupHudModelTest {
         id: String,
         pct: Int,
         text: String,
+        fieldExp: Long? = null,
+        maxFieldExp: Long? = null,
+        ascensionExp: Long? = null,
     ) = PanelObject.ProgressBar(
         id = id,
         left = null,
@@ -24,6 +27,9 @@ class GroupHudModelTest {
         tooltip = null,
         value = Percentage(pct),
         text = text,
+        fieldExp = fieldExp,
+        maxFieldExp = maxFieldExp,
+        ascensionExp = ascensionExp,
     )
 
     private fun label(
@@ -175,6 +181,116 @@ class GroupHudModelTest {
         assertEquals(null, member.pulseXp)
         assertEquals(null, member.silver)
         assertEquals(null, member.bounty)
+    }
+
+    private fun extractNative(
+        uberBar: List<PanelObject> = emptyList(),
+        miniVitals: List<PanelObject> = emptyList(),
+        injuriesPanel: List<PanelObject> = emptyList(),
+        exprPanel: List<PanelObject> = emptyList(),
+        nativeRoomId: String? = null,
+    ) = extractGroupHudMember("tab-1", "Prisym", uberBar, miniVitals, injuriesPanel, exprPanel, nativeRoomId)
+
+    @Test
+    fun extractsNativeWraythPanelsWithoutUberBar() {
+        val member =
+            extractNative(
+                miniVitals =
+                    listOf(
+                        bar("health", 95, "180/190"),
+                        bar("mana", 70, "350/500"),
+                        bar("stamina", 88, "120/136"),
+                        bar("spirit", 60, "9/15"),
+                        bar("mindState", 100, "clear as a bell", 1200, 1500, 120_000L),
+                    ),
+                injuriesPanel = listOf(image("head", "Injury2"), image("nsys", "Nsys2")),
+                exprPanel = listOf(bar("nextLvlPB", 40, "2365 until next level")),
+                nativeRoomId = "29881",
+            )
+
+        assertEquals(HudVitalBar(95, "180/190"), member.health)
+        assertEquals(HudVitalBar(70, "350/500"), member.mana)
+        assertEquals(HudVitalBar(88, "120/136"), member.stamina)
+        assertEquals(HudVitalBar(60, "9/15"), member.spirit)
+        assertEquals(HudVitalBar(100, "clear as a bell (1200/1500)"), member.mind)
+        assertEquals("u29881", member.room)
+        assertEquals(listOf(HudInjuryBadge("head", "W2"), HudInjuryBadge("nsys", "N2")), member.injuries)
+        assertEquals(HudVitalBar(40, "2365 until next level"), member.tp)
+        assertEquals(HudVitalBar(40, "30000 until next ATP"), member.atp)
+    }
+
+    @Test
+    fun readsMindStateAndAtpFromExprWhenMiniVitalsLacksIt() {
+        val member =
+            extractNative(
+                miniVitals = listOf(bar("health", 95, "180/190")),
+                exprPanel =
+                    listOf(
+                        bar("mindState", 100, "clear as a bell", 1200, 1500, 120_000L),
+                        bar("nextLvlPB", 40, "2365 until next level"),
+                    ),
+            )
+
+        assertEquals(HudVitalBar(100, "clear as a bell (1200/1500)"), member.mind)
+        assertEquals(HudVitalBar(40, "30000 until next ATP"), member.atp)
+        assertEquals(HudVitalBar(40, "2365 until next level"), member.tp)
+    }
+
+    @Test
+    fun keepsLegacyMindBarSeparateAndPreservesParenthesizedText() {
+        val legacyWins =
+            extractNative(
+                uberBar = listOf(bar("ubmind", 70, "must rest")),
+                miniVitals = listOf(bar("mindState", 100, "saturated", 900, 1000)),
+            )
+        assertEquals(HudVitalBar(70, "must rest"), legacyWins.mind)
+
+        val alreadyParenthesized =
+            extractNative(
+                exprPanel = listOf(bar("mindState", 90, "must rest (1130/1246)", 1200, 1500)),
+            )
+        assertEquals(HudVitalBar(90, "must rest (1130/1246)"), alreadyParenthesized.mind)
+    }
+
+    @Test
+    fun resolvesXpPrecedenceAndExactExprId() {
+        val lookalike = listOf(bar("nextlvlLookalike", 12, "wrong panel"))
+        val exprPanel = listOf(bar("nextLvlPB", 35, "expr next"))
+        assertEquals(HudVitalBar(35, "expr next"), extractNative(uberBar = lookalike, exprPanel = exprPanel).tp)
+        assertEquals(null, extractNative(uberBar = lookalike).tp)
+
+        val mindState = listOf(bar("mindState", 100, "clear as a bell", ascensionExp = 120_000L))
+        val withSpecified =
+            extractNative(
+                uberBar =
+                    listOf(
+                        bar("ubnext", 10, "uber next"),
+                        bar("ubtp", 20, "legacy ub tp"),
+                        bar("ubascnext", 30, "uber ascnext"),
+                        bar("ubatp", 40, "legacy ub atp"),
+                    ),
+                miniVitals = mindState,
+                exprPanel = exprPanel,
+            )
+        assertEquals(HudVitalBar(10, "uber next"), withSpecified.tp)
+        assertEquals(HudVitalBar(30, "uber ascnext"), withSpecified.atp)
+
+        val withLegacyOnly =
+            extractNative(
+                uberBar = listOf(bar("ubtp", 20, "legacy ub tp"), bar("ubatp", 40, "legacy ub atp")),
+                miniVitals = mindState,
+                exprPanel = exprPanel,
+            )
+        assertEquals(HudVitalBar(35, "expr next"), withLegacyOnly.tp)
+        assertEquals(HudVitalBar(40, "30000 until next ATP"), withLegacyOnly.atp)
+    }
+
+    @Test
+    fun comparesRoomIdsRegardlessOfNativePrefix() {
+        assertEquals(false, isRoomMismatch("29881", "u29881"))
+        assertEquals(true, isRoomMismatch("29881", "u29882"))
+        assertEquals(false, isRoomMismatch(null, "u29881"))
+        assertEquals(false, isRoomMismatch("29881", null))
     }
 
     @Test

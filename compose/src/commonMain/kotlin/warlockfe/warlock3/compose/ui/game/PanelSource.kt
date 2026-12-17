@@ -26,9 +26,15 @@ interface PanelSource {
     /** Active character indicators (e.g. `"dead"`). */
     val indicators: StateFlow<Set<String>>
         get() = EMPTY_INDICATORS
+
+    /** The game's id for the room the character is in, from Wrayth's `<nav rm>`. */
+    val roomId: StateFlow<String?>
+        get() = EMPTY_ROOM_ID
 }
 
 private val EMPTY_INDICATORS = MutableStateFlow<Set<String>>(emptySet())
+
+private val EMPTY_ROOM_ID = MutableStateFlow<String?>(null)
 
 /** The name prefix of a window the group mirrors into the leader's dock; never a name the game announces. */
 const val GROUP_MIRROR_PREFIX = "group-uberbar-"

@@ -176,6 +176,7 @@ class GameViewModel(
             )
 
     override val indicators = client.indicators
+    override val roomId: StateFlow<String?> = client.roomId
     val leftHand = client.leftHand
     val rightHand = client.rightHand
     val spellHand = client.spellHand

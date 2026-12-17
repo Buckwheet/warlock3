@@ -73,6 +73,9 @@ fun extractGroupHudMember(
     name: String,
     uberBar: List<PanelObject>,
     miniVitals: List<PanelObject> = emptyList(),
+    injuriesPanel: List<PanelObject> = emptyList(),
+    exprPanel: List<PanelObject> = emptyList(),
+    nativeRoomId: String? = null,
     isLeader: Boolean = false,
     isActive: Boolean = false,
     isDead: Boolean = false,
@@ -86,12 +89,12 @@ fun extractGroupHudMember(
             val key = obj.id.lowercase()
             when (obj) {
                 is PanelObject.ProgressBar -> {
-                    bars.putIfAbsent(key, obj)
+                    bars.getOrPut(key) { obj }
                 }
 
                 is PanelObject.Label -> {
                     val v = obj.value?.trim().orEmpty()
-                    if (v.isNotEmpty()) labels.putIfAbsent(key, v)
+                    if (v.isNotEmpty()) labels.getOrPut(key) { v }
                 }
 
                 is PanelObject.Image -> {
@@ -107,18 +110,13 @@ fun extractGroupHudMember(
 
     indexObjects(uberBar)
     indexObjects(miniVitals)
+    indexObjects(injuriesPanel)
+    indexObjects(exprPanel)
 
     fun barBy(vararg keys: String): HudVitalBar? {
         for (k in keys) {
             val match = bars[k] ?: bars.entries.firstOrNull { it.key.contains(k) }?.value
-            if (match != null) {
-                val text =
-                    match.text
-                        ?.trim()
-                        .orEmpty()
-                        .ifEmpty { "${match.value.value}%" }
-                return HudVitalBar(percent = match.value.value.coerceIn(0, 100), text = text)
-            }
+            if (match != null) return vitalBarOf(match)
         }
         return null
     }
@@ -142,6 +140,12 @@ fun extractGroupHudMember(
         return null
     }
 
+    // Legacy `ubmind` takes precedence; native `mindState` comes from `minivitals` or `expr` alone.
+    val mindStateBar = exactBar(miniVitals, "mindstate") ?: exactBar(exprPanel, "mindstate")
+    val mind = barBy("ubmind") ?: mindStateBar?.let(::mindVitalBar) ?: barBy("mind")
+    val atp = barBy("ubascnext") ?: mindStateBar?.ascensionExp?.let(::ascensionAtpBar) ?: barBy("ubatp", "atp")
+    val tp = barBy("ubnext") ?: exactBar(exprPanel, "nextlvlpb")?.let(::vitalBarOf) ?: barBy("ubtp", "tp")
+
     return GroupHudMember(
         id = id,
         name = name,
@@ -151,14 +155,14 @@ fun extractGroupHudMember(
         mana = barBy("ubman", "mana", "pbarmana"),
         stamina = barBy("ubsta", "stamina", "pbarstamina"),
         spirit = barBy("ubspi", "spirit", "pbarspirit"),
-        mind = barBy("ubmind", "mindstate", "mind"),
-        room = labelBy("ubroomv", "ubroom", "room"),
+        mind = mind,
+        room = labelBy("ubroomv", "ubroom", "room") ?: nativeRoomId?.let { "u$it" },
         injuries = injuries.distinctBy { it.location },
         todayXp = labelBy("ublogv", "ublog", "ubtodayv", "ubtoday", "today"),
         avgHrXp = labelBy("ubhourv", "ubhour", "ubavgv", "ubavg", "avghr", "avg"),
         pulseXp = labelBy("ublastv", "ublast", "ubpulsev", "ubpulse", "pulse"),
-        tp = barBy("ubnext", "ubtp", "nextlvl", "tp"),
-        atp = barBy("ubatp", "atp"),
+        tp = tp,
+        atp = atp,
         silver = labelBy("ubsilv", "ubsil", "silver"),
         bounty = labelBy("ubbountyv", "ubbounty", "bounty"),
         favor = labelBy("ubfavorv", "ubfavor", "favor"),
@@ -180,20 +184,61 @@ private fun cleanLabelValue(raw: String): String? {
     return stripped
 }
 
-private val INJURY_IMAGE_REGEX = Regex("^(Injury|Scar)([1-3])$", RegexOption.IGNORE_CASE)
+private val INJURY_IMAGE_REGEX = Regex("^(Injury|Scar|Nsys)([1-3])$", RegexOption.IGNORE_CASE)
 
 private fun parseInjuryImage(image: PanelObject.Image): HudInjuryBadge? {
     val rawName = image.name?.trim() ?: return null
     val match = INJURY_IMAGE_REGEX.matchEntire(rawName) ?: return null
     val kind = match.groupValues[1].lowercase()
     val rank = match.groupValues[2]
-    val prefix = if (kind == "scar") "S" else "W"
+    val prefix =
+        when (kind) {
+            "scar" -> "S"
+            "nsys" -> "N"
+            else -> "W"
+        }
     val loc =
         image.id
             .removePrefix("ub")
             .removePrefix("inj")
             .ifEmpty { image.id }
     return HudInjuryBadge(location = loc, severity = "$prefix$rank")
+}
+
+private fun exactBar(
+    objects: List<PanelObject>,
+    exactId: String,
+): PanelObject.ProgressBar? =
+    objects.firstNotNullOfOrNull {
+        (it as? PanelObject.ProgressBar)?.takeIf { bar -> bar.id.equals(exactId, ignoreCase = true) }
+    }
+
+private fun vitalBarOf(match: PanelObject.ProgressBar): HudVitalBar {
+    val text =
+        match.text
+            ?.trim()
+            .orEmpty()
+            .ifEmpty { "${match.value.value}%" }
+    return HudVitalBar(percent = match.value.value.coerceIn(0, 100), text = text)
+}
+
+private fun mindVitalBar(bar: PanelObject.ProgressBar): HudVitalBar {
+    val vital = vitalBarOf(bar)
+    val fieldExp = bar.fieldExp
+    val maxFieldExp = bar.maxFieldExp
+    val display =
+        if (fieldExp != null && maxFieldExp != null && '(' !in vital.text) {
+            "${vital.text} ($fieldExp/$maxFieldExp)"
+        } else {
+            vital.text
+        }
+    return vital.copy(text = display)
+}
+
+private fun ascensionAtpBar(axp: Long): HudVitalBar {
+    val untilNextAtp = 50_000L - (axp % 50_000L)
+    val percent = (((50_000L - untilNextAtp) * 100L) / 50_000L).toInt().coerceIn(0, 100)
+    return HudVitalBar(percent = percent, text = "$untilNextAtp until next ATP")
 }
 
 internal fun Percentage.asPercentInt(): Int = value.coerceIn(0, 100)
