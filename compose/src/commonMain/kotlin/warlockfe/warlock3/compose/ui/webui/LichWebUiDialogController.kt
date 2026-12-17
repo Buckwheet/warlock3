@@ -3,12 +3,17 @@ package warlockfe.warlock3.compose.ui.webui
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonElement
 import warlockfe.warlock3.core.webui.LichWebUiClient
 import warlockfe.warlock3.core.webui.LichWebUiConnectionState
@@ -33,10 +38,26 @@ class LichWebUiDialogController(
     private val _state = MutableStateFlow(LichWebUiDialogState())
     val state: StateFlow<LichWebUiDialogState> = _state.asStateFlow()
 
+    private val session = MutableStateFlow(0L)
+    private val handshakeSession = MutableStateFlow(0L)
+
+    // Teardown must still reach the transport when the caller cancels [scope].
+    private val cleanupScope =
+        CoroutineScope(scope.coroutineContext.minusKey(Job) + SupervisorJob())
+
+    private val clientLock = Mutex()
     private var observerJob: Job? = null
+    private var connectJob: Job? = null
     private var lastDetached: Pair<String, Int>? = null
 
     fun open(url: String) {
+        val currentSession = session.updateAndGet { it + 1 }
+        handshakeSession.value = 0L
+        observerJob?.cancel()
+        observerJob = null
+        connectJob?.cancel()
+        connectJob = null
+        lastDetached = null
         _state.update {
             it.copy(
                 isOpen = true,
@@ -44,10 +65,20 @@ class LichWebUiDialogController(
                 selectedPageAddress = null,
             )
         }
-        lastDetached = null
-        observerJob?.cancel()
-        observerJob = scope.launch { observeClient() }
-        scope.launch { client.connect(scope, url) }
+        observerJob = scope.launch { observeClient(currentSession) }
+        connectJob =
+            scope.launch {
+                try {
+                    clientLock.withLock { client.connect(scope, url) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    return@launch
+                }
+                if (session.value == currentSession) {
+                    handshakeSession.value = currentSession
+                }
+            }
     }
 
     fun selectPage(address: String) {
@@ -58,16 +89,20 @@ class LichWebUiDialogController(
         if (client.connectionState.value !is LichWebUiConnectionState.Connected) {
             return
         }
+        val currentSession = session.value
         scope.launch {
+            if (!isActiveSession(currentSession)) return@launch
             try {
                 val render = client.activeRender.value
                 if (render != null && render.page != address) {
                     val key = render.page to render.generation
                     if (lastDetached != key) {
                         lastDetached = key
+                        if (!isActiveSession(currentSession)) return@launch
                         client.detach(render.page, render.generation)
                     }
                 }
+                if (!isActiveSession(currentSession)) return@launch
                 client.attach(address)
             } catch (e: CancellationException) {
                 throw e
@@ -83,7 +118,9 @@ class LichWebUiDialogController(
         payload: JsonElement? = null,
     ) {
         val render = client.activeRender.value ?: return
+        val currentSession = session.value
         scope.launch {
+            if (!isActiveSession(currentSession)) return@launch
             try {
                 client.sendEvent(
                     page = render.page,
@@ -101,6 +138,8 @@ class LichWebUiDialogController(
     }
 
     fun close() {
+        val closingSession = session.updateAndGet { it + 1 }
+        handshakeSession.value = 0L
         _state.update {
             it.copy(
                 isOpen = false,
@@ -110,16 +149,27 @@ class LichWebUiDialogController(
         lastDetached = null
         observerJob?.cancel()
         observerJob = null
-        scope.launch {
-            try {
-                client.disconnect()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // Teardown already ran; nothing else to clean up.
+        val pendingConnect = connectJob
+        connectJob = null
+        pendingConnect?.cancel()
+        cleanupScope.launch {
+            pendingConnect?.cancelAndJoin()
+            var disconnected = false
+            clientLock.withLock {
+                if (session.value == closingSession) {
+                    try {
+                        client.disconnect()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Teardown already ran; nothing else to clean up.
+                    }
+                    disconnected = true
+                }
             }
+            if (!disconnected) return@launch
             _state.update { current ->
-                if (current.isOpen) {
+                if (current.isOpen || session.value != closingSession) {
                     current
                 } else {
                     current.copy(
@@ -134,6 +184,8 @@ class LichWebUiDialogController(
         }
     }
 
+    private fun isActiveSession(sessionId: Long): Boolean = session.value == sessionId
+
     private data class ClientSnapshot(
         val connectionState: LichWebUiConnectionState,
         val pages: List<WebUiPageDescriptor>,
@@ -142,36 +194,50 @@ class LichWebUiDialogController(
         val lastPageClosed: WebUiServerMessage.PageClosed?,
     )
 
-    private suspend fun observeClient() {
-        combine(
-            client.connectionState,
-            client.pages,
-            client.activeRender,
-            client.lastRefusal,
-            client.lastPageClosed,
-        ) { connectionState, pages, activeRender, lastRefusal, lastPageClosed ->
-            ClientSnapshot(connectionState, pages, activeRender, lastRefusal, lastPageClosed)
-        }.collect { snapshot ->
-            _state.update { current ->
-                current.copy(
-                    connectionState = snapshot.connectionState,
-                    pages = snapshot.pages,
-                    activeRender = snapshot.activeRender,
-                    lastRefusal = snapshot.lastRefusal,
-                    lastPageClosed = snapshot.lastPageClosed,
-                )
+    private suspend fun observeClient(observerSession: Long) {
+        val clientState =
+            combine(
+                client.connectionState,
+                client.pages,
+                client.activeRender,
+                client.lastRefusal,
+                client.lastPageClosed,
+            ) { connectionState, pages, activeRender, lastRefusal, lastPageClosed ->
+                ClientSnapshot(connectionState, pages, activeRender, lastRefusal, lastPageClosed)
             }
-            maybeAutoAttach()
+        combine(clientState, handshakeSession) { snapshot, readySession ->
+            snapshot to (readySession == observerSession)
+        }.collect { (snapshot, handshakeReady) ->
+            if (session.value != observerSession) return@collect
+            _state.update { current ->
+                if (session.value != observerSession) {
+                    current
+                } else {
+                    current.copy(
+                        connectionState = snapshot.connectionState,
+                        pages = snapshot.pages,
+                        activeRender = snapshot.activeRender,
+                        lastRefusal = snapshot.lastRefusal,
+                        lastPageClosed = snapshot.lastPageClosed,
+                    )
+                }
+            }
+            maybeAutoAttach(observerSession, snapshot, handshakeReady)
         }
     }
 
-    private fun maybeAutoAttach() {
-        val current = _state.value
-        if (!current.isOpen) return
-        if (current.connectionState !is LichWebUiConnectionState.Connected) return
-        val pages = current.pages
+    private fun maybeAutoAttach(
+        observerSession: Long,
+        snapshot: ClientSnapshot,
+        handshakeReady: Boolean,
+    ) {
+        if (!handshakeReady) return
+        if (!isActiveSession(observerSession)) return
+        if (!_state.value.isOpen) return
+        if (snapshot.connectionState !is LichWebUiConnectionState.Connected) return
+        val pages = snapshot.pages
         if (pages.isEmpty()) return
-        val selected = current.selectedPageAddress
+        val selected = _state.value.selectedPageAddress
         if (selected != null && pages.any { it.address == selected }) return
         selectPage(pages.first().address)
     }
