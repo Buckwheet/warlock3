@@ -18,6 +18,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.JsonElement
@@ -124,10 +125,19 @@ private fun RenderNode(
                     modifier =
                         Modifier
                             .size(16.dp)
-                            .border(1.dp, Color.Gray),
+                            .border(1.dp, Color.Gray)
+                            .testTag("checkbox-box"),
                     contentAlignment = Alignment.Center,
                 ) {
-                    BasicText(text = if (checked) "[x]" else "[ ]")
+                    if (checked) {
+                        Box(
+                            modifier =
+                                Modifier
+                                    .size(8.dp)
+                                    .background(Color.Gray)
+                                    .testTag("checkbox-mark"),
+                        )
+                    }
                 }
                 node.stringProp("label")?.let { label ->
                     BasicText(text = label)

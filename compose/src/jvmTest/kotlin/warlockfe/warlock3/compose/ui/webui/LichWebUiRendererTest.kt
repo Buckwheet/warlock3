@@ -1,14 +1,20 @@
 package warlockfe.warlock3.compose.ui.webui
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertWidthIsEqualTo
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import warlockfe.warlock3.core.webui.WebUiNode
@@ -113,6 +119,64 @@ class LichWebUiRendererTest {
             onNodeWithText("Do not press").performClick()
 
             assertTrue(!invoked)
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `checkbox marker stays inside its box at large font scales`() =
+        runComposeUiTest {
+            val events = mutableListOf<Event>()
+            val checkboxes =
+                WebUiNode(
+                    type = "column",
+                    children =
+                        listOf(
+                            WebUiNode(
+                                cid = "chk-on",
+                                type = "checkbox",
+                                props =
+                                    mapOf(
+                                        "label" to JsonPrimitive("On"),
+                                        "checked" to JsonPrimitive(true),
+                                    ),
+                            ),
+                            WebUiNode(
+                                cid = "chk-off",
+                                type = "checkbox",
+                                props =
+                                    mapOf(
+                                        "label" to JsonPrimitive("Off"),
+                                        "checked" to JsonPrimitive(false),
+                                    ),
+                            ),
+                        ),
+                )
+            setContent {
+                val density = LocalDensity.current
+                CompositionLocalProvider(
+                    LocalDensity provides Density(density.density, fontScale = 2f),
+                ) {
+                    LichWebUiNodeView(
+                        node = checkboxes,
+                        onEvent = { cid, event, payload ->
+                            events.add(Event(cid, event, payload))
+                        },
+                    )
+                }
+            }
+
+            onAllNodesWithTag("checkbox-mark", useUnmergedTree = true).fetchSemanticsNodes().let { marks ->
+                assertEquals(1, marks.size)
+            }
+            onAllNodesWithTag("checkbox-box", useUnmergedTree = true)
+                .also {
+                    assertEquals(2, it.fetchSemanticsNodes().size)
+                }[0]
+                .assertWidthIsEqualTo(16.dp)
+            onAllNodesWithTag("checkbox-box", useUnmergedTree = true)[1].assertWidthIsEqualTo(16.dp)
+
+            onNodeWithText("Off").performClick()
+            assertEquals(listOf(Event("chk-off", "change", JsonPrimitive(true))), events)
         }
 
     @OptIn(ExperimentalTestApi::class)
