@@ -137,6 +137,7 @@ kotlin {
                 // MUD Mobile integration: REST client over HTTPS
                 api(libs.ktor.client.core)
                 implementation(libs.ktor.client.cio)
+                implementation(libs.ktor.client.websockets)
                 implementation(libs.kotlinx.serialization.json)
 
                 implementation(libs.antlr.kotlin.runtime)

@@ -1,5 +1,6 @@
 package warlockfe.warlock3.core.webui
 
+import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -40,6 +41,12 @@ sealed interface LichWebUiConnectionState {
 class LichWebUiClient(
     private val openTransport: suspend (String) -> LichWebUiTransport,
 ) {
+    /**
+     * Creates a client that opens Lich WebUI transports over WebSockets using [httpClient].
+     * [httpClient] must have the `WebSockets` plugin installed.
+     */
+    constructor(httpClient: HttpClient) : this(openTransport = { url -> KtorLichWebUiTransport.open(httpClient, url) })
+
     private val _connectionState = MutableStateFlow<LichWebUiConnectionState>(LichWebUiConnectionState.Disconnected)
     val connectionState: StateFlow<LichWebUiConnectionState> = _connectionState.asStateFlow()
 
