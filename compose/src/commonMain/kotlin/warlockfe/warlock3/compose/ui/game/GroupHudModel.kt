@@ -113,6 +113,19 @@ fun extractGroupHudMember(
     indexObjects(injuriesPanel)
     indexObjects(exprPanel)
 
+    fun exactBars(objects: List<PanelObject>): Map<String, PanelObject.ProgressBar> {
+        val map = mutableMapOf<String, PanelObject.ProgressBar>()
+        for (obj in objects) {
+            if (obj is PanelObject.ProgressBar) {
+                map.putIfAbsent(obj.id.lowercase(), obj)
+            }
+        }
+        return map
+    }
+
+    val miniVitalBars = exactBars(miniVitals)
+    val exprBars = exactBars(exprPanel)
+
     fun barText(match: PanelObject.ProgressBar): String =
         match.text
             ?.trim()
@@ -127,10 +140,10 @@ fun extractGroupHudMember(
         return null
     }
 
-    fun barBy(vararg keys: String): HudVitalBar? {
-        val match = progressBarBy(*keys) ?: return null
-        return HudVitalBar(percent = match.value.value.coerceIn(0, 100), text = barText(match))
-    }
+    fun vitalBarOf(match: PanelObject.ProgressBar): HudVitalBar =
+        HudVitalBar(percent = match.value.value.coerceIn(0, 100), text = barText(match))
+
+    fun barBy(vararg keys: String): HudVitalBar? = progressBarBy(*keys)?.let(::vitalBarOf)
 
     fun labelBy(vararg keys: String): String? {
         for (k in keys) {
@@ -151,20 +164,33 @@ fun extractGroupHudMember(
         return null
     }
 
-    val mindBar = progressBarBy("ubmind", "mindstate", "mind")
-    val mindStateBar = bars["mindstate"] ?: mindBar
+    // The legacy uberbar mind bar takes precedence; when it is present, build its display entirely
+    // from that bar. The native display is built from `minivitals`' mindState bar alone, so the
+    // two sources never combine into one value.
+    val legacyMindBar = progressBarBy("ubmind")
+    val mindStateBar = miniVitalBars["mindstate"]
     val mind =
-        mindBar?.let { m ->
-            val text = barText(m)
-            val fieldExp = mindStateBar?.fieldExp
-            val maxFieldExp = mindStateBar?.maxFieldExp
-            val display =
-                if (fieldExp != null && maxFieldExp != null && '(' !in text) {
-                    "$text ($fieldExp/$maxFieldExp)"
-                } else {
-                    text
-                }
-            HudVitalBar(percent = m.value.value.coerceIn(0, 100), text = display)
+        when {
+            legacyMindBar != null -> {
+                vitalBarOf(legacyMindBar)
+            }
+
+            mindStateBar != null -> {
+                val text = barText(mindStateBar)
+                val fieldExp = mindStateBar.fieldExp
+                val maxFieldExp = mindStateBar.maxFieldExp
+                val display =
+                    if (fieldExp != null && maxFieldExp != null && '(' !in text) {
+                        "$text ($fieldExp/$maxFieldExp)"
+                    } else {
+                        text
+                    }
+                HudVitalBar(percent = mindStateBar.value.value.coerceIn(0, 100), text = display)
+            }
+
+            else -> {
+                barBy("mind")
+            }
         }
     val atp =
         barBy("ubascnext")
@@ -176,7 +202,7 @@ fun extractGroupHudMember(
             ?: barBy("ubatp", "atp")
     val tp =
         barBy("ubnext")
-            ?: barBy("nextlvl")
+            ?: exprBars["nextlvlpb"]?.let(::vitalBarOf)
             ?: barBy("ubtp", "tp")
 
     return GroupHudMember(

@@ -233,6 +233,50 @@ class GroupHudModelTest {
     }
 
     @Test
+    fun keepsLegacyMindBarSeparateFromNativeMindState() {
+        val member =
+            extractGroupHudMember(
+                id = "tab-1",
+                name = "Prisym",
+                uberBar = listOf(bar("ubmind", 70, "must rest")),
+                miniVitals =
+                    listOf(
+                        bar(
+                            "mindState",
+                            100,
+                            "saturated",
+                            fieldExp = 900,
+                            maxFieldExp = 1000,
+                        ),
+                    ),
+            )
+
+        assertEquals(HudVitalBar(70, "must rest"), member.mind)
+    }
+
+    @Test
+    fun resolvesTpFallbackFromExactExprPanelId() {
+        val competingUberBar = listOf(bar("nextlvlLookalike", 12, "wrong panel"))
+        val member =
+            extractGroupHudMember(
+                id = "tab-1",
+                name = "Prisym",
+                uberBar = competingUberBar,
+                exprPanel = listOf(bar("nextLvlPB", 40, "2365 until next level")),
+            )
+        assertEquals(HudVitalBar(40, "2365 until next level"), member.tp)
+
+        val withoutExpr =
+            extractGroupHudMember(
+                id = "tab-2",
+                name = "Prisym",
+                uberBar = competingUberBar,
+                exprPanel = emptyList(),
+            )
+        assertEquals(null, withoutExpr.tp)
+    }
+
+    @Test
     fun prefersSpecifiedUberBarIdsThenNativeFallbacksThenLegacyAliases() {
         val uberBar =
             listOf(
