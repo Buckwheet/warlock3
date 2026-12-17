@@ -37,6 +37,7 @@ import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.window.TextStream
 import warlockfe.warlock3.core.window.getComponents
 import warlockfe.warlock3.wrayth.util.CompiledAlteration
+import kotlin.concurrent.Volatile
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.microseconds
@@ -110,6 +111,9 @@ class ComposeTextStream(
     // serialized on the queue and the flag always describes the snapshot it was derived from.
     internal var hasSoundHighlights: Boolean = soundHighlightsIndex.highlights.any { it.sound != null }
         private set
+
+    // Observational test seam: invoked when playSound scans the highlight list.
+    @Volatile internal var onSoundScan: (() -> Unit)? = null
 
     // Must be called on the work queue (or during construction).
     private fun refreshSoundHighlights(index: HighlightIndex) {
@@ -596,6 +600,7 @@ class ComposeTextStream(
         line: String,
         highlightIndex: HighlightIndex,
     ) {
+        onSoundScan?.invoke()
         highlightIndex.highlights.forEach { highlight ->
             val sound = highlight.sound
             if (sound != null && highlight.containsMatchIn(line)) {

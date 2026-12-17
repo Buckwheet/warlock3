@@ -514,30 +514,23 @@ class ComposeTextStreamTest {
             val scheduler = TestCoroutineScheduler()
             // Matches "orc" with no sound; without the guard, playSound would still scan the list.
             val silent = LiteralHighlight(literal = "orc", matchPartialWord = true, ignoreCase = true, style = null, sound = null)
-            val reads =
+            val scans =
                 java.util.concurrent.atomic
                     .AtomicInteger(0)
-            val backing = listOf(silent)
-            val highlightsList =
-                object : AbstractList<ViewHighlight>() {
-                    override val size: Int get() = backing.size
-
-                    override fun get(index: Int): ViewHighlight = backing[index].also { reads.incrementAndGet() }
-                }
             withFixture(
-                highlights = MutableStateFlow(HighlightIndex(highlightsList)),
+                highlights = MutableStateFlow(HighlightIndex(listOf(silent))),
                 soundPlayer = recorder,
                 dispatcher = StandardTestDispatcher(scheduler),
             ) { f ->
+                f.stream.onSoundScan = { scans.incrementAndGet() }
                 scheduler.runCurrent()
                 f.drain()
                 assertFalse(f.stream.hasSoundHighlights)
-                reads.set(0)
                 f.stream.appendLine(text("an orc appears"), ignoreWhenBlank = false, showWhenClosed = null)
                 f.drain()
                 // Run pending playback tasks launched on scope before asserting none occurred.
                 scheduler.runCurrent()
-                assertEquals(0, reads.get())
+                assertEquals(0, scans.get())
                 assertTrue(recorder.played.isEmpty())
             }
         }
