@@ -18,6 +18,7 @@ class ConnectionSettingsRepository(
             launchCommand = connection?.proxyLaunchCommand,
             host = connection?.proxyHost,
             port = connection?.proxyPort,
+            disableGtk = connection?.proxyDisableGtk == true,
         )
     }
 
@@ -32,6 +33,7 @@ class ConnectionSettingsRepository(
                     proxyLaunchCommand = proxySettings.launchCommand,
                     proxyHost = proxySettings.host,
                     proxyPort = proxySettings.port,
+                    proxyDisableGtk = proxySettings.disableGtk,
                 )
             if (registry.connections.any { it.id == connectionId }) {
                 // Update in place so the connection keeps its position in the list.

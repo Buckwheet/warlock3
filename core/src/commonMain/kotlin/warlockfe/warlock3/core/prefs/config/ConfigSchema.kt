@@ -410,6 +410,7 @@ data class ConnectionConfig(
     val proxyLaunchCommand: String? = null,
     val proxyHost: String? = null,
     val proxyPort: String? = null,
+    val proxyDisableGtk: Boolean = false,
     @TomlComment("Played through MUD Mobile's hosted Lich rather than directly to play.net.")
     val mudMobile: Boolean = false,
     val characterCode: String? = null,

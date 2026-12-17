@@ -19,12 +19,14 @@ import warlockfe.warlock3.core.prefs.models.CharacterSettingEntity
 import warlockfe.warlock3.core.prefs.models.ClientSettingEntity
 import warlockfe.warlock3.core.prefs.models.ScriptDirEntity
 import warlockfe.warlock3.core.prefs.models.WindowSettingsEntity
+import warlockfe.warlock3.core.sge.ConnectionProxySettings
 import java.nio.file.Files
 import kotlin.io.path.deleteRecursively
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -84,7 +86,56 @@ class ExportImportAccountTest {
             assertEquals(listOf("someuser"), accountDao.getAll().map { it.username })
         }
 
-    private fun newRepository() =
+    @Test
+    fun exportImportRoundTripsDisableGtk() =
+        runBlocking {
+            val settings =
+                ConnectionProxySettings(
+                    enabled = true,
+                    launchCommand = "lich",
+                    host = "127.0.0.1",
+                    port = "1000",
+                    disableGtk = true,
+                )
+            val sourceStore = loadedStore()
+            ConnectionSettingsRepository(sourceStore).saveProxySettings("gs4:tholan", settings)
+
+            val export = newRepository(sourceStore).getExport()
+            assertEquals("true", export.connections.single().settings["proxyDisableGtk"])
+
+            val targetStore = loadedStore()
+            newRepository(targetStore).importFull(export, resolutions = emptyMap())
+            assertEquals(settings, ConnectionSettingsRepository(targetStore).getProxySettings("gs4:tholan"))
+        }
+
+    @Test
+    fun importDefaultsDisableGtkToFalseWhenOmitted() =
+        runBlocking {
+            val export =
+                WarlockExport(
+                    characters = emptyList(),
+                    connections =
+                        listOf(
+                            ConnectionExport(
+                                id = "gs4:tholan",
+                                name = "Tholan",
+                                username = "tholan",
+                                gameCode = "GS4",
+                                character = "Tholan",
+                                settings = mapOf("proxyEnabled" to "true", "proxyLaunchCommand" to "lich"),
+                            ),
+                        ),
+                    settings = emptyMap(),
+                )
+            val targetStore = loadedStore()
+            newRepository(targetStore).importFull(export, resolutions = emptyMap())
+
+            assertFalse(ConnectionSettingsRepository(targetStore).getProxySettings("gs4:tholan").disableGtk)
+        }
+
+    private suspend fun loadedStore() = ClientConfigStore(configDir, fs).also { it.load() }
+
+    private fun newRepository(clientConfigStore: ClientConfigStore = ClientConfigStore(configDir, fs)) =
         ExportRepository(
             accountDao = accountDao,
             characterSettingDao = UnusedCharacterSettingDao,
@@ -92,7 +143,7 @@ class ExportImportAccountTest {
             scriptDirDao = UnusedScriptDirDao,
             windowSettingsDao = UnusedWindowSettingsDao,
             characterConfigStore = CharacterConfigStore(configDir, fs),
-            clientConfigStore = ClientConfigStore(configDir, fs),
+            clientConfigStore = clientConfigStore,
         )
 
     private fun exportWithConnections(vararg usernames: String) =
@@ -146,7 +197,7 @@ private object UnusedCharacterSettingDao : CharacterSettingDao {
         characterId: String,
     ): Flow<String?> = error("unused")
 
-    override suspend fun getByCharacter(characterId: String): List<CharacterSettingEntity> = error("unused")
+    override suspend fun getByCharacter(characterId: String): List<CharacterSettingEntity> = emptyList()
 
     override suspend fun save(characterSetting: CharacterSettingEntity) = error("unused")
 
@@ -184,7 +235,7 @@ private object UnusedScriptDirDao : ScriptDirDao {
 
     override suspend fun getByCharacterWithGlobal(characterId: String): List<String> = error("unused")
 
-    override suspend fun getByCharacter(characterId: String): List<String> = error("unused")
+    override suspend fun getByCharacter(characterId: String): List<String> = emptyList()
 
     override suspend fun save(scriptDir: ScriptDirEntity) = error("unused")
 
@@ -199,7 +250,7 @@ private object UnusedScriptDirDao : ScriptDirDao {
 private object UnusedWindowSettingsDao : WindowSettingsDao {
     override fun observeByCharacter(characterId: String): Flow<List<WindowSettingsEntity>> = error("unused")
 
-    override suspend fun getByCharacter(characterId: String): List<WindowSettingsEntity> = error("unused")
+    override suspend fun getByCharacter(characterId: String): List<WindowSettingsEntity> = emptyList()
 
     override suspend fun getByName(
         characterId: String,

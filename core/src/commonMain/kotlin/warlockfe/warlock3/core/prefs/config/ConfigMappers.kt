@@ -296,6 +296,7 @@ internal fun ConnectionConfig.toStoredConnection(password: String?): StoredConne
                 launchCommand = proxyLaunchCommand,
                 host = proxyHost,
                 port = proxyPort,
+                disableGtk = proxyDisableGtk,
             ),
         mudMobile = mudMobile,
         characterCode = characterCode,

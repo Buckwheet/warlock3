@@ -5,6 +5,7 @@ data class ConnectionProxySettings(
     val launchCommand: String?,
     val host: String?,
     val port: String?,
+    val disableGtk: Boolean = false,
 ) {
     /** True when any proxy connection detail (launch command, host, or port) has been provided. */
     val hasDetails: Boolean
