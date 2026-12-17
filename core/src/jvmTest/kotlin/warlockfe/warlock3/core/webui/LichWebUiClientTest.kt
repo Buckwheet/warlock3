@@ -1,0 +1,266 @@
+package warlockfe.warlock3.core.webui
+
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class LichWebUiClientTest {
+    private class FakeTransport : LichWebUiTransport {
+        private val frames = Channel<String>(Channel.UNLIMITED)
+        override val incoming: Flow<String> = frames.receiveAsFlow()
+        val sent = mutableListOf<String>()
+        var closed = false
+
+        override suspend fun send(text: String) {
+            sent += text
+        }
+
+        override suspend fun close() {
+            closed = true
+        }
+
+        fun emit(text: String) {
+            check(frames.trySend(text).isSuccess)
+        }
+
+        fun fail(error: Throwable) {
+            frames.close(error)
+        }
+    }
+
+    private suspend fun LichWebUiClient.awaitConnectionState(predicate: (LichWebUiConnectionState) -> Boolean): LichWebUiConnectionState =
+        withTimeout(5_000) { connectionState.first(predicate) }
+
+    private suspend fun LichWebUiClient.awaitRender(predicate: (WebUiServerMessage.Render?) -> Boolean) =
+        withTimeout(5_000) { activeRender.first(predicate) }
+
+    private suspend fun LichWebUiClient.awaitPageClosed(predicate: (WebUiServerMessage.PageClosed?) -> Boolean) =
+        withTimeout(5_000) { lastPageClosed.first(predicate) }
+
+    private suspend fun LichWebUiClient.awaitRefusal(predicate: (WebUiServerMessage.Refusal?) -> Boolean) =
+        withTimeout(5_000) { lastRefusal.first(predicate) }
+
+    private suspend fun LichWebUiClient.awaitPages(predicate: (List<WebUiPageDescriptor>) -> Boolean) =
+        withTimeout(5_000) { pages.first(predicate) }
+
+    @Test
+    fun helloSetsConnectedAndPages() =
+        runBlocking {
+            val fake = FakeTransport()
+            val client = LichWebUiClient { fake }
+            client.connect(this, "ws://example")
+            fake.emit(
+                """{"type":"hello","contract_version":2,"viewer":"alice",""" +
+                    """"pages":[{"address":"/a","title":"A","id":"pa"}]}""",
+            )
+            client.awaitConnectionState { it is LichWebUiConnectionState.Connected }
+            assertEquals(LichWebUiConnectionState.Connected("alice", 2), client.connectionState.value)
+            assertEquals(listOf(WebUiPageDescriptor("/a", "A", "pa")), client.pages.value)
+            client.disconnect()
+        }
+
+    @Test
+    fun pagesMessageUpdatesPages() =
+        runBlocking {
+            val fake = FakeTransport()
+            val client = LichWebUiClient { fake }
+            client.connect(this, "ws://example")
+            fake.emit("""{"type":"hello","contract_version":1,"viewer":"alice","pages":[{"address":"/a"}]}""")
+            client.awaitPages { it == listOf(WebUiPageDescriptor("/a")) }
+            fake.emit("""{"type":"pages","pages":[{"address":"/b","title":"B","id":"pb"},{"address":"/c"}]}""")
+            client.awaitPages { it.size == 2 }
+            assertEquals(listOf(WebUiPageDescriptor("/b", "B", "pb"), WebUiPageDescriptor("/c")), client.pages.value)
+            client.disconnect()
+        }
+
+    @Test
+    fun renderMessageUpdatesActiveRender() =
+        runBlocking {
+            val fake = FakeTransport()
+            val client = LichWebUiClient { fake }
+            client.connect(this, "ws://example")
+            fake.emit(
+                """{"type":"render","page":"p","generation":5,"tree":{"cid":"root","type":"box",""" +
+                    """"props":{"label":"hi"}},"bindings":{"b":["v"]},"submissions":{"s":["n"]},"resume":"r"}""",
+            )
+            client.awaitRender { it != null }
+            val expected =
+                WebUiServerMessage.Render(
+                    "p",
+                    5,
+                    WebUiNode("root", "box", mapOf("label" to JsonPrimitive("hi"))),
+                    mapOf("b" to listOf("v")),
+                    mapOf("s" to listOf("n")),
+                    "r",
+                )
+            assertEquals(expected, client.activeRender.value)
+            client.disconnect()
+        }
+
+    @Test
+    fun pageClosedClearsMatchingActiveRender() =
+        runBlocking {
+            val fake = FakeTransport()
+            val client = LichWebUiClient { fake }
+            client.connect(this, "ws://example")
+            fake.emit("""{"type":"render","page":"p","generation":1,"tree":{"type":"text"}}""")
+            client.awaitRender { it?.page == "p" }
+            fake.emit("""{"type":"page_closed","page":"p","reason":"navigated"}""")
+            client.awaitPageClosed { it != null }
+            assertEquals(WebUiServerMessage.PageClosed("p", "navigated"), client.lastPageClosed.value)
+            assertNull(client.activeRender.value)
+            client.disconnect()
+        }
+
+    @Test
+    fun pageClosedForOtherPageLeavesActiveRenderIntact() =
+        runBlocking {
+            val fake = FakeTransport()
+            val client = LichWebUiClient { fake }
+            client.connect(this, "ws://example")
+            fake.emit("""{"type":"render","page":"a","generation":1,"tree":{"type":"text"}}""")
+            client.awaitRender { it?.page == "a" }
+            fake.emit("""{"type":"page_closed","page":"b","reason":"navigated"}""")
+            client.awaitPageClosed { it?.page == "b" }
+            assertEquals(WebUiServerMessage.PageClosed("b", "navigated"), client.lastPageClosed.value)
+            assertEquals("a", client.activeRender.value?.page)
+            client.disconnect()
+        }
+
+    @Test
+    fun refusalUpdatesLastRefusal() =
+        runBlocking {
+            val fake = FakeTransport()
+            val client = LichWebUiClient { fake }
+            client.connect(this, "ws://example")
+            fake.emit(
+                """{"type":"refusal","reason":"stale","message":"m","page":"p","cid":"c","event":"e","request":"r"}""",
+            )
+            client.awaitRefusal { it != null }
+            assertEquals(WebUiServerMessage.Refusal("stale", "m", "p", "c", "e", "r"), client.lastRefusal.value)
+            client.disconnect()
+        }
+
+    @Test
+    fun malformedFramesDoNotBreakReceiveLoop() =
+        runBlocking {
+            val fake = FakeTransport()
+            val client = LichWebUiClient { fake }
+            client.connect(this, "ws://example")
+            fake.emit("not json")
+            fake.emit("""{"type":"unknown"}""")
+            fake.emit("""{"type":"render","page":"p","generation":"x","tree":{"type":"b"}}""")
+            fake.emit("""{"type":"hello","contract_version":1,"viewer":"bob"}""")
+            client.awaitConnectionState { it is LichWebUiConnectionState.Connected }
+            assertEquals(LichWebUiConnectionState.Connected("bob", 1), client.connectionState.value)
+            client.disconnect()
+        }
+
+    @Test
+    fun incomingFlowFailureSetsFailed() =
+        runBlocking {
+            val fake = FakeTransport()
+            val client = LichWebUiClient { fake }
+            client.connect(this, "ws://example")
+            fake.fail(IllegalStateException("socket broke"))
+            client.awaitConnectionState { it is LichWebUiConnectionState.Failed }
+            assertEquals(LichWebUiConnectionState.Failed("socket broke"), client.connectionState.value)
+            client.disconnect()
+        }
+
+    @Test
+    fun connectFailureSetsFailed() =
+        runBlocking {
+            val client = LichWebUiClient { throw IllegalStateException("boom") }
+            client.connect(this, "ws://example")
+            assertEquals(LichWebUiConnectionState.Failed("boom"), client.connectionState.value)
+        }
+
+    @Test
+    fun connectFailureWithoutMessageUsesDefault() =
+        runBlocking {
+            val client = LichWebUiClient { throw RuntimeException() }
+            client.connect(this, "ws://example")
+            assertEquals(LichWebUiConnectionState.Failed("Connection failed"), client.connectionState.value)
+        }
+
+    @Test
+    fun attachDetachAndSendEventEncodeClientMessages() =
+        runBlocking {
+            val fake = FakeTransport()
+            val client = LichWebUiClient { fake }
+            client.connect(this, "ws://example")
+            client.attach("p", 4)
+            client.attach("q", version = 2, resume = "tok")
+            client.detach("p", 9)
+            client.sendEvent("p", "c", "click", 2)
+            client.sendEvent(
+                "p",
+                "c",
+                "submit",
+                3,
+                payload = JsonPrimitive("hi"),
+                submission = mapOf("n" to JsonPrimitive("Ada")),
+                request = "req",
+            )
+
+            val expected =
+                listOf(
+                    WebUiClientMessage.Attach("p", 4),
+                    WebUiClientMessage.Attach("q", 2, "tok"),
+                    WebUiClientMessage.Detach("p", 9),
+                    WebUiClientMessage.Event("p", "c", "click", 2),
+                    WebUiClientMessage.Event(
+                        "p",
+                        "c",
+                        "submit",
+                        3,
+                        JsonPrimitive("hi"),
+                        mapOf("n" to JsonPrimitive("Ada")),
+                        "req",
+                    ),
+                ).map(LichWebUiCodec::encodeClientMessage)
+            assertEquals(expected, fake.sent)
+
+            val first = Json.parseToJsonElement(fake.sent[0]).jsonObject
+            assertEquals("attach", first["type"]?.jsonPrimitive?.content)
+            assertEquals("p", first["page"]?.jsonPrimitive?.content)
+            assertEquals(4, first["version"]?.jsonPrimitive?.int)
+
+            val event = Json.parseToJsonElement(fake.sent[4]).jsonObject
+            assertEquals("event", event["type"]?.jsonPrimitive?.content)
+            assertEquals("submit", event["event"]?.jsonPrimitive?.content)
+            assertEquals("hi", event["payload"]?.jsonPrimitive?.content)
+            assertEquals("req", event["request"]?.jsonPrimitive?.content)
+            assertEquals(Json.parseToJsonElement("""{"n":"Ada"}"""), event["submission"])
+            client.disconnect()
+        }
+
+    @Test
+    fun disconnectResetsStateAndClosesTransport() =
+        runBlocking {
+            val fake = FakeTransport()
+            val client = LichWebUiClient { fake }
+            client.connect(this, "ws://example")
+            fake.emit("""{"type":"hello","contract_version":1,"viewer":"alice"}""")
+            client.awaitConnectionState { it is LichWebUiConnectionState.Connected }
+            fake.emit("""{"type":"render","page":"p","generation":1,"tree":{"type":"text"}}""")
+            client.awaitRender { it != null }
+            client.disconnect()
+            assertTrue(fake.closed)
+            assertEquals(LichWebUiConnectionState.Disconnected, client.connectionState.value)
+            assertNull(client.activeRender.value)
+        }
+}
