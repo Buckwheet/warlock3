@@ -1,6 +1,7 @@
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -12,6 +13,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.withTimeout
 import warlockfe.warlock3.compose.model.LiteralHighlight
 import warlockfe.warlock3.compose.model.LiteralIgnore
@@ -77,8 +80,9 @@ class ComposeTextStreamTest {
         val ignores: MutableStateFlow<List<ViewIgnore>> = MutableStateFlow(emptyList()),
         alterations: StateFlow<List<CompiledAlteration>> = MutableStateFlow(emptyList()),
         soundPlayer: SoundPlayer = SilentSoundPlayer,
+        dispatcher: CoroutineDispatcher = Dispatchers.Default,
     ) {
-        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        private val scope = CoroutineScope(SupervisorJob() + dispatcher)
         private val workQueue = StreamWorkQueue(scope)
 
         val stream =
@@ -214,9 +218,11 @@ class ComposeTextStreamTest {
         ignores: MutableStateFlow<List<ViewIgnore>> = MutableStateFlow(emptyList()),
         alterations: StateFlow<List<CompiledAlteration>> = MutableStateFlow(emptyList()),
         soundPlayer: SoundPlayer = SilentSoundPlayer,
+        dispatcher: CoroutineDispatcher = Dispatchers.Default,
         block: (Fixture) -> Unit,
     ) {
-        val fixture = Fixture(maxLines, suppressPrompts, showImages, names, presets, highlights, ignores, alterations, soundPlayer)
+        val fixture =
+            Fixture(maxLines, suppressPrompts, showImages, names, presets, highlights, ignores, alterations, soundPlayer, dispatcher)
         try {
             block(fixture)
         } finally {
@@ -505,21 +511,54 @@ class ComposeTextStreamTest {
     fun noSoundHighlightsSkipsPlayback() =
         runBlocking {
             val recorder = RecordingSoundPlayer()
+            val scheduler = TestCoroutineScheduler()
             // A highlight that matches the line but carries no sound: without the fast path, playSound
             // would still scan the list for it.
             val silent = LiteralHighlight(literal = "orc", matchPartialWord = true, ignoreCase = true, style = null, sound = null)
             withFixture(
                 highlights = MutableStateFlow(HighlightIndex(listOf(silent))),
                 soundPlayer = recorder,
+                dispatcher = StandardTestDispatcher(scheduler),
             ) { f ->
+                scheduler.runCurrent()
                 f.drain()
                 assertFalse(f.stream.hasSoundHighlights)
 
                 f.stream.appendLine(text("an orc appears"), ignoreWhenBlank = false, showWhenClosed = null)
                 f.drain()
-                // Give any launched sound playback a chance to run before asserting none happened.
-                delay(50)
+                // Playback launches on the stream scope, so run its pending tasks after the queue
+                // barrier before asserting none happened.
+                scheduler.runCurrent()
                 assertTrue(recorder.played.isEmpty())
+            }
+        }
+
+    @Test
+    fun appendPlaysSoundHighlightAddedBeforeCollectorRuns() =
+        runBlocking {
+            val recorder = RecordingSoundPlayer()
+            val highlights = MutableStateFlow(HighlightIndex(emptyList()))
+            val scheduler = TestCoroutineScheduler()
+            withFixture(
+                highlights = highlights,
+                soundPlayer = recorder,
+                dispatcher = StandardTestDispatcher(scheduler),
+            ) { f ->
+                // Let the collectors subscribe, then drain the rerenders they replay.
+                scheduler.runCurrent()
+                f.drain()
+                assertFalse(f.stream.hasSoundHighlights)
+
+                // Update highlights without advancing the test dispatcher: the collector is paused,
+                // so the append reaches the work queue before the collector can refresh the flag.
+                val beeper = LiteralHighlight(literal = "orc", matchPartialWord = true, ignoreCase = true, style = null, sound = "beep.wav")
+                highlights.value = HighlightIndex(listOf(beeper))
+                f.stream.appendLine(text("an orc appears"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.drain()
+
+                // Only the append can play a sound; the collector's rerender never does.
+                scheduler.runCurrent()
+                assertEquals(listOf("beep.wav"), recorder.played.toList())
             }
         }
 

@@ -99,11 +99,24 @@ class ComposeTextStream(
 
     private var applyStyling: Boolean = true
 
-    // True when at least one highlight has a sound configured, so doAppendLine can skip the highlight
-    // scan entirely on the common case where no sounds are set up. Recomputed on the work queue from the
-    // same collector that triggers a rerender, so writes and reads are serialized on the queue.
-    internal var hasSoundHighlights: Boolean = highlights.value.highlights.any { it.sound != null }
+    // The HighlightIndex that [hasSoundHighlights] was computed from, so an append that reaches the
+    // work queue before the highlights collector's rerender still checks the current index instead
+    // of a stale flag. Written only during construction and on the work queue afterwards.
+    private var soundHighlightsIndex: HighlightIndex = highlights.value
+
+    // True when at least one highlight in [soundHighlightsIndex] has a sound configured, so
+    // doAppendLine can skip the highlight scan entirely on the common case where no sounds are set
+    // up. Recomputed on the work queue whenever the index changes, so writes and reads are
+    // serialized on the queue and the flag always describes the snapshot it was derived from.
+    internal var hasSoundHighlights: Boolean = soundHighlightsIndex.highlights.any { it.sound != null }
         private set
+
+    // Must be called on the work queue (or during construction).
+    private fun refreshSoundHighlights(index: HighlightIndex) {
+        if (soundHighlightsIndex === index) return
+        soundHighlightsIndex = index
+        hasSoundHighlights = index.highlights.any { it.sound != null }
+    }
 
     // When true, only lines that match a name in the names list are shown
     private var nameFilter: Boolean = false
@@ -152,7 +165,7 @@ class ComposeTextStream(
             alterations.map { },
         ).onEach {
             workQueue.submit("rerender") {
-                hasSoundHighlights = highlights.value.highlights.any { it.sound != null }
+                refreshSoundHighlights(highlights.value)
                 rerenderAllLines()
             }
         }.launchIn(scope)
@@ -242,8 +255,10 @@ class ComposeTextStream(
         val line = cachedLineToStreamLine(cachedLine, serialNumber)
         finishedLines.add(line)
         removeLines()
+        val highlightIndex = highlights.value
+        refreshSoundHighlights(highlightIndex)
         if (hasSoundHighlights) {
-            line.text?.let { playSound(it.text) }
+            line.text?.let { playSound(it.text, highlightIndex) }
         }
         appendLineToView(line)
     }
@@ -577,8 +592,11 @@ class ComposeTextStream(
             applyStyling = applyStyling,
         )
 
-    private fun playSound(line: String) {
-        highlights.value.highlights.forEach { highlight ->
+    private fun playSound(
+        line: String,
+        highlightIndex: HighlightIndex,
+    ) {
+        highlightIndex.highlights.forEach { highlight ->
             val sound = highlight.sound
             if (sound != null && highlight.containsMatchIn(line)) {
                 scope.launch {
