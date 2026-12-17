@@ -3,12 +3,16 @@ package warlockfe.warlock3.core.webui
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 
 interface LichWebUiTransport {
@@ -52,6 +56,8 @@ class LichWebUiClient(
     private val _lastPageClosed = MutableStateFlow<WebUiServerMessage.PageClosed?>(null)
     val lastPageClosed: StateFlow<WebUiServerMessage.PageClosed?> = _lastPageClosed.asStateFlow()
 
+    private val mutex = Mutex()
+    private var epoch = 0L
     private var transport: LichWebUiTransport? = null
     private var receiveJob: Job? = null
 
@@ -59,32 +65,70 @@ class LichWebUiClient(
         scope: CoroutineScope,
         url: String,
     ) {
-        receiveJob?.cancelAndJoin()
-        receiveJob = null
-        val previous = transport
-        transport = null
-        if (previous != null) {
-            try {
-                previous.close()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // The previous transport is being replaced; its close failure does not affect the new connection.
-            }
+        val attempt: Long
+        val previousJob: Job?
+        val previousTransport: LichWebUiTransport?
+        mutex.withLock {
+            attempt = ++epoch
+            previousJob = receiveJob
+            receiveJob = null
+            previousTransport = transport
+            transport = null
+        }
+        try {
+            previousJob?.cancelAndJoin()
+        } finally {
+            previousTransport?.let { closeReplacedTransport(it) }
         }
 
-        _connectionState.value = LichWebUiConnectionState.Connecting
+        val proceed =
+            mutex.withLock {
+                if (epoch == attempt) {
+                    _connectionState.value = LichWebUiConnectionState.Connecting
+                    true
+                } else {
+                    false
+                }
+            }
+        if (!proceed) {
+            return
+        }
+
         val opened =
             try {
                 openTransport(url)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _connectionState.value = LichWebUiConnectionState.Failed(e.message ?: "Connection failed")
+                mutex.withLock {
+                    if (epoch == attempt) {
+                        _connectionState.value = LichWebUiConnectionState.Failed(e.message ?: "Connection failed")
+                    }
+                }
                 return
             }
-        transport = opened
-        receiveJob = scope.launch { receiveLoop(opened) }
+
+        var installed = false
+        mutex.withLock {
+            if (epoch == attempt) {
+                transport = opened
+                receiveJob = scope.launch { receiveLoop(opened, attempt) }
+                installed = true
+            }
+        }
+        if (!installed) {
+            closeReplacedTransport(opened)
+        }
+    }
+
+    private suspend fun closeReplacedTransport(transport: LichWebUiTransport) {
+        try {
+            transport.close()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // The transport is being discarded; its close failure does not affect the current connection.
+        }
     }
 
     suspend fun attach(
@@ -115,18 +159,27 @@ class LichWebUiClient(
     }
 
     suspend fun disconnect() {
-        val job = receiveJob
-        receiveJob = null
-        val currentTransport = transport
-        transport = null
-        try {
-            job?.cancelAndJoin()
-        } finally {
+        withContext(NonCancellable) {
+            val job: Job?
+            val currentTransport: LichWebUiTransport?
+            mutex.withLock {
+                epoch++
+                job = receiveJob
+                receiveJob = null
+                currentTransport = transport
+                transport = null
+            }
             try {
-                currentTransport?.close()
+                job?.cancelAndJoin()
             } finally {
-                _connectionState.value = LichWebUiConnectionState.Disconnected
-                _activeRender.value = null
+                try {
+                    currentTransport?.close()
+                } finally {
+                    mutex.withLock {
+                        _connectionState.value = LichWebUiConnectionState.Disconnected
+                        _activeRender.value = null
+                    }
+                }
             }
         }
     }
@@ -136,7 +189,10 @@ class LichWebUiClient(
         currentTransport.send(LichWebUiCodec.encodeClientMessage(message))
     }
 
-    private suspend fun receiveLoop(activeTransport: LichWebUiTransport) {
+    private suspend fun receiveLoop(
+        activeTransport: LichWebUiTransport,
+        attempt: Long,
+    ) {
         try {
             activeTransport.incoming.collect { text ->
                 val message =
@@ -148,41 +204,53 @@ class LichWebUiClient(
                         null
                     }
                 if (message != null) {
-                    applyMessage(message)
+                    applyMessage(attempt, message)
                 }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            _connectionState.value = LichWebUiConnectionState.Failed(e.message ?: "Connection error")
+            mutex.withLock {
+                if (epoch == attempt) {
+                    _connectionState.value = LichWebUiConnectionState.Failed(e.message ?: "Connection error")
+                }
+            }
         }
     }
 
-    private fun applyMessage(message: WebUiServerMessage) {
-        when (message) {
-            is WebUiServerMessage.Hello -> {
-                _connectionState.value =
-                    LichWebUiConnectionState.Connected(message.viewer, message.contractVersion)
-                _pages.value = message.pages
+    private suspend fun applyMessage(
+        attempt: Long,
+        message: WebUiServerMessage,
+    ) {
+        mutex.withLock {
+            if (epoch != attempt) {
+                return
             }
-
-            is WebUiServerMessage.Pages -> {
-                _pages.value = message.pages
-            }
-
-            is WebUiServerMessage.Render -> {
-                _activeRender.value = message
-            }
-
-            is WebUiServerMessage.PageClosed -> {
-                _lastPageClosed.value = message
-                if (_activeRender.value?.page == message.page) {
-                    _activeRender.value = null
+            when (message) {
+                is WebUiServerMessage.Hello -> {
+                    _connectionState.value =
+                        LichWebUiConnectionState.Connected(message.viewer, message.contractVersion)
+                    _pages.value = message.pages
                 }
-            }
 
-            is WebUiServerMessage.Refusal -> {
-                _lastRefusal.value = message
+                is WebUiServerMessage.Pages -> {
+                    _pages.value = message.pages
+                }
+
+                is WebUiServerMessage.Render -> {
+                    _activeRender.value = message
+                }
+
+                is WebUiServerMessage.PageClosed -> {
+                    _lastPageClosed.value = message
+                    if (_activeRender.value?.page == message.page) {
+                        _activeRender.value = null
+                    }
+                }
+
+                is WebUiServerMessage.Refusal -> {
+                    _lastRefusal.value = message
+                }
             }
         }
     }

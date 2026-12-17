@@ -1,9 +1,16 @@
 package warlockfe.warlock3.core.webui
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -19,7 +26,9 @@ import kotlin.test.assertTrue
 class LichWebUiClientTest {
     private class FakeTransport : LichWebUiTransport {
         private val frames = Channel<String>(Channel.UNLIMITED)
-        override val incoming: Flow<String> = frames.receiveAsFlow()
+        val collectionEnded = CompletableDeferred<Unit>()
+        override val incoming: Flow<String> =
+            frames.receiveAsFlow().onCompletion { collectionEnded.complete(Unit) }
         val sent = mutableListOf<String>()
         var closed = false
 
@@ -37,6 +46,10 @@ class LichWebUiClientTest {
 
         fun fail(error: Throwable) {
             frames.close(error)
+        }
+
+        fun shutDown() {
+            frames.close()
         }
     }
 
@@ -253,14 +266,89 @@ class LichWebUiClientTest {
         runBlocking {
             val fake = FakeTransport()
             val client = LichWebUiClient { fake }
-            client.connect(this, "ws://example")
-            fake.emit("""{"type":"hello","contract_version":1,"viewer":"alice"}""")
-            client.awaitConnectionState { it is LichWebUiConnectionState.Connected }
-            fake.emit("""{"type":"render","page":"p","generation":1,"tree":{"type":"text"}}""")
-            client.awaitRender { it != null }
-            client.disconnect()
-            assertTrue(fake.closed)
-            assertEquals(LichWebUiConnectionState.Disconnected, client.connectionState.value)
-            assertNull(client.activeRender.value)
+            val scope = CoroutineScope(Job() + Dispatchers.Default)
+            try {
+                client.connect(scope, "ws://example")
+                fake.emit("""{"type":"hello","contract_version":1,"viewer":"alice"}""")
+                client.awaitConnectionState { it is LichWebUiConnectionState.Connected }
+                fake.emit("""{"type":"render","page":"p","generation":1,"tree":{"type":"text"}}""")
+                client.awaitRender { it != null }
+                client.disconnect()
+                withTimeout(5_000) { fake.collectionEnded.await() }
+                assertTrue(fake.closed)
+                assertEquals(LichWebUiConnectionState.Disconnected, client.connectionState.value)
+                assertNull(client.activeRender.value)
+            } finally {
+                scope.cancel()
+                fake.shutDown()
+            }
+        }
+
+    @Test
+    fun disconnectWhileOpeningClosesLateTransportAndSuppressesState() =
+        runBlocking {
+            val openStarted = CompletableDeferred<Unit>()
+            val releaseOpen = CompletableDeferred<Unit>()
+            val late = FakeTransport()
+            val client =
+                LichWebUiClient {
+                    openStarted.complete(Unit)
+                    releaseOpen.await()
+                    late
+                }
+            val scope = CoroutineScope(Job() + Dispatchers.Default)
+            try {
+                val connectJob = scope.launch { client.connect(scope, "ws://example") }
+                withTimeout(5_000) { openStarted.await() }
+                client.disconnect()
+                releaseOpen.complete(Unit)
+                withTimeout(5_000) { connectJob.join() }
+                assertTrue(late.closed)
+                assertEquals(LichWebUiConnectionState.Disconnected, client.connectionState.value)
+                late.emit("""{"type":"hello","contract_version":1,"viewer":"late"}""")
+                assertEquals(LichWebUiConnectionState.Disconnected, client.connectionState.value)
+            } finally {
+                releaseOpen.complete(Unit)
+                scope.cancel()
+                late.shutDown()
+            }
+        }
+
+    @Test
+    fun disconnectFinishesClosingTransportAfterCallerCancellation() =
+        runBlocking {
+            val closeStarted = CompletableDeferred<Unit>()
+            val releaseClose = CompletableDeferred<Unit>()
+            var closed = false
+            val fake =
+                object : LichWebUiTransport {
+                    override val incoming: Flow<String> =
+                        Channel<String>(Channel.UNLIMITED).receiveAsFlow()
+
+                    override suspend fun send(text: String) = Unit
+
+                    override suspend fun close() {
+                        closeStarted.complete(Unit)
+                        releaseClose.await()
+                        closed = true
+                    }
+                }
+            val client = LichWebUiClient { fake }
+            val scope = CoroutineScope(Job() + Dispatchers.Default)
+            val jobs = CoroutineScope(Job() + Dispatchers.Default)
+            try {
+                client.connect(scope, "ws://example")
+                val disconnectJob = jobs.launch { client.disconnect() }
+                withTimeout(5_000) { closeStarted.await() }
+                disconnectJob.cancel()
+                releaseClose.complete(Unit)
+                withTimeout(5_000) { disconnectJob.join() }
+                assertTrue(closed)
+                assertEquals(LichWebUiConnectionState.Disconnected, client.connectionState.value)
+            } finally {
+                releaseClose.complete(Unit)
+                jobs.cancel()
+                scope.cancel()
+            }
         }
 }
