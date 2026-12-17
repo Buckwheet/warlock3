@@ -12,6 +12,10 @@ import kotlin.test.assertFailsWith
 class LichWebUiProtocolTest {
     private fun decode(raw: String): WebUiServerMessage = LichWebUiCodec.decodeServerMessage(raw)
 
+    private fun rejects(raw: String) {
+        assertFailsWith<IllegalArgumentException> { decode(raw) }
+    }
+
     private fun assertEncoded(
         type: String,
         message: WebUiClientMessage,
@@ -25,38 +29,25 @@ class LichWebUiProtocolTest {
     @Test
     fun decodesServerMessages() {
         val hello = """{"type":"hello","contract_version":3,"viewer":"w","pages":[{"address":"/a"}],"x":1}"""
-        assertEquals(
-            WebUiServerMessage.Hello(3, "w", listOf(WebUiPageDescriptor("/a"))),
-            decode(hello),
-        )
-        val pages = """{"type":"pages","pages":[{"address":"/settings","title":"S","id":"s1"},{"address":"/b"}],"extra":"ignored"}"""
-        assertEquals(
-            WebUiServerMessage.Pages(listOf(WebUiPageDescriptor("/settings", "S", "s1"), WebUiPageDescriptor("/b"))),
-            decode(pages),
-        )
+        assertEquals(WebUiServerMessage.Hello(3, "w", listOf(WebUiPageDescriptor("/a"))), decode(hello))
+        val pages = """{"type":"pages","pages":[{"address":"/s","title":"T","id":"i"},{"address":"/b"}],"extra":"ignored"}"""
+        val pageList = listOf(WebUiPageDescriptor("/s", "T", "i"), WebUiPageDescriptor("/b"))
+        assertEquals(WebUiServerMessage.Pages(pageList), decode(pages))
         assertEquals(WebUiServerMessage.Pages(), decode("""{"type":"pages","extra":1}"""))
         val render =
-            """{"type":"render","page":"p","generation":7,"tree":{"type":"b","props":{"t":1},"children":[{"type":"t"}],"z":1}""" +
+            """{"type":"render","page":"p","generation":7,"tree":{"cid":"root","type":"b","props":{"t":1},""" +
+                """"children":[{"cid":"leaf","type":"t"}],"z":1}""" +
                 ""","bindings":{"c":["v"]},"submissions":{"f":["n"]},"resume":"r"}"""
-        val tree = WebUiNode("", "b", mapOf("t" to JsonPrimitive(1)), listOf(WebUiNode("", "t")))
-        assertEquals(
-            WebUiServerMessage.Render("p", 7, tree, mapOf("c" to listOf("v")), mapOf("f" to listOf("n")), "r"),
-            decode(render),
-        )
+        val tree = WebUiNode("root", "b", mapOf("t" to JsonPrimitive(1)), listOf(WebUiNode("leaf", "t")))
+        assertEquals(WebUiServerMessage.Render("p", 7, tree, mapOf("c" to listOf("v")), mapOf("f" to listOf("n")), "r"), decode(render))
         val minimal = """{"type":"render","page":"p","generation":1,"tree":{"type":"text","unknown":true},"extra":"ignored"}"""
         assertEquals(WebUiServerMessage.Render("p", 1, WebUiNode(type = "text")), decode(minimal))
+        assertEquals(WebUiServerMessage.PageClosed("p", "navigated"), decode("""{"type":"page_closed","page":"p","reason":"navigated"}"""))
+        val refusal = """{"type":"refusal","reason":"stale","message":"m","page":"p","cid":"c","event":"e","request":"r"}"""
+        assertEquals(WebUiServerMessage.Refusal("stale", "m", "p", "c", "e", "r"), decode(refusal))
         assertEquals(
-            WebUiServerMessage.PageClosed("p", "navigated"),
-            decode("""{"type":"page_closed","page":"p","reason":"navigated","extra":"ignored"}"""),
-        )
-        val refusal = """{"type":"refusal","reason":"stale","message":"m","page":"p","cid":"c","event":"e","request":"r","extra":1}"""
-        assertEquals(
-            WebUiServerMessage.Refusal("stale", "m", "p", "c", "e", "r"),
-            decode(refusal),
-        )
-        assertEquals(
-            WebUiServerMessage.Refusal("unknown_page", "no page"),
-            decode("""{"type":"refusal","reason":"unknown_page","message":"no page","extra":"ignored"}"""),
+            WebUiServerMessage.Refusal("unknown_page", "nope"),
+            decode("""{"type":"refusal","reason":"unknown_page","message":"nope"}"""),
         )
     }
 
@@ -70,34 +61,27 @@ class LichWebUiProtocolTest {
             WebUiClientMessage.Event("p", "c", "click", 2),
             """{"type":"event","page":"p","cid":"c","event":"click","generation":2}""",
         )
-        assertEncoded(
-            "event",
-            WebUiClientMessage.Event(
-                "p",
-                "c",
-                "submit",
-                3,
-                payload = JsonObject(mapOf("t" to JsonPrimitive("hi"))),
-                submission = mapOf("n" to JsonPrimitive("Ada")),
-                request = "req",
-            ),
-            """{"type":"event","page":"p","cid":"c","event":"submit","generation":3,"payload":{"t":"hi"},"submission":{"n":"Ada"},"request":"req"}""",
-        )
+        val event = WebUiClientMessage.Event("p", "c", "submit", 3, JsonPrimitive("hi"), mapOf("n" to JsonPrimitive("Ada")), "req")
+        val encoded =
+            """{"type":"event","page":"p","cid":"c","event":"submit","generation":3,"payload":"hi",""" +
+                """"submission":{"n":"Ada"},"request":"req"}"""
+        assertEncoded("event", event, encoded)
     }
 
     @Test
     fun rejectsInvalidServerMessages() {
-        assertFailsWith<IllegalArgumentException> { decode("""{"viewer":"w","contract_version":1}""") }
-        assertFailsWith<IllegalArgumentException> { decode("""{"type":"shutdown"}""") }
-        assertFailsWith<IllegalArgumentException> { decode("""{"type":7}""") }
-        assertFailsWith<IllegalArgumentException> { decode("[]") }
-        assertFailsWith<IllegalArgumentException> {
-            decode("""{"type":"render","page":"p","generation":1,"tree":{"type":"button","props":{"label":bare}}}""")
-        }
-        val quoted =
-            decode(
-                """{"type":"render","page":"p","generation":1,"tree":{"type":"button","props":{"label":"bare"}}}""",
-            ) as WebUiServerMessage.Render
-        assertEquals(JsonPrimitive("bare"), quoted.tree.props["label"])
+        rejects("""{"viewer":"w","contract_version":1}""")
+        rejects("""{"type":"shutdown"}""")
+        rejects("""{"type":7}""")
+        rejects("[]")
+        rejects("""{"type":"render","page":"p","generation":1,"tree":{"type":"b","props":{"label":bare}}}""")
+        rejects("""{"type":"render","page":"p","generation":1,"tree":{"type":"b","props":{"x":bare,"x":1}}}""")
+        rejects("{\"type\":\"render\",\"page\":\"p\",\"generation\":1,\"tree\":{\"type\":\"b\",\"props\":{\"label\":\"a\nb\"}}}")
+        rejects("""{"type":"hello","contract_version":"3","viewer":"w"}""")
+        rejects("""{"type":"render","page":"p","generation":"7","tree":{"type":"b"}}""")
+        val quoted = decode("""{"type":"render","page":"p","generation":1,"tree":{"type":"b","props":{"label":"bare"}}}""")
+        assertEquals(JsonPrimitive("bare"), (quoted as WebUiServerMessage.Render).tree.props["label"])
+        val escaped = decode("""{"type":"render","page":"p","generation":1,"tree":{"type":"b","props":{"label":"a\nb"}}}""")
+        assertEquals(JsonPrimitive("a\nb"), (escaped as WebUiServerMessage.Render).tree.props["label"])
     }
 }

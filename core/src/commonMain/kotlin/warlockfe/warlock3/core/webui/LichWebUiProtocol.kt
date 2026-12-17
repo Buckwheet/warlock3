@@ -1,10 +1,11 @@
+@file:OptIn(ExperimentalSerializationApi::class)
+
 package warlockfe.warlock3.core.webui
 
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonClassDiscriminator
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -26,7 +27,6 @@ data class WebUiNode(
     val children: List<WebUiNode> = emptyList(),
 )
 
-@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 @JsonClassDiscriminator("type")
 sealed interface WebUiServerMessage {
@@ -74,7 +74,6 @@ sealed interface WebUiServerMessage {
     ) : WebUiServerMessage
 }
 
-@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 @JsonClassDiscriminator("type")
 sealed interface WebUiClientMessage {
@@ -114,30 +113,40 @@ object LichWebUiCodec {
             explicitNulls = false
         }
     private val number = Regex("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?")
+    private val token =
+        Regex("""\"(?:\\.|[^"\\\x00-\x1f])*\"|true|false|null|${number.pattern}|[ \t\r\n{}\[\]:,]""")
 
-    /** `parseToJsonElement` keeps bare tokens as unsuffixed primitives; reject them as JSON. */
-    private fun JsonElement.requireValidLiterals() {
-        when (this) {
-            is JsonPrimitive -> require(isString || content == "true" || content == "false" || content == "null" || number.matches(content))
-            is JsonObject -> values.forEach { it.requireValidLiterals() }
-            is JsonArray -> forEach { it.requireValidLiterals() }
+    /** kotlinx's tree parser accepts bare tokens and raw control characters; validate the raw tokens strictly first. */
+    private fun validateTokens(raw: String) {
+        var i = 0
+        while (i < raw.length) {
+            val match = token.matchAt(raw, i) ?: throw IllegalArgumentException("Invalid JSON token at $i")
+            i = match.range.last + 1
+            if (match.value.last().isLetterOrDigit()) {
+                require(i == raw.length || raw[i] in " \t\r\n{}[]:,") { "Invalid JSON token boundary" }
+            }
         }
     }
 
+    private fun JsonObject.withJsonNumber(key: String): JsonObject {
+        val value = this[key] as? JsonPrimitive
+        require(value != null && !value.isString && number.matches(value.content)) { "\"$key\" must be a JSON number" }
+        return this
+    }
+
     fun decodeServerMessage(raw: String): WebUiServerMessage {
+        validateTokens(raw)
         val element = json.parseToJsonElement(raw)
+        val obj = element as? JsonObject ?: throw IllegalArgumentException("WebUI message is not a JSON object")
         val type =
-            ((element as? JsonObject)?.get("type") as? JsonPrimitive)
-                ?.takeIf { it.isString }
-                ?.content
+            (obj["type"] as? JsonPrimitive)?.takeIf { it.isString }?.content
                 ?: throw IllegalArgumentException("WebUI message is missing a string \"type\" field")
-        element.requireValidLiterals()
         return when (type) {
-            "hello" -> json.decodeFromJsonElement(WebUiServerMessage.Hello.serializer(), element)
-            "pages" -> json.decodeFromJsonElement(WebUiServerMessage.Pages.serializer(), element)
-            "render" -> json.decodeFromJsonElement(WebUiServerMessage.Render.serializer(), element)
-            "page_closed" -> json.decodeFromJsonElement(WebUiServerMessage.PageClosed.serializer(), element)
-            "refusal" -> json.decodeFromJsonElement(WebUiServerMessage.Refusal.serializer(), element)
+            "hello" -> json.decodeFromJsonElement(WebUiServerMessage.Hello.serializer(), obj.withJsonNumber("contract_version"))
+            "pages" -> json.decodeFromJsonElement(WebUiServerMessage.Pages.serializer(), obj)
+            "render" -> json.decodeFromJsonElement(WebUiServerMessage.Render.serializer(), obj.withJsonNumber("generation"))
+            "page_closed" -> json.decodeFromJsonElement(WebUiServerMessage.PageClosed.serializer(), obj)
+            "refusal" -> json.decodeFromJsonElement(WebUiServerMessage.Refusal.serializer(), obj)
             else -> throw IllegalArgumentException("Unknown WebUI message type: $type")
         }
     }
