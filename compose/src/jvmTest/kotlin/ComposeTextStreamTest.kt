@@ -515,8 +515,9 @@ class ComposeTextStreamTest {
             // A highlight that matches the line but carries no sound: without the fast path, playSound
             // would still scan the list for it.
             val silent = LiteralHighlight(literal = "orc", matchPartialWord = true, ignoreCase = true, style = null, sound = null)
+            val highlightsList = mutableListOf<ViewHighlight>(silent)
             withFixture(
-                highlights = MutableStateFlow(HighlightIndex(listOf(silent))),
+                highlights = MutableStateFlow(HighlightIndex(highlightsList)),
                 soundPlayer = recorder,
                 dispatcher = StandardTestDispatcher(scheduler),
             ) { f ->
@@ -524,6 +525,11 @@ class ComposeTextStreamTest {
                 f.drain()
                 assertFalse(f.stream.hasSoundHighlights)
 
+                // Add a sound highlight to the already-published index behind the flag's back: if the
+                // append still scanned the list through playSound, it would play this.
+                highlightsList.add(
+                    LiteralHighlight(literal = "orc", matchPartialWord = true, ignoreCase = true, style = null, sound = "beep.wav"),
+                )
                 f.stream.appendLine(text("an orc appears"), ignoreWhenBlank = false, showWhenClosed = null)
                 f.drain()
                 // Playback launches on the stream scope, so run its pending tasks after the queue
@@ -549,14 +555,22 @@ class ComposeTextStreamTest {
                 f.drain()
                 assertFalse(f.stream.hasSoundHighlights)
 
-                // Update highlights without advancing the test dispatcher: the collector is paused,
-                // so the append reaches the work queue before the collector can refresh the flag.
                 val beeper = LiteralHighlight(literal = "orc", matchPartialWord = true, ignoreCase = true, style = null, sound = "beep.wav")
+                // The collector refreshes the flag on its own, before any append.
+                highlights.value = HighlightIndex(listOf(beeper))
+                scheduler.runCurrent()
+                f.drain()
+                assertTrue(f.stream.hasSoundHighlights)
+
+                // Turn sounds off, then add one back with the collector paused: the append reaches the
+                // work queue before the collector runs and must still see the new sound index.
+                highlights.value = HighlightIndex(emptyList())
+                scheduler.runCurrent()
+                f.drain()
+                assertFalse(f.stream.hasSoundHighlights)
                 highlights.value = HighlightIndex(listOf(beeper))
                 f.stream.appendLine(text("an orc appears"), ignoreWhenBlank = false, showWhenClosed = null)
                 f.drain()
-
-                // Only the append can play a sound; the collector's rerender never does.
                 scheduler.runCurrent()
                 assertEquals(listOf("beep.wav"), recorder.played.toList())
             }
