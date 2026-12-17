@@ -291,8 +291,12 @@ private fun WindowViewContent(
                 serialAt = { lines.getOrNull(it)?.serialNumber },
             )
         }
-    var keyModulus by remember { mutableStateOf(lazyItemKeyModulus(lines.serialSpan())) }
-    keyModulus = nextKeyModulus(keyModulus, lines.serialSpan(), rowPins.dragging)
+    var savedKeyModulus by remember { mutableStateOf(lazyItemKeyModulus(lines.serialSpan())) }
+    // A local capture, not a state read in the key lambda: the lambda must use the modulus that
+    // matches the `lines` snapshot it closes over, or prefetch through an old item provider could
+    // pair old serials with a new modulus and produce duplicate keys.
+    val keyModulus = nextKeyModulus(savedKeyModulus, lines.serialSpan(), rowPins.dragging)
+    savedKeyModulus = keyModulus
 
     Box(
         modifier.fillMaxSize().onPress(PointerEventPass.Initial) { event ->
