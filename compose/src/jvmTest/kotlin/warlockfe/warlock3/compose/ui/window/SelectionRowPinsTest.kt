@@ -480,6 +480,12 @@ class SelectionRowPinsTest {
         assertFalse(pins.dragging)
     }
 
+    @Test
+    fun followLatestPausesWhileDraggingASelection() {
+        assertTrue(shouldFollowLatest(sticky = true, hasActiveFind = false, dragging = false))
+        assertFalse(shouldFollowLatest(sticky = true, hasActiveFind = false, dragging = true))
+    }
+
     private class FakeContainer : PinnableContainer {
         var pins = 0
 
