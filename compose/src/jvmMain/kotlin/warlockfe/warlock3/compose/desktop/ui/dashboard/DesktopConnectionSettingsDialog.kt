@@ -39,6 +39,7 @@ fun DesktopConnectionSettingsDialog(
     closeDialog: () -> Unit,
 ) {
     var proxyEnabled by rememberSaveable(proxySettings) { mutableStateOf(proxySettings.enabled) }
+    var disableGtk by rememberSaveable(proxySettings) { mutableStateOf(proxySettings.disableGtk) }
     var proxyEdited by rememberSaveable(proxySettings) { mutableStateOf(false) }
     val nameState = rememberTextFieldState(name)
     val windowTitleState = rememberTextFieldState(windowTitle ?: "")
@@ -109,6 +110,13 @@ fun DesktopConnectionSettingsDialog(
                 text = "Enable proxy",
             )
 
+            CheckboxRow(
+                checked = disableGtk,
+                onCheckedChange = { disableGtk = it },
+                text = "Disable GTK (--no-gtk)",
+                enabled = proxyEnabled,
+            )
+
             if (proxyEdited && !proxyEnabled) {
                 Text(
                     "Proxy settings edited, but the proxy is not enabled and will not be used.",
@@ -160,6 +168,7 @@ fun DesktopConnectionSettingsDialog(
                                     launchCommand = proxyCommand.text.toString().ifBlank { null },
                                     host = proxyHost.text.toString().ifBlank { null },
                                     port = proxyPort.text.toString().ifBlank { null },
+                                    disableGtk = disableGtk,
                                 ),
                             )
                             closeDialog()
