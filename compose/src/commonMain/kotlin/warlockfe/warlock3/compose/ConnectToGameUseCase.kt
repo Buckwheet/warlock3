@@ -51,7 +51,16 @@ class ConnectToGameUseCase(
                         "{host}" to credentials.host,
                         "{port}" to credentials.port.toString(),
                     )
-                val proxyCommand = proxySettings.launchCommand?.substitute(substitutions)
+                val proxyCommand =
+                    proxySettings.launchCommand?.let {
+                        formatProxyLaunchCommand(
+                            template = it,
+                            home = dirs.homeDir,
+                            host = credentials.host,
+                            port = credentials.port,
+                            disableGtk = proxySettings.disableGtk,
+                        )
+                    }
                 target =
                     credentials.copy(
                         host = proxySettings.host?.substitute(substitutions) ?: "localhost",
@@ -153,6 +162,31 @@ class ConnectToGameUseCase(
                 is StartAttempt.StartFailed -> GameConnectResult.Failure("The stream didn't play: ${attempt.cause.reason}")
             }
         }
+}
+
+private val NO_GUI_FLAG = Regex("(?i)(?:^|\\s)--no-(?:gtk|gui)(?:\\s|$)")
+
+/**
+ * Builds the proxy launch command from [template]: substitutes `{home}`, `{host}` and `{port}`, and
+ * appends `--no-gtk` when [disableGtk] is set unless the command already disables its GUI.
+ */
+internal fun formatProxyLaunchCommand(
+    template: String,
+    home: String,
+    host: String,
+    port: Int,
+    disableGtk: Boolean,
+): String {
+    val command =
+        template.substitute(
+            mapOf(
+                "{home}" to home,
+                "{host}" to host,
+                "{port}" to port.toString(),
+            ),
+        )
+    if (!disableGtk || NO_GUI_FLAG.containsMatchIn(command)) return command
+    return "$command --no-gtk"
 }
 
 private fun String.substitute(substitutions: Map<String, String>): String {
