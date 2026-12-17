@@ -4,7 +4,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -61,24 +60,33 @@ class LichWebUiClient(
     private var transport: LichWebUiTransport? = null
     private var receiveJob: Job? = null
 
+    private data class RetiredSession(
+        val epoch: Long,
+        val receiveJob: Job?,
+        val transport: LichWebUiTransport?,
+    )
+
+    private fun retireSessionLocked(): RetiredSession {
+        val nextEpoch = ++epoch
+        val job = receiveJob
+        receiveJob = null
+        val currentTransport = transport
+        transport = null
+        _activeRender.value = null
+        return RetiredSession(nextEpoch, job, currentTransport)
+    }
+
     suspend fun connect(
         scope: CoroutineScope,
         url: String,
     ) {
-        val attempt: Long
-        val previousJob: Job?
-        val previousTransport: LichWebUiTransport?
-        mutex.withLock {
-            attempt = ++epoch
-            previousJob = receiveJob
-            receiveJob = null
-            previousTransport = transport
-            transport = null
-        }
+        val retired = mutex.withLock { retireSessionLocked() }
+        val attempt = retired.epoch
+        retired.receiveJob?.cancel()
         try {
-            previousJob?.cancelAndJoin()
+            retired.transport?.let { closeReplacedTransport(it) }
         } finally {
-            previousTransport?.let { closeReplacedTransport(it) }
+            retired.receiveJob?.join()
         }
 
         val proceed =
@@ -163,27 +171,18 @@ class LichWebUiClient(
 
     suspend fun disconnect() {
         withContext(NonCancellable) {
-            val job: Job?
-            val currentTransport: LichWebUiTransport?
-            val resetEpoch: Long
-            mutex.withLock {
-                resetEpoch = ++epoch
-                job = receiveJob
-                receiveJob = null
-                currentTransport = transport
-                transport = null
-            }
+            val retired = mutex.withLock { retireSessionLocked() }
             try {
-                job?.cancelAndJoin()
-            } finally {
+                retired.receiveJob?.cancel()
                 try {
-                    currentTransport?.close()
+                    retired.transport?.close()
                 } finally {
-                    mutex.withLock {
-                        if (epoch == resetEpoch) {
-                            _connectionState.value = LichWebUiConnectionState.Disconnected
-                            _activeRender.value = null
-                        }
+                    retired.receiveJob?.join()
+                }
+            } finally {
+                mutex.withLock {
+                    if (epoch == retired.epoch) {
+                        _connectionState.value = LichWebUiConnectionState.Disconnected
                     }
                 }
             }
