@@ -7,6 +7,7 @@ import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.core.prefs.config.CharacterConfigStore
 import warlockfe.warlock3.core.prefs.config.ClientConfigStore
+import warlockfe.warlock3.core.prefs.config.toStoredConnection
 import warlockfe.warlock3.core.prefs.dao.AccountDao
 import warlockfe.warlock3.core.prefs.dao.CharacterSettingDao
 import warlockfe.warlock3.core.prefs.dao.ClientSettingDao
@@ -103,9 +104,21 @@ class ExportImportAccountTest {
             val export = newRepository(sourceStore).getExport()
             assertEquals("true", export.connections.single().settings["proxyDisableGtk"])
 
-            val targetStore = loadedStore()
-            newRepository(targetStore).importFull(export, resolutions = emptyMap())
-            assertEquals(settings, ConnectionSettingsRepository(targetStore).getProxySettings("gs4:tholan"))
+            val targetDir = Path(dir, "target")
+            fs.createDirectories(targetDir)
+            newRepository(loadedStore(targetDir.toString())).importFull(export, resolutions = emptyMap())
+
+            val reopened = loadedStore(targetDir.toString())
+            assertEquals(settings, ConnectionSettingsRepository(reopened).getProxySettings("gs4:tholan"))
+            assertEquals(
+                settings,
+                reopened
+                    .currentConnections()
+                    .connections
+                    .single()
+                    .toStoredConnection(null)
+                    .proxySettings,
+            )
         }
 
     @Test
@@ -127,13 +140,17 @@ class ExportImportAccountTest {
                         ),
                     settings = emptyMap(),
                 )
-            val targetStore = loadedStore()
-            newRepository(targetStore).importFull(export, resolutions = emptyMap())
+            val targetDir = Path(dir, "target")
+            fs.createDirectories(targetDir)
+            newRepository(loadedStore(targetDir.toString())).importFull(export, resolutions = emptyMap())
 
-            assertFalse(ConnectionSettingsRepository(targetStore).getProxySettings("gs4:tholan").disableGtk)
+            val imported = ConnectionSettingsRepository(loadedStore(targetDir.toString())).getProxySettings("gs4:tholan")
+            assertTrue(imported.enabled)
+            assertEquals("lich", imported.launchCommand)
+            assertFalse(imported.disableGtk)
         }
 
-    private suspend fun loadedStore() = ClientConfigStore(configDir, fs).also { it.load() }
+    private suspend fun loadedStore(targetConfigDir: String = configDir) = ClientConfigStore(targetConfigDir, fs).also { it.load() }
 
     private fun newRepository(clientConfigStore: ClientConfigStore = ClientConfigStore(configDir, fs)) =
         ExportRepository(
