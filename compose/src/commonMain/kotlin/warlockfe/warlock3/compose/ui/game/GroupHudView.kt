@@ -376,7 +376,7 @@ private fun MemberCell(
         }
 
         GroupHudColumn.ROOM -> {
-            val mismatch = leaderRoom != null && member.room != null && member.room != leaderRoom
+            val mismatch = isRoomMismatch(leaderRoom, member.room)
             TextCell(
                 text = member.room ?: "—",
                 width = width,
@@ -510,3 +510,10 @@ private fun GroupHudColumn.columnWidth(): Dp =
         GroupHudColumn.FAVOR,
         -> 88.dp
     }
+
+internal fun isRoomMismatch(
+    leaderRoom: String?,
+    memberRoom: String?,
+): Boolean = leaderRoom != null && memberRoom != null && normalizeRoomId(leaderRoom) != normalizeRoomId(memberRoom)
+
+private fun normalizeRoomId(room: String): String = room.trim().removePrefix("u").removePrefix("U")

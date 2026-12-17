@@ -197,7 +197,7 @@ class GroupHudModelTest {
                     "clear as a bell",
                     fieldExp = 1200,
                     maxFieldExp = 1500,
-                    ascensionExp = 125_000L,
+                    ascensionExp = 120_000L,
                 ),
             )
         val injuriesPanel =
@@ -229,7 +229,81 @@ class GroupHudModelTest {
             member.injuries,
         )
         assertEquals(HudVitalBar(40, "2365 until next level"), member.tp)
-        assertEquals(HudVitalBar(50, "25000 until next ATP"), member.atp)
+        assertEquals(HudVitalBar(40, "30000 until next ATP"), member.atp)
+    }
+
+    @Test
+    fun prefersSpecifiedUberBarIdsThenNativeFallbacksThenLegacyAliases() {
+        val uberBar =
+            listOf(
+                bar("ubnext", 10, "uber next"),
+                bar("ubtp", 20, "legacy ub tp"),
+                bar("ubascnext", 30, "uber ascnext"),
+                bar("ubatp", 40, "legacy ub atp"),
+            )
+        val miniVitals =
+            listOf(
+                bar("mindState", 100, "clear as a bell", ascensionExp = 120_000L),
+            )
+        val exprPanel = listOf(bar("nextLvlPB", 35, "expr next"))
+
+        val withSpecified =
+            extractGroupHudMember(
+                id = "tab-1",
+                name = "Prisym",
+                uberBar = uberBar,
+                miniVitals = miniVitals,
+                exprPanel = exprPanel,
+            )
+        assertEquals(HudVitalBar(10, "uber next"), withSpecified.tp)
+        assertEquals(HudVitalBar(30, "uber ascnext"), withSpecified.atp)
+
+        val withoutSpecified =
+            extractGroupHudMember(
+                id = "tab-2",
+                name = "Prisym",
+                uberBar =
+                    listOf(
+                        bar("ubtp", 20, "legacy ub tp"),
+                        bar("ubatp", 40, "legacy ub atp"),
+                    ),
+                miniVitals = miniVitals,
+                exprPanel = exprPanel,
+            )
+        assertEquals(HudVitalBar(35, "expr next"), withoutSpecified.tp)
+        assertEquals(HudVitalBar(40, "30000 until next ATP"), withoutSpecified.atp)
+    }
+
+    @Test
+    fun preservesParenthesizedMindTextEvenWithXpAttributes() {
+        val miniVitals =
+            listOf(
+                bar(
+                    "mindState",
+                    90,
+                    "must rest (1130/1246)",
+                    fieldExp = 1200,
+                    maxFieldExp = 1500,
+                ),
+            )
+
+        val member =
+            extractGroupHudMember(
+                id = "tab-1",
+                name = "Prisym",
+                uberBar = emptyList(),
+                miniVitals = miniVitals,
+            )
+
+        assertEquals(HudVitalBar(90, "must rest (1130/1246)"), member.mind)
+    }
+
+    @Test
+    fun comparesRoomIdsRegardlessOfNativePrefix() {
+        assertEquals(false, isRoomMismatch("29881", "u29881"))
+        assertEquals(true, isRoomMismatch("29881", "u29882"))
+        assertEquals(false, isRoomMismatch(null, "u29881"))
+        assertEquals(false, isRoomMismatch("29881", null))
     }
 
     @Test

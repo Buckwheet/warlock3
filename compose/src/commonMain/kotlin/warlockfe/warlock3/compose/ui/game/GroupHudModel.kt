@@ -167,12 +167,17 @@ fun extractGroupHudMember(
             HudVitalBar(percent = m.value.value.coerceIn(0, 100), text = display)
         }
     val atp =
-        barBy("ubascnext", "ubatp", "atp")
+        barBy("ubascnext")
             ?: mindStateBar?.ascensionExp?.let { axp ->
                 val untilNextAtp = 50_000L - (axp % 50_000L)
                 val percent = (((50_000L - untilNextAtp) * 100L) / 50_000L).toInt().coerceIn(0, 100)
                 HudVitalBar(percent = percent, text = "$untilNextAtp until next ATP")
             }
+            ?: barBy("ubatp", "atp")
+    val tp =
+        barBy("ubnext")
+            ?: barBy("nextlvl")
+            ?: barBy("ubtp", "tp")
 
     return GroupHudMember(
         id = id,
@@ -189,7 +194,7 @@ fun extractGroupHudMember(
         todayXp = labelBy("ublogv", "ublog", "ubtodayv", "ubtoday", "today"),
         avgHrXp = labelBy("ubhourv", "ubhour", "ubavgv", "ubavg", "avghr", "avg"),
         pulseXp = labelBy("ublastv", "ublast", "ubpulsev", "ubpulse", "pulse"),
-        tp = barBy("ubnext", "ubtp", "nextlvl", "tp"),
+        tp = tp,
         atp = atp,
         silver = labelBy("ubsilv", "ubsil", "silver"),
         bounty = labelBy("ubbountyv", "ubbounty", "bounty"),
