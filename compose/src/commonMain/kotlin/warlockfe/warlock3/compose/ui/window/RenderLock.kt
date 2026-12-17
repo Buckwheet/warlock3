@@ -8,8 +8,8 @@ import kotlin.concurrent.atomics.ExperimentalAtomicApi
  * [LineRenderCache], whose `LinkedHashMap` mutates on reads (LRU promotion) while the UI thread
  * reads rendered lines and the stream work queue clears the cache.
  *
- * Critically short critical sections are expected; contention only happens when a styling change
- * clears the cache while a line is being rendered.
+ * Only brief cache map operations (get/put/clear/size) may run under this lock; line rendering,
+ * which can run regex matching and diagnostics, must happen outside it.
  */
 @OptIn(ExperimentalAtomicApi::class)
 internal class RenderLock {

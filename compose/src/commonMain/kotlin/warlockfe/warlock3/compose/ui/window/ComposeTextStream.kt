@@ -98,8 +98,13 @@ class ComposeTextStream(
     // Lazily rendered line content, keyed by a per-line-version token so a replaced line (partial
     // update or component refresh) cannot reuse a stale entry. Guarded by [renderLock] because
     // [LineRenderCache] mutates its access-ordered map on reads while the work queue clears it.
+    // Only brief map operations run under the lock; rendering happens outside it.
     private val renderCache = LineRenderCache<Any, StreamLineContent>()
     private val renderLock = RenderLock()
+
+    // Bumped whenever [renderCache] is invalidated, so a render that started before a styling change
+    // does not insert its now-stale result back into the cache. Guarded by [renderLock].
+    private var renderGeneration = 0L
 
     private var nextSerialNumber = 0L
     private var removedLines = 0L
@@ -128,6 +133,13 @@ class ComposeTextStream(
     /** Number of lazily rendered line contents currently cached. */
     internal val renderCacheSize: Int
         get() = renderLock.withLock { renderCache.size }
+
+    private fun invalidateRenderCache() {
+        renderLock.withLock {
+            renderGeneration++
+            renderCache.clear()
+        }
+    }
 
     // Must be called on the work queue (or during construction).
     private fun refreshSoundHighlights(index: HighlightIndex) {
@@ -236,7 +248,7 @@ class ComposeTextStream(
             partialLine = null
             componentLocations.clear()
             components = emptyMap()
-            renderLock.withLock { renderCache.clear() }
+            invalidateRenderCache()
             // Serial numbers deliberately keep counting. They are how the view tells a line that is
             // gone from a different line: a restart would put a fresh line below rows still
             // composed from the old buffer, which is what the selection clear and the height cache
@@ -421,7 +433,7 @@ class ComposeTextStream(
     // no cached source (null) and are kept as-is. cacheLines and finishedLines are index-parallel, so
     // a serial-preserving in-place rebuild is enough.
     private fun rerenderAllLines() {
-        renderLock.withLock { renderCache.clear() }
+        invalidateRenderCache()
         for (i in finishedLines.indices) {
             val cachedLine = cacheLines[i] ?: continue
             val serialNumber = finishedLines[i].serialNumber
@@ -601,18 +613,36 @@ class ComposeTextStream(
         // content.
         val renderKey = Any()
         return StreamTextLine(
-            contentProvider = {
-                renderLock.withLock {
-                    renderCache.getOrPut(renderKey) {
-                        renderCachedLine(cachedLine, serialNumber)
-                    }
-                }
-            },
+            contentProvider = { renderLineContent(renderKey, cachedLine, serialNumber) },
             plainTextProvider = { plainTextOf(cachedLine) },
             serialNumber = serialNumber,
             showWhenClosed = cachedLine.showWhenClosed,
             isPrompt = cachedLine.isPrompt,
         )
+    }
+
+    private fun renderLineContent(
+        renderKey: Any,
+        cachedLine: CachedLine,
+        serialNumber: Long,
+    ): StreamLineContent {
+        var generation = 0L
+        val cached =
+            renderLock.withLock {
+                generation = renderGeneration
+                renderCache.get(renderKey)
+            }
+        if (cached != null) return cached
+        // Render outside the lock: a miss can run regex matching and slow-line diagnostics, and
+        // holding a spin lock through it would stall a concurrent clear.
+        val rendered = renderCachedLine(cachedLine, serialNumber)
+        renderLock.withLock {
+            // Skip caching if a styling change invalidated the cache while this render ran.
+            if (renderGeneration == generation) {
+                renderCache.put(renderKey, rendered)
+            }
+        }
+        return rendered
     }
 
     private fun renderCachedLine(
@@ -637,16 +667,10 @@ class ComposeTextStream(
             applyStyling = applyStyling,
         )
 
-    private fun plainTextOf(cachedLine: CachedLine): String {
-        val source = cachedLine.text
-        val text =
-            if (showTimestamps) {
-                source + StyledString(" [${cachedLine.timestamp.toTimeString()}]")
-            } else {
-                source
-            }
-        return text.resolvePlainText(components)
-    }
+    private fun plainTextOf(cachedLine: CachedLine): String =
+        // Source text only: the generated timestamp is display-only, so whole-line filters and
+        // anchored sound highlights match the line's actual content whether or not it is shown.
+        cachedLine.text.resolvePlainText(components)
 
     private fun playSound(
         line: String,

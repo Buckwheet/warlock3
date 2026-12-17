@@ -17,6 +17,7 @@ import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.withTimeout
 import warlockfe.warlock3.compose.model.LiteralHighlight
 import warlockfe.warlock3.compose.model.LiteralIgnore
+import warlockfe.warlock3.compose.model.RegexHighlight
 import warlockfe.warlock3.compose.model.ViewHighlight
 import warlockfe.warlock3.compose.model.ViewIgnore
 import warlockfe.warlock3.compose.ui.window.ComposeTextStream
@@ -1007,7 +1008,10 @@ class ComposeTextStreamTest {
     @Test
     fun appendingManyLinesDoesNotRenderOrCacheContent() =
         runBlocking {
-            withFixture { f ->
+            val scheduler = TestCoroutineScheduler()
+            withFixture(dispatcher = StandardTestDispatcher(scheduler)) { f ->
+                scheduler.runCurrent()
+                f.drain()
                 repeat(300) { i ->
                     f.stream.appendLine(text("line$i"), ignoreWhenBlank = false, showWhenClosed = null)
                 }
@@ -1022,7 +1026,10 @@ class ComposeTextStreamTest {
     @Test
     fun renderingManyLinesKeepsTheRenderCacheBounded() =
         runBlocking {
-            withFixture { f ->
+            val scheduler = TestCoroutineScheduler()
+            withFixture(dispatcher = StandardTestDispatcher(scheduler)) { f ->
+                scheduler.runCurrent()
+                f.drain()
                 repeat(200) { i ->
                     f.stream.appendLine(text("line$i"), ignoreWhenBlank = false, showWhenClosed = null)
                 }
@@ -1046,9 +1053,12 @@ class ComposeTextStreamTest {
     @Test
     fun presetChangeInvalidatesRenderCacheAndRerendersExistingLine() =
         runBlocking {
+            val scheduler = TestCoroutineScheduler()
             val presets = MutableStateFlow(emptyMap<String, StyleLayer>())
-            withFixture(presets = presets) { f ->
-                f.awaitStylingCollectors()
+            withFixture(presets = presets, dispatcher = StandardTestDispatcher(scheduler)) { f ->
+                // Run the collectors' initial emissions and drain their replays before populating
+                // the cache, so no delayed startup invalidation can clear it mid-test.
+                scheduler.runCurrent()
                 f.drain()
                 f.stream.appendLine(styledWithStyle("a room", "roomName"), ignoreWhenBlank = false, showWhenClosed = null)
                 f.drain()
@@ -1058,12 +1068,13 @@ class ComposeTextStreamTest {
                 assertNull(first.entireLineStyle)
                 assertEquals(1, f.stream.renderCacheSize)
 
-                presets.awaitSubscriber()
                 presets.value = mapOf("roomName" to StyleLayer(entireLine = true, weight = 700))
+                scheduler.runCurrent()
+                f.drain()
                 val updated =
-                    f
-                        .awaitLines { lines -> lines.singleOrNull() !== first }
+                    f.stream.lines.value
                         .single() as StreamTextLine
+                assertTrue(updated !== first)
                 assertEquals(0, f.stream.renderCacheSize, "a styling change should invalidate cached renders")
                 assertTrue(updated.entireLineStyle?.entireLine == true)
                 assertEquals("a room", updated.text?.text)
@@ -1078,9 +1089,10 @@ class ComposeTextStreamTest {
     @Test
     fun highlightChangeInvalidatesRenderCacheAndRerendersExistingLine() =
         runBlocking {
+            val scheduler = TestCoroutineScheduler()
             val highlights = MutableStateFlow(HighlightIndex(emptyList()))
-            withFixture(highlights = highlights) { f ->
-                f.awaitStylingCollectors()
+            withFixture(highlights = highlights, dispatcher = StandardTestDispatcher(scheduler)) { f ->
+                scheduler.runCurrent()
                 f.drain()
                 f.stream.appendLine(text("an orc appears"), ignoreWhenBlank = false, showWhenClosed = null)
                 f.drain()
@@ -1090,12 +1102,13 @@ class ComposeTextStreamTest {
                 assertNull(first.entireLineStyle)
                 assertEquals(1, f.stream.renderCacheSize)
 
-                highlights.awaitSubscriber()
                 highlights.value = HighlightIndex(listOf(entireLineHighlight("orc")))
+                scheduler.runCurrent()
+                f.drain()
                 val updated =
-                    f
-                        .awaitLines { lines -> lines.singleOrNull() !== first }
+                    f.stream.lines.value
                         .single() as StreamTextLine
+                assertTrue(updated !== first)
                 assertEquals(0, f.stream.renderCacheSize, "a highlight change should invalidate cached renders")
                 assertTrue(updated.entireLineStyle?.entireLine == true)
                 assertEquals("an orc appears", updated.text?.text)
@@ -1109,16 +1122,56 @@ class ComposeTextStreamTest {
         runBlocking {
             val recorder = RecordingSoundPlayer()
             val beeper = LiteralHighlight(literal = "orc", matchPartialWord = true, ignoreCase = true, style = null, sound = "beep.wav")
+            val scheduler = TestCoroutineScheduler()
             withFixture(
                 highlights = MutableStateFlow(HighlightIndex(listOf(beeper))),
                 soundPlayer = recorder,
+                dispatcher = StandardTestDispatcher(scheduler),
             ) { f ->
+                scheduler.runCurrent()
+                f.drain()
                 assertTrue(f.stream.hasSoundHighlights)
                 f.stream.appendLine(text("an orc appears"), ignoreWhenBlank = false, showWhenClosed = null)
                 f.drain()
+                scheduler.runCurrent()
 
-                assertEquals("beep.wav", recorder.awaitFirst())
                 assertEquals(listOf("beep.wav"), recorder.played.toList())
+                assertEquals(0, f.stream.renderCacheSize)
+            }
+        }
+
+    // Timestamps are display-only: a whole-line ignore and an anchored sound highlight match the
+    // line's source text even when timestamps are enabled.
+    @Test
+    fun filtersAndSoundsMatchSourceTextWithTimestampsEnabled() =
+        runBlocking {
+            val recorder = RecordingSoundPlayer()
+            val ignores =
+                MutableStateFlow<List<ViewIgnore>>(
+                    listOf(LiteralIgnore(literal = "exact line", mode = IgnoreMatchMode.LINE, ignoreCase = true)),
+                )
+            val anchored =
+                RegexHighlight(
+                    regex = Regex("^exact line$", RegexOption.IGNORE_CASE),
+                    styles = emptyMap(),
+                    sound = "beep.wav",
+                )
+            val scheduler = TestCoroutineScheduler()
+            withFixture(
+                highlights = MutableStateFlow(HighlightIndex(listOf(anchored))),
+                ignores = ignores,
+                soundPlayer = recorder,
+                dispatcher = StandardTestDispatcher(scheduler),
+            ) { f ->
+                scheduler.runCurrent()
+                f.drain()
+                f.stream.showTimestamps(true)
+                f.stream.appendLine(text("exact line"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.drain()
+                scheduler.runCurrent()
+
+                assertEquals(listOf("beep.wav"), recorder.played.toList())
+                assertEquals(0, f.stream.lines.value.size)
                 assertEquals(0, f.stream.renderCacheSize)
             }
         }
