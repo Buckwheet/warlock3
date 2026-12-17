@@ -9,10 +9,16 @@ import io.ktor.websocket.close
 import io.ktor.websocket.readText
 import io.ktor.websocket.send
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /**
  * A [LichWebUiTransport] that carries Lich WebUI messages over a WebSocket connection.
@@ -40,17 +46,20 @@ class KtorLichWebUiTransport internal constructor(
     }
 
     override suspend fun close() {
-        closeMutex.withLock {
-            if (closed) {
-                return
-            }
-            closed = true
-            try {
-                session.close(CloseReason(CloseReason.Codes.NORMAL, ""))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // The connection may already be closed; closing is best effort.
+        // Claiming the close and sending the close frame must not be interrupted by caller
+        // cancellation: Ktor swallows a failed send, and marking the transport closed would stop
+        // any later call from retrying.
+        withContext(NonCancellable) {
+            closeMutex.withLock {
+                if (closed) {
+                    return@withLock
+                }
+                closed = true
+                try {
+                    session.close(CloseReason(CloseReason.Codes.NORMAL, ""))
+                } catch (_: Exception) {
+                    // The connection may already be closed; closing is best effort.
+                }
             }
         }
     }
@@ -59,10 +68,34 @@ class KtorLichWebUiTransport internal constructor(
         /**
          * Opens a WebSocket connection to [url] using [httpClient], which must have the
          * `WebSockets` plugin installed.
+         *
+         * Cancelling this call cancels only the request started for this connection; the shared
+         * [httpClient] stays open.
          */
         suspend fun open(
             httpClient: HttpClient,
             url: String,
-        ): LichWebUiTransport = KtorLichWebUiTransport(httpClient.webSocketSession(urlString = url))
+        ): LichWebUiTransport {
+            var requestContext: Job? = null
+            val session =
+                try {
+                    httpClient.webSocketSession(urlString = url) {
+                        // Ktor starts the request in the client's scope, not the caller's, so
+                        // capture this request's own job to cancel the request on cancellation.
+                        requestContext = executionContext
+                    }
+                } catch (e: CancellationException) {
+                    requestContext?.cancel(CancellationException("WebSocket open was cancelled", e))
+                    throw e
+                }
+            try {
+                currentCoroutineContext().ensureActive()
+            } catch (e: CancellationException) {
+                requestContext?.cancel(e)
+                session.cancel(e)
+                throw e
+            }
+            return KtorLichWebUiTransport(session)
+        }
     }
 }

@@ -1,16 +1,18 @@
 package warlockfe.warlock3.core.webui
 
-import io.ktor.client.HttpClient
 import io.ktor.websocket.Frame
 import io.ktor.websocket.WebSocketExtension
 import io.ktor.websocket.WebSocketSession
 import io.ktor.websocket.readText
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -18,7 +20,9 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class KtorLichWebUiTransportTest {
-    private class FakeWebSocketSession : WebSocketSession {
+    private class FakeWebSocketSession(
+        private val outgoingOverride: SendChannel<Frame>? = null,
+    ) : WebSocketSession {
         val incomingChannel = Channel<Frame>(Channel.UNLIMITED)
         val outgoingChannel = Channel<Frame>(Channel.UNLIMITED)
         private val job = Job()
@@ -32,7 +36,7 @@ class KtorLichWebUiTransportTest {
         override val incoming: ReceiveChannel<Frame>
             get() = incomingChannel
         override val outgoing: SendChannel<Frame>
-            get() = outgoingChannel
+            get() = outgoingOverride ?: outgoingChannel
 
         override suspend fun flush() = Unit
 
@@ -68,7 +72,7 @@ class KtorLichWebUiTransportTest {
 
             transport.send("hello")
 
-            val frame = session.outgoingChannel.receive()
+            val frame = session.outgoingChannel.tryReceive().getOrThrow()
             val textFrame = assertIs<Frame.Text>(frame)
             assertEquals("hello", textFrame.readText())
         }
@@ -82,7 +86,7 @@ class KtorLichWebUiTransportTest {
             transport.close()
             transport.close()
 
-            val frame = session.outgoingChannel.receive()
+            val frame = session.outgoingChannel.tryReceive().getOrThrow()
             assertIs<Frame.Close>(frame)
             assertTrue(session.outgoingChannel.tryReceive().isFailure)
         }
@@ -96,5 +100,37 @@ class KtorLichWebUiTransportTest {
 
             transport.close()
             transport.close()
+        }
+
+    @Test
+    fun closeSurvivesCancellationWhileCloseFrameIsSuspended() =
+        runBlocking {
+            val sendStarted = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            val stored = Channel<Frame>(Channel.UNLIMITED)
+            val outgoing =
+                object : SendChannel<Frame> by stored {
+                    override suspend fun send(element: Frame) {
+                        sendStarted.complete(Unit)
+                        gate.await()
+                        stored.send(element)
+                    }
+                }
+            val session = FakeWebSocketSession(outgoingOverride = outgoing)
+            val transport = KtorLichWebUiTransport(session)
+
+            val closeJob =
+                launch {
+                    transport.close()
+                }
+            withTimeout(5_000) { sendStarted.await() }
+            closeJob.cancel()
+            gate.complete(Unit)
+
+            val frame = withTimeout(5_000) { stored.receive() }
+            assertIs<Frame.Close>(frame)
+            closeJob.join()
+            transport.close()
+            assertTrue(stored.tryReceive().isFailure)
         }
 }
