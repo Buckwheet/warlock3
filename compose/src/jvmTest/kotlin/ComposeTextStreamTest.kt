@@ -1004,21 +1004,51 @@ class ComposeTextStreamTest {
             }
         }
 
-    // Appending must not eagerly render or retain an AnnotatedString per buffered line.
+    // A preset map that records style lookups, so a test can observe whether a line was rendered.
+    private class CountingStyleMap(
+        private val delegate: Map<String, StyleLayer>,
+    ) : Map<String, StyleLayer> by delegate {
+        var lookups: Int = 0
+            private set
+
+        override fun get(key: String): StyleLayer? {
+            lookups++
+            return delegate[key]
+        }
+
+        override fun containsKey(key: String): Boolean {
+            lookups++
+            return delegate.containsKey(key)
+        }
+    }
+
+    // Appending must not eagerly render or retain an AnnotatedString per buffered line. The preset
+    // map records style lookups, so an implementation that renders each line eagerly (even if it
+    // retains the result outside the cache) cannot pass this test.
     @Test
     fun appendingManyLinesDoesNotRenderOrCacheContent() =
         runBlocking {
             val scheduler = TestCoroutineScheduler()
-            withFixture(dispatcher = StandardTestDispatcher(scheduler)) { f ->
+            val presets = MutableStateFlow<Map<String, StyleLayer>>(CountingStyleMap(emptyMap()))
+            withFixture(presets = presets, dispatcher = StandardTestDispatcher(scheduler)) { f ->
+                val styleMap = presets.value as CountingStyleMap
                 scheduler.runCurrent()
                 f.drain()
                 repeat(300) { i ->
-                    f.stream.appendLine(text("line$i"), ignoreWhenBlank = false, showWhenClosed = null)
+                    f.stream.appendLine(styledWithStyle("line$i", "body"), ignoreWhenBlank = false, showWhenClosed = null)
                 }
                 f.drain()
 
                 assertEquals(300, f.stream.lines.value.size)
                 assertEquals(0, f.stream.renderCacheSize)
+                assertEquals(0, styleMap.lookups, "appending must not render lines")
+
+                val first =
+                    f.stream.lines.value
+                        .first() as StreamTextLine
+                assertEquals("line0", first.text?.text)
+                assertTrue(styleMap.lookups > 0, "the first .text read should render the line")
+                assertEquals(1, f.stream.renderCacheSize)
             }
         }
 
@@ -1112,6 +1142,118 @@ class ComposeTextStreamTest {
                 assertEquals(0, f.stream.renderCacheSize, "a highlight change should invalidate cached renders")
                 assertTrue(updated.entireLineStyle?.entireLine == true)
                 assertEquals("an orc appears", updated.text?.text)
+            }
+        }
+
+    // A line retained from before clear() must not refill the render cache after invalidation: its
+    // publication generation predates the clear, so reading it renders without caching.
+    @Test
+    fun readingARetainedLineAfterClearLeavesRenderCacheEmpty() =
+        runBlocking {
+            val scheduler = TestCoroutineScheduler()
+            withFixture(dispatcher = StandardTestDispatcher(scheduler)) { f ->
+                scheduler.runCurrent()
+                f.drain()
+                f.stream.appendLine(text("doomed"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.drain()
+                val retained =
+                    f.stream.lines.value
+                        .single() as StreamTextLine
+                assertEquals("doomed", retained.text?.text)
+                assertEquals(1, f.stream.renderCacheSize)
+
+                f.stream.clear()
+                f.drain()
+                assertTrue(
+                    f.stream.lines.value
+                        .isEmpty(),
+                )
+                assertEquals(0, f.stream.renderCacheSize)
+
+                assertEquals("doomed", retained.text?.text)
+                assertEquals(0, f.stream.renderCacheSize, "a line published before clear() must not refill the cache")
+            }
+        }
+
+    // Toggling timestamps changes the rendered line, so cached renders are invalidated and the
+    // buffered lines republished.
+    @Test
+    fun showTimestampsChangeInvalidatesCacheAndRerendersExistingLine() =
+        runBlocking {
+            withFixture { f ->
+                f.awaitStylingCollectors()
+                f.drain()
+                f.stream.appendLine(text("hello"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.drain()
+                val first =
+                    f.stream.lines.value
+                        .single() as StreamTextLine
+                assertEquals("hello", first.text?.text)
+                assertEquals(1, f.stream.renderCacheSize)
+
+                f.stream.showTimestamps(true)
+                val updated =
+                    f
+                        .awaitLines { lines ->
+                            lines.singleOrNull() !== first
+                        }.single() as StreamTextLine
+                assertEquals(0, f.stream.renderCacheSize, "a timestamp toggle should invalidate cached renders")
+                assertTrue(updated.text?.text?.startsWith("hello [") == true)
+            }
+        }
+
+    // Toggling link marking changes the rendered line, so cached renders are invalidated and the
+    // buffered lines republished.
+    @Test
+    fun markLinksChangeInvalidatesCacheAndRerendersExistingLine() =
+        runBlocking {
+            withFixture { f ->
+                f.awaitStylingCollectors()
+                f.drain()
+                f.stream.appendLine(text("visit http://example.com now"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.drain()
+                val first =
+                    f.stream.lines.value
+                        .single() as StreamTextLine
+                assertTrue(first.text!!.getLinkAnnotations(0, first.text!!.length).isEmpty())
+                assertEquals(1, f.stream.renderCacheSize)
+
+                f.stream.setMarkLinks(true)
+                val updated =
+                    f
+                        .awaitLines { lines ->
+                            lines.singleOrNull() !== first
+                        }.single() as StreamTextLine
+                assertEquals(0, f.stream.renderCacheSize, "a link marking toggle should invalidate cached renders")
+                assertTrue(updated.text!!.getLinkAnnotations(0, updated.text!!.length).isNotEmpty())
+            }
+        }
+
+    // Toggling styling changes the rendered line, so cached renders are invalidated and the buffered
+    // lines republished.
+    @Test
+    fun applyStylingChangeInvalidatesCacheAndRerendersExistingLine() =
+        runBlocking {
+            val alterations = MutableStateFlow(listOf(replaceAlteration(pattern = "world", result = "kotlin")))
+            withFixture(alterations = alterations) { f ->
+                f.awaitStylingCollectors()
+                f.drain()
+                f.stream.appendLine(text("hello world"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.drain()
+                val first =
+                    f.stream.lines.value
+                        .single() as StreamTextLine
+                assertEquals("hello kotlin", first.text?.text)
+                assertEquals(1, f.stream.renderCacheSize)
+
+                f.stream.setApplyStyling(false)
+                val updated =
+                    f
+                        .awaitLines { lines ->
+                            lines.singleOrNull() !== first
+                        }.single() as StreamTextLine
+                assertEquals(0, f.stream.renderCacheSize, "a styling toggle should invalidate cached renders")
+                assertEquals("hello world", updated.text?.text)
             }
         }
 

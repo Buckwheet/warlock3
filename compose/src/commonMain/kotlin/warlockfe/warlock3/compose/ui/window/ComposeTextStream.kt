@@ -610,10 +610,13 @@ class ComposeTextStream(
     ): StreamTextLine {
         // A token per rebuilt line version: replacing a line (partial update, component refresh,
         // or a full re-render) gets a fresh key so it never observes the outgoing line's cached
-        // content.
+        // content. The publication generation binds this line's cache eligibility to the cache
+        // lifetime it was published into: after an invalidation, a reader still holding an older
+        // line must neither read nor refill the cache.
         val renderKey = Any()
+        val publishedGeneration = renderLock.withLock { renderGeneration }
         return StreamTextLine(
-            contentProvider = { renderLineContent(renderKey, cachedLine, serialNumber) },
+            contentProvider = { renderLineContent(renderKey, cachedLine, serialNumber, publishedGeneration) },
             plainTextProvider = { plainTextOf(cachedLine) },
             serialNumber = serialNumber,
             showWhenClosed = cachedLine.showWhenClosed,
@@ -625,20 +628,20 @@ class ComposeTextStream(
         renderKey: Any,
         cachedLine: CachedLine,
         serialNumber: Long,
+        publishedGeneration: Long,
     ): StreamLineContent {
-        var generation = 0L
         val cached =
             renderLock.withLock {
-                generation = renderGeneration
-                renderCache.get(renderKey)
+                if (renderGeneration == publishedGeneration) renderCache.get(renderKey) else null
             }
         if (cached != null) return cached
         // Render outside the lock: a miss can run regex matching and slow-line diagnostics, and
         // holding a spin lock through it would stall a concurrent clear.
         val rendered = renderCachedLine(cachedLine, serialNumber)
         renderLock.withLock {
-            // Skip caching if a styling change invalidated the cache while this render ran.
-            if (renderGeneration == generation) {
+            // Only cache while the cache is still the one this line was published into: a styling
+            // change that invalidated it mid-render must not receive this stale result.
+            if (renderGeneration == publishedGeneration) {
                 renderCache.put(renderKey, rendered)
             }
         }
@@ -700,7 +703,9 @@ class ComposeTextStream(
         get() = componentLocations.values.sumOf { it.size }
 
     fun setMarkLinks(markLinks: Boolean) {
+        if (this.markLinks == markLinks) return
         this.markLinks = markLinks
+        scheduleRerender()
     }
 
     fun setShowImages(showImages: Boolean) {
@@ -750,11 +755,26 @@ class ComposeTextStream(
     }
 
     override fun showTimestamps(value: Boolean) {
+        if (showTimestamps == value) return
         showTimestamps = value
+        scheduleRerender()
     }
 
     override fun setApplyStyling(value: Boolean) {
+        if (applyStyling == value) return
         applyStyling = value
+        scheduleRerender()
+    }
+
+    // Re-run the buffer through the current render settings on the work queue. Used by the render
+    // settings (timestamps, link marking, styling) that are baked into rendered lines, exactly like
+    // presets/highlights/alterations. Callable from any thread.
+    private fun scheduleRerender() {
+        scope.launch {
+            workQueue.submit("rerender") {
+                rerenderAllLines()
+            }
+        }
     }
 
     override fun setNameFilter(value: Boolean) {
