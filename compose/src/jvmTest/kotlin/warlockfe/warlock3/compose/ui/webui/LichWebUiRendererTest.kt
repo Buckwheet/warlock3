@@ -537,6 +537,45 @@ class LichWebUiRendererTest {
 
     @OptIn(ExperimentalTestApi::class)
     @Test
+    fun `grid preserves signed coordinates crossing zero on both axes`() =
+        runComposeUiTest {
+            val tree =
+                WebUiNode(
+                    type = "grid",
+                    children =
+                        listOf(
+                            gridText("r0-c0", left = 0, top = 0),
+                            gridText("r-1-c-1", left = -1, top = -1),
+                            gridText("r-1-c0", left = 0, top = -1),
+                            gridText("r0-c-1", left = -1, top = 0),
+                            gridText("r1-c1", left = 1, top = 1),
+                        ),
+                )
+            setContent {
+                Box(modifier = Modifier.size(width = 300.dp, height = 200.dp)) {
+                    LichWebUiNodeView(node = tree, onEvent = { _, _, _ -> })
+                }
+            }
+
+            val topLeft = onNodeWithText("r-1-c-1").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val topMid = onNodeWithText("r-1-c0").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val midLeft = onNodeWithText("r0-c-1").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val midMid = onNodeWithText("r0-c0").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val botRight = onNodeWithText("r1-c1").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+
+            assertTrue(topLeft.top < midLeft.top, "row -1 should sit above row 0")
+            assertTrue(midLeft.top < botRight.top, "row 0 should sit above row 1")
+            assertTrue(kotlin.math.abs(topLeft.top - topMid.top) < 2f, "row -1 cells should share a top edge")
+            assertTrue(kotlin.math.abs(midLeft.top - midMid.top) < 2f, "row 0 cells should share a top edge")
+            assertTrue(topLeft.left < topMid.left, "column -1 should sit left of column 0")
+            assertTrue(midLeft.left < midMid.left, "row 0 column -1 should sit left of column 0")
+            assertTrue(midMid.right < botRight.left, "column 1 should sit right of column 0")
+            assertTrue(kotlin.math.abs(topLeft.left - midLeft.left) < 2f, "column -1 should align across rows")
+            assertTrue(kotlin.math.abs(topMid.left - midMid.left) < 2f, "column 0 should align across rows")
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
     fun `heightless scrolled node scrolls inside dialog without unbounded measurement`() =
         runComposeUiTest {
             val tree =

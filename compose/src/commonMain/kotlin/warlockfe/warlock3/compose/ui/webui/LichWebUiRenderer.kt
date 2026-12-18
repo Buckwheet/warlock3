@@ -67,9 +67,8 @@ fun LichWebUiNodeView(
     node: WebUiNode,
     onEvent: (cid: String, event: String, payload: JsonElement?) -> Unit,
     modifier: Modifier = Modifier,
-    colors: LichWebUiColors = LocalLichWebUiColors.current,
 ) {
-    RenderNode(node = node, onEvent = onEvent, colors = colors, modifier = modifier)
+    RenderNode(node = node, onEvent = onEvent, modifier = modifier)
 }
 
 private data class GridPlacement(
@@ -84,9 +83,9 @@ private data class GridPlacement(
 private fun RenderNode(
     node: WebUiNode,
     onEvent: (cid: String, event: String, payload: JsonElement?) -> Unit,
-    colors: LichWebUiColors,
     modifier: Modifier = Modifier,
 ) {
+    val colors = LocalLichWebUiColors.current
     when (node.type) {
         "column", "vstack", "page", "form" -> {
             Column(
@@ -94,7 +93,7 @@ private fun RenderNode(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 node.children.forEach { child ->
-                    RenderNode(node = child, onEvent = onEvent, colors = colors)
+                    RenderNode(node = child, onEvent = onEvent)
                 }
             }
         }
@@ -106,7 +105,7 @@ private fun RenderNode(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 node.children.forEach { child ->
-                    RenderNode(node = child, onEvent = onEvent, colors = colors)
+                    RenderNode(node = child, onEvent = onEvent)
                 }
             }
         }
@@ -116,54 +115,36 @@ private fun RenderNode(
             val explicitTop = children.any { it.intProp("grid_top") != null }
             val placements =
                 children.mapIndexed { index, child ->
-                    val top = child.intProp("grid_top") ?: if (explicitTop) 0 else index
-                    val left = child.intProp("grid_left") ?: 0
                     GridPlacement(
                         node = child,
                         order = index,
-                        left = left.coerceAtLeast(0),
-                        top = top.coerceAtLeast(0),
+                        left = child.intProp("grid_left") ?: 0,
+                        top = child.intProp("grid_top") ?: if (explicitTop) 0 else index,
                         width = (child.intProp("grid_width") ?: 1).coerceAtLeast(1),
                     )
                 }
-            val columnCount = placements.maxOfOrNull { it.left + it.width }?.coerceAtLeast(1) ?: 1
-            Column(
-                modifier = modifier,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            val minLeft = placements.minOfOrNull { it.left } ?: 0
+            val maxRight = placements.maxOfOrNull { it.left + it.width } ?: (minLeft + 1)
+            Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 placements
                     .groupBy { it.top }
                     .entries
                     .sortedBy { it.key }
                     .forEach { (_, row) ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.Top,
-                        ) {
-                            var nextColumn = 0
-                            row
-                                .sortedWith(
-                                    compareBy<GridPlacement> { it.left }.thenBy { it.order },
-                                ).forEach { placement ->
-                                    val gapColumns = placement.left - nextColumn
-                                    if (gapColumns > 0) {
-                                        Spacer(modifier = Modifier.weight(gapColumns.toFloat()))
-                                    }
-                                    RenderNode(
-                                        node = placement.node,
-                                        onEvent = onEvent,
-                                        colors = colors,
-                                        modifier =
-                                            Modifier
-                                                .weight(placement.width.toFloat())
-                                                .padding(horizontal = 4.dp),
-                                    )
-                                    nextColumn = placement.left + placement.width
-                                }
-                            val trailingColumns = columnCount - nextColumn
-                            if (trailingColumns > 0) {
-                                Spacer(modifier = Modifier.weight(trailingColumns.toFloat()))
+                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                            var nextColumn = minLeft
+                            row.sortedWith(compareBy<GridPlacement> { it.left }.thenBy { it.order }).forEach { item ->
+                                val gapColumns = item.left - nextColumn
+                                if (gapColumns > 0) Spacer(Modifier.weight(gapColumns.toFloat()))
+                                RenderNode(
+                                    node = item.node,
+                                    onEvent = onEvent,
+                                    modifier = Modifier.weight(item.width.toFloat()).padding(horizontal = 4.dp),
+                                )
+                                nextColumn = maxOf(nextColumn, item.left + item.width)
                             }
+                            val trailingColumns = maxRight - nextColumn
+                            if (trailingColumns > 0) Spacer(Modifier.weight(trailingColumns.toFloat()))
                         }
                     }
             }
@@ -179,10 +160,9 @@ private fun RenderNode(
                 modifier = modifier.then(heightModifier),
                 scrollModifier = Modifier.testTag("webui-scrolled"),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
-                colors = colors,
             ) {
                 node.children.forEach { child ->
-                    RenderNode(node = child, onEvent = onEvent, colors = colors)
+                    RenderNode(node = child, onEvent = onEvent)
                 }
             }
         }
@@ -200,7 +180,7 @@ private fun RenderNode(
                     BasicText(text = title, style = TextStyle(color = colors.text))
                 }
                 node.children.forEach { child ->
-                    RenderNode(node = child, onEvent = onEvent, colors = colors)
+                    RenderNode(node = child, onEvent = onEvent)
                 }
             }
         }
@@ -292,10 +272,7 @@ private fun RenderNode(
                         onEvent(node.cid, "change", JsonPrimitive(value))
                     },
                     enabled = enabled,
-                    textStyle =
-                        TextStyle(
-                            color = if (enabled) colors.text else colors.mutedText,
-                        ),
+                    textStyle = TextStyle(color = if (enabled) colors.text else colors.mutedText),
                     cursorBrush = SolidColor(colors.accent),
                     modifier =
                         Modifier
@@ -368,7 +345,7 @@ private fun RenderNode(
                 if (activeIndex in children.indices) {
                     val activeChild = children[activeIndex]
                     key(node.cid, activeIndex, activeChild.cid) {
-                        RenderNode(node = activeChild, onEvent = onEvent, colors = colors)
+                        RenderNode(node = activeChild, onEvent = onEvent)
                     }
                 }
             }
@@ -391,7 +368,7 @@ private fun RenderNode(
                     )
                 }
                 node.children.forEach { child ->
-                    RenderNode(node = child, onEvent = onEvent, colors = colors)
+                    RenderNode(node = child, onEvent = onEvent)
                 }
             }
         }
@@ -437,7 +414,7 @@ private fun RenderNode(
                         )
                     }
                     node.children.forEach { child ->
-                        RenderNode(node = child, onEvent = onEvent, colors = colors)
+                        RenderNode(node = child, onEvent = onEvent)
                     }
                 }
             }
@@ -456,7 +433,7 @@ private fun RenderNode(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     node.children.forEach { child ->
-                        RenderNode(node = child, onEvent = onEvent, colors = colors)
+                        RenderNode(node = child, onEvent = onEvent)
                     }
                 }
             }

@@ -1,7 +1,6 @@
 package warlockfe.warlock3.compose.ui.webui
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,10 +30,7 @@ data class LichWebUiColors(
     val inputBackground: Color,
     val errorBackground: Color,
     val errorText: Color,
-) {
-    val scrollbarTrack: Color get() = border.copy(alpha = 0.35f)
-    val scrollbarThumb: Color get() = mutedText.copy(alpha = 0.7f)
-}
+)
 
 object LichWebUiTheme {
     val dark =
@@ -72,10 +68,10 @@ internal fun WebUiVerticalScrollColumn(
     scrollModifier: Modifier = Modifier,
     contentPadding: PaddingValues = PaddingValues(0.dp),
     verticalArrangement: Arrangement.Vertical = Arrangement.Top,
-    colors: LichWebUiColors = LocalLichWebUiColors.current,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val scrollState = rememberScrollState()
+    val colors = LocalLichWebUiColors.current
     Box(modifier = modifier) {
         Column(
             modifier =
@@ -86,51 +82,21 @@ internal fun WebUiVerticalScrollColumn(
             verticalArrangement = verticalArrangement,
             content = content,
         )
-        WebUiScrollbar(
-            scrollState = scrollState,
-            colors = colors,
-            modifier = Modifier.matchParentSize().testTag("webui-scrollbar"),
-        )
-    }
-}
-
-@Composable
-private fun WebUiScrollbar(
-    scrollState: ScrollState,
-    colors: LichWebUiColors,
-    modifier: Modifier = Modifier,
-) {
-    Canvas(modifier = modifier) {
-        val max = scrollState.maxValue
-        val viewport = size.height
-        if (max <= 0 || viewport <= 0f) return@Canvas
-        val trackWidth = 6.dp.toPx()
-        val margin = 2.dp.toPx().coerceAtMost(viewport * 0.05f)
-        val trackHeight = (viewport - margin * 2).coerceAtLeast(0f)
-        if (trackHeight <= 0f) return@Canvas
-        val trackLeft = size.width - trackWidth - margin
-        val fraction = viewport / (viewport + max.toFloat())
-        val minTravel = 2.dp.toPx().coerceAtMost(trackHeight * 0.25f)
-        val maxThumb = (trackHeight - minTravel).coerceAtLeast(0f)
-        if (maxThumb <= 0f) return@Canvas
-        val minThumb = 24.dp.toPx().coerceAtMost(maxThumb * 0.5f)
-        val thumbHeight = (trackHeight * fraction).coerceAtLeast(minThumb).coerceAtMost(maxThumb)
-        val thumbTop =
-            margin +
-                (trackHeight - thumbHeight) *
-                (scrollState.value.toFloat() / max.toFloat()).coerceIn(0f, 1f)
-        val radius = CornerRadius(trackWidth / 2f)
-        drawRoundRect(
-            color = colors.scrollbarTrack,
-            topLeft = Offset(trackLeft, margin),
-            size = Size(trackWidth, trackHeight),
-            cornerRadius = radius,
-        )
-        drawRoundRect(
-            color = colors.scrollbarThumb,
-            topLeft = Offset(trackLeft, thumbTop),
-            size = Size(trackWidth, thumbHeight),
-            cornerRadius = radius,
-        )
+        Canvas(modifier = Modifier.matchParentSize().testTag("webui-scrollbar")) {
+            val max = scrollState.maxValue
+            val viewport = size.height
+            if (max <= 0 || viewport <= 0f) return@Canvas
+            val trackWidth = 6.dp.toPx()
+            val margin = 2.dp.toPx().coerceAtMost(viewport * 0.05f)
+            val trackHeight = viewport - margin * 2
+            val trackLeft = size.width - trackWidth - margin
+            val maxThumb = trackHeight - 2.dp.toPx().coerceAtMost(trackHeight * 0.25f)
+            val minThumb = 24.dp.toPx().coerceAtMost(maxThumb * 0.5f)
+            val thumbHeight = (trackHeight * (viewport / (viewport + max))).coerceIn(minThumb, maxThumb)
+            val thumbTop = margin + (trackHeight - thumbHeight) * (scrollState.value.toFloat() / max).coerceIn(0f, 1f)
+            val radius = CornerRadius(trackWidth / 2f)
+            drawRoundRect(colors.border.copy(alpha = 0.35f), Offset(trackLeft, margin), Size(trackWidth, trackHeight), radius)
+            drawRoundRect(colors.mutedText.copy(alpha = 0.7f), Offset(trackLeft, thumbTop), Size(trackWidth, thumbHeight), radius)
+        }
     }
 }

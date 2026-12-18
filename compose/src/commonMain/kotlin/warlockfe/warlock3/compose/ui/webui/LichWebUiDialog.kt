@@ -117,7 +117,6 @@ fun LichWebUiDialogContent(
                     PageTab(
                         page = page,
                         selected = page.address == state.selectedPageAddress,
-                        colors = colors,
                         onSelectPage = onSelectPage,
                     )
                 }
@@ -128,11 +127,10 @@ fun LichWebUiDialogContent(
             modifier = Modifier.fillMaxWidth().weight(1f),
             contentPadding = PaddingValues(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
-            colors = colors,
         ) {
             val render = state.activeRender
             if (render != null) {
-                LichWebUiNodeView(node = render.tree, onEvent = onEvent, colors = colors)
+                LichWebUiNodeView(node = render.tree, onEvent = onEvent)
             } else {
                 when (val connection = state.connectionState) {
                     is LichWebUiConnectionState.Failed -> {
@@ -156,9 +154,9 @@ fun LichWebUiDialogContent(
 private fun PageTab(
     page: WebUiPageDescriptor,
     selected: Boolean,
-    colors: LichWebUiColors,
     onSelectPage: (String) -> Unit,
 ) {
+    val colors = LocalLichWebUiColors.current
     Box(
         modifier =
             Modifier
