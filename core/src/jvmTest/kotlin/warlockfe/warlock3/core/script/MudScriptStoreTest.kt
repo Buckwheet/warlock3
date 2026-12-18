@@ -40,8 +40,8 @@ class MudScriptStoreTest {
             .deleteRecursively()
     }
 
-    private fun store() =
-        MudScriptStore(characterConfigStore, SystemFileSystem) { url ->
+    private fun store(allowLoopback: Boolean = false) =
+        MudScriptStore(characterConfigStore, SystemFileSystem, allowLoopback = allowLoopback) { url ->
             fetched += url
             serves(url)
         }
@@ -101,7 +101,29 @@ class MudScriptStoreTest {
         }
 
     @Test
-    fun thisMachineIsFetchedFromForTestingOverPlainHttpToo() =
+    fun thisMachineIsNotFetchedFromUnlessExplicitlyAllowed() =
+        runBlocking {
+            val local =
+                listOf(
+                    "http://127.0.0.1/s.lua",
+                    "http://localhost/s.lua",
+                    "http://[::1]/s.lua",
+                    "https://localhost/s.lua",
+                    "https://dev.localhost/s.lua",
+                    "https://[0:0:0:0:0:0:0:1]/s.lua",
+                    "https://[::ffff:127.0.0.1]/s.lua",
+                    "https://[::ffff:7f00:1]/s.lua",
+                    "https://127.1/s.lua",
+                )
+            for (url in local) {
+                val load = store().load("mud.example:bob", MudScriptOffer("1", url = url))
+                assertIs<MudScriptLoad.Failed>(load, url)
+            }
+            assertTrue(fetched.isEmpty())
+        }
+
+    @Test
+    fun thisMachineIsFetchedFromWhenLocalTestingIsExplicitlyAllowed() =
         runBlocking {
             val local =
                 listOf(
@@ -114,7 +136,7 @@ class MudScriptStoreTest {
                 )
             // Each its own version, so none is served from the last one's copy on disk.
             local.forEachIndexed { index, url ->
-                val load = store().load("mud.example:bob", MudScriptOffer("$index", url = url))
+                val load = store(allowLoopback = true).load("mud.example:bob", MudScriptOffer("$index", url = url))
                 assertIs<MudScriptLoad.Loaded>(load, url)
             }
             assertEquals(local, fetched)
@@ -126,9 +148,11 @@ class MudScriptStoreTest {
             val bad =
                 listOf(
                     "https://10.0.0.5/x.lua",
+                    "https://10.1/x.lua",
                     "https://172.16.0.1/x.lua",
                     "https://172.31.255.255/x.lua",
                     "https://192.168.1.1/x.lua",
+                    "https://169.254.169.254/latest",
                     "https://169.254.169.254/latest/meta-data",
                     "https://100.64.0.1/x.lua",
                     "https://0.0.0.0/x.lua",
@@ -145,11 +169,16 @@ class MudScriptStoreTest {
             }
             assertTrue(fetched.isEmpty())
             // Public addresses and names are fine.
-            for (host in listOf("mud.example", "203.0.113.7", "172.32.0.1", "8.8.8.8", "[2001:db8::1]")) {
+            for (host in listOf("mud.example", "example.com", "203.0.113.7", "172.32.0.1", "8.8.8.8", "[2001:db8::1]")) {
                 val load = store().load("mud.example:bob", MudScriptOffer("1", url = "https://$host/x.lua"))
                 assertIs<MudScriptLoad.Loaded>(load, host)
             }
         }
+
+    @Test
+    fun aPublicHttpsUrlPassesHostAndSchemeValidation() {
+        assertNull(MudScriptStore.unsafeUrlReason("https://example.com/script.lua"))
+    }
 
     @Test
     fun theCopyOnDiskIsOneFileWithItsVersionOnTheFirstLine() =
