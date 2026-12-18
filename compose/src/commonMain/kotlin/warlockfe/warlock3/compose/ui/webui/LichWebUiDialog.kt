@@ -7,12 +7,12 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicText
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -20,6 +20,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.JsonElement
 import warlockfe.warlock3.core.webui.LichWebUiConnectionState
@@ -49,46 +50,50 @@ fun LichWebUiDialogContent(
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val colors = LocalLichWebUiColors.current
     Column(
-        modifier = modifier.border(1.dp, Color.Gray).background(Color.White),
+        modifier = modifier.border(1.dp, colors.border).background(colors.background),
     ) {
         Row(
             modifier =
                 Modifier
                     .fillMaxWidth()
-                    .background(Color(0xFFEFEFEF))
+                    .background(colors.surface)
                     .padding(8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            BasicText(text = "Lich WebUI")
+            BasicText(text = "Lich WebUI", style = TextStyle(color = colors.text))
             BasicText(
                 text = state.connectionState.statusLabel(),
+                style = TextStyle(color = colors.text),
                 modifier =
                     Modifier
                         .weight(1f)
-                        .background(Color(0xFFD6E4F0))
-                        .border(1.dp, Color(0xFF7A9CC6))
+                        .background(colors.inputBackground)
+                        .border(1.dp, colors.border)
                         .padding(horizontal = 8.dp, vertical = 4.dp),
             )
             Box(
                 modifier =
                     Modifier
-                        .border(1.dp, Color.Gray)
+                        .background(colors.inputBackground)
+                        .border(1.dp, colors.border)
                         .clickable(role = Role.Button, onClick = onClose)
                         .padding(horizontal = 8.dp, vertical = 4.dp),
             ) {
-                BasicText(text = "Close")
+                BasicText(text = "Close", style = TextStyle(color = colors.text))
             }
         }
 
         state.lastRefusal?.let { refusal ->
             BasicText(
                 text = refusal.message,
+                style = TextStyle(color = colors.errorText),
                 modifier =
                     Modifier
                         .fillMaxWidth()
-                        .background(Color(0xFFFFE0E0))
+                        .background(colors.errorBackground)
                         .padding(8.dp),
             )
         }
@@ -107,36 +112,34 @@ fun LichWebUiDialogContent(
                     PageTab(
                         page = page,
                         selected = page.address == state.selectedPageAddress,
+                        colors = colors,
                         onSelectPage = onSelectPage,
                     )
                 }
             }
         }
 
-        Column(
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState())
-                    .padding(8.dp),
+        WebUiVerticalScrollColumn(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            contentPadding = PaddingValues(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
+            colors = colors,
         ) {
             val render = state.activeRender
             if (render != null) {
-                LichWebUiNodeView(node = render.tree, onEvent = onEvent)
+                LichWebUiNodeView(node = render.tree, onEvent = onEvent, colors = colors)
             } else {
                 when (val connection = state.connectionState) {
                     is LichWebUiConnectionState.Failed -> {
-                        BasicText(text = connection.message)
+                        BasicText(text = connection.message, style = TextStyle(color = colors.errorText))
                     }
 
                     is LichWebUiConnectionState.Connecting -> {
-                        BasicText(text = "Connecting...")
+                        BasicText(text = "Connecting...", style = TextStyle(color = colors.mutedText))
                     }
 
                     else -> {
-                        BasicText(text = "Waiting for WebUI page...")
+                        BasicText(text = "Waiting for WebUI page...", style = TextStyle(color = colors.mutedText))
                     }
                 }
             }
@@ -148,17 +151,21 @@ fun LichWebUiDialogContent(
 private fun PageTab(
     page: WebUiPageDescriptor,
     selected: Boolean,
+    colors: LichWebUiColors,
     onSelectPage: (String) -> Unit,
 ) {
     Box(
         modifier =
             Modifier
-                .background(if (selected) Color(0xFFCCCCCC) else Color.Transparent)
-                .border(1.dp, if (selected) Color.DarkGray else Color.LightGray)
+                .background(if (selected) colors.accent else Color.Transparent)
+                .border(1.dp, if (selected) colors.accent else colors.border)
                 .clickable(role = Role.Tab) { onSelectPage(page.address) }
                 .padding(horizontal = 8.dp, vertical = 4.dp),
     ) {
-        BasicText(text = page.title.ifBlank { page.address })
+        BasicText(
+            text = page.title.ifBlank { page.address },
+            style = TextStyle(color = if (selected) Color.White else colors.mutedText),
+        )
     }
 }
 

@@ -308,6 +308,68 @@ class GtkWebUiShimTest {
         )
     }
 
+    @Test
+    fun rubyShimGridBuilderPackingEmitsGridPlacements() {
+        runRubyShimScript(
+            """
+            load ARGV[0]
+            failures = []
+            check = ->(name, ok) { failures << name unless ok }
+
+            builder = Gtk::Builder.new
+            builder.add_from_string(<<~XML)
+              <interface>
+                <object class="GtkGrid" id="form">
+                  <child>
+                    <object class="GtkLabel" id="name_label">
+                      <property name="label">Name</property>
+                    </object>
+                    <packing>
+                      <property name="left-attach">0</property>
+                      <property name="top-attach">0</property>
+                      <property name="width">1</property>
+                      <property name="height">1</property>
+                    </packing>
+                  </child>
+                  <child>
+                    <object class="GtkEntry" id="name_entry" />
+                    <packing>
+                      <property name="left_attach">1</property>
+                      <property name="top_attach">0</property>
+                    </packing>
+                  </child>
+                </object>
+              </interface>
+            XML
+            node = builder['form'].to_webui_node
+            check.call('grid type', node[:type] == 'grid')
+            check.call('grid has two children', node[:children].size == 2)
+            first = node[:children][0][:props]
+            second = node[:children][1][:props]
+            check.call('first grid_left', first['grid_left'] == 0)
+            check.call('first grid_top', first['grid_top'] == 0)
+            check.call('first grid_width', first['grid_width'] == 1)
+            check.call('first grid_height', first['grid_height'] == 1)
+            check.call('second hyphen left', second['grid_left'] == 1)
+            check.call('second hyphen top', second['grid_top'] == 0)
+
+            table = Gtk::Table.new
+            label = Gtk::Label.new('Attached')
+            table.attach(label, 2, 3, 4, 5)
+            table_node = table.to_webui_node
+            check.call('table emits grid', table_node[:type] == 'grid')
+            attached = table_node[:children][0][:props]
+            check.call('attach left', attached['grid_left'] == 2)
+            check.call('attach top', attached['grid_top'] == 3)
+            check.call('attach width', attached['grid_width'] == 4)
+            check.call('attach height', attached['grid_height'] == 5)
+
+            abort("FAILED: #{failures.join(', ')}") unless failures.empty?
+            puts 'OK'
+            """.trimIndent(),
+        )
+    }
+
     private fun runRubyShimScript(script: String) {
         val probe =
             try {

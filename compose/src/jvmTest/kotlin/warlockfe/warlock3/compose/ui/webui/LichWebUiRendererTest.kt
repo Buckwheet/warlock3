@@ -454,6 +454,63 @@ class LichWebUiRendererTest {
 
     @OptIn(ExperimentalTestApi::class)
     @Test
+    fun `grid lays out children in rows and columns by placement props`() =
+        runComposeUiTest {
+            val tree =
+                WebUiNode(
+                    type = "grid",
+                    children =
+                        listOf(
+                            gridText("row0-col1", left = 1, top = 0),
+                            gridText("row1-col0", left = 0, top = 1),
+                            gridText("row0-col0", left = 0, top = 0),
+                            gridText("row1-col1", left = 1, top = 1),
+                        ),
+                )
+            setContent {
+                LichWebUiNodeView(node = tree, onEvent = { _, _, _ -> })
+            }
+
+            val row0col0 = onNodeWithText("row0-col0").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val row0col1 = onNodeWithText("row0-col1").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val row1col0 = onNodeWithText("row1-col0").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val row1col1 = onNodeWithText("row1-col1").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+
+            assertTrue(row0col0.left < row0col1.left, "second column should sit to the right of the first")
+            assertTrue(kotlin.math.abs(row0col0.top - row0col1.top) < 2f, "same row should share a top edge")
+            assertTrue(row1col0.top > row0col0.top, "second row should sit below the first")
+            assertTrue(row1col1.left < row1col1.right && row1col1.left > row1col0.left)
+            assertTrue(kotlin.math.abs(row0col0.left - row1col0.left) < 2f, "columns should align across rows")
+            assertTrue(kotlin.math.abs(row0col1.left - row1col1.left) < 2f, "columns should align across rows")
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `grid without placement props renders children in order`() =
+        runComposeUiTest {
+            val tree =
+                WebUiNode(
+                    type = "grid",
+                    children =
+                        listOf(
+                            gridText("first"),
+                            gridText("second"),
+                            gridText("third"),
+                        ),
+                )
+            setContent {
+                LichWebUiNodeView(node = tree, onEvent = { _, _, _ -> })
+            }
+
+            val first = onNodeWithText("first").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val second = onNodeWithText("second").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val third = onNodeWithText("third").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            assertTrue(first.top < second.top, "fallback should stack children in order")
+            assertTrue(second.top < third.top, "fallback should stack children in order")
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
     fun `unknown node type without children renders unsupported fallback`() =
         runComposeUiTest {
             val tree = WebUiNode(type = "mystery")
@@ -578,6 +635,19 @@ class LichWebUiRendererTest {
                 .assertIsDisplayed()
                 .assertIsNotFocused()
         }
+
+    private fun gridText(
+        text: String,
+        left: Int? = null,
+        top: Int? = null,
+        width: Int? = null,
+    ): WebUiNode {
+        val props = mutableMapOf<String, JsonElement>("text" to JsonPrimitive(text))
+        if (left != null) props["grid_left"] = JsonPrimitive(left)
+        if (top != null) props["grid_top"] = JsonPrimitive(top)
+        if (width != null) props["grid_width"] = JsonPrimitive(width)
+        return WebUiNode(type = "text", props = props)
+    }
 
     private fun rgba(
         red: Float,
