@@ -10,8 +10,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -119,32 +121,48 @@ private fun RenderNode(
                     GridPlacement(
                         node = child,
                         order = index,
-                        left = left,
-                        top = top,
+                        left = left.coerceAtLeast(0),
+                        top = top.coerceAtLeast(0),
                         width = (child.intProp("grid_width") ?: 1).coerceAtLeast(1),
                     )
                 }
+            val columnCount = placements.maxOfOrNull { it.left + it.width }?.coerceAtLeast(1) ?: 1
             Column(
                 modifier = modifier,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 placements
                     .groupBy { it.top }
-                    .toSortedMap()
-                    .values
-                    .forEach { row ->
+                    .entries
+                    .sortedBy { it.key }
+                    .forEach { (_, row) ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.Top,
                         ) {
-                            row.sortedWith(compareBy<GridPlacement> { it.left }.thenBy { it.order }).forEach { placement ->
-                                RenderNode(
-                                    node = placement.node,
-                                    onEvent = onEvent,
-                                    colors = colors,
-                                    modifier = Modifier.weight(placement.width.toFloat()),
-                                )
+                            var nextColumn = 0
+                            row
+                                .sortedWith(
+                                    compareBy<GridPlacement> { it.left }.thenBy { it.order },
+                                ).forEach { placement ->
+                                    val gapColumns = placement.left - nextColumn
+                                    if (gapColumns > 0) {
+                                        Spacer(modifier = Modifier.weight(gapColumns.toFloat()))
+                                    }
+                                    RenderNode(
+                                        node = placement.node,
+                                        onEvent = onEvent,
+                                        colors = colors,
+                                        modifier =
+                                            Modifier
+                                                .weight(placement.width.toFloat())
+                                                .padding(horizontal = 4.dp),
+                                    )
+                                    nextColumn = placement.left + placement.width
+                                }
+                            val trailingColumns = columnCount - nextColumn
+                            if (trailingColumns > 0) {
+                                Spacer(modifier = Modifier.weight(trailingColumns.toFloat()))
                             }
                         }
                     }
@@ -156,9 +174,10 @@ private fun RenderNode(
             val heightModifier =
                 node.numberProp("height")?.takeIf { it > 0f }?.let { raw ->
                     Modifier.height((raw / density.density).dp)
-                } ?: Modifier
+                } ?: Modifier.heightIn(max = 240.dp)
             WebUiVerticalScrollColumn(
                 modifier = modifier.then(heightModifier),
+                scrollModifier = Modifier.testTag("webui-scrolled"),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 colors = colors,
             ) {

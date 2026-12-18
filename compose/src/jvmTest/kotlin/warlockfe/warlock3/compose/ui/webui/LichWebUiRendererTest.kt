@@ -3,6 +3,8 @@ package warlockfe.warlock3.compose.ui.webui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -16,6 +18,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertHeightIsEqualTo
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertWidthIsEqualTo
 import androidx.compose.ui.test.captureToImage
@@ -25,6 +28,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.Density
@@ -35,7 +39,10 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import warlockfe.warlock3.core.webui.LichWebUiConnectionState
 import warlockfe.warlock3.core.webui.WebUiNode
+import warlockfe.warlock3.core.webui.WebUiPageDescriptor
+import warlockfe.warlock3.core.webui.WebUiServerMessage
 import java.awt.image.BufferedImage
 import java.nio.file.Files
 import javax.imageio.ImageIO
@@ -482,6 +489,93 @@ class LichWebUiRendererTest {
             assertTrue(row1col1.left < row1col1.right && row1col1.left > row1col0.left)
             assertTrue(kotlin.math.abs(row0col0.left - row1col0.left) < 2f, "columns should align across rows")
             assertTrue(kotlin.math.abs(row0col1.left - row1col1.left) < 2f, "columns should align across rows")
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `grid aligns columns across rows with different cell counts and spans`() =
+        runComposeUiTest {
+            val tree =
+                WebUiNode(
+                    type = "grid",
+                    children =
+                        listOf(
+                            gridText("r0c0", left = 0, top = 0),
+                            gridText("r0c1", left = 1, top = 0),
+                            gridText("r0c2", left = 2, top = 0),
+                            gridText("r1c0", left = 0, top = 1),
+                            gridText("r1span", left = 1, top = 1, width = 2),
+                            gridText("r2c0", left = 0, top = 2),
+                            gridText("r2c2", left = 2, top = 2),
+                        ),
+                )
+            setContent {
+                LichWebUiNodeView(node = tree, onEvent = { _, _, _ -> })
+            }
+
+            val r0c0 = onNodeWithText("r0c0").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val r0c1 = onNodeWithText("r0c1").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val r0c2 = onNodeWithText("r0c2").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val r1c0 = onNodeWithText("r1c0").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val r1span = onNodeWithText("r1span").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val r2c0 = onNodeWithText("r2c0").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val r2c2 = onNodeWithText("r2c2").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+
+            assertTrue(kotlin.math.abs(r0c0.left - r1c0.left) < 2f, "column 0 should align across rows")
+            assertTrue(kotlin.math.abs(r0c0.left - r2c0.left) < 2f, "column 0 should align across rows")
+            assertTrue(
+                kotlin.math.abs(r0c1.left - r1span.left) < 2f,
+                "spanning cell should start at column 1 rather than halfway across the row",
+            )
+            assertTrue(
+                kotlin.math.abs(r0c2.left - r2c2.left) < 2f,
+                "column 2 should align even when the middle column is empty",
+            )
+            assertTrue(r1span.right > r0c1.right, "spanning cell should be wider than one column")
+            assertTrue(r1span.right <= r0c2.right + 1f, "spanning cell should end at column 2")
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `heightless scrolled node scrolls inside dialog without unbounded measurement`() =
+        runComposeUiTest {
+            val tree =
+                WebUiNode(
+                    type = "scrolled",
+                    children =
+                        (1..40).map { line ->
+                            WebUiNode(
+                                type = "text",
+                                props = mapOf("text" to JsonPrimitive("Line $line")),
+                            )
+                        },
+                )
+            val state =
+                LichWebUiDialogState(
+                    isOpen = true,
+                    connectionState =
+                        LichWebUiConnectionState.Connected(viewer = "viewer", contractVersion = 1),
+                    pages = listOf(WebUiPageDescriptor(address = "p1", title = "Page One")),
+                    selectedPageAddress = "p1",
+                    activeRender = WebUiServerMessage.Render(page = "p1", generation = 1, tree = tree),
+                )
+            setContent {
+                Box(modifier = Modifier.size(width = 400.dp, height = 500.dp)) {
+                    LichWebUiDialogContent(
+                        state = state,
+                        onSelectPage = {},
+                        onEvent = { _, _, _ -> },
+                        onClose = {},
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+
+            waitForIdle()
+            val bottom = onNodeWithText("Line 40")
+            bottom.assertIsNotDisplayed()
+            onNodeWithTag("webui-scrolled").performScrollToNode(hasText("Line 40"))
+            bottom.assertIsDisplayed()
         }
 
     @OptIn(ExperimentalTestApi::class)

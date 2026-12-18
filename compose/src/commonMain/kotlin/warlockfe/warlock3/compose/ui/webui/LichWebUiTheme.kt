@@ -68,6 +68,7 @@ val LocalLichWebUiColors = staticCompositionLocalOf { LichWebUiTheme.dark }
 @Composable
 internal fun WebUiVerticalScrollColumn(
     modifier: Modifier = Modifier,
+    scrollModifier: Modifier = Modifier,
     contentPadding: PaddingValues = PaddingValues(0.dp),
     verticalArrangement: Arrangement.Vertical = Arrangement.Top,
     colors: LichWebUiColors = LocalLichWebUiColors.current,
@@ -77,7 +78,7 @@ internal fun WebUiVerticalScrollColumn(
     Box(modifier = modifier) {
         Column(
             modifier =
-                Modifier
+                scrollModifier
                     .fillMaxWidth()
                     .verticalScroll(scrollState)
                     .padding(contentPadding),
