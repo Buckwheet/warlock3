@@ -40,7 +40,6 @@ import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.shim.WarlockAlertDialog
 import warlockfe.warlock3.compose.shim.WarlockButton
-import warlockfe.warlock3.compose.shim.WarlockDialog
 import warlockfe.warlock3.compose.ui.settings.SettingsPage
 import warlockfe.warlock3.compose.ui.settings.WindowSettingsLiveContext
 import warlockfe.warlock3.compose.ui.webui.LichWebUiDialog
@@ -450,7 +449,7 @@ internal fun DecoratedWindowScope.WarlockApp(
     if (reconnecting) {
         DesktopReconnectingDialog(onGoToDashboard = goToDashboard)
     }
-    if (lichWebUiDialogState.isOpen && lichWebUiDialogState.pages.isNotEmpty()) {
+    if (lichWebUiDialogState.isOpen && (webUiDialogHost != null || lichWebUiDialogState.pages.isNotEmpty())) {
         val dialogContent: @Composable () -> Unit = {
             LichWebUiDialog(
                 controller = lichWebUiController,
