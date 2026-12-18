@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -230,6 +231,9 @@ class WraythClient(
     private var maxTypeAhead: Int = DEFAULT_MAX_TYPE_AHEAD
 
     private var proxy: WarlockProxy? = null
+    private var proxyStdOutJob: Job? = null
+
+    @Volatile private var proxyGeneration: Long = 0
 
     private var gameCode: String? = null
 
@@ -1602,15 +1606,23 @@ class WraythClient(
 
     fun setProxy(proxy: WarlockProxy) {
         this.proxy = proxy
+        val generation = ++proxyGeneration
+        proxyStdOutJob?.cancel()
+        proxyStdOutJob = null
         _webUiUrl.value = null
-        proxy.stdOut
-            .onEach {
-                logger.d { "Proxy output: $it" }
-                LichWebUiUrl.parse(it)?.let { url -> _webUiUrl.value = url }
-                scriptDebug(it)
-            }.catch {
-                logger.e(it) { "Error reading stdout" }
-            }.launchIn(scope)
+        proxyStdOutJob =
+            proxy.stdOut
+                .onEach {
+                    logger.d { "Proxy output: $it" }
+                    LichWebUiUrl.parse(it)?.let { url ->
+                        _webUiUrl.update { current -> if (generation == proxyGeneration) url else current }
+                    }
+                    scriptDebug(it)
+                }.catch {
+                    logger.e(it) { "Error reading stdout" }
+                }.onCompletion {
+                    _webUiUrl.update { current -> if (generation == proxyGeneration) null else current }
+                }.launchIn(scope)
         proxy.stdErr
             .onEach {
                 logger.d { "Proxy error: $it" }
@@ -1656,6 +1668,10 @@ class WraythClient(
         retireFeedPublishers?.invoke()
         val claimed = claimDisconnect()
         scope.cancel()
+        proxyGeneration++
+        proxyStdOutJob?.cancel()
+        proxyStdOutJob = null
+        _webUiUrl.value = null
         // Off [scope], which was just cancelled: the logger is retired even after the session ends.
         CoroutineScope(ioDispatcher).launch {
             logMutex.withLock {

@@ -134,6 +134,10 @@ internal fun DecoratedWindowScope.WarlockApp(
     // Mounts the title bar's window actions through a test renderer instead of the native window chrome, which Jewel's class file needs a
     // newer JVM than the tests run on. It is handed production's own bindings, so clicking them exercises the real wiring.
     titleBarContent: (@Composable (menus: List<AppMenu>, goToDashboard: () -> Unit) -> Unit)? = null,
+    // The WebUI transport factory is injectable so a test can observe which endpoints the host opens.
+    webUiClientFactory: (AppContainer) -> LichWebUiClient = { LichWebUiClient(it.mudMobileHttpClient) },
+    // Mounts the Lich WebUI dialog through a test renderer instead of a native Nucleus dialog window.
+    webUiDialogHost: (@Composable (title: String, onCloseRequest: () -> Unit, content: @Composable () -> Unit) -> Unit)? = null,
     // Mounts the app's wiring with plain content: the navigation host also needs the desktop UI stack.
     content: (@Composable () -> Unit)? = null,
 ) {
@@ -215,17 +219,30 @@ internal fun DecoratedWindowScope.WarlockApp(
     val disconnected by disconnectedFlow.collectAsState()
     val reconnectingFlow = remember(gameViewModel) { gameViewModel?.reconnecting ?: MutableStateFlow(false) }
     val reconnecting by reconnectingFlow.collectAsState()
-    val webUiUrlFlow = remember(gameViewModel) { gameViewModel?.webUiUrl ?: MutableStateFlow(null) }
-    val webUiUrl by webUiUrlFlow.collectAsState()
     val lichWebUiController =
         remember(appContainer, gameViewModel) {
             LichWebUiDialogController(
-                client = LichWebUiClient(appContainer.mudMobileHttpClient),
+                client = webUiClientFactory(appContainer),
                 scope = scope,
             )
         }
-    LaunchedEffect(lichWebUiController, webUiUrl) {
-        webUiUrl?.let { lichWebUiController.open(it) }
+    var liveWebUiUrl by remember(lichWebUiController) { mutableStateOf<String?>(null) }
+    // Collect the replacement client's flow directly in the effect that owns its controller: collectAsState
+    // can still hold the previous client's URL when the tab's game (and controller) is replaced.
+    LaunchedEffect(lichWebUiController, gameViewModel) {
+        val flow = gameViewModel?.webUiUrl
+        if (flow == null) {
+            liveWebUiUrl = null
+            return@LaunchedEffect
+        }
+        flow.collect { url ->
+            liveWebUiUrl = url
+            if (url != null) {
+                lichWebUiController.open(url)
+            } else if (lichWebUiController.state.value.isOpen) {
+                lichWebUiController.close()
+            }
+        }
     }
     DisposableEffect(lichWebUiController) {
         onDispose {
@@ -282,6 +299,10 @@ internal fun DecoratedWindowScope.WarlockApp(
                 openNewWindow = openNewWindow,
                 openNewTab = openNewTab,
                 runScript = { scriptFilePickerLauncher.launch() },
+                showWebUi =
+                    liveWebUiUrl?.takeUnless { lichWebUiDialogState.isOpen }?.let { url ->
+                        { lichWebUiController.open(url) }
+                    },
                 exportSettings = { exportFileSaveLauncher.launch(suggestedName = "settings", defaultExtension = "json") },
                 exportCharacter =
                     currentCharacter?.let { character ->
@@ -412,15 +433,21 @@ internal fun DecoratedWindowScope.WarlockApp(
         DesktopReconnectingDialog(onGoToDashboard = goToDashboard)
     }
     if (lichWebUiDialogState.isOpen) {
-        WarlockDialog(
-            title = "Lich WebUI",
-            onCloseRequest = lichWebUiController::close,
-            width = 720.dp,
-            height = 520.dp,
-        ) {
+        val dialogContent: @Composable () -> Unit = {
             LichWebUiDialog(
                 controller = lichWebUiController,
                 modifier = Modifier.fillMaxSize(),
+            )
+        }
+        if (webUiDialogHost != null) {
+            webUiDialogHost("Lich WebUI", lichWebUiController::close, dialogContent)
+        } else {
+            WarlockDialog(
+                title = "Lich WebUI",
+                onCloseRequest = lichWebUiController::close,
+                width = 720.dp,
+                height = 520.dp,
+                content = dialogContent,
             )
         }
     }
