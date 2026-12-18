@@ -2223,38 +2223,22 @@ unless defined?(Gtk)
     end
 
     class Adjustment
-      attr_reader :lower, :upper, :step_increment, :page_increment
+      attr_reader :value, :lower, :upper, :step_increment, :page_increment
 
       def initialize(value = 0, lower = 0, upper = 0, step_increment = 1, page_increment = 10, _page_size = nil)
         @lower = lower
         @upper = upper
         @step_increment = step_increment
         @page_increment = page_increment
-        @value = clamp_value(value)
-      end
-
-      def value
-        @value
+        @value = 0
+        self.value = value
       end
 
       def value=(new_value)
-        @value = clamp_value(new_value)
-      end
-
-      def to_number(candidate)
-        return candidate if candidate.is_a?(Numeric)
-        Float(candidate)
+        numeric = Float(new_value)
+        @value = numeric < @lower ? @lower : (numeric > @upper ? @upper : new_value)
       rescue ArgumentError, TypeError
-        nil
-      end
-
-      def clamp_value(candidate)
-        numeric = to_number(candidate)
-        return @value if numeric.nil?
-        lower_bound = to_number(@lower)
-        upper_bound = to_number(@upper)
-        return numeric unless lower_bound && upper_bound
-        numeric.clamp(lower_bound, upper_bound)
+        @value
       end
     end
 
@@ -2263,7 +2247,6 @@ unless defined?(Gtk)
 
       def initialize(*args)
         super(nil)
-        @adjustment = nil
         self.adjustment = args.first if args.first.is_a?(Adjustment)
       end
 
@@ -2271,19 +2254,14 @@ unless defined?(Gtk)
 
       def adjustment=(value)
         @adjustment = value
-        self.value = value.value if value.respond_to?(:value)
+        self.value = value.value if value
       end
       alias set_adjustment adjustment=
 
       def value=(value)
         if @adjustment
-          numeric = @adjustment.to_number(value)
-          if numeric
-            clamped = @adjustment.clamp_value(numeric)
-            @adjustment.value = clamped
-            integer_like = value.is_a?(Integer) || value.to_s.match?(/\A-?\d+\z/)
-            value = integer_like ? clamped.to_i : clamped
-          end
+          @adjustment.value = value
+          value = @adjustment.value
         end
         self.text = value
       end
@@ -2434,140 +2412,81 @@ unless defined?(Gtk)
     end
 
     class ListStore
-      include Enumerable
+      attr_reader :rows
 
       def initialize(*_types)
         @rows = []
       end
 
-      def rows
-        @rows.map(&:dup)
-      end
-
       def append(*values)
-        row = values.length == 1 && values.first.is_a?(Array) ? values.first.dup : values.dup
-        @rows << row
+        @rows << (values.length == 1 && values.first.is_a?(Array) ? values.first : values)
         @rows.length - 1
-      end
-
-      def set_value(iter, column, value)
-        row = @rows[iter.to_i] if iter.respond_to?(:to_i)
-        row[column.to_i] = value if row
-        nil
-      end
-
-      def get_value(iter, column)
-        row = @rows[iter.to_i] if iter.respond_to?(:to_i)
-        row && row[column.to_i]
       end
 
       def clear
         @rows.clear
-        nil
       end
 
       def each(&block)
-        return enum_for(:each) unless block
         @rows.each(&block)
-        self
       end
-
-      def [](index)
-        @rows[index]
-      end
-
-      def length
-        @rows.length
-      end
-      alias size length
     end
 
     class TreeViewColumn
       attr_accessor :title
 
       def initialize(title = nil, *_args)
-        @title = title.nil? ? '' : title.to_s
+        @title = title.to_s
       end
     end
 
     class TreeSelection
-      attr_accessor :mode
-
-      def initialize(tree_view = nil)
+      def initialize(tree_view)
         @tree_view = tree_view
-        @signals = {}
       end
 
       def signal_connect(signal, &block)
-        return nil unless block
-        key = signal.to_s.tr('_', '-')
-        (@signals[key] ||= []) << block
-        key
-      end
-
-      def emit(signal, *args)
-        @signals[signal.to_s.tr('_', '-')].to_a.dup.each { |handler| handler.call(*args) }
-        nil
+        @tree_view.signal_connect(signal, &block)
       end
 
       def selected
-        @tree_view ? @tree_view.selected_row : nil
+        @tree_view.selected_row
       end
 
       def select_iter(iter)
-        return false unless @tree_view
-        @tree_view.select_row(iter.respond_to?(:to_i) ? iter.to_i : iter)
-        true
+        @tree_view.select_row(iter.to_i)
       end
     end
 
     class TreeView < Container
+      attr_reader :selection, :model, :selected_row
+
       def initialize(*_args)
         super()
         @model = nil
         @columns = []
-        @selected_index = -1
+        @selected_row = -1
         @selection = TreeSelection.new(self)
-      end
-
-      attr_reader :selection
-      alias get_selection selection
-
-      def model
-        @model
       end
 
       def model=(model)
         @model = model
-        @selected_index = -1
+        @selected_row = -1
         notify_tree_changed
-        model
       end
       alias set_model model=
 
-      def columns
-        @columns.dup
-      end
-
       def append_column(column)
-        return self unless column
         @columns << column
         notify_tree_changed
-        self
-      end
-
-      def selected_row
-        @selected_index
       end
 
       def select_row(index)
         index = index.to_i
-        count = @model.respond_to?(:length) ? @model.length : nil
-        index = -1 if index.negative? || (count && index >= count)
-        @selected_index = index
+        count = @model ? @model.rows.length : 0
+        @selected_row = index >= 0 && index < count ? index : -1
         notify_tree_changed
-        @selection.emit('changed', @selected_index)
-        true
+        emit('changed', @selected_row)
       end
 
       def node_type
@@ -2575,68 +2494,34 @@ unless defined?(Gtk)
       end
 
       def node_props
+        rows = @model ? @model.rows : []
         {
-          'columns' => @columns.map { |column| column.respond_to?(:title) ? column.title.to_s : column.to_s },
-          'rows' => table_rows,
-          'selected_row' => @selected_index,
+          'columns' => @columns.map { |column| column.title.to_s },
+          'rows' => rows.map { |row| row.map(&:to_s) },
+          'selected_row' => @selected_row,
         }
       end
 
-      def handle_webui_event(event, payload, submission)
-        if event == 'select_row'
-          return true if payload.nil?
-          select_row(payload.is_a?(Integer) ? payload : payload.to_s.to_i)
-          true
-        else
-          super
-        end
-      end
-
-      private
-
-      def table_rows
-        if @model.respond_to?(:rows)
-          @model.rows.map { |row| Array(row).map(&:to_s) }
-        elsif @model.respond_to?(:each)
-          list = []
-          @model.each { |row| list << Array(row).map(&:to_s) }
-          list
-        else
-          []
-        end
+      def handle_webui_event(event, payload, _submission)
+        return super unless event == 'select_row'
+        select_row(payload.to_i) unless payload.nil?
+        true
       end
     end
 
     class Expander < Container
+      attr_accessor :label
+      attr_reader :expanded
+      alias expanded? expanded
+
       def initialize(label = nil, *_args)
         super()
-        @label = label.nil? ? '' : label.to_s
+        @label = label.to_s
         @expanded = false
       end
 
-      def label
-        @label
-      end
-
-      def label=(value)
-        value = value.nil? ? '' : value.to_s
-        return if value == @label
-        @label = value
-        notify_tree_changed
-      end
-
-      def expanded
-        @expanded
-      end
-
-      def expanded?
-        @expanded
-      end
-
       def expanded=(value)
-        value = Shim.truthy?(value)
-        return if value == @expanded
-        @expanded = value
+        @expanded = Shim.truthy?(value)
         notify_tree_changed
       end
 
@@ -2645,20 +2530,14 @@ unless defined?(Gtk)
       end
 
       def node_props
-        {
-          'label' => @label,
-          'expanded' => !!@expanded,
-        }
+        { 'label' => @label, 'expanded' => @expanded }
       end
 
-      def handle_webui_event(event, payload, submission)
-        if event == 'toggle'
-          self.expanded = payload.nil? ? !@expanded : Shim.truthy?(payload)
-          emit('toggled', @expanded)
-          true
-        else
-          super
-        end
+      def handle_webui_event(event, payload, _submission)
+        return super unless event == 'toggle'
+        self.expanded = payload.nil? ? !@expanded : payload
+        emit('toggled', @expanded)
+        true
       end
     end
 

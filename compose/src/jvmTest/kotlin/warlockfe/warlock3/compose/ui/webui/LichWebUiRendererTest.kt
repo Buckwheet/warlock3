@@ -968,6 +968,109 @@ class LichWebUiRendererTest {
             )
         }
 
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `select and table in a row leave room for a following button`() =
+        runComposeUiTest {
+            val events = mutableListOf<Event>()
+            val tree =
+                WebUiNode(
+                    type = "column",
+                    children =
+                        listOf(
+                            WebUiNode(
+                                type = "row",
+                                children =
+                                    listOf(
+                                        WebUiNode(
+                                            cid = "row-select",
+                                            type = "select",
+                                            props =
+                                                mapOf(
+                                                    "options" to
+                                                        buildJsonArray {
+                                                            add(JsonPrimitive("One"))
+                                                            add(JsonPrimitive("Two"))
+                                                        },
+                                                    "active" to JsonPrimitive(0),
+                                                ),
+                                        ),
+                                        WebUiNode(
+                                            cid = "after-select",
+                                            type = "button",
+                                            props = mapOf("label" to JsonPrimitive("After select")),
+                                        ),
+                                    ),
+                            ),
+                            WebUiNode(
+                                type = "row",
+                                children =
+                                    listOf(
+                                        WebUiNode(
+                                            cid = "row-table",
+                                            type = "table",
+                                            props =
+                                                mapOf(
+                                                    "columns" to
+                                                        buildJsonArray {
+                                                            add(JsonPrimitive("Name"))
+                                                            add(JsonPrimitive("Level"))
+                                                        },
+                                                    "rows" to
+                                                        buildJsonArray {
+                                                            add(
+                                                                buildJsonArray {
+                                                                    add(JsonPrimitive("Alice"))
+                                                                    add(JsonPrimitive("10"))
+                                                                },
+                                                            )
+                                                            add(
+                                                                buildJsonArray {
+                                                                    add(JsonPrimitive("Bob"))
+                                                                    add(JsonPrimitive("20"))
+                                                                },
+                                                            )
+                                                        },
+                                                    "selected_row" to JsonPrimitive(-1),
+                                                ),
+                                        ),
+                                        WebUiNode(
+                                            cid = "after-table",
+                                            type = "button",
+                                            props = mapOf("label" to JsonPrimitive("After table")),
+                                        ),
+                                    ),
+                            ),
+                        ),
+                )
+            setContent {
+                Box(modifier = Modifier.size(width = 320.dp, height = 240.dp)) {
+                    LichWebUiNodeView(
+                        node = tree,
+                        onEvent = { cid, event, payload ->
+                            events.add(Event(cid, event, payload))
+                        },
+                    )
+                }
+            }
+
+            val selectButton = onNodeWithText("After select").assertIsDisplayed()
+            val tableButton = onNodeWithText("After table").assertIsDisplayed()
+            assertTrue(selectButton.fetchSemanticsNode().boundsInRoot.width > 1f, "button after select should be visible")
+            assertTrue(tableButton.fetchSemanticsNode().boundsInRoot.width > 1f, "button after table should be visible")
+
+            selectButton.performClick()
+            tableButton.performClick()
+
+            assertEquals(
+                listOf(
+                    Event("after-select", "click", null),
+                    Event("after-table", "click", null),
+                ),
+                events,
+            )
+        }
+
     private fun gridText(
         text: String,
         left: Int? = null,
