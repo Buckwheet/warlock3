@@ -2,12 +2,17 @@ package warlockfe.warlock3.core.script
 
 import io.ktor.utils.io.ByteReadChannel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.io.IOException
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.core.client.MudScriptOffer
 import warlockfe.warlock3.core.prefs.config.CharacterConfigStore
 import warlockfe.warlock3.core.script.HttpMudScriptFetcher.Companion.readAtMost
+import warlockfe.warlock3.core.script.newMudScriptHttpClient
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.SocketTimeoutException
 import java.nio.file.Files
 import kotlin.io.path.deleteRecursively
 import kotlin.test.AfterTest
@@ -151,7 +156,7 @@ class MudScriptStoreTest {
                     "https://10.1/x.lua",
                     "https://172.16.0.1/x.lua",
                     "https://172.31.255.255/x.lua",
-                    "https://192.168.1.1/x.lua",
+                    "https://192.168.1.1/s.lua",
                     "https://169.254.169.254/latest",
                     "https://169.254.169.254/latest/meta-data",
                     "https://100.64.0.1/x.lua",
@@ -160,6 +165,7 @@ class MudScriptStoreTest {
                     "https://[::]/x.lua",
                     "https://[fd12::1]/x.lua",
                     "https://[fe80::1]/x.lua",
+                    "https://[ff02::1]/s.lua",
                     "https://2130706433/x.lua",
                     "https://0x7f000001/x.lua",
                 )
@@ -172,6 +178,35 @@ class MudScriptStoreTest {
             for (host in listOf("mud.example", "example.com", "203.0.113.7", "172.32.0.1", "8.8.8.8", "[2001:db8::1]")) {
                 val load = store().load("mud.example:bob", MudScriptOffer("1", url = "https://$host/x.lua"))
                 assertIs<MudScriptLoad.Loaded>(load, host)
+            }
+        }
+
+    @Test
+    fun aHostNameResolvingToABlockedAddressIsRejectedBeforeConnecting() =
+        runBlocking<Unit> {
+            ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+                server.soTimeout = 500
+                val client =
+                    newMudScriptHttpClient(allowLoopback = false) { host ->
+                        if (host == "rebind.example") {
+                            listOf("127.0.0.1")
+                        } else {
+                            throw IOException("unexpected host $host")
+                        }
+                    }
+                try {
+                    val failure =
+                        assertFailsWith<IOException> {
+                            withTimeout(3_000) {
+                                HttpMudScriptFetcher(client).fetch("https://rebind.example:${server.localPort}/s.lua")
+                            }
+                        }
+                    assertTrue(failure.message.orEmpty().contains("Refusing to connect"), failure.message)
+                    // The resolver refused the address, so no socket was ever opened to it.
+                    assertFailsWith<SocketTimeoutException> { server.accept() }
+                } finally {
+                    client.close()
+                }
             }
         }
 

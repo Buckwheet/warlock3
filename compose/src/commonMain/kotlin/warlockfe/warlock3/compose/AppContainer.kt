@@ -87,6 +87,7 @@ import warlockfe.warlock3.core.prefs.snapshot.openVersionedDatabase
 import warlockfe.warlock3.core.script.HttpMudScriptFetcher
 import warlockfe.warlock3.core.script.MudScriptStore
 import warlockfe.warlock3.core.script.ScriptManagerFactory
+import warlockfe.warlock3.core.script.newMudScriptHttpClient
 import warlockfe.warlock3.core.sge.SgeClient
 import warlockfe.warlock3.core.sge.SgeClientFactory
 import warlockfe.warlock3.core.text.StyleDefinition
@@ -401,15 +402,10 @@ class AppContainer private constructor(
      * its network), and a redirect would go somewhere it has not checked.
      */
     val mudScriptStore by lazy {
-        val httpClient =
-            HttpClient(CIO) {
-                followRedirects = false
-                install(HttpTimeout) { requestTimeoutMillis = 15_000 }
-            }
         MudScriptStore(
             characterConfigStore = characterConfigStore,
             fileSystem = fileSystem,
-            fetcher = HttpMudScriptFetcher(httpClient),
+            fetcher = HttpMudScriptFetcher(newMudScriptHttpClient()),
         )
     }
 

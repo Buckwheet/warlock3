@@ -2,6 +2,8 @@ package warlockfe.warlock3.core.script
 
 import co.touchlab.kermit.Logger
 import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
+import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.Url
@@ -54,8 +56,11 @@ fun interface MudScriptFetcher {
  * What is fetched is code the MUD chose, so it is fetched only over `https`, and never from the
  * network the user's machine is on: a URL whose host is a private, link-local or otherwise
  * reserved address is refused, and so is this machine itself: loopback hosts are refused too
- * (see [unsafeHostReason]). Local testing can opt in with `allowLoopback`, which also permits
- * plain `http` to this machine. A URL that names a Mudlet package
+ * (see [unsafeHostReason]). A host name is resolved again when the connection opens (see
+ * [newMudScriptHttpClient]), and every resolved address is held to the same rule, so a name that
+ * later resolves to an internal address cannot slip past the URL check. Local testing can opt in
+ * with `allowLoopback`, which also permits plain `http` to this machine. A URL that names a
+ * Mudlet package
  * (`.mpackage`, `.zip`, `.xml`, `.trigger`) is passed over: a game that sends every client the
  * same `Client.GUI` message is offering Mudlet's interface, which is not Lua we can run.
  */
@@ -184,8 +189,8 @@ class MudScriptStore(
 
         /**
          * Why a fetch must not go to [host], or null when it may: a script is fetched from the
-         * MUD's web site, never from this machine or the network it is on. Only what the host
-         * name itself says is checked - a name that resolves to a private address is not caught.
+         * MUD's web site, never from this machine or the network it is on. This checks the host
+         * text: a name that resolves to a private address is caught when the connection opens.
          */
         fun unsafeHostReason(host: String): String? {
             val name = hostName(host)
@@ -193,6 +198,13 @@ class MudScriptStore(
             if (isLocalhostName(name)) return "the host is a loopback address"
             if (':' in name) return unsafeIpv6Reason(name)
             return unsafeIpv4OrHostnameReason(name)
+        }
+
+        internal fun normalizeHost(host: String): String = hostName(host)
+
+        internal fun isIpLiteral(host: String): Boolean {
+            val name = hostName(host)
+            return if (':' in name) ipv6Words(name) != null else canonicalIpv4Octets(name) != null
         }
 
         private fun hostName(host: String): String =
@@ -340,9 +352,62 @@ class MudScriptStore(
 }
 
 /**
+ * A client for [HttpMudScriptFetcher] that checks every address it connects to. The host name is
+ * kept for TLS (SNI and certificate verification); the connection uses only an address that
+ * passed [MudScriptStore.unsafeHostReason], so a host name that resolves to a private or loopback
+ * address - including one that changes its answer between requests (DNS rebinding) - is refused
+ * before a socket opens.
+ */
+fun newMudScriptHttpClient(
+    allowLoopback: Boolean = false,
+    resolveHost: suspend (String) -> List<String> = ::resolveHostAddresses,
+): HttpClient =
+    HttpClient(CIO) {
+        followRedirects = false
+        install(HttpTimeout) { requestTimeoutMillis = 15_000 }
+        engine {
+            dnsResolver = { host -> validatedAddresses(host, allowLoopback, resolveHost) }
+        }
+    }
+
+/**
+ * Resolves [host] for a script connection, refusing the host itself or any address it resolves to
+ * when [MudScriptStore.unsafeHostReason] objects. Returns only canonical IP literals; the original
+ * [host] stays on the request for TLS verification.
+ */
+private suspend fun validatedAddresses(
+    host: String,
+    allowLoopback: Boolean,
+    resolveHost: suspend (String) -> List<String>,
+): List<String> {
+    val name = MudScriptStore.normalizeHost(host)
+    if (name.isEmpty()) throw IOException("the URL has no host")
+    if (!(allowLoopback && MudScriptStore.isLoopback(name))) {
+        MudScriptStore.unsafeHostReason(name)?.let { throw IOException("Refusing to connect to $host: $it") }
+    }
+    if (MudScriptStore.isIpLiteral(name)) return listOf(name)
+    val resolved = resolveHost(name).map { MudScriptStore.normalizeHost(it) }
+    if (resolved.isEmpty()) throw IOException("Could not resolve $host")
+    for (address in resolved) {
+        if (!MudScriptStore.isIpLiteral(address)) {
+            throw IOException("Refusing to connect to $host: the resolved address is malformed")
+        }
+        if (!(allowLoopback && MudScriptStore.isLoopback(address))) {
+            MudScriptStore.unsafeHostReason(address)?.let {
+                throw IOException("Refusing to connect to $host: it resolves to $address, which is $it")
+            }
+        }
+    }
+    return resolved
+}
+
+internal expect suspend fun resolveHostAddresses(host: String): List<String>
+
+/**
  * Fetches a MUD's script over HTTPS, refusing anything larger than a script has any business
  * being, and not following redirects: the [httpClient] is made with redirects off, so that the
- * host checked by the store is the host connected to.
+ * host checked by the store is the host connected to. It should be built with
+ * [newMudScriptHttpClient], which also checks resolved addresses when opening the connection.
  */
 class HttpMudScriptFetcher(
     private val httpClient: HttpClient,
