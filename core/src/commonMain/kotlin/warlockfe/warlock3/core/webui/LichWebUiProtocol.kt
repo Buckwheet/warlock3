@@ -106,6 +106,10 @@ sealed interface WebUiClientMessage {
 }
 
 object LichWebUiCodec {
+    const val MAX_MESSAGE_CHARS = 1_048_576
+    const val MAX_JSON_DEPTH = 64
+    const val MAX_JSON_ELEMENTS = 10_000
+
     private val json =
         Json {
             ignoreUnknownKeys = true
@@ -118,19 +122,51 @@ object LichWebUiCodec {
     /** kotlinx's tree parser accepts bare tokens and raw control characters; validate the raw tokens strictly first. */
     private fun validateTokens(raw: String) {
         var i = 0
+        var depth = 0
+        var tokens = 0
         while (i < raw.length) {
             val ch = raw[i]
             if (ch == '"') {
+                tokens++
+                require(tokens <= MAX_JSON_ELEMENTS) { "JSON element limit exceeded" }
                 i++
                 while (i < raw.length && raw[i] != '"') {
                     val c = raw[i++]
                     require(c >= ' ') { "Invalid JSON string character" }
-                    if (c == '\\') require(i < raw.length && raw[i++] >= ' ') { "Invalid JSON escape" }
+                    if (c == '\\') {
+                        require(i < raw.length) { "Invalid JSON escape" }
+                        val escape = raw[i++]
+                        require(escape >= ' ') { "Invalid JSON escape" }
+                        when (escape) {
+                            '"', '\\', '/', 'b', 'f', 'n', 'r', 't' -> {
+                                Unit
+                            }
+
+                            'u' -> {
+                                repeat(4) {
+                                    require(i < raw.length && raw[i] in "0123456789abcdefABCDEF") { "Invalid JSON escape" }
+                                    i++
+                                }
+                            }
+
+                            else -> {
+                                throw IllegalArgumentException("Invalid JSON escape")
+                            }
+                        }
+                    }
                 }
                 require(i++ < raw.length) { "Unterminated JSON string" }
-            } else if (ch in " \t\r\n{}[]:,") {
+            } else if (ch == '{' || ch == '[') {
+                require(++depth <= MAX_JSON_DEPTH) { "JSON nesting depth limit exceeded" }
+                i++
+            } else if (ch == '}' || ch == ']') {
+                if (depth > 0) depth--
+                i++
+            } else if (ch in " \t\r\n:,") {
                 i++
             } else {
+                tokens++
+                require(tokens <= MAX_JSON_ELEMENTS) { "JSON element limit exceeded" }
                 val match = literal.matchAt(raw, i) ?: throw IllegalArgumentException("Invalid JSON token at $i")
                 i = match.range.last + 1
                 require(i == raw.length || raw[i] in " \t\r\n{}[]:,") { "Invalid JSON token boundary" }
@@ -145,6 +181,7 @@ object LichWebUiCodec {
     }
 
     fun decodeServerMessage(raw: String): WebUiServerMessage {
+        require(raw.length <= MAX_MESSAGE_CHARS) { "WebUI message exceeds $MAX_MESSAGE_CHARS characters" }
         validateTokens(raw)
         val obj = json.parseToJsonElement(raw) as? JsonObject ?: throw IllegalArgumentException("Not a JSON object")
         val type = (obj["type"] as? JsonPrimitive)?.takeIf { it.isString }?.content

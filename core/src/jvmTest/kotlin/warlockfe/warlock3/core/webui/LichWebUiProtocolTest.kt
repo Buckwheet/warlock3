@@ -82,4 +82,51 @@ class LichWebUiProtocolTest {
         val escaped = decode("""{"type":"render","page":"p","generation":1,"tree":{"type":"b","props":{"label":"a\nb"}}}""")
         assertEquals(JsonPrimitive("a\nb"), (escaped as WebUiServerMessage.Render).tree.props["label"])
     }
+
+    @Test
+    fun rejectsOversizedMessages() {
+        val oversized = " " + "a".repeat(LichWebUiCodec.MAX_MESSAGE_CHARS)
+        rejects(oversized)
+        val exact = """{"type":"pages"}"""
+        assertEquals(WebUiServerMessage.Pages(), decode(exact))
+    }
+
+    @Test
+    fun rejectsDeeplyNestedMessages() {
+        val depth = 80
+        val tree =
+            buildString {
+                append("""{"type":"render","page":"p","generation":1,"tree":""")
+                repeat(depth) { append("""{"type":"b","children":[""") }
+                append("""{"type":"leaf"}""")
+                repeat(depth) { append("]}") }
+                append("}")
+            }
+        rejects(tree)
+        val shallow = """{"type":"render","page":"p","generation":1,"tree":{"type":"b","children":[{"type":"leaf"}]}}"""
+        assertEquals(
+            "leaf",
+            (
+                (decode(shallow) as WebUiServerMessage.Render)
+                    .tree.children
+                    .single()
+                    .type
+            ),
+        )
+    }
+
+    @Test
+    fun rejectsTooManyElements() {
+        val many = (0..LichWebUiCodec.MAX_JSON_ELEMENTS).joinToString(",")
+        rejects("""{"type":"pages","pages":[$many]}""")
+    }
+
+    @Test
+    fun rejectsInvalidEscapesAndAcceptsValidUnicode() {
+        for (bad in listOf("""\q""", """\u123G""", """\u12""", """\""")) {
+            rejects("""{"type":"render","page":"p","generation":1,"tree":{"type":"b","props":{"label":"$bad"}}}""")
+        }
+        val decoded = decode("""{"type":"render","page":"p","generation":1,"tree":{"type":"b","props":{"label":"\u0041"}}}""")
+        assertEquals(JsonPrimitive("A"), (decoded as WebUiServerMessage.Render).tree.props["label"])
+    }
 }
