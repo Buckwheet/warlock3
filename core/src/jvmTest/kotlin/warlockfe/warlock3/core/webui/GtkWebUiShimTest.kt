@@ -370,6 +370,93 @@ class GtkWebUiShimTest {
         )
     }
 
+    @Test
+    fun rubyShimSupportsComboBoxTextExpanderTreeViewAndAdjustment() {
+        runRubyShimScript(
+            """
+            load ARGV[0]
+            failures = []
+            check = ->(name, ok) { failures << name unless ok }
+
+            combo = Gtk::ComboBoxText.new
+            combo.append_text('Alpha')
+            combo.append_text('Beta')
+            combo.active = 0
+            node = combo.to_webui_node
+            check.call('combo type select', node[:type] == 'select')
+            check.call('combo options', node[:props]['options'] == ['Alpha', 'Beta'])
+            check.call('combo active', node[:props]['active'] == 0)
+            check.call('combo enabled', node[:props]['disabled'] == false)
+            combo_changed = []
+            combo.signal_connect('changed') { combo_changed << combo.active }
+            check.call('combo change handled', combo.handle_webui_event('change', 1, nil) == true)
+            check.call('combo active updated by index', combo.active == 1)
+            check.call('combo re-renders active', combo.to_webui_node[:props]['active'] == 1)
+            check.call('combo changed emitted', combo_changed == [1])
+            check.call('combo change by matching string', combo.handle_webui_event('change', 'Alpha', nil) == true)
+            check.call('combo active updated by string', combo.active == 0)
+            combo.sensitive = false
+            check.call('combo disabled', combo.to_webui_node[:props]['disabled'] == true)
+
+            expander = Gtk::Expander.new('Details')
+            expander.add(Gtk::Label.new('Inside'))
+            expander_node = expander.to_webui_node
+            check.call('expander type', expander_node[:type] == 'expander')
+            check.call('expander label', expander_node[:props]['label'] == 'Details')
+            check.call('expander starts collapsed', expander_node[:props]['expanded'] == false && !expander.expanded?)
+            check.call('expander keeps children', expander_node[:children].size == 1)
+            expander_toggled = 0
+            expander.signal_connect('toggled') { expander_toggled += 1 }
+            check.call('expander toggle handled', expander.handle_webui_event('toggle', true, nil) == true)
+            check.call('expander expanded', expander.expanded? && expander.to_webui_node[:props]['expanded'] == true)
+            check.call('expander toggled emitted', expander_toggled == 1)
+            expander.expanded = false
+            check.call('expander collapsed', !expander.to_webui_node[:props]['expanded'])
+
+            store = Gtk::ListStore.new(String, String)
+            store.append(['Alice', '10'])
+            store.append(['Bob', '20'])
+            tree = Gtk::TreeView.new
+            tree.append_column(Gtk::TreeViewColumn.new('Name'))
+            tree.append_column(Gtk::TreeViewColumn.new('Level'))
+            tree.model = store
+            table_node = tree.to_webui_node
+            check.call('tree type table', table_node[:type] == 'table')
+            check.call('tree columns', table_node[:props]['columns'] == ['Name', 'Level'])
+            check.call('tree rows', table_node[:props]['rows'] == [['Alice', '10'], ['Bob', '20']])
+            check.call('tree no selection initially', table_node[:props]['selected_row'] == -1)
+            selection_changes = []
+            tree.selection.signal_connect('changed') { selection_changes << tree.selection.selected }
+            check.call('select_row handled', tree.handle_webui_event('select_row', 1, nil) == true)
+            check.call('selected row updated', tree.to_webui_node[:props]['selected_row'] == 1)
+            check.call('selection changed emitted', selection_changes == [1])
+            tree.selection.select_iter(0)
+            check.call('select_iter updates selection', tree.selection.selected == 0)
+            store.clear
+            rows_after_clear = []
+            store.each { |row| rows_after_clear << row }
+            check.call('store clear and each', rows_after_clear.empty? && store.length == 0)
+
+            adjustment = Gtk::Adjustment.new(50, 0, 100, 5, 10)
+            check.call('adjustment defaults', adjustment.value == 50 && adjustment.lower == 0 && adjustment.upper == 100)
+            check.call('adjustment increments', adjustment.step_increment == 5 && adjustment.page_increment == 10)
+            spin = Gtk::SpinButton.new
+            spin.adjustment = adjustment
+            check.call('spin picks up adjustment value', spin.to_webui_node[:props]['value'] == '50')
+            spin.value = 150
+            check.call('spin clamps high', spin.to_webui_node[:props]['value'] == '100')
+            check.call('spin updates adjustment', adjustment.value == 100)
+            spin.value = -25
+            check.call('spin clamps low', spin.to_webui_node[:props]['value'] == '0')
+            adjustment.value = 250
+            check.call('adjustment clamps via value=', adjustment.value == 100)
+
+            abort("FAILED: #{failures.join(', ')}") unless failures.empty?
+            puts 'OK'
+            """.trimIndent(),
+        )
+    }
+
     private fun runRubyShimScript(script: String) {
         val probe =
             try {

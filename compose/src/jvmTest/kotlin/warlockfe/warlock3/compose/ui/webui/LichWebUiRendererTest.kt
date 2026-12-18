@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -37,6 +38,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import warlockfe.warlock3.core.webui.LichWebUiConnectionState
@@ -825,6 +827,145 @@ class LichWebUiRendererTest {
             onNode(hasSetTextAction() and hasText("page one"))
                 .assertIsDisplayed()
                 .assertIsNotFocused()
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `select toggles options and dispatches change index`() =
+        runComposeUiTest {
+            val events = mutableListOf<Event>()
+            val tree =
+                WebUiNode(
+                    cid = "select-1",
+                    type = "select",
+                    props =
+                        mapOf(
+                            "options" to
+                                buildJsonArray {
+                                    add(JsonPrimitive("Alpha"))
+                                    add(JsonPrimitive("Beta"))
+                                },
+                            "active" to JsonPrimitive(0),
+                            "disabled" to JsonPrimitive(false),
+                        ),
+                )
+            setContent {
+                LichWebUiNodeView(
+                    node = tree,
+                    onEvent = { cid, event, payload ->
+                        events.add(Event(cid, event, payload))
+                    },
+                )
+            }
+
+            onNodeWithText("Alpha").assertIsDisplayed()
+            onNodeWithText("Beta").assertDoesNotExist()
+            onNodeWithText("Alpha").performClick()
+            onNodeWithText("Beta").assertIsDisplayed().performClick()
+
+            assertEquals(
+                listOf(Event("select-1", "change", JsonPrimitive(1))),
+                events,
+            )
+            onNodeWithText("Beta").assertDoesNotExist()
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `expander hides children while collapsed and dispatches toggle`() =
+        runComposeUiTest {
+            val events = mutableListOf<Event>()
+            var expanded by mutableStateOf(false)
+            setContent {
+                LichWebUiNodeView(
+                    node =
+                        WebUiNode(
+                            cid = "exp-1",
+                            type = "expander",
+                            props =
+                                mapOf(
+                                    "label" to JsonPrimitive("Details"),
+                                    "expanded" to JsonPrimitive(expanded),
+                                ),
+                            children =
+                                listOf(
+                                    WebUiNode(type = "text", props = mapOf("text" to JsonPrimitive("Hidden child"))),
+                                ),
+                        ),
+                    onEvent = { cid, event, payload ->
+                        events.add(Event(cid, event, payload))
+                        if (event == "toggle") {
+                            expanded = (payload as? JsonPrimitive)?.booleanOrNull ?: false
+                        }
+                    },
+                )
+            }
+
+            onNodeWithText("> Details").assertIsDisplayed()
+            onNodeWithText("Hidden child").assertDoesNotExist()
+            onNodeWithText("> Details").performClick()
+            waitForIdle()
+
+            onNodeWithText("v Details").assertIsDisplayed()
+            onNodeWithText("Hidden child").assertIsDisplayed()
+            assertEquals(
+                listOf(Event("exp-1", "toggle", JsonPrimitive(true))),
+                events,
+            )
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `table renders header and rows and dispatches select_row`() =
+        runComposeUiTest {
+            val events = mutableListOf<Event>()
+            val tree =
+                WebUiNode(
+                    cid = "table-1",
+                    type = "table",
+                    props =
+                        mapOf(
+                            "columns" to
+                                buildJsonArray {
+                                    add(JsonPrimitive("Name"))
+                                    add(JsonPrimitive("Level"))
+                                },
+                            "rows" to
+                                buildJsonArray {
+                                    add(
+                                        buildJsonArray {
+                                            add(JsonPrimitive("Alice"))
+                                            add(JsonPrimitive("10"))
+                                        },
+                                    )
+                                    add(
+                                        buildJsonArray {
+                                            add(JsonPrimitive("Bob"))
+                                            add(JsonPrimitive("20"))
+                                        },
+                                    )
+                                },
+                            "selected_row" to JsonPrimitive(0),
+                        ),
+                )
+            setContent {
+                LichWebUiNodeView(
+                    node = tree,
+                    onEvent = { cid, event, payload ->
+                        events.add(Event(cid, event, payload))
+                    },
+                )
+            }
+
+            onNodeWithText("Name").assertIsDisplayed()
+            onNodeWithText("Level").assertIsDisplayed()
+            onNodeWithText("Alice").assertIsDisplayed()
+            onNodeWithText("Bob").assertIsDisplayed().performClick()
+
+            assertEquals(
+                listOf(Event("table-1", "select_row", JsonPrimitive(1))),
+                events,
+            )
         }
 
     private fun gridText(

@@ -21,9 +21,12 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -281,6 +284,159 @@ private fun RenderNode(
                             .border(1.dp, colors.border)
                             .padding(horizontal = 8.dp, vertical = 6.dp),
                 )
+            }
+        }
+
+        "select" -> {
+            val options = node.stringListProp("options")
+            val active = node.intProp("active") ?: -1
+            val enabled = node.booleanProp("disabled") != true
+            var expanded by remember(node.cid) { mutableStateOf(false) }
+            Column(
+                modifier = modifier,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Box(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .background(colors.inputBackground)
+                            .border(1.dp, colors.border)
+                            .clickable(enabled = enabled, role = Role.Button) {
+                                expanded = !expanded
+                            }.padding(horizontal = 8.dp, vertical = 6.dp)
+                            .testTag("webui-select"),
+                ) {
+                    BasicText(
+                        text = options.getOrNull(active) ?: "",
+                        style = TextStyle(color = if (enabled) colors.text else colors.mutedText),
+                    )
+                }
+                if (expanded) {
+                    Column(
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .background(colors.surface)
+                                .border(1.dp, colors.border),
+                    ) {
+                        options.forEachIndexed { index, option ->
+                            val selected = index == active
+                            Box(
+                                modifier =
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .background(if (selected) colors.accent else colors.surface)
+                                        .clickable(enabled = enabled) {
+                                            expanded = false
+                                            onEvent(node.cid, "change", JsonPrimitive(index))
+                                        }.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        .testTag("webui-select-option-$index"),
+                            ) {
+                                BasicText(
+                                    text = option,
+                                    style =
+                                        TextStyle(
+                                            color =
+                                                if (selected) {
+                                                    Color.White
+                                                } else if (enabled) {
+                                                    colors.text
+                                                } else {
+                                                    colors.mutedText
+                                                },
+                                        ),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        "expander" -> {
+            val expanded = node.booleanProp("expanded") == true
+            val label = node.stringProp("label") ?: ""
+            Column(
+                modifier = modifier,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Box(
+                    modifier =
+                        Modifier
+                            .clickable(role = Role.Button) {
+                                onEvent(node.cid, "toggle", JsonPrimitive(!expanded))
+                            }.padding(vertical = 4.dp)
+                            .testTag("webui-expander"),
+                ) {
+                    BasicText(
+                        text = if (expanded) "v $label" else "> $label",
+                        style = TextStyle(color = colors.text),
+                    )
+                }
+                if (expanded) {
+                    node.children.forEach { child ->
+                        RenderNode(node = child, onEvent = onEvent)
+                    }
+                }
+            }
+        }
+
+        "table" -> {
+            val columns = node.stringListProp("columns")
+            val rows = node.tableRows()
+            val selectedRow = node.intProp("selected_row") ?: -1
+            val columnCount = maxOf(columns.size, rows.maxOfOrNull { it.size } ?: 0)
+            Column(
+                modifier =
+                    modifier
+                        .fillMaxWidth()
+                        .border(1.dp, colors.border),
+            ) {
+                if (columnCount > 0) {
+                    Row(
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .background(colors.surface),
+                    ) {
+                        repeat(columnCount) { index ->
+                            Box(
+                                modifier = Modifier.weight(1f).padding(horizontal = 8.dp, vertical = 4.dp),
+                            ) {
+                                BasicText(
+                                    text = columns.getOrElse(index) { "" },
+                                    style = TextStyle(color = colors.mutedText),
+                                )
+                            }
+                        }
+                    }
+                }
+                rows.forEachIndexed { rowIndex, row ->
+                    val selected = rowIndex == selectedRow
+                    Row(
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .background(if (selected) colors.accent else colors.inputBackground)
+                                .clickable {
+                                    onEvent(node.cid, "select_row", JsonPrimitive(rowIndex))
+                                }.padding(vertical = 2.dp)
+                                .testTag("webui-table-row-$rowIndex"),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        repeat(columnCount) { index ->
+                            Box(
+                                modifier = Modifier.weight(1f).padding(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                BasicText(
+                                    text = row.getOrElse(index) { "" },
+                                    style = TextStyle(color = if (selected) Color.White else colors.text),
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -767,4 +923,21 @@ private fun WebUiNode.numberProp(key: String): Float? = (props[key] as? JsonPrim
 private fun WebUiNode.stringListProp(key: String): List<String> =
     (props[key] as? JsonArray)?.mapNotNull { element ->
         (element as? JsonPrimitive)?.contentOrNull
+    } ?: emptyList()
+
+private fun WebUiNode.tableRows(): List<List<String>> =
+    (props["rows"] as? JsonArray)?.map { row ->
+        when (row) {
+            is JsonArray -> {
+                row.map { cell -> (cell as? JsonPrimitive)?.contentOrNull ?: "" }
+            }
+
+            is JsonPrimitive -> {
+                listOf(row.contentOrNull ?: "")
+            }
+
+            else -> {
+                emptyList()
+            }
+        }
     } ?: emptyList()
