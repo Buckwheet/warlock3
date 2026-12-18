@@ -290,7 +290,9 @@ private fun isIpv6(host: String): Boolean {
         if (partGroups.any { it.isEmpty() }) return false
         groups += partGroups
     }
-    val hasIpv4Tail = groups.lastOrNull()?.contains('.') == true
+    // An IPv4 component must be the final component of the original address, so `192.0.2.1::`
+    // is rejected even though the compression suffix leaves it as the last parsed group.
+    val hasIpv4Tail = '.' in host.substringAfterLast(':')
     if (hasIpv4Tail && !isIpv4(groups.last())) return false
     val prefixGroups = if (hasIpv4Tail) groups.dropLast(1) else groups
     if (prefixGroups.any { it.length > 4 || !it.all { char -> char.isHexDigit() } }) return false

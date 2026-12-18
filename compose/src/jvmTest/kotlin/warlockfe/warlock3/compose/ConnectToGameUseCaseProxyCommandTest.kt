@@ -227,7 +227,7 @@ class ConnectToGameUseCaseProxyCommandTest {
 
     @Test
     fun acceptsHostnamesIpv4AndIpv6() {
-        for (host in listOf("game.example.com", "localhost", "127.0.0.1", "::1", "2001:db8::1")) {
+        for (host in listOf("game.example.com", "localhost", "127.0.0.1", "::1", "2001:db8::1", "::ffff:192.0.2.1")) {
             val argv =
                 formatProxyLaunchCommand(
                     template = "proxy --host {host} --port {port}",
@@ -256,6 +256,7 @@ class ConnectToGameUseCaseProxyCommandTest {
                 "host_with_underscore",
                 "999.999.999.999",
                 "--host=evil",
+                "192.0.2.1::",
             )
         for (host in invalidHosts) {
             assertFailsWith<IllegalArgumentException>("expected host to be rejected: $host") {
