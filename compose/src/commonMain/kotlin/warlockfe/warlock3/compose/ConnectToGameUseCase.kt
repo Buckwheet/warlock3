@@ -231,7 +231,7 @@ private const val MAX_HOST_LENGTH = 253
 
 private fun validateProxyHost(host: String) {
     require(host.isNotBlank()) { "Proxy host must not be blank" }
-    require(host.length <= MAX_HOST_LENGTH) { "Proxy host is too long" }
+    require(host.removeSuffix(".").length <= MAX_HOST_LENGTH) { "Proxy host is too long" }
     require(!host.startsWith("-")) { "Proxy host must not start with '-'" }
     require(host.none { it.isWhitespace() || it.code < 0x20 || it.code in 0x7f..0x9f }) {
         "Proxy host contains whitespace or control characters"
@@ -252,7 +252,7 @@ private fun validateProxyHost(host: String) {
 }
 
 private fun isHostname(host: String): Boolean =
-    host.split('.').all { label ->
+    host.removeSuffix(".").split('.').all { label ->
         label.isNotEmpty() &&
             label.length <= 63 &&
             label.first().isAsciiAlphaNumeric() &&

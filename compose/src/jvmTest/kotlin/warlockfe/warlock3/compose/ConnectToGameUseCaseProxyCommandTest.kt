@@ -227,7 +227,16 @@ class ConnectToGameUseCaseProxyCommandTest {
 
     @Test
     fun acceptsHostnamesIpv4AndIpv6() {
-        for (host in listOf("game.example.com", "localhost", "127.0.0.1", "::1", "2001:db8::1", "::ffff:192.0.2.1")) {
+        for (host in listOf(
+            "game.example.com",
+            "game.example.com.",
+            "localhost",
+            "localhost.",
+            "127.0.0.1",
+            "::1",
+            "2001:db8::1",
+            "::ffff:192.0.2.1",
+        )) {
             val argv =
                 formatProxyLaunchCommand(
                     template = "proxy --host {host} --port {port}",
@@ -241,6 +250,19 @@ class ConnectToGameUseCaseProxyCommandTest {
     }
 
     @Test
+    fun acceptsAbsoluteHostnameWithTerminalRootDot() {
+        val argv =
+            formatProxyLaunchCommand(
+                template = "proxy --host {host} --port {port}",
+                home = "/home/user",
+                host = "game.example.com.",
+                port = 1234,
+                disableGtk = false,
+            )
+        assertEquals(listOf("proxy", "--host", "game.example.com.", "--port", "1234"), argv)
+    }
+
+    @Test
     fun rejectsInvalidHosts() {
         val invalidHosts =
             listOf(
@@ -249,6 +271,11 @@ class ConnectToGameUseCaseProxyCommandTest {
                 "-e",
                 "",
                 "   ",
+                ".",
+                "..",
+                "game.example.com..",
+                ".game.example.com.",
+                "127.0.0.1.",
                 "game.example.com;rm -rf /",
                 "game.example.com\n--no-gtk",
                 "game.example.com\tevil",
