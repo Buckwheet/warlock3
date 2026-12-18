@@ -2253,6 +2253,8 @@ unless defined?(Gtk)
       attr_reader :adjustment
 
       def adjustment=(value)
+        return unless value.nil? || value.is_a?(Adjustment)
+
         @adjustment = value
         self.value = value.value if value
       end
@@ -3241,6 +3243,12 @@ unless defined?(Gtk)
         if name == 'orientation' && object.respond_to?(:orientation=)
           object.orientation = value
           return
+        end
+        if %w[adjustment model group].include?(name) && value.is_a?(String)
+          resolved = @objects[value]
+          return unless resolved
+
+          value = resolved
         end
         setter = "#{name}="
         if object.respond_to?(setter)
