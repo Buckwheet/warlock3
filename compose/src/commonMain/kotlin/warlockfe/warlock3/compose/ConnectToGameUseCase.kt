@@ -9,6 +9,7 @@ import warlockfe.warlock3.compose.ui.window.WindowRegistryFactory
 import warlockfe.warlock3.core.client.WarlockClientFactory
 import warlockfe.warlock3.core.client.WarlockProxy
 import warlockfe.warlock3.core.client.WarlockSocket
+import warlockfe.warlock3.core.client.splitCommand
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
 import warlockfe.warlock3.core.sge.SimuGameCredentials
 import warlockfe.warlock3.core.util.WarlockDirs
@@ -82,7 +83,7 @@ class ConnectToGameUseCase(
                     )
                 proxy =
                     proxyCommand?.let {
-                        logger.d { "Launching proxy command: $it" }
+                        logger.d { "Launching proxy command: ${it.joinToString(" ")}" }
                         warlockProxyFactory.create(it)
                     }
             } else {
@@ -178,15 +179,17 @@ class ConnectToGameUseCase(
         }
 }
 
-private val NO_GUI_FLAG = Regex("(?i)(?:^|\\s)--no-(?:gtk|gui)(?:\\s|$)")
-
 private val RUBY_EXECUTABLE_SUFFIXES = listOf("ruby", "ruby.exe", "rubyw", "rubyw.exe")
 
 /**
- * Builds the proxy launch command from [template]: substitutes `{home}`, `{host}` and `{port}`, and
- * appends `--no-gtk` when [disableGtk] is set unless the command already disables its GUI. When a
- * [gtkShimPath] is supplied and the command launches a Ruby interpreter, `-r <shim>` is inserted
- * right after the interpreter so Lich loads the GTK-to-WebUI shim.
+ * Builds the proxy launch argv from [template]: tokenizes it, then substitutes `{home}`, `{host}`
+ * and `{port}` inside each token, and appends `--no-gtk` when [disableGtk] is set unless the
+ * command already disables its GUI. When a [gtkShimPath] is supplied and the command launches a
+ * Ruby interpreter, `-r <shim>` is inserted right after the interpreter so Lich loads the
+ * GTK-to-WebUI shim.
+ *
+ * @throws IllegalArgumentException when [host] is not a valid hostname or IP address, or [port]
+ *   is outside 1..65535.
  */
 internal fun formatProxyLaunchCommand(
     template: String,
@@ -195,53 +198,113 @@ internal fun formatProxyLaunchCommand(
     port: Int,
     disableGtk: Boolean,
     gtkShimPath: String? = null,
-): String {
-    val command =
-        template.substitute(
-            mapOf(
-                "{home}" to home,
-                "{host}" to host,
-                "{port}" to port.toString(),
-            ),
+): List<String> {
+    validateProxyHost(host)
+    require(port in 1..65535) { "Proxy port must be between 1 and 65535: $port" }
+    val substitutions =
+        mapOf(
+            "{home}" to home,
+            "{host}" to host,
+            "{port}" to port.toString(),
         )
-    if (!disableGtk) return command
-    val withShim =
-        if (!gtkShimPath.isNullOrBlank()) injectGtkShim(command, gtkShimPath) else command
-    if (NO_GUI_FLAG.containsMatchIn(withShim)) return withShim
-    return "$withShim --no-gtk"
-}
-
-private fun injectGtkShim(
-    command: String,
-    gtkShimPath: String,
-): String {
-    val tokenEnd = firstTokenEnd(command) ?: return command
-    val rawToken = command.substring(0, tokenEnd).trim()
-    val executable = rawToken.removeSurrounding("\"").lowercase()
-    if (RUBY_EXECUTABLE_SUFFIXES.none { executable.endsWith(it) }) return command
-    val shimArg = if (gtkShimPath.any { it.isWhitespace() }) "-r \"$gtkShimPath\"" else "-r $gtkShimPath"
-    return command.substring(0, tokenEnd) + " " + shimArg + command.substring(tokenEnd)
-}
-
-private fun firstTokenEnd(command: String): Int? {
-    var i = 0
-    while (i < command.length && command[i].isWhitespace()) i++
-    if (i >= command.length) return null
-    if (command[i] == '"') {
-        i++
-        while (i < command.length) {
-            if (command[i] == '\\' && i + 1 < command.length) {
-                i += 2
-                continue
-            }
-            if (command[i] == '"') return i + 1
-            i++
-        }
-        return null
+    val argv =
+        splitCommand(template)
+            .map { token -> token.substitute(substitutions) }
+            .toMutableList()
+    if (!disableGtk) return argv
+    if (!gtkShimPath.isNullOrBlank() && isRubyExecutable(argv.firstOrNull())) {
+        argv.addAll(1, listOf("-r", gtkShimPath))
     }
-    while (i < command.length && !command[i].isWhitespace()) i++
-    return i
+    if (argv.none { isNoGuiFlag(it) }) argv.add("--no-gtk")
+    return argv
 }
+
+private fun isRubyExecutable(token: String?): Boolean {
+    if (token == null) return false
+    val executable = token.lowercase()
+    return RUBY_EXECUTABLE_SUFFIXES.any { executable.endsWith(it) }
+}
+
+private fun isNoGuiFlag(token: String): Boolean = token.equals("--no-gtk", ignoreCase = true) || token.equals("--no-gui", ignoreCase = true)
+
+private const val MAX_HOST_LENGTH = 253
+
+private fun validateProxyHost(host: String) {
+    require(host.isNotBlank()) { "Proxy host must not be blank" }
+    require(host.removeSuffix(".").length <= MAX_HOST_LENGTH) { "Proxy host is too long" }
+    require(!host.startsWith("-")) { "Proxy host must not start with '-'" }
+    require(host.none { it.isWhitespace() || it.code < 0x20 || it.code in 0x7f..0x9f }) {
+        "Proxy host contains whitespace or control characters"
+    }
+    when {
+        ':' in host -> {
+            require(isIpv6(host)) { "Proxy host is not a valid IPv6 address: $host" }
+        }
+
+        '.' in host && host.all { it.isAsciiDigit() || it == '.' } -> {
+            require(isIpv4(host)) { "Proxy host is not a valid IPv4 address: $host" }
+        }
+
+        else -> {
+            require(isHostname(host)) { "Proxy host is not a valid hostname: $host" }
+        }
+    }
+}
+
+private fun isHostname(host: String): Boolean =
+    host.removeSuffix(".").split('.').all { label ->
+        label.isNotEmpty() &&
+            label.length <= 63 &&
+            label.first().isAsciiAlphaNumeric() &&
+            label.last().isAsciiAlphaNumeric() &&
+            label.all { it.isAsciiAlphaNumeric() || it == '-' }
+    }
+
+private fun isIpv4(host: String): Boolean {
+    val parts = host.split('.')
+    if (parts.size != 4) return false
+    return parts.all { part ->
+        part.isNotEmpty() &&
+            part.length <= 3 &&
+            part.all { it.isAsciiDigit() } &&
+            (part.length == 1 || part[0] != '0') &&
+            (part.toIntOrNull() ?: -1) in 0..255
+    }
+}
+
+private fun isIpv6(host: String): Boolean {
+    if (host.length !in 2..45 || ':' !in host) return false
+    if (!host.all { it.isHexDigit() || it == ':' || it == '.' }) return false
+    val compressionIndex = host.indexOf("::")
+    if (compressionIndex >= 0 && host.indexOf("::", compressionIndex + 2) >= 0) return false
+    val parts =
+        if (compressionIndex >= 0) {
+            listOf(host.substring(0, compressionIndex), host.substring(compressionIndex + 2))
+        } else {
+            listOf(host)
+        }
+    val groups = mutableListOf<String>()
+    for (part in parts) {
+        if (part.isEmpty()) continue
+        val partGroups = part.split(':')
+        if (partGroups.any { it.isEmpty() }) return false
+        groups += partGroups
+    }
+    // An IPv4 component must be the final component of the original address, so `192.0.2.1::`
+    // is rejected even though the compression suffix leaves it as the last parsed group.
+    val hasIpv4Tail = '.' in host.substringAfterLast(':')
+    if (hasIpv4Tail && !isIpv4(groups.last())) return false
+    val prefixGroups = if (hasIpv4Tail) groups.dropLast(1) else groups
+    if (prefixGroups.any { it.length > 4 || !it.all { char -> char.isHexDigit() } }) return false
+    val groupCount = prefixGroups.size + if (hasIpv4Tail) 2 else 0
+    return if (compressionIndex >= 0) groupCount < 8 else groupCount == 8
+}
+
+private fun Char.isAsciiAlphaNumeric(): Boolean = this in 'a'..'z' || this in 'A'..'Z' || isAsciiDigit()
+
+private fun Char.isAsciiDigit(): Boolean = this in '0'..'9'
+
+private fun Char.isHexDigit(): Boolean = isAsciiDigit() || this in 'a'..'f' || this in 'A'..'F'
 
 private fun String.substitute(substitutions: Map<String, String>): String {
     var result = this

@@ -10,6 +10,6 @@ interface WarlockProxy : AutoCloseable {
     override fun close()
 
     fun interface Factory {
-        fun create(command: String): WarlockProxy
+        fun create(argv: List<String>): WarlockProxy
     }
 }

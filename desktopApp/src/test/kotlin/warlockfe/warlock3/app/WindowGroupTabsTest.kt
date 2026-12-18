@@ -196,7 +196,11 @@ private fun WebUiTitleBar(menus: List<AppMenu>) {
 }
 
 private class FakeWebUiTransport : LichWebUiTransport {
-    override val incoming: Flow<String> = flow { awaitCancellation() }
+    override val incoming: Flow<String> =
+        flow {
+            emit("""{"type":"hello","contract_version":1,"viewer":"alice","pages":[{"address":"/","title":"Main"}]}""")
+            awaitCancellation()
+        }
 
     override suspend fun send(text: String) = Unit
 

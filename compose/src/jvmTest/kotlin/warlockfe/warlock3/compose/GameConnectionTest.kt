@@ -143,7 +143,7 @@ class GameConnectionTest {
         val proxies = CopyOnWriteArrayList<FakeProxy>()
         val launchedAfterEarlierClosed = CopyOnWriteArrayList<Boolean>()
 
-        override fun create(command: String): WarlockProxy {
+        override fun create(argv: List<String>): WarlockProxy {
             launchedAfterEarlierClosed += proxies.all { it.closed }
             return FakeProxy().also { proxies += it }
         }
