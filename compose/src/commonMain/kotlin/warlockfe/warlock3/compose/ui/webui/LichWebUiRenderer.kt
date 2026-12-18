@@ -19,6 +19,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
@@ -248,7 +249,10 @@ private fun RenderNode(
                     }
                 }
                 if (activeIndex in children.indices) {
-                    RenderNode(node = children[activeIndex], onEvent = onEvent)
+                    val activeChild = children[activeIndex]
+                    key(node.cid, activeIndex, activeChild.cid) {
+                        RenderNode(node = activeChild, onEvent = onEvent)
+                    }
                 }
             }
         }
