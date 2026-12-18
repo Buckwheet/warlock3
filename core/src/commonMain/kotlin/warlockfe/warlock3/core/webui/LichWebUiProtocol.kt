@@ -157,6 +157,8 @@ object LichWebUiCodec {
                 }
                 require(i++ < raw.length) { "Unterminated JSON string" }
             } else if (ch == '{' || ch == '[') {
+                tokens++
+                require(tokens <= MAX_JSON_ELEMENTS) { "JSON element limit exceeded" }
                 require(++depth <= MAX_JSON_DEPTH) { "JSON nesting depth limit exceeded" }
                 i++
             } else if (ch == '}' || ch == ']') {

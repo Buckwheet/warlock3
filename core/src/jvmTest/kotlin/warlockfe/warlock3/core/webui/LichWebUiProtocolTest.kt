@@ -11,7 +11,14 @@ import kotlin.test.assertFailsWith
 class LichWebUiProtocolTest {
     private fun decode(raw: String): WebUiServerMessage = LichWebUiCodec.decodeServerMessage(raw)
 
-    private fun rejects(raw: String) = assertFailsWith<IllegalArgumentException> { decode(raw) }
+    private fun rejects(raw: String): IllegalArgumentException = assertFailsWith<IllegalArgumentException> { decode(raw) }
+
+    private fun assertRejectedWith(
+        message: String,
+        raw: String,
+    ) {
+        assertEquals(message, rejects(raw).message)
+    }
 
     private fun assertEncoded(
         type: String,
@@ -85,10 +92,17 @@ class LichWebUiProtocolTest {
 
     @Test
     fun rejectsOversizedMessages() {
-        val oversized = " " + "a".repeat(LichWebUiCodec.MAX_MESSAGE_CHARS)
-        rejects(oversized)
-        val exact = """{"type":"pages"}"""
-        assertEquals(WebUiServerMessage.Pages(), decode(exact))
+        val prefix = """{"type":"render","page":"p","generation":1,"tree":{"type":"b","props":{"t":""""
+        val suffix = """"}}}"""
+        val paddingLength = LichWebUiCodec.MAX_MESSAGE_CHARS - prefix.length - suffix.length
+        val padding = "a".repeat(paddingLength)
+        val exact = prefix + padding + suffix
+        assertEquals(LichWebUiCodec.MAX_MESSAGE_CHARS, exact.length)
+        val decoded = decode(exact) as WebUiServerMessage.Render
+        assertEquals(JsonPrimitive(padding), decoded.tree.props["t"])
+        val oversized = prefix + "a".repeat(paddingLength + 1) + suffix
+        assertEquals(LichWebUiCodec.MAX_MESSAGE_CHARS + 1, oversized.length)
+        assertRejectedWith("WebUI message exceeds ${LichWebUiCodec.MAX_MESSAGE_CHARS} characters", oversized)
     }
 
     @Test
@@ -102,7 +116,7 @@ class LichWebUiProtocolTest {
                 repeat(depth) { append("]}") }
                 append("}")
             }
-        rejects(tree)
+        assertRejectedWith("JSON nesting depth limit exceeded", tree)
         val shallow = """{"type":"render","page":"p","generation":1,"tree":{"type":"b","children":[{"type":"leaf"}]}}"""
         assertEquals(
             "leaf",
@@ -117,15 +131,29 @@ class LichWebUiProtocolTest {
 
     @Test
     fun rejectsTooManyElements() {
-        val many = (0..LichWebUiCodec.MAX_JSON_ELEMENTS).joinToString(",")
-        rejects("""{"type":"pages","pages":[$many]}""")
+        val descriptors =
+            List(LichWebUiCodec.MAX_JSON_ELEMENTS / 3 + 1) { """{"address":"/a"}""" }.joinToString(",")
+        assertRejectedWith(
+            "JSON element limit exceeded",
+            """{"type":"pages","pages":[$descriptors]}""",
+        )
+        val emptyContainers = List(LichWebUiCodec.MAX_JSON_ELEMENTS + 1) { "{}" }.joinToString(",")
+        assertRejectedWith(
+            "JSON element limit exceeded",
+            """{"type":"render","page":"p","generation":1,"tree":{"type":"b","props":{"a":[$emptyContainers]}}}""",
+        )
     }
 
     @Test
     fun rejectsInvalidEscapesAndAcceptsValidUnicode() {
-        for (bad in listOf("""\q""", """\u123G""", """\u12""", """\""")) {
-            rejects("""{"type":"render","page":"p","generation":1,"tree":{"type":"b","props":{"label":"$bad"}}}""")
+        for (bad in listOf("""\q""", """\u123G""", """\u12""")) {
+            assertRejectedWith(
+                "Invalid JSON escape",
+                """{"type":"render","page":"p","generation":1,"tree":{"type":"b","props":{"label":"$bad"}}}""",
+            )
         }
+        val trailingBackslash = "{\"type\":\"render\",\"page\":\"p\",\"generation\":1,\"tree\":{\"type\":\"b\",\"props\":{\"label\":\"\\"
+        assertRejectedWith("Invalid JSON escape", trailingBackslash)
         val decoded = decode("""{"type":"render","page":"p","generation":1,"tree":{"type":"b","props":{"label":"\u0041"}}}""")
         assertEquals(JsonPrimitive("A"), (decoded as WebUiServerMessage.Render).tree.props["label"])
     }
