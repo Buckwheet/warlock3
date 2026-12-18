@@ -1561,4 +1561,36 @@ unless defined?(Gtk)
 
     Shim.start_server
   end
+
+  unless defined?(GLib)
+    module GLib
+      module Source
+        def self.remove(_id)
+          true
+        end
+      end
+
+      module Idle
+        def self.add(&block)
+          Gtk::Shim.queue(&block) if block
+          1
+        end
+      end
+
+      module Timeout
+        def self.add(interval_ms = 0, &block)
+          return nil unless block
+          if interval_ms.to_i <= 1
+            Gtk::Shim.queue(&block)
+          else
+            Thread.new do
+              sleep(interval_ms.to_f / 1000.0)
+              Gtk::Shim.queue(&block)
+            end
+          end
+          1
+        end
+      end
+    end
+  end
 end

@@ -16,6 +16,8 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.rememberWindowState
+import dev.nucleusframework.application.DecoratedWindow
 import androidx.lifecycle.viewmodel.ViewModelStoreProvider
 import dev.nucleusframework.window.DecoratedWindowScope
 import io.github.vinceglb.filekit.PlatformFile
@@ -448,7 +450,7 @@ internal fun DecoratedWindowScope.WarlockApp(
     if (reconnecting) {
         DesktopReconnectingDialog(onGoToDashboard = goToDashboard)
     }
-    if (lichWebUiDialogState.isOpen) {
+    if (lichWebUiDialogState.isOpen && lichWebUiDialogState.pages.isNotEmpty()) {
         val dialogContent: @Composable () -> Unit = {
             LichWebUiDialog(
                 controller = lichWebUiController,
@@ -458,13 +460,14 @@ internal fun DecoratedWindowScope.WarlockApp(
         if (webUiDialogHost != null) {
             webUiDialogHost("Lich WebUI", lichWebUiController::close, dialogContent)
         } else {
-            WarlockDialog(
+            val webUiWindowState = rememberWindowState(width = 720.dp, height = 520.dp)
+            DecoratedWindow(
                 title = "Lich WebUI",
                 onCloseRequest = lichWebUiController::close,
-                width = 720.dp,
-                height = 520.dp,
-                content = dialogContent,
-            )
+                state = webUiWindowState,
+            ) {
+                dialogContent()
+            }
         }
     }
 
