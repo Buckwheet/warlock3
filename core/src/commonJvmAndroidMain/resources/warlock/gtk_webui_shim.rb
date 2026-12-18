@@ -13,6 +13,714 @@ unless defined?(Gtk)
   require 'rexml/document'
   require 'thread'
   require 'monitor'
+  require 'stringio'
+
+  unless defined?(GdkPixbuf)
+    module GdkPixbuf
+      # A zero-copy stand-in for GdkPixbuf::Pixbuf: it only reads image headers
+      # to discover dimensions and keeps the source path for the WebUI renderer
+      # to load, instead of unpacking an RGBA pixel buffer in Ruby.
+      class Pixbuf
+        PNG_SIGNATURE = "\x89PNG\r\n\x1a\n".b.freeze
+        SOF_MARKERS = [0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF].freeze
+
+        attr_reader :width, :height, :path, :src
+        attr_accessor :markers
+
+        def initialize(*args, **kwargs)
+          kwargs = args.pop.merge(kwargs) if args.last.is_a?(Hash)
+          @width = nil
+          @height = nil
+          @path = nil
+          @src = nil
+          @markers = []
+
+          source = args.first
+          if source.nil?
+            source = kwargs[:file] || kwargs[:filename] || kwargs[:path] || kwargs[:src]
+          end
+
+          if defined?(Cairo::ImageSurface) && source.is_a?(Cairo::ImageSurface)
+            @width = source.width
+            @height = source.height
+            @src = source.src
+            @path = source.src
+            @markers = source.markers.dup
+          elsif source.is_a?(Pixbuf)
+            @width = source.width
+            @height = source.height
+            @path = source.path
+            @src = source.src
+            @markers = source.markers.dup
+          elsif source.is_a?(String) && args.length >= 3 && args[1].is_a?(Integer) && args[2].is_a?(Integer)
+            @width = args[1].to_i
+            @height = args[2].to_i
+            @src = self.class.data_uri_for(source)
+            dims = self.class.data_dimensions(source)
+            @width, @height = dims if dims
+          elsif source.is_a?(String) && !source.empty?
+            set_from_file(source)
+          end
+        end
+
+        def get_width
+          @width
+        end
+
+        def get_height
+          @height
+        end
+
+        def set_from_file(path)
+          @path = path.to_s
+          @src = @path
+          dims = self.class.file_dimensions(@path)
+          @width, @height = dims if dims
+          self
+        end
+
+        def copy
+          dup
+        end
+        alias new_subpixbuf copy
+
+        def scale_simple(width, height, _interpolation = nil)
+          scaled = dup
+          scaled.instance_variable_set(:@width, width.to_i)
+          scaled.instance_variable_set(:@height, height.to_i)
+          scaled.instance_variable_set(:@markers, @markers.dup)
+          scaled
+        end
+
+        def scale(width, height)
+          @width = width.to_i
+          @height = height.to_i
+          nil
+        end
+
+        def composite(_dest, _dest_x, _dest_y, _dest_width, _dest_height, _x_offset, _y_offset, _scale_x, _scale_y, _interp, _alpha)
+          nil
+        end
+
+        def self.new_from_file(path)
+          new(path)
+        end
+
+        def self.new_from_data(data, width = nil, height = nil)
+          if data.is_a?(String) && width.is_a?(Integer) && height.is_a?(Integer)
+            new(data, width, height)
+          else
+            new(data)
+          end
+        end
+
+        def self.file_dimensions(path)
+          File.open(path, 'rb') { |file| dimensions_for_io(file) }
+        end
+
+        def self.data_dimensions(bytes)
+          dimensions_for_io(StringIO.new(bytes))
+        end
+
+        def self.data_uri_for(bytes)
+          mime =
+            if bytes.bytesize >= 8 && bytes.byteslice(0, 8) == PNG_SIGNATURE
+              'image/png'
+            elsif bytes.bytesize >= 2 && bytes.getbyte(0) == 0xFF && bytes.getbyte(1) == 0xD8
+              'image/jpeg'
+            else
+              'application/octet-stream'
+            end
+          "data:#{mime};base64,#{Base64.strict_encode64(bytes)}"
+        end
+
+        def self.dimensions_for_io(io)
+          io.seek(0)
+          signature = io.read(8)
+          return nil if signature.nil?
+
+          if signature.bytesize >= 8 && signature.byteslice(0, 8) == PNG_SIGNATURE
+            header = io.read(16)
+            return nil if header.nil? || header.bytesize < 16
+            return nil unless header.byteslice(4, 4) == 'IHDR'
+            width, height = header.byteslice(8, 8).unpack('NN')
+            return [width, height]
+          elsif signature.bytesize >= 2 && signature.getbyte(0) == 0xFF && signature.getbyte(1) == 0xD8
+            io.seek(2)
+            return jpeg_dimensions(io)
+          end
+          nil
+        end
+
+        def self.jpeg_dimensions(io)
+          loop do
+            byte = io.getbyte
+            return nil if byte.nil?
+            next unless byte == 0xFF
+            marker = io.getbyte
+            marker = io.getbyte while marker == 0xFF
+            return nil if marker.nil?
+            next if marker == 0xD8 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)
+            return nil if marker == 0xD9 || marker == 0xDA
+            length_hi = io.getbyte
+            length_lo = io.getbyte
+            return nil if length_hi.nil? || length_lo.nil?
+            length = (length_hi << 8) | length_lo
+            if SOF_MARKERS.include?(marker)
+              io.getbyte # sample precision
+              height_hi = io.getbyte
+              height_lo = io.getbyte
+              width_hi = io.getbyte
+              width_lo = io.getbyte
+              return nil if width_lo.nil?
+              return [((width_hi << 8) | width_lo), ((height_hi << 8) | height_lo)]
+            end
+            io.seek(length - 2, IO::SEEK_CUR)
+          end
+        end
+      end
+    end
+  end
+
+  unless defined?(Cairo)
+    module Cairo
+      FORMAT_ARGB32 = 0
+      FORMAT_RGB24 = 1
+      FORMAT_A8 = 2
+      FORMAT_A1 = 3
+      FORMAT_RGB16_565 = 4
+      FORMAT_RGB30 = 5
+
+      # Records vector drawing operations as compact JSON marker hashes instead
+      # of allocating an RGBA surface.
+      class ImageSurface
+        attr_reader :width, :height, :format, :markers
+        attr_accessor :src
+
+        def initialize(*args, **kwargs)
+          kwargs = args.pop.merge(kwargs) if args.last.is_a?(Hash)
+          @markers = []
+          @src = kwargs[:src] || kwargs[:file] || kwargs[:path]
+          first = args.first
+          if defined?(GdkPixbuf::Pixbuf) && first.is_a?(GdkPixbuf::Pixbuf)
+            @format = FORMAT_ARGB32
+            @width = first.width.to_i
+            @height = first.height.to_i
+            @src ||= first.path || first.src
+            return
+          end
+          if args.length >= 3
+            @format = normalize_format(args[0])
+            @width = args[1].to_i
+            @height = args[2].to_i
+          elsif args.length == 2
+            @format = normalize_format(kwargs[:format])
+            @width = args[0].to_i
+            @height = args[1].to_i
+          else
+            @format = normalize_format(kwargs[:format])
+            @width = (kwargs[:width] || args[0] || 0).to_i
+            @height = (kwargs[:height] || args[1] || 0).to_i
+          end
+          @width = kwargs[:width].to_i if kwargs[:width]
+          @height = kwargs[:height].to_i if kwargs[:height]
+        end
+
+        def create_cairo_context
+          Cairo::Context.new(self)
+        end
+        alias context create_cairo_context
+
+        def to_pixbuf
+          return nil unless defined?(GdkPixbuf::Pixbuf)
+          GdkPixbuf::Pixbuf.new(self)
+        end
+
+        def flush
+          nil
+        end
+
+        def destroy
+          nil
+        end
+
+        private
+
+        def normalize_format(value)
+          return FORMAT_ARGB32 if value.nil?
+          return value if value.is_a?(Integer)
+          case value.to_s.downcase
+          when 'argb32', 'format_argb32'
+            FORMAT_ARGB32
+          when 'rgb24', 'format_rgb24'
+            FORMAT_RGB24
+          when 'a8', 'format_a8'
+            FORMAT_A8
+          when 'a1', 'format_a1'
+            FORMAT_A1
+          else
+            FORMAT_ARGB32
+          end
+        end
+      end
+
+      class Context
+        attr_reader :surface, :line_width
+
+        def initialize(surface = nil, &block)
+          @surface = surface
+          @source = [0.0, 0.0, 0.0, 1.0]
+          @line_width = 2.0
+          @path = []
+          @current = nil
+          @path_start = nil
+          @saved = []
+          @transform = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+          @loose_markers = []
+          yield self if block_given?
+        end
+
+        def set_source_rgba(red, green, blue, alpha = 1.0)
+          @source = [red.to_f, green.to_f, blue.to_f, alpha.to_f]
+          nil
+        end
+
+        def set_source_rgb(red, green, blue)
+          set_source_rgba(red, green, blue, 1.0)
+        end
+
+        def set_line_width(width)
+          @line_width = width.to_f
+          nil
+        end
+
+        def move_to(x, y)
+          point = map_point(x.to_f, y.to_f)
+          @current = point
+          @path_start = point
+          nil
+        end
+
+        def line_to(x, y)
+          point = map_point(x.to_f, y.to_f)
+          if @current
+            @path << {
+              'type' => 'line',
+              'x1' => @current[0],
+              'y1' => @current[1],
+              'x2' => point[0],
+              'y2' => point[1],
+            }
+          end
+          @current = point
+          @path_start ||= point
+          nil
+        end
+
+        def close_path
+          if @current && @path_start && (@current != @path_start)
+            @path << {
+              'type' => 'line',
+              'x1' => @current[0],
+              'y1' => @current[1],
+              'x2' => @path_start[0],
+              'y2' => @path_start[1],
+            }
+            @current = @path_start
+          end
+          nil
+        end
+
+        def rectangle(x, y, width, height)
+          p1 = map_point(x.to_f, y.to_f)
+          p2 = map_point(x.to_f + width.to_f, y.to_f + height.to_f)
+          min_x, max_x = [p1[0], p2[0]].minmax
+          min_y, max_y = [p1[1], p2[1]].minmax
+          @path << {
+            'type' => 'rect',
+            'x' => min_x,
+            'y' => min_y,
+            'w' => max_x - min_x,
+            'h' => max_y - min_y,
+          }
+          @current = [p2[0], p2[1]]
+          @path_start = @current
+          nil
+        end
+
+        def arc(cx, cy, radius, angle1, angle2)
+          center = map_point(cx.to_f, cy.to_f)
+          scale = transform_scale
+          start_angle = angle1.to_f + transform_rotation
+          end_angle = angle2.to_f + transform_rotation
+          @path << {
+            'type' => 'arc',
+            'cx' => center[0],
+            'cy' => center[1],
+            'r' => radius.to_f * scale,
+            'start' => start_angle,
+            'end' => end_angle,
+          }
+          @current = [
+            center[0] + (radius.to_f * scale * Math.cos(end_angle)),
+            center[1] + (radius.to_f * scale * Math.sin(end_angle)),
+          ]
+          @path_start ||= @current
+          nil
+        end
+
+        def new_path
+          @path = []
+          @current = nil
+          @path_start = nil
+          nil
+        end
+
+        def stroke
+          emit_markers('stroke')
+          clear_path
+          nil
+        end
+
+        def stroke_preserve
+          emit_markers('stroke')
+          nil
+        end
+
+        def fill
+          emit_markers('fill')
+          clear_path
+          nil
+        end
+
+        def fill_preserve
+          emit_markers('fill')
+          nil
+        end
+
+        def paint
+          target = markers_target
+          if @surface.respond_to?(:width) && @surface.respond_to?(:height)
+            target << {
+              'type' => 'rect',
+              'x' => 0.0,
+              'y' => 0.0,
+              'w' => @surface.width.to_f,
+              'h' => @surface.height.to_f,
+              'fill' => @source.dup,
+            }
+          end
+          nil
+        end
+
+        def paint_with_alpha(alpha)
+          target = markers_target
+          if @surface.respond_to?(:width) && @surface.respond_to?(:height)
+            color = @source.dup
+            color[3] = color[3].to_f * alpha.to_f
+            target << {
+              'type' => 'rect',
+              'x' => 0.0,
+              'y' => 0.0,
+              'w' => @surface.width.to_f,
+              'h' => @surface.height.to_f,
+              'fill' => color,
+            }
+          end
+          nil
+        end
+
+        def save
+          @saved << [@source.dup, @line_width, @transform.dup]
+          nil
+        end
+
+        def restore
+          entry = @saved.pop
+          return nil unless entry
+          @source = entry[0]
+          @line_width = entry[1]
+          @transform = entry[2]
+          nil
+        end
+
+        def translate(tx, ty)
+          a, b, c, d, e, f = @transform
+          @transform = [a, b, c, d, e + (a * tx.to_f) + (c * ty.to_f), f + (b * tx.to_f) + (d * ty.to_f)]
+          nil
+        end
+
+        def scale(sx, sy = sx)
+          a, b, c, d, e, f = @transform
+          @transform = [a * sx.to_f, b * sx.to_f, c * sy.to_f, d * sy.to_f, e, f]
+          nil
+        end
+
+        def rotate(angle)
+          a, b, c, d, e, f = @transform
+          cos = Math.cos(angle.to_f)
+          sin = Math.sin(angle.to_f)
+          @transform = [
+            (a * cos) + (c * sin),
+            (b * cos) + (d * sin),
+            (-a * sin) + (c * cos),
+            (-b * sin) + (d * cos),
+            e,
+            f,
+          ]
+          nil
+        end
+
+        def save_path
+          @path.length
+        end
+
+        def restore_path(length)
+          @path = @path.first(length.to_i)
+          nil
+        end
+
+        private
+
+        def clear_path
+          @path = []
+          @current = nil
+          @path_start = nil
+        end
+
+        def markers_target
+          return @surface.markers if @surface.respond_to?(:markers)
+          @loose_markers
+        end
+
+        def map_point(x, y)
+          a, b, c, d, e, f = @transform
+          [(a * x) + (c * y) + e, (b * x) + (d * y) + f]
+        end
+
+        def transform_scale
+          a, b, c, d, = @transform
+          Math.sqrt(((a * d) - (b * c)).abs)
+        end
+
+        def transform_rotation
+          a, b, = @transform
+          Math.atan2(b, a)
+        end
+
+        def emit_markers(style)
+          target = markers_target
+          color = @source.dup
+          @path.each do |element|
+            marker = marker_for(element, style, color)
+            target << marker if marker
+          end
+          target
+        end
+
+        def marker_for(element, style, color)
+          if element['type'] == 'arc' && (element['end'] - element['start']).abs >= (2 * Math::PI) - 1e-6
+            marker = {
+              'type' => 'circle',
+              'cx' => element['cx'],
+              'cy' => element['cy'],
+              'r' => element['r'],
+            }
+          else
+            marker = element.dup
+          end
+          if style == 'stroke'
+            marker['stroke'] = color
+            marker['stroke_width'] = @line_width
+          elsif marker['type'] == 'line'
+            marker['stroke'] = color
+            marker['stroke_width'] = 1.0
+          else
+            marker['fill'] = color
+          end
+          marker
+        end
+      end
+    end
+  end
+
+  unless defined?(Gdk)
+    module Gdk
+      module EventMask
+        POINTER_MOTION_MASK = 1 << 6
+        BUTTON_PRESS_MASK = 1 << 8
+        BUTTON_RELEASE_MASK = 1 << 9
+        SCROLL_MASK = 1 << 21
+        STRUCTURE_MASK = 1 << 5
+        EXPOSURE_MASK = 1 << 1
+      end
+
+      module ModifierType
+        SHIFT_MASK = 1 << 0
+        CONTROL_MASK = 1 << 2
+        BUTTON1_MASK = 1 << 8
+        BUTTON2_MASK = 1 << 9
+        BUTTON3_MASK = 1 << 10
+      end
+
+      module ScrollDirection
+        UP = 0
+        DOWN = 1
+        LEFT = 2
+        RIGHT = 3
+        SMOOTH = 4
+      end
+
+      module WindowTypeHint
+        NORMAL = 0
+        DIALOG = 1
+        UTILITY = 2
+        SPLASH_SCREEN = 3
+        DOCK = 4
+        DESKTOP = 5
+        POPUP_MENU = 6
+        TOOLTIP = 7
+        NOTIFICATION = 8
+        COMBO = 9
+        DND = 10
+        TOOLBAR = 11
+      end
+
+      class Event
+        attr_accessor :x, :y, :x_root, :y_root, :state, :time, :window, :type, :send_event
+
+        def initialize(attributes = {})
+          @x = 0
+          @y = 0
+          @x_root = 0
+          @y_root = 0
+          @state = 0
+          @time = 0
+          @window = nil
+          @type = nil
+          @send_event = false
+          attributes.each do |key, value|
+            setter = "#{key}="
+            public_send(setter, value) if respond_to?(setter)
+          end
+        end
+      end
+
+      class EventButton < Event
+        attr_accessor :button
+
+        def initialize(*args)
+          if args.first.is_a?(Hash)
+            super(args.first)
+          else
+            super(x: args[0] || 0, y: args[1] || 0)
+            self.button = args[2] || 1
+          end
+          @button ||= 1
+        end
+      end
+
+      class EventMotion < Event
+      end
+
+      class EventScroll < Event
+        attr_accessor :direction
+      end
+
+      class Screen
+        def self.default
+          @default ||= new
+        end
+
+        def width
+          1920
+        end
+        alias get_width width
+
+        def height
+          1080
+        end
+        alias get_height height
+
+        def resolution
+          96.0
+        end
+
+        def get_monitor_scale_factor(_monitor = 0)
+          1.0
+        end
+      end
+
+      class Display
+        def self.default
+          @default ||= new
+        end
+
+        def self.open
+          default
+        end
+
+        def name
+          'warlock-webui-shim'
+        end
+
+        def n_monitors
+          1
+        end
+
+        def primary_monitor
+          nil
+        end
+
+        def default_seat
+          nil
+        end
+
+        def default_screen
+          Screen.default
+        end
+      end
+
+      class Window
+        attr_accessor :type_hint
+
+        def initialize
+          @type_hint = nil
+        end
+
+        def set_type_hint(hint)
+          @type_hint = hint
+          nil
+        end
+        alias type_hint= set_type_hint
+
+        def method_missing(name, *args)
+          if name.to_s.end_with?('=')
+            args.first
+          elsif args.empty?
+            nil
+          else
+            nil
+          end
+        end
+
+        def respond_to_missing?(_name, _include_private = false)
+          true
+        end
+      end
+
+      class Geometry
+        attr_reader :x, :y, :width, :height
+
+        def initialize(x = 0, y = 0, width = 0, height = 0)
+          @x = x
+          @y = y
+          @width = width
+          @height = height
+        end
+      end
+    end
+  end
 
   module Gtk
     module Version
@@ -659,8 +1367,15 @@ unless defined?(Gtk)
       def handle_webui_event(event, payload, _submission)
         case event
         when 'click'
+          return true if handle_pointer_click(payload)
           emit('clicked')
           true
+        when 'scroll'
+          return true if handle_scroll_event(payload)
+          false
+        when 'motion'
+          return true if handle_motion_event(payload)
+          false
         when 'change'
           return false if signal_handlers_empty?('changed')
           emit('changed', payload)
@@ -672,7 +1387,63 @@ unless defined?(Gtk)
         end
       end
 
+      def add_events(_mask)
+        nil
+      end
+
+      def set_events(_mask)
+        nil
+      end
+
+      def pointer_handlers_present?
+        !signal_handlers_empty?('button-press-event') || !signal_handlers_empty?('button-release-event')
+      end
+
+      def handle_pointer_click(payload)
+        return false unless pointer_handlers_present?
+        x = 0
+        y = 0
+        button = 1
+        if payload.is_a?(Hash)
+          x = payload['x'] || payload[:x] || 0
+          y = payload['y'] || payload[:y] || 0
+          button = payload['button'] || payload[:button] || 1
+        end
+        event = Gdk::EventButton.new(x: x, y: y, button: button.to_i, x_root: x, y_root: y)
+        emit('button-press-event', self, event)
+        emit('button-release-event', self, event)
+        true
+      end
+
       private
+
+      def handle_scroll_event(payload)
+        return false if signal_handlers_empty?('scroll-event')
+        x = 0
+        y = 0
+        direction = Gdk::ScrollDirection::UP
+        if payload.is_a?(Hash)
+          x = payload['x'] || payload[:x] || 0
+          y = payload['y'] || payload[:y] || 0
+          direction = payload['direction'] || payload[:direction] || direction
+        end
+        event = Gdk::EventScroll.new(x: x, y: y, direction: direction)
+        emit('scroll-event', self, event)
+        true
+      end
+
+      def handle_motion_event(payload)
+        return false if signal_handlers_empty?('motion-notify-event')
+        x = 0
+        y = 0
+        if payload.is_a?(Hash)
+          x = payload['x'] || payload[:x] || 0
+          y = payload['y'] || payload[:y] || 0
+        end
+        event = Gdk::EventMotion.new(x: x, y: y)
+        emit('motion-notify-event', self, event)
+        true
+      end
 
       def call_handler(handler, args)
         return handler.call if args.empty?
@@ -912,6 +1683,89 @@ unless defined?(Gtk)
         self.title = value
       end
 
+      def type_hint
+        @type_hint
+      end
+
+      def type_hint=(value)
+        @type_hint = value
+      end
+
+      def set_type_hint(value)
+        self.type_hint = value
+      end
+
+      def set_default_size(width, height)
+        @width = width.to_i
+        @height = height.to_i
+        notify_tree_changed
+        nil
+      end
+
+      def set_modal(_value)
+        nil
+      end
+
+      def set_transient_for(_parent)
+        nil
+      end
+
+      def set_position(_position)
+        nil
+      end
+
+      def set_decorated(_value)
+        nil
+      end
+
+      def set_resizable(_value)
+        nil
+      end
+
+      def set_keep_above(_value)
+        nil
+      end
+
+      def set_keep_below(_value)
+        nil
+      end
+
+      def set_skip_taskbar_hint(_value)
+        nil
+      end
+
+      def set_app_paintable(_value)
+        nil
+      end
+
+      def set_visual(_visual)
+        nil
+      end
+
+      def set_icon(_icon)
+        nil
+      end
+
+      def move(_x, _y)
+        nil
+      end
+
+      def present
+        show
+      end
+
+      def maximize
+        nil
+      end
+
+      def fullscreen
+        nil
+      end
+
+      def window
+        @gdk_window ||= Gdk::Window.new
+      end
+
       def address
         "/#{@cid}"
       end
@@ -948,7 +1802,10 @@ unless defined?(Gtk)
       end
 
       def node_props
-        { 'title' => @title }
+        props = { 'title' => @title }
+        props['width'] = @width if @width
+        props['height'] = @height if @height
+        props
       end
 
       def show
@@ -1399,8 +2256,535 @@ unless defined?(Gtk)
       end
     end
 
+    module Stock
+      OK = 'gtk-ok'
+      CANCEL = 'gtk-cancel'
+      CLOSE = 'gtk-close'
+      YES = 'gtk-yes'
+      NO = 'gtk-no'
+      APPLY = 'gtk-apply'
+      HELP = 'gtk-help'
+      ADD = 'gtk-add'
+      REMOVE = 'gtk-remove'
+      QUIT = 'gtk-quit'
+      REFRESH = 'gtk-refresh'
+      GO_BACK = 'gtk-go-back'
+      GO_FORWARD = 'gtk-go-forward'
+      GO_UP = 'gtk-go-up'
+      GO_DOWN = 'gtk-go-down'
+      OPEN = 'gtk-open'
+      SAVE = 'gtk-save'
+      EDIT = 'gtk-edit'
+      DELETE = 'gtk-delete'
+      NEW = 'gtk-new'
+      STOP = 'gtk-stop'
+      ABOUT = 'gtk-about'
+      CONNECT = 'gtk-connect'
+      DISCONNECT = 'gtk-disconnect'
+      EXECUTE = 'gtk-execute'
+      JUMP_TO = 'gtk-jump-to'
+      HOME = 'gtk-home'
+      INFO = 'gtk-info'
+      ZOOM_IN = 'gtk-zoom-in'
+      ZOOM_OUT = 'gtk-zoom-out'
+      ZOOM_FIT = 'gtk-zoom-fit'
+    end
+
+    module PolicyType
+      ALWAYS = 0
+      AUTOMATIC = 1
+      NEVER = 2
+      EXTERNAL = 3
+    end
+
+    module ResponseType
+      NONE = -1
+      REJECT = -2
+      ACCEPT = -3
+      DELETE_EVENT = -4
+      OK = -5
+      CANCEL = -6
+      CLOSE = -7
+      YES = -8
+      NO = -9
+      APPLY = -10
+      HELP = -11
+    end
+
+    class Image < Widget
+      def initialize(*args, **kwargs)
+        super()
+        kwargs = args.pop.merge(kwargs) if args.last.is_a?(Hash)
+        @pixbuf = nil
+        @surface = nil
+        @src = nil
+        @width = nil
+        @height = nil
+        source = args.first
+        source = kwargs[:pixbuf] || kwargs[:surface] || kwargs[:file] || kwargs[:path] if source.nil?
+        set_from_source(source) if source
+      end
+
+      def pixbuf
+        @pixbuf
+      end
+
+      def pixbuf=(value)
+        set_from_source(value)
+      end
+
+      def surface
+        @surface
+      end
+
+      def surface=(value)
+        set_from_source(value)
+      end
+
+      def set_from_pixbuf(value)
+        set_from_source(value)
+      end
+
+      def set_from_surface(value)
+        set_from_source(value)
+      end
+
+      def set_from_file(path)
+        set_from_source(GdkPixbuf::Pixbuf.new(path))
+      end
+
+      def set(value)
+        set_from_source(value)
+      end
+
+      def clear
+        @pixbuf = nil
+        @surface = nil
+        @src = nil
+        @width = nil
+        @height = nil
+        notify_tree_changed
+        self
+      end
+
+      def markers
+        if @surface && @surface.respond_to?(:markers) && !@surface.markers.empty?
+          @surface.markers
+        elsif @pixbuf && @pixbuf.respond_to?(:markers) && !@pixbuf.markers.empty?
+          @pixbuf.markers
+        else
+          []
+        end
+      end
+
+      def node_type
+        markers.empty? ? 'image' : 'canvas'
+      end
+
+      def node_props
+        props = {}
+        props['src'] = @src if @src
+        props['width'] = @width if @width
+        props['height'] = @height if @height
+        props['markers'] = markers unless markers.empty?
+        props['disabled'] = true unless sensitive?
+        props
+      end
+
+      private
+
+      def set_from_source(source)
+        case source
+        when GdkPixbuf::Pixbuf
+          @pixbuf = source
+          @surface = nil
+          @src = source.src || source.path
+          @width = source.width
+          @height = source.height
+        when Cairo::ImageSurface
+          @surface = source
+          @pixbuf = nil
+          @src = source.src
+          @width = source.width
+          @height = source.height
+        when String
+          @pixbuf = GdkPixbuf::Pixbuf.new(source)
+          @surface = nil
+          @src = @pixbuf.src || @pixbuf.path
+          @width = @pixbuf.width
+          @height = @pixbuf.height
+        end
+        notify_tree_changed
+        self
+      end
+    end
+
+    class Layout < Container
+      attr_accessor :width, :height
+
+      def initialize(*_args)
+        super()
+        @positions = {}
+        @width = nil
+        @height = nil
+      end
+
+      def positions
+        @positions.dup
+      end
+
+      def put(child, x, y)
+        @positions[child] = [x.to_i, y.to_i]
+        add(child)
+      end
+
+      def move(child, x, y)
+        @positions[child] = [x.to_i, y.to_i]
+        notify_tree_changed
+        nil
+      end
+
+      def set_size(width, height)
+        @width = width.to_i
+        @height = height.to_i
+        notify_tree_changed
+        nil
+      end
+
+      def visual_child
+        visual = @children.select { |child| %w[image canvas].include?(child.node_type) }
+        visual.length == 1 && @children.length == 1 ? visual.first : nil
+      end
+
+      def node_type
+        child = visual_child
+        child ? child.node_type : 'column'
+      end
+
+      def node_props
+        child = visual_child
+        props = child ? child.node_props.dup : {}
+        props['width'] ||= @width if @width
+        props['height'] ||= @height if @height
+        props
+      end
+
+      def node_children
+        visual_child ? [] : super
+      end
+    end
+
+    class EventBox < Container
+      attr_accessor :visible_window, :above_child
+
+      def initialize(*_args)
+        super()
+        @visible_window = true
+        @above_child = false
+      end
+
+      def set_visible_window(value)
+        @visible_window = Shim.truthy?(value)
+        nil
+      end
+
+      def visible_window?
+        @visible_window
+      end
+
+      def set_above_child(value)
+        @above_child = Shim.truthy?(value)
+        nil
+      end
+
+      def above_child?
+        @above_child
+      end
+
+      def visual_child
+        visual = @children.select { |child| %w[image canvas].include?(child.node_type) }
+        visual.length == 1 && @children.length == 1 ? visual.first : nil
+      end
+
+      def node_type
+        child = visual_child
+        child ? child.node_type : 'column'
+      end
+
+      def node_props
+        child = visual_child
+        child ? child.node_props.dup : {}
+      end
+
+      def node_children
+        visual_child ? [] : super
+      end
+
+      def handle_webui_event(event, payload, submission)
+        if event == 'click'
+          return true if handle_pointer_click(payload)
+          child = @children.first
+          if child && child.respond_to?(:pointer_handlers_present?) && child.pointer_handlers_present?
+            return true if child.handle_webui_event(event, payload, submission)
+          end
+        end
+        super
+      end
+    end
+
+    class Dialog < Window
+      attr_reader :content_area, :action_area
+
+      def initialize(title = nil, *_args)
+        title = 'Dialog' unless title.is_a?(String)
+        super(title)
+        @content_area = VBox.new(:vertical, 8)
+        @action_area = HBox.new(:horizontal, 6)
+        add(@content_area)
+        add(@action_area)
+        @last_response = nil
+        @default_response = nil
+      end
+
+      def add_button(label, response_id)
+        button = Button.new(label)
+        button.signal_connect('clicked') { respond(response_id) }
+        @action_area.add(button)
+        button
+      end
+
+      def add_action_widget(widget, response_id)
+        widget.signal_connect('clicked') { respond(response_id) } if widget.respond_to?(:signal_connect)
+        @action_area.add(widget)
+        widget
+      end
+
+      def respond(response_id)
+        @last_response = response_id
+        emit('response', self, response_id)
+        nil
+      end
+      alias response respond
+
+      def run
+        @last_response
+      end
+
+      def set_default_response(response_id)
+        @default_response = response_id
+        nil
+      end
+
+      def set_response_sensitive(_response_id, _setting)
+        nil
+      end
+    end
+
+    class Menu < Container
+      def initialize(*_args)
+        super()
+      end
+
+      def node_type
+        'menu'
+      end
+
+      def popup(*_args)
+        nil
+      end
+
+      def popdown
+        nil
+      end
+
+      def attach_to_widget(*_args)
+        nil
+      end
+
+      def detach
+        nil
+      end
+
+      def set_accel_group(_group)
+        nil
+      end
+    end
+
+    class MenuItem < Widget
+      attr_accessor :use_underline
+
+      def initialize(label = nil, *_args)
+        super()
+        @label = label.is_a?(String) ? label : ''
+        @submenu = nil
+        @use_underline = false
+      end
+
+      def label
+        @label
+      end
+
+      def label=(value)
+        value = value.nil? ? '' : value.to_s
+        return if value == @label
+        @label = value
+        notify_tree_changed
+      end
+      alias text label
+      alias text= label=
+
+      def submenu
+        @submenu
+      end
+
+      def submenu=(menu)
+        @submenu = menu
+        notify_tree_changed
+      end
+
+      def set_submenu(menu)
+        self.submenu = menu
+      end
+
+      def node_type
+        'menu_item'
+      end
+
+      def node_props
+        props = { 'label' => @label }
+        props['disabled'] = true unless sensitive?
+        props
+      end
+
+      def node_children
+        @submenu ? [@submenu.to_webui_node] : []
+      end
+
+      def handle_webui_event(event, _payload, _submission)
+        if event == 'click' || event == 'activate'
+          return false unless sensitive?
+          emit('activate')
+          true
+        else
+          super
+        end
+      end
+    end
+
+    class CheckMenuItem < MenuItem
+      def initialize(label = nil, active = false, *_args)
+        super(label)
+        @active = Shim.truthy?(active)
+      end
+
+      def active
+        @active
+      end
+
+      def active?
+        @active
+      end
+
+      def active=(value)
+        value = Shim.truthy?(value)
+        return if value == @active
+        @active = value
+        notify_tree_changed
+      end
+      alias set_active active=
+
+      def node_props
+        props = super
+        props['checked'] = !!@active
+        props
+      end
+
+      def handle_webui_event(event, _payload, _submission)
+        if event == 'click' || event == 'activate'
+          return false unless sensitive?
+          @active = !@active
+          notify_tree_changed
+          emit('toggled')
+          emit('activate')
+          true
+        else
+          super
+        end
+      end
+    end
+
+    class RadioMenuItem < CheckMenuItem
+      def initialize(*args)
+        label = args.find { |arg| arg.is_a?(String) }
+        group = args.find { |arg| arg.is_a?(Array) || arg.is_a?(RadioMenuItem) }
+        active = args.find { |arg| arg == true || arg == false }
+        super(label, active || false)
+        @group =
+          if group.is_a?(Array)
+            group.dup
+          elsif group.is_a?(RadioMenuItem)
+            group.group.dup
+          else
+            []
+          end
+        @group << self unless @group.include?(self)
+        @active = true if @group.length == 1 && active.nil?
+      end
+
+      def group
+        @group
+      end
+
+      def node_props
+        props = super
+        props['radio'] = true
+        props
+      end
+
+      def handle_webui_event(event, _payload, _submission)
+        if event == 'click' || event == 'activate'
+          return false unless sensitive?
+          @group.each do |item|
+            next if item.equal?(self)
+            item.active = false if item.respond_to?(:active=)
+          end
+          @active = true
+          notify_tree_changed
+          emit('toggled')
+          emit('activate')
+          true
+        else
+          super
+        end
+      end
+    end
+
+    class SeparatorMenuItem < MenuItem
+      def initialize(*_args)
+        super('')
+      end
+
+      def node_type
+        'menu_item'
+      end
+
+      def node_props
+        { 'separator' => true }
+      end
+
+      def node_children
+        []
+      end
+
+      def handle_webui_event(_event, _payload, _submission)
+        false
+      end
+    end
+
     class Builder
-      BOOLEAN_PROPERTIES = %w[active sensitive visible can_focus editable wrap hexpand vexpand has_frame].freeze
+      BOOLEAN_PROPERTIES =
+        %w[active sensitive visible can_focus editable wrap hexpand vexpand has_frame
+           has_tooltip above_child visible_window use_underline draw_as_radio].freeze
       INTEGER_PROPERTIES =
         %w[width_request height_request margin margin_left margin_right margin_top margin_bottom spacing
            max_width_chars width_chars digits columns].freeze
@@ -1497,6 +2881,15 @@ unless defined?(Gtk)
         when 'ComboBox' then ComboBox
         when 'ComboBoxText' then ComboBoxText
         when 'TreeView' then TreeView
+        when 'Image' then Image
+        when 'Layout' then Layout
+        when 'EventBox' then EventBox
+        when 'Dialog' then Dialog
+        when 'Menu' then Menu
+        when 'MenuItem' then MenuItem
+        when 'CheckMenuItem' then CheckMenuItem
+        when 'RadioMenuItem' then RadioMenuItem
+        when 'SeparatorMenuItem' then SeparatorMenuItem
         else Container
         end
       end

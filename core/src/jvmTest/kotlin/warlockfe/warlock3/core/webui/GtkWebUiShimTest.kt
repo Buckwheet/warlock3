@@ -29,6 +29,20 @@ class GtkWebUiShimTest {
     }
 
     @Test
+    fun extractShimToDefinesMapRenderingClasses() {
+        val content =
+            GtkWebUiShim::class.java
+                .getResourceAsStream("/warlock/gtk_webui_shim.rb")!!
+                .use { it.readBytes().toString(Charsets.UTF_8) }
+        assertTrue(content.contains("module Cairo"))
+        assertTrue(content.contains("class ImageSurface"))
+        assertTrue(content.contains("module GdkPixbuf"))
+        assertTrue(content.contains("class Pixbuf"))
+        assertTrue(content.contains("class Layout"))
+        assertTrue(content.contains("class EventBox"))
+    }
+
+    @Test
     fun extractShimToOverwritesStaleCopy() {
         val directory = Files.createTempDirectory("gtk-webui-shim-test")
         try {

@@ -17,15 +17,23 @@ import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import warlockfe.warlock3.core.webui.WebUiNode
+import java.awt.image.BufferedImage
+import java.nio.file.Files
+import javax.imageio.ImageIO
 import kotlin.math.ceil
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -222,6 +230,225 @@ class LichWebUiRendererTest {
 
     @OptIn(ExperimentalTestApi::class)
     @Test
+    fun `renders canvas markers and dispatches click coordinates`() =
+        runComposeUiTest {
+            val events = mutableListOf<Event>()
+            val markers =
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("type", JsonPrimitive("circle"))
+                            put("cx", JsonPrimitive(50))
+                            put("cy", JsonPrimitive(50))
+                            put("r", JsonPrimitive(15))
+                            put("fill", rgba(1f, 0f, 0f, 1f))
+                        },
+                    )
+                    add(
+                        buildJsonObject {
+                            put("type", JsonPrimitive("rect"))
+                            put("x", JsonPrimitive(0))
+                            put("y", JsonPrimitive(0))
+                            put("w", JsonPrimitive(10))
+                            put("h", JsonPrimitive(10))
+                            put("fill", JsonPrimitive("#00ff00"))
+                        },
+                    )
+                    add(
+                        buildJsonObject {
+                            put("type", JsonPrimitive("line"))
+                            put("x1", JsonPrimitive(0))
+                            put("y1", JsonPrimitive(95))
+                            put("x2", JsonPrimitive(99))
+                            put("y2", JsonPrimitive(95))
+                            put("stroke", rgba(0f, 0f, 1f, 1f))
+                            put("stroke_width", JsonPrimitive(4))
+                        },
+                    )
+                    add(
+                        buildJsonObject {
+                            put("type", JsonPrimitive("arc"))
+                            put("cx", JsonPrimitive(80))
+                            put("cy", JsonPrimitive(20))
+                            put("r", JsonPrimitive(10))
+                            put("start", JsonPrimitive(0.0))
+                            put("end", JsonPrimitive(kotlin.math.PI))
+                            put("fill", rgba(1f, 1f, 0f, 1f))
+                        },
+                    )
+                }
+            val tree =
+                WebUiNode(
+                    cid = "map-1",
+                    type = "canvas",
+                    props =
+                        mapOf(
+                            "width" to JsonPrimitive(100),
+                            "height" to JsonPrimitive(100),
+                            "markers" to markers,
+                        ),
+                )
+            setContent {
+                Box(modifier = Modifier.background(Color.White)) {
+                    LichWebUiNodeView(
+                        node = tree,
+                        onEvent = { cid, event, payload ->
+                            events.add(Event(cid, event, payload))
+                        },
+                    )
+                }
+            }
+
+            waitForIdle()
+            val canvas = onNodeWithTag("webui-canvas")
+            val pixels = canvas.captureToImage().toPixelMap()
+            assertEquals(100, pixels.width)
+            assertEquals(100, pixels.height)
+
+            val center = pixels[50, 50]
+            assertTrue(center.red > 0.8f && center.green < 0.2f && center.blue < 0.2f, "circle should be red")
+            val rectPixel = pixels[5, 5]
+            assertTrue(rectPixel.green > 0.8f && rectPixel.red < 0.2f && rectPixel.blue < 0.2f, "rect should be green")
+            val linePixel = pixels[50, 95]
+            assertTrue(linePixel.blue > 0.8f && linePixel.red < 0.2f && linePixel.green < 0.2f, "line should be blue")
+            val arcPixel = pixels[80, 26]
+            assertTrue(arcPixel.red > 0.8f && arcPixel.green > 0.8f && arcPixel.blue < 0.2f, "arc should be yellow")
+
+            canvas.performClick()
+            val event = events.single()
+            assertEquals("map-1", event.cid)
+            assertEquals("click", event.event)
+            val payload = event.payload as JsonObject
+            assertEquals(50, (payload["x"] as JsonPrimitive).content.toInt())
+            assertEquals(50, (payload["y"] as JsonPrimitive).content.toInt())
+            assertEquals(1, (payload["button"] as JsonPrimitive).content.toInt())
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `renders image node from readable file and dispatches click`() =
+        runComposeUiTest {
+            val directory = Files.createTempDirectory("webui-image-render-test")
+            try {
+                val imageFile = directory.resolve("map.png").toFile()
+                val image = BufferedImage(4, 4, BufferedImage.TYPE_INT_ARGB)
+                val graphics = image.createGraphics()
+                graphics.color = java.awt.Color(0, 0, 255)
+                graphics.fillRect(0, 0, 4, 4)
+                graphics.dispose()
+                ImageIO.write(image, "png", imageFile)
+                val events = mutableListOf<Event>()
+                val tree =
+                    WebUiNode(
+                        cid = "img-1",
+                        type = "image",
+                        props =
+                            mapOf(
+                                "src" to JsonPrimitive(imageFile.toURI().toString()),
+                                "width" to JsonPrimitive(40),
+                                "height" to JsonPrimitive(40),
+                            ),
+                    )
+                setContent {
+                    Box(modifier = Modifier.background(Color.White)) {
+                        LichWebUiNodeView(
+                            node = tree,
+                            onEvent = { cid, event, payload ->
+                                events.add(Event(cid, event, payload))
+                            },
+                        )
+                    }
+                }
+
+                waitForIdle()
+                val imageNode = onNodeWithTag("webui-image")
+                waitUntil(timeoutMillis = 5_000) {
+                    runCatching {
+                        val pixels = imageNode.captureToImage().toPixelMap()
+                        val center = pixels[pixels.width / 2, pixels.height / 2]
+                        center.blue > 0.8f && center.red < 0.2f && center.green < 0.2f
+                    }.getOrDefault(false)
+                }
+
+                val pixels = imageNode.captureToImage().toPixelMap()
+                assertEquals(40, pixels.width)
+                assertEquals(40, pixels.height)
+                val center = pixels[20, 20]
+                assertTrue(center.blue > 0.8f && center.red < 0.2f && center.green < 0.2f, "base image should be blue")
+                assertFalse(onAllNodesWithTag("webui-canvas").fetchSemanticsNodes().isNotEmpty())
+
+                imageNode.performClick()
+                val event = events.single()
+                assertEquals("img-1", event.cid)
+                assertEquals("click", event.event)
+                val payload = event.payload as JsonObject
+                assertEquals(20, (payload["x"] as JsonPrimitive).content.toInt())
+                assertEquals(20, (payload["y"] as JsonPrimitive).content.toInt())
+                assertEquals(1, (payload["button"] as JsonPrimitive).content.toInt())
+            } finally {
+                Files.walk(directory).sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+            }
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `renders menu items and dispatches clicks for enabled items`() =
+        runComposeUiTest {
+            val events = mutableListOf<Event>()
+            val tree =
+                WebUiNode(
+                    type = "menu",
+                    children =
+                        listOf(
+                            WebUiNode(
+                                cid = "mi-1",
+                                type = "menu_item",
+                                props = mapOf("label" to JsonPrimitive("Players")),
+                            ),
+                            WebUiNode(
+                                cid = "mi-2",
+                                type = "menu_item",
+                                props =
+                                    mapOf(
+                                        "label" to JsonPrimitive("Auto map"),
+                                        "checked" to JsonPrimitive(true),
+                                    ),
+                            ),
+                            WebUiNode(
+                                cid = "mi-3",
+                                type = "menu_item",
+                                props =
+                                    mapOf(
+                                        "label" to JsonPrimitive("Disabled"),
+                                        "disabled" to JsonPrimitive(true),
+                                    ),
+                            ),
+                        ),
+                )
+            setContent {
+                LichWebUiNodeView(
+                    node = tree,
+                    onEvent = { cid, event, payload ->
+                        events.add(Event(cid, event, payload))
+                    },
+                )
+            }
+
+            onNodeWithText("Players").assertIsDisplayed().performClick()
+            onNodeWithText("Auto map").assertIsDisplayed().performClick()
+            onNodeWithText("Disabled").assertIsDisplayed().performClick()
+
+            assertEquals(
+                listOf(
+                    Event("mi-1", "click", null),
+                    Event("mi-2", "click", null),
+                ),
+                events,
+            )
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
     fun `unknown node type without children renders unsupported fallback`() =
         runComposeUiTest {
             val tree = WebUiNode(type = "mystery")
@@ -251,6 +478,19 @@ class LichWebUiRendererTest {
             }
 
             onNodeWithText("Child text").assertIsDisplayed()
+        }
+
+    private fun rgba(
+        red: Float,
+        green: Float,
+        blue: Float,
+        alpha: Float = 1f,
+    ): JsonArray =
+        buildJsonArray {
+            add(JsonPrimitive(red))
+            add(JsonPrimitive(green))
+            add(JsonPrimitive(blue))
+            add(JsonPrimitive(alpha))
         }
 
     private fun PixelMap.isNonWhitePixel(
