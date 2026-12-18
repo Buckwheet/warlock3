@@ -115,7 +115,7 @@ private class IosSoundPlayer : SoundPlayer {
 }
 
 private class IosProxy(
-    command: String,
+    argv: List<String>,
 ) : WarlockProxy {
     override val isAlive: Boolean = false
     override val stdOut: Flow<String> = emptyFlow()
