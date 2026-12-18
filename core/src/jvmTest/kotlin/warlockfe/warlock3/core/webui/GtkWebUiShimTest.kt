@@ -1,5 +1,6 @@
 package warlockfe.warlock3.core.webui
 
+import org.junit.Assume.assumeTrue
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -137,6 +138,129 @@ class GtkWebUiShimTest {
             }
         } finally {
             executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun rubyShimSupportsWidgetMethodsAndNormalizedSignals() {
+        runRubyShimScript(
+            """
+            load ARGV[0]
+            failures = []
+            check = ->(name, ok) { failures << name unless ok }
+
+            label = Gtk::Label.new('x')
+            label.set_sensitive(false)
+            check.call('set_sensitive(false)', !label.sensitive?)
+            label.set_sensitive(true)
+            check.call('set_sensitive(true)', label.sensitive?)
+
+            window = Gtk::Window.new('keep')
+            check.call('keep_above defaults false', window.keep_above == false)
+            window.keep_above = true
+            check.call('keep_above=', window.keep_above == true)
+            window.set_keep_above(false)
+            check.call('set_keep_above(false)', window.keep_above == false)
+            window.set_keep_above(1)
+            check.call('set_keep_above(truthy)', window.keep_above == true)
+
+            fired = []
+            button = Gtk::Button.new
+            button.signal_connect('delete_event') { fired << :delete }
+            button.emit('delete-event')
+            check.call('delete_event fires on delete-event', fired == [:delete])
+            button.emit('focus-out-event')
+            check.call('negative control stays silent', fired == [:delete])
+
+            fired.clear
+            other = Gtk::Button.new
+            other.signal_connect('focus_out_event') { fired << :focus }
+            other.emit('focus-out-event')
+            check.call('focus_out_event fires on focus-out-event', fired == [:focus])
+            other.emit('delete-event')
+            check.call('other negative control stays silent', fired == [:focus])
+
+            entry = Gtk::Entry.new
+            activated = 0
+            entry.signal_connect('activate') { activated += 1 }
+            check.call('entry activate handled', entry.handle_webui_event('activate', nil, nil) == true)
+            check.call('entry activate emitted', activated == 1)
+
+            abort("FAILED: #{failures.join(', ')}") unless failures.empty?
+            puts 'OK'
+            """.trimIndent(),
+        )
+    }
+
+    @Test
+    fun rubyShimDestroysWindowWhenLastClientDetaches() {
+        runRubyShimScript(
+            """
+            load ARGV[0]
+            failures = []
+            check = ->(name, ok) { failures << name unless ok }
+
+            window = Gtk::Window.new('detach')
+            window.show
+            events = []
+            window.signal_connect('delete_event') { events << :delete }
+            window.signal_connect('destroy') { events << :destroy }
+
+            conn1 = { socket: nil, mutex: Mutex.new, attached: {}, closed: false }
+            conn2 = { socket: nil, mutex: Mutex.new, attached: {}, closed: false }
+            connections = Gtk::Shim.instance_variable_get(:@connections)
+            connections << conn1
+            connections << conn2
+            Gtk::Shim.handle_attach(conn1, { 'page' => window.address })
+            Gtk::Shim.handle_attach(conn2, { 'page' => window.address })
+
+            Gtk::Shim.handle_detach(conn1, { 'page' => window.address })
+            check.call('window survives while another client attached', !window.destroyed? && events.empty?)
+
+            Gtk::Shim.handle_detach(conn2, { 'page' => window.address })
+            check.call('window destroyed on last detach', window.destroyed?)
+            check.call('destroy emitted', events.include?(:destroy))
+            check.call('delete-event emitted', events.include?(:delete))
+
+            other = Gtk::Window.new('other')
+            other.show
+            check.call('unrelated window untouched', !other.destroyed?)
+
+            abort("FAILED: #{failures.join(', ')}") unless failures.empty?
+            puts 'OK'
+            """.trimIndent(),
+        )
+    }
+
+    private fun runRubyShimScript(script: String) {
+        val rubyAvailable =
+            try {
+                val probe = ProcessBuilder("ruby", "--version").redirectErrorStream(true).start()
+                val finished = probe.waitFor(5, TimeUnit.SECONDS)
+                if (!finished) probe.destroyForcibly()
+                finished && probe.exitValue() == 0
+            } catch (e: Exception) {
+                false
+            }
+        assumeTrue("ruby is not available on PATH", rubyAvailable)
+
+        val directory = Files.createTempDirectory("gtk-webui-shim-ruby-test")
+        try {
+            val shim = GtkWebUiShim.extractShimTo(directory)
+            val process =
+                ProcessBuilder("ruby", "-e", script, shim.toString())
+                    .redirectErrorStream(true)
+                    .start()
+            val finished = process.waitFor(30, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                process.waitFor(5, TimeUnit.SECONDS)
+            }
+            val output = process.inputStream.readBytes().toString(Charsets.UTF_8)
+            assertTrue(finished, "ruby shim assertions timed out: $output")
+            assertEquals(0, process.exitValue(), "ruby shim assertions failed: $output")
+        } finally {
+            Files.walk(directory).sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
         }
     }
 }

@@ -1006,7 +1006,12 @@ unless defined?(Gtk)
           nil
         ensure
           if defined?(connection) && connection
-            @state_mutex.synchronize { @connections.delete(connection) }
+            pages = nil
+            @state_mutex.synchronize do
+              @connections.delete(connection)
+              pages = connection[:attached].keys
+            end
+            (pages || []).each { |page| release_page(connection, page) }
           end
           if defined?(socket) && socket
             begin
@@ -1120,7 +1125,24 @@ unless defined?(Gtk)
 
         def handle_detach(connection, message)
           page = message['page'].to_s
-          @state_mutex.synchronize { connection[:attached].delete(page) }
+          release_page(connection, page)
+          nil
+        end
+
+        # Drops a connection's attachment to a page and destroys its window when
+        # no other active client still has that page open.
+        def release_page(connection, page)
+          window = nil
+          @state_mutex.synchronize do
+            return nil unless connection[:attached].delete(page)
+            still_attached =
+              @connections.any? do |conn|
+                !conn.equal?(connection) && !conn[:closed] && conn[:attached].key?(page)
+              end
+            window = @pages[page] unless still_attached
+          end
+          return nil if window.nil? || window.destroyed?
+          queue { window.destroy }
           nil
         end
 
@@ -1211,7 +1233,7 @@ unless defined?(Gtk)
 
       def signal_connect(signal, &block)
         return nil unless block
-        key = signal.to_s
+        key = normalize_signal(signal)
         (@signals[key] ||= []) << block
         key
       end
@@ -1225,7 +1247,7 @@ unless defined?(Gtk)
       end
 
       def emit(signal, *args)
-        (@signals[signal.to_s] || []).dup.each { |handler| call_handler(handler, args) }
+        (@signals[normalize_signal(signal)] || []).dup.each { |handler| call_handler(handler, args) }
         nil
       end
 
@@ -1285,6 +1307,10 @@ unless defined?(Gtk)
         return if value == @sensitive
         @sensitive = value
         notify_tree_changed
+      end
+
+      def set_sensitive(value)
+        self.sensitive = value
       end
 
       def tooltip_text
@@ -1458,7 +1484,11 @@ unless defined?(Gtk)
       end
 
       def signal_handlers_empty?(signal)
-        (@signals[signal.to_s] || []).empty?
+        (@signals[normalize_signal(signal)] || []).empty?
+      end
+
+      def normalize_signal(signal)
+        signal.to_s.tr('_', '-')
       end
     end
 
@@ -1661,12 +1691,15 @@ unless defined?(Gtk)
     end
 
     class Window < Container
+      attr_accessor :keep_above
+
       def initialize(title = nil, *_args)
         super()
         @title = title.nil? ? 'Window' : title.to_s
         @generation = 0
         @published = false
         @destroyed = false
+        @keep_above = false
         @notify_suspended = 0
       end
 
@@ -1722,7 +1755,8 @@ unless defined?(Gtk)
         nil
       end
 
-      def set_keep_above(_value)
+      def set_keep_above(value)
+        @keep_above = !!value
         nil
       end
 
@@ -2070,6 +2104,15 @@ unless defined?(Gtk)
 
     class Entry < Widget
       include TextLike
+
+      def handle_webui_event(event, payload, submission)
+        if event == 'activate'
+          emit('activate')
+          true
+        else
+          super
+        end
+      end
     end
 
     class SpinButton < Widget
