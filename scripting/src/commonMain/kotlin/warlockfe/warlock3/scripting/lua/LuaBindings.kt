@@ -653,9 +653,28 @@ private val WARLOCK_BOOTSTRAP =
     __keepAlive = nil
 
     -- Kept here so a script that reassigns these globals cannot break the dispatchers.
-    local load, ipairs, pcall, error, type = load, ipairs, pcall, error, type
+    local ipairs, pcall, error, type, select = ipairs, pcall, error, type, select
     local lower, sub, match = string.lower, string.sub, string.match
     local pack, unpack = table.pack, table.unpack
+
+    -- load() accepts precompiled binary bytecode by default, which can crash the VM or escape
+    -- the sandbox; force text-only chunks. The dispatchers below keep this local wrapper so a
+    -- script that reassigns the global `load` cannot break them.
+    local raw_load = load
+    local function textLoad(chunk, chunkname, mode, ...)
+        if mode ~= nil and mode ~= "t" then
+            return nil, "binary bytecode loading is disabled"
+        end
+        if type(chunk) == "string" and sub(chunk, 1, 1) == "\27" then
+            return nil, "binary bytecode loading is disabled"
+        end
+        -- An omitted env lets the loaded chunk use the globals; don't turn omission into nil.
+        if select("#", ...) == 0 then
+            return raw_load(chunk, chunkname, "t")
+        end
+        return raw_load(chunk, chunkname, "t", ...)
+    end
+    load = textLoad
 
     -- Reads and writes go straight to the character's stored variables.
     variables = setmetatable({}, {
@@ -767,7 +786,7 @@ private val WARLOCK_BOOTSTRAP =
         local data = nil
         if literal ~= nil then
             -- The literal is a table constructor of constants, so it gets no environment.
-            data = load("return " .. literal, "=gmcp", "t", {})()
+            data = textLoad("return " .. literal, "=gmcp", "t", {})()
         end
         local lowered = lower(name)
         local calls = {}
@@ -818,4 +837,5 @@ private val WARLOCK_BOOTSTRAP =
     -- The base library can read files; keep scripts inside the client sandbox.
     dofile = nil
     loadfile = nil
+
     """.trimIndent()
