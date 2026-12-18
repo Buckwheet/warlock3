@@ -804,6 +804,7 @@ class WindowGroupTabsTest {
                         override val state = DecoratedWindowState.of()
                     }
                 var model: GameViewModel? = null
+                var latestMenus: List<AppMenu> = emptyList()
                 try {
                     model = connectTab(container, tab, registry, client)
                     setContent {
@@ -821,7 +822,10 @@ class WindowGroupTabsTest {
                                 showUpdateDialog = {},
                                 sgeSettings = SgeSettings("localhost", 1, ByteArray(0), secure = false),
                                 viewModelStoreProvider = group.navigationProvider(tab),
-                                titleBarContent = { menus, _ -> WebUiTitleBar(menus) },
+                                titleBarContent = { menus, _ ->
+                                    latestMenus = menus
+                                    WebUiTitleBar(menus)
+                                },
                                 webUiClientFactory = webUiClientFactory,
                                 webUiDialogHost = { _, _, content ->
                                     Box(Modifier.testTag("webui-dialog")) { content() }
@@ -841,6 +845,11 @@ class WindowGroupTabsTest {
                         onAllNodesWithTag("webui-dialog").fetchSemanticsNodes().isEmpty()
                     }
                     onNodeWithTag("webui").assertExists()
+                    val retainedAction =
+                        latestMenus
+                            .flatMap { it.items }
+                            .filterIsInstance<AppMenuItem>()
+                            .first { it.label == "Lich WebUI" }
 
                     onNodeWithTag("webui").performClick()
                     waitForIdle()
@@ -854,7 +863,11 @@ class WindowGroupTabsTest {
                         onAllNodesWithTag("webui-dialog").fetchSemanticsNodes().isEmpty() &&
                             onAllNodesWithTag("webui").fetchSemanticsNodes().isEmpty()
                     }
+                    // A menu action retained from when the endpoint was live must not reopen it.
+                    retainedAction.onClick()
+                    waitForIdle()
                     assertEquals(listOf(url, url), opened.toList())
+                    assertTrue(onAllNodesWithTag("webui-dialog").fetchSemanticsNodes().isEmpty())
                 } finally {
                     runCatching { model?.close() }
                     runCatching { client.close() }

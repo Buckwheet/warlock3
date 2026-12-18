@@ -22,8 +22,12 @@ import warlockfe.warlock3.core.prefs.repositories.LoggingRepository
 import warlockfe.warlock3.core.util.WarlockDirs
 import warlockfe.warlock3.wrayth.network.WraythClient
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
 class WraythWebUiUrlTests {
@@ -142,5 +146,36 @@ class WraythWebUiUrlTests {
             client.awaitUrl("ws://127.0.0.1:4567/ws")
             client.close()
             client.awaitUrl(null)
+        }
+
+    @Test
+    fun closingTheClientRetiresAnAnnouncementAlreadyInFlight() =
+        withClient { client ->
+            val proxy = FakeProxy()
+            client.setProxy(proxy)
+            val inCommit = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val attemptFinished = CountDownLatch(1)
+            client.beforeProxyWebUiCommit = {
+                inCommit.countDown()
+                assertTrue(release.await(10, TimeUnit.SECONDS))
+            }
+            client.afterProxyWebUiCommit = { attemptFinished.countDown() }
+            try {
+                // The collector snapshots the generation and parks at the commit gate.
+                proxy.emit("WARLOCK_WEBUI_URL=ws://127.0.0.1:4568/ws")
+                assertTrue(inCommit.await(10, TimeUnit.SECONDS))
+
+                client.close()
+                release.countDown()
+                assertTrue(attemptFinished.await(10, TimeUnit.SECONDS))
+
+                // Retirement changed the generation the snapshot guarded, so the commit was rejected.
+                assertNull(client.webUiUrl.value)
+            } finally {
+                release.countDown()
+                client.beforeProxyWebUiCommit = null
+                client.afterProxyWebUiCommit = null
+            }
         }
 }

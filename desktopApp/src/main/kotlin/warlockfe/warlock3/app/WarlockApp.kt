@@ -300,8 +300,15 @@ internal fun DecoratedWindowScope.WarlockApp(
                 openNewTab = openNewTab,
                 runScript = { scriptFilePickerLauncher.launch() },
                 showWebUi =
-                    liveWebUiUrl?.takeUnless { lichWebUiDialogState.isOpen }?.let { url ->
-                        { lichWebUiController.open(url) }
+                    liveWebUiUrl?.takeUnless { lichWebUiDialogState.isOpen }?.let {
+                        {
+                            // The menu can outlive the endpoint it was built for: read the live
+                            // client's URL at click time so a cleared endpoint is never reopened.
+                            val url = gameViewModel?.webUiUrl?.value
+                            if (url != null && !lichWebUiController.state.value.isOpen) {
+                                lichWebUiController.open(url)
+                            }
+                        }
                     },
                 exportSettings = { exportFileSaveLauncher.launch(suggestedName = "settings", defaultExtension = "json") },
                 exportCharacter =
