@@ -5,6 +5,7 @@ import io.ktor.network.sockets.Socket
 import io.ktor.network.sockets.aSocket
 import io.ktor.network.sockets.openReadChannel
 import io.ktor.network.sockets.openWriteChannel
+import io.ktor.network.tls.TLSConfigBuilder
 import io.ktor.network.tls.tls
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -48,27 +49,34 @@ actual suspend fun openTLSSocket(
             .connect(host, port)
             .also { rawSocket = it }
             .tls(coroutineContext = coroutineContext) {
-                if (certificate == null) {
-                    // The default trust manager (the platform's CA store) does the checking; the
-                    // server name is what it checks the certificate against, and what goes out as
-                    // SNI.
-                    serverName = host
-                } else {
-                    val keyStore = KeyStore.getInstance(KeyStore.getDefaultType())
-                    keyStore.load(null)
-                    val certFactory = CertificateFactory.getInstance("X.509")
-                    val cert = certFactory.generateCertificate(certificate.inputStream())
-                    keyStore.setCertificateEntry("ca", cert)
-                    val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-                    tmf.init(keyStore)
-                    trustManager = tmf.trustManagers.first { it is X509TrustManager } as X509TrustManager
-                }
+                configureTls(this, host, certificate)
             }
     return SocketConnection(
         readChannel = socket.openReadChannel(),
         writeChannel = socket.openWriteChannel(autoFlush = true),
         close = tcpCloseCallback(rawSocket, socket),
     )
+}
+
+internal fun configureTls(
+    config: TLSConfigBuilder,
+    host: String,
+    certificate: ByteArray?,
+) {
+    // The server name is what the trust manager checks the certificate against, and what goes out
+    // as SNI. It is set for both the platform trust manager and a pinned certificate: a pinned CA
+    // without a server name lets any certificate signed by that CA MITM the connection.
+    config.serverName = host
+    if (certificate != null) {
+        val keyStore = KeyStore.getInstance(KeyStore.getDefaultType())
+        keyStore.load(null)
+        val certFactory = CertificateFactory.getInstance("X.509")
+        val cert = certFactory.generateCertificate(certificate.inputStream())
+        keyStore.setCertificateEntry("ca", cert)
+        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+        tmf.init(keyStore)
+        config.trustManager = tmf.trustManagers.first { it is X509TrustManager } as X509TrustManager
+    }
 }
 
 /**
