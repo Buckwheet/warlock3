@@ -1,15 +1,15 @@
 package warlockfe.warlock3.core.webui
 
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 
 object GtkWebUiShim {
-    const val WEBUI_URL_PREFIX = "WARLOCK_WEBUI_URL="
+    const val WEBUI_URL_PREFIX = LichWebUiUrl.WEBUI_URL_PREFIX
 
     private const val SHIM_RESOURCE_PATH = "/warlock/gtk_webui_shim.rb"
     private const val SHIM_FILE_NAME = "gtk_webui_shim.rb"
-    private val loopbackUrl =
-        Regex("""^ws://(?:127\.0\.0\.1|localhost):[0-9]+(?:/[^\s]*)?$""")
 
     fun extractShimTo(directory: Path): Path {
         val resource =
@@ -20,15 +20,25 @@ object GtkWebUiShim {
         val target = directory.resolve(SHIM_FILE_NAME)
         val existing = if (Files.isRegularFile(target)) Files.readAllBytes(target) else null
         if (existing == null || !existing.contentEquals(bytes)) {
-            Files.write(target, bytes)
+            val tempFile = Files.createTempFile(directory, "$SHIM_FILE_NAME.", ".tmp")
+            try {
+                Files.write(tempFile, bytes)
+                try {
+                    Files.move(
+                        tempFile,
+                        target,
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE,
+                    )
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(tempFile, target, StandardCopyOption.REPLACE_EXISTING)
+                }
+            } finally {
+                Files.deleteIfExists(tempFile)
+            }
         }
         return target
     }
 
-    fun parseWebUiUrl(line: String): String? {
-        if (!line.startsWith(WEBUI_URL_PREFIX)) return null
-        val url = line.removePrefix(WEBUI_URL_PREFIX).trim()
-        if (!loopbackUrl.matches(url)) return null
-        return url
-    }
+    fun parseWebUiUrl(line: String): String? = LichWebUiUrl.parse(line)
 }

@@ -33,6 +33,7 @@ import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -73,10 +74,12 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -138,6 +141,8 @@ import warlockfe.warlock3.core.sge.StoredConnection
 import warlockfe.warlock3.core.text.StyleDefinition
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.util.WarlockDirs
+import warlockfe.warlock3.core.webui.LichWebUiClient
+import warlockfe.warlock3.core.webui.LichWebUiTransport
 import warlockfe.warlock3.core.window.WindowInfo
 import warlockfe.warlock3.core.window.WindowRegistry
 import warlockfe.warlock3.core.window.WindowType
@@ -182,6 +187,31 @@ private fun ActionBox(
     modifier: Modifier = Modifier,
     action: () -> Unit,
 ) = Box(modifier.testTag(tag).clickable { action() })
+
+/** Renders the File menu's live "Lich WebUI" action as a plain clickable test surface. */
+@Composable
+private fun WebUiTitleBar(menus: List<AppMenu>) {
+    val open = menus.flatMap { it.items }.filterIsInstance<AppMenuItem>().firstOrNull { it.label == "Lich WebUI" }
+    if (open != null && open.enabled) ActionBox("webui", Modifier.fillMaxSize(), open.onClick)
+}
+
+private class FakeWebUiTransport : LichWebUiTransport {
+    override val incoming: Flow<String> = flow { awaitCancellation() }
+
+    override suspend fun send(text: String) = Unit
+
+    override suspend fun close() = Unit
+}
+
+private class WebUiUrlClient(
+    delegate: WarlockClient,
+    url: String?,
+) : WarlockClient by delegate {
+    val urlState = MutableStateFlow(url)
+    override val webUiUrl = urlState
+
+    override suspend fun connect(key: String) = Unit
+}
 
 private class DragFixture(
     vararg names: String,
@@ -745,6 +775,351 @@ class WindowGroupTabsTest {
                         group.clearStore(other)
                         runBlocking { container.close() }
                     }
+                }
+            }
+        }
+
+    @Test
+    fun `closing the Lich WebUI dialog leaves a menu action that reopens the same endpoint`() =
+        androidx.compose.ui.test.v2.runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            val opened = CopyOnWriteArrayList<String>()
+            val webUiClientFactory: (AppContainer) -> LichWebUiClient = {
+                LichWebUiClient(
+                    openTransport = { url ->
+                        opened += url
+                        FakeWebUiTransport()
+                    },
+                )
+            }
+            withGameApp("warlock-webui-reopen") { container ->
+                val registry = container.windowRegistryFactory.create()
+                val base = container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default))
+                val url = "ws://127.0.0.1:4567/ws"
+                val client = WebUiUrlClient(base, url)
+                val tab = GameState()
+                val group = GameWindowGroup(1, tab)
+                val windowScope =
+                    object : DecoratedWindowScope {
+                        override val state = DecoratedWindowState.of()
+                    }
+                var model: GameViewModel? = null
+                var latestMenus: List<AppMenu> = emptyList()
+                try {
+                    model = connectTab(container, tab, registry, client)
+                    setContent {
+                        if (group.activeTab === tab) {
+                            windowScope.WarlockApp(
+                                title = "Warlock - test",
+                                warlockVersion = "test",
+                                appContainer = container,
+                                gameState = tab,
+                                games = group.tabs,
+                                openNewWindow = {},
+                                openNewTab = {},
+                                goToDashboard = {},
+                                disconnect = {},
+                                showUpdateDialog = {},
+                                sgeSettings = SgeSettings("localhost", 1, ByteArray(0), secure = false),
+                                viewModelStoreProvider = group.navigationProvider(tab),
+                                titleBarContent = { menus, _ ->
+                                    latestMenus = menus
+                                    WebUiTitleBar(menus)
+                                },
+                                webUiClientFactory = webUiClientFactory,
+                                webUiDialogHost = { _, _, content ->
+                                    Box(Modifier.testTag("webui-dialog")) { content() }
+                                },
+                                content = {},
+                            )
+                        }
+                    }
+                    waitForIdle()
+                    waitUntil(timeoutMillis = 5_000) { opened.toList() == listOf(url) }
+                    onNodeWithTag("webui-dialog").assertExists()
+                    onNodeWithTag("webui").assertDoesNotExist()
+
+                    onNodeWithText("Close").performClick()
+                    waitForIdle()
+                    waitUntil(timeoutMillis = 5_000) {
+                        onAllNodesWithTag("webui-dialog").fetchSemanticsNodes().isEmpty()
+                    }
+                    onNodeWithTag("webui").assertExists()
+                    val retainedAction =
+                        latestMenus
+                            .flatMap { it.items }
+                            .filterIsInstance<AppMenuItem>()
+                            .first { it.label == "Lich WebUI" }
+
+                    onNodeWithTag("webui").performClick()
+                    waitForIdle()
+                    waitUntil(timeoutMillis = 5_000) { opened.toList() == listOf(url, url) }
+                    onNodeWithTag("webui-dialog").assertExists()
+
+                    // The proxy stopping clears the endpoint, closing the dialog and its reopen action.
+                    client.urlState.value = null
+                    waitForIdle()
+                    waitUntil(timeoutMillis = 5_000) {
+                        onAllNodesWithTag("webui-dialog").fetchSemanticsNodes().isEmpty() &&
+                            onAllNodesWithTag("webui").fetchSemanticsNodes().isEmpty()
+                    }
+                    // A menu action retained from when the endpoint was live must not reopen it.
+                    retainedAction.onClick()
+                    waitForIdle()
+                    assertEquals(listOf(url, url), opened.toList())
+                    assertTrue(onAllNodesWithTag("webui-dialog").fetchSemanticsNodes().isEmpty())
+                } finally {
+                    runCatching { model?.close() }
+                    runCatching { client.close() }
+                    group.clearStore(tab)
+                }
+            }
+        }
+
+    @Test
+    fun `a same-tab reconnect opens only the replacement endpoint once`() =
+        androidx.compose.ui.test.v2.runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            val opened = CopyOnWriteArrayList<String>()
+            val webUiClientFactory: (AppContainer) -> LichWebUiClient = {
+                LichWebUiClient(
+                    openTransport = { url ->
+                        opened += url
+                        FakeWebUiTransport()
+                    },
+                )
+            }
+            withGameApp("warlock-webui-reconnect") { container ->
+                val oldRegistry = container.windowRegistryFactory.create()
+                val oldBase = container.warlockClientFactory.createClient(oldRegistry, NetworkSocket(Dispatchers.Default))
+                val oldUrl = "ws://127.0.0.1:1111/ws"
+                val oldClient = WebUiUrlClient(oldBase, oldUrl)
+                val tab = GameState()
+                val group = GameWindowGroup(1, tab)
+                val windowScope =
+                    object : DecoratedWindowScope {
+                        override val state = DecoratedWindowState.of()
+                    }
+                var oldModel: GameViewModel? = null
+                var newModel: GameViewModel? = null
+                val newRegistry = container.windowRegistryFactory.create()
+                val newBase = container.warlockClientFactory.createClient(newRegistry, NetworkSocket(Dispatchers.Default))
+                val newUrl = "ws://127.0.0.1:2222/ws"
+                val newClient = WebUiUrlClient(newBase, newUrl)
+                try {
+                    oldModel = connectTab(container, tab, oldRegistry, oldClient)
+                    setContent {
+                        if (group.activeTab === tab) {
+                            windowScope.WarlockApp(
+                                title = "Warlock - test",
+                                warlockVersion = "test",
+                                appContainer = container,
+                                gameState = tab,
+                                games = group.tabs,
+                                openNewWindow = {},
+                                openNewTab = {},
+                                goToDashboard = {},
+                                disconnect = {},
+                                showUpdateDialog = {},
+                                sgeSettings = SgeSettings("localhost", 1, ByteArray(0), secure = false),
+                                viewModelStoreProvider = group.navigationProvider(tab),
+                                titleBarContent = { menus, _ -> WebUiTitleBar(menus) },
+                                webUiClientFactory = webUiClientFactory,
+                                webUiDialogHost = { _, _, content ->
+                                    Box(Modifier.testTag("webui-dialog")) { content() }
+                                },
+                                content = {},
+                            )
+                        }
+                    }
+                    waitForIdle()
+                    waitUntil(timeoutMillis = 5_000) { opened.toList() == listOf(oldUrl) }
+
+                    newModel = connectTab(container, tab, newRegistry, newClient)
+                    waitForIdle()
+                    waitUntil(timeoutMillis = 5_000) { opened.toList() == listOf(oldUrl, newUrl) }
+                    waitForIdle()
+                    assertEquals(listOf(oldUrl, newUrl), opened.toList())
+                } finally {
+                    runCatching { newModel?.close() }
+                    runCatching { oldModel?.close() }
+                    runCatching { newClient.close() }
+                    runCatching { oldClient.close() }
+                    group.clearStore(tab)
+                }
+            }
+        }
+
+    @Composable
+    private fun MountWebUiWarlockApp(
+        windowScope: DecoratedWindowScope,
+        container: AppContainer,
+        tab: GameState,
+        group: GameWindowGroup,
+        webUiClientFactory: (AppContainer) -> LichWebUiClient,
+        onMenus: (List<AppMenu>) -> Unit,
+    ) {
+        if (group.activeTab === tab) {
+            windowScope.WarlockApp(
+                title = "Warlock - test",
+                warlockVersion = "test",
+                appContainer = container,
+                gameState = tab,
+                games = group.tabs,
+                openNewWindow = {},
+                openNewTab = {},
+                goToDashboard = {},
+                disconnect = {},
+                showUpdateDialog = {},
+                sgeSettings = SgeSettings("localhost", 1, ByteArray(0), secure = false),
+                viewModelStoreProvider = group.navigationProvider(tab),
+                titleBarContent = { menus, _ ->
+                    onMenus(menus)
+                    WebUiTitleBar(menus)
+                },
+                webUiClientFactory = webUiClientFactory,
+                webUiDialogHost = { _, _, content ->
+                    Box(Modifier.testTag("webui-dialog")) { content() }
+                },
+                content = {},
+            )
+        }
+    }
+
+    @Test
+    fun `retained Lich WebUI menu action does not reopen after same-tab replacement`() =
+        androidx.compose.ui.test.v2.runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            val opened = CopyOnWriteArrayList<String>()
+            val webUiClientFactory: (AppContainer) -> LichWebUiClient = {
+                LichWebUiClient(
+                    openTransport = { url ->
+                        opened += url
+                        FakeWebUiTransport()
+                    },
+                )
+            }
+            withGameApp("warlock-webui-retained-replace") { container ->
+                val oldRegistry = container.windowRegistryFactory.create()
+                val oldBase = container.warlockClientFactory.createClient(oldRegistry, NetworkSocket(Dispatchers.Default))
+                val oldUrl = "ws://127.0.0.1:1111/ws"
+                val oldClient = WebUiUrlClient(oldBase, oldUrl)
+                val newRegistry = container.windowRegistryFactory.create()
+                val newBase = container.warlockClientFactory.createClient(newRegistry, NetworkSocket(Dispatchers.Default))
+                val newClient = WebUiUrlClient(newBase, null)
+                val tab = GameState()
+                val group = GameWindowGroup(1, tab)
+                val windowScope =
+                    object : DecoratedWindowScope {
+                        override val state = DecoratedWindowState.of()
+                    }
+                var oldModel: GameViewModel? = null
+                var newModel: GameViewModel? = null
+                var latestMenus: List<AppMenu> = emptyList()
+                try {
+                    oldModel = connectTab(container, tab, oldRegistry, oldClient)
+                    setContent {
+                        MountWebUiWarlockApp(windowScope, container, tab, group, webUiClientFactory) {
+                            latestMenus = it
+                        }
+                    }
+                    waitForIdle()
+                    waitUntil(timeoutMillis = 5_000) { opened.toList() == listOf(oldUrl) }
+
+                    onNodeWithText("Close").performClick()
+                    waitForIdle()
+                    waitUntil(timeoutMillis = 5_000) {
+                        onAllNodesWithTag("webui-dialog").fetchSemanticsNodes().isEmpty()
+                    }
+                    onNodeWithTag("webui").assertExists()
+                    val retainedAction =
+                        latestMenus
+                            .flatMap { it.items }
+                            .filterIsInstance<AppMenuItem>()
+                            .first { it.label == "Lich WebUI" }
+
+                    // Replace the tab's client while the old client still advertises its URL.
+                    newModel = connectTab(container, tab, newRegistry, newClient)
+                    assertEquals(oldUrl, oldClient.urlState.value)
+                    // Before recomposition/dispose runs, ownership has already moved to the replacement client.
+                    retainedAction.onClick()
+                    waitForIdle()
+                    // After recomposition/dispose runs, the disposed controller's action stays invalidated.
+                    retainedAction.onClick()
+                    waitForIdle()
+
+                    assertEquals(listOf(oldUrl), opened.toList())
+                    assertTrue(onAllNodesWithTag("webui-dialog").fetchSemanticsNodes().isEmpty())
+                } finally {
+                    runCatching { newModel?.close() }
+                    runCatching { oldModel?.close() }
+                    runCatching { newClient.close() }
+                    runCatching { oldClient.close() }
+                    group.clearStore(tab)
+                }
+            }
+        }
+
+    @Test
+    fun `retained Lich WebUI menu action does not reopen after controller disposal on tab switch`() =
+        androidx.compose.ui.test.v2.runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            val opened = CopyOnWriteArrayList<String>()
+            val webUiClientFactory: (AppContainer) -> LichWebUiClient = {
+                LichWebUiClient(
+                    openTransport = { url ->
+                        opened += url
+                        FakeWebUiTransport()
+                    },
+                )
+            }
+            withGameApp("warlock-webui-retained-tab-switch") { container ->
+                val registry = container.windowRegistryFactory.create()
+                val base = container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default))
+                val url = "ws://127.0.0.1:3333/ws"
+                val client = WebUiUrlClient(base, url)
+                val tab = GameState()
+                val other = GameState()
+                val group = GameWindowGroup(1, tab).apply { addTab(other, select = false) }
+                val windowScope =
+                    object : DecoratedWindowScope {
+                        override val state = DecoratedWindowState.of()
+                    }
+                var model: GameViewModel? = null
+                var latestMenus: List<AppMenu> = emptyList()
+                try {
+                    model = connectTab(container, tab, registry, client)
+                    setContent {
+                        MountWebUiWarlockApp(windowScope, container, tab, group, webUiClientFactory) {
+                            latestMenus = it
+                        }
+                    }
+                    waitForIdle()
+                    waitUntil(timeoutMillis = 5_000) { opened.toList() == listOf(url) }
+
+                    onNodeWithText("Close").performClick()
+                    waitForIdle()
+                    waitUntil(timeoutMillis = 5_000) {
+                        onAllNodesWithTag("webui-dialog").fetchSemanticsNodes().isEmpty()
+                    }
+                    val retainedAction =
+                        latestMenus
+                            .flatMap { it.items }
+                            .filterIsInstance<AppMenuItem>()
+                            .first { it.label == "Lich WebUI" }
+
+                    // Switching tabs disposes the controller even though this tab still owns its live client.
+                    group.selectTab(other)
+                    waitForIdle()
+                    assertEquals(url, client.urlState.value)
+
+                    retainedAction.onClick()
+                    waitForIdle()
+                    assertEquals(listOf(url), opened.toList())
+                } finally {
+                    runCatching { model?.close() }
+                    runCatching { client.close() }
+                    group.clearStore(tab)
                 }
             }
         }

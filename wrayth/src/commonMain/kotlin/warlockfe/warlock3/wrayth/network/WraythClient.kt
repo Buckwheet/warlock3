@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -20,6 +21,7 @@ import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.consumeEach
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -27,11 +29,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
@@ -73,6 +79,7 @@ import warlockfe.warlock3.core.text.WarlockStyle
 import warlockfe.warlock3.core.text.isBlank
 import warlockfe.warlock3.core.util.getIgnoringCase
 import warlockfe.warlock3.core.util.replaceOrAdd
+import warlockfe.warlock3.core.webui.LichWebUiUrl
 import warlockfe.warlock3.core.window.ClientBackgroundImage
 import warlockfe.warlock3.core.window.TextStream
 import warlockfe.warlock3.core.window.WindowInfo
@@ -229,6 +236,7 @@ class WraythClient(
     private var maxTypeAhead: Int = DEFAULT_MAX_TYPE_AHEAD
 
     private var proxy: WarlockProxy? = null
+    private var proxyStdOutJob: Job? = null
 
     private var gameCode: String? = null
 
@@ -354,7 +362,52 @@ class WraythClient(
 
     private val _disconnected = MutableStateFlow(false)
     override val disconnected = _disconnected.asStateFlow()
+
+    private data class WebUiEndpoint(
+        val generation: Long,
+        val url: String?,
+    )
+
+    private val webUiEndpointState = MutableStateFlow(WebUiEndpoint(0L, null))
+
+    // Test gate inside the commit attempt, after the generation is snapshotted and before the CAS.
+    @Volatile internal var beforeProxyWebUiCommit: (() -> Unit)? = null
+
+    @Volatile internal var afterProxyWebUiCommit: (() -> Unit)? = null
+
+    @OptIn(ExperimentalForInheritanceCoroutinesApi::class)
+    override val webUiUrl: StateFlow<String?> =
+        object : StateFlow<String?> {
+            override val replayCache: List<String?> get() = listOf(value)
+            override val value: String? get() = webUiEndpointState.value.url
+
+            override suspend fun collect(collector: FlowCollector<String?>): Nothing {
+                webUiEndpointState.map { it.url }.distinctUntilChanged().collect(collector)
+                error("StateFlow collection cannot complete")
+            }
+        }
     private val closeClaimed = MutableStateFlow(false)
+
+    // Generation and URL live in one state: retiring increments the generation and clears the URL
+    // atomically, so a collector that snapshotted an older generation cannot publish after retirement.
+    private fun startWebUiGeneration(): Long =
+        webUiEndpointState.updateAndGet { it.copy(generation = it.generation + 1, url = null) }.generation
+
+    private fun commitWebUiUrl(
+        generation: Long,
+        url: String?,
+    ) {
+        try {
+            while (true) {
+                val current = webUiEndpointState.value
+                if (current.generation != generation) return
+                beforeProxyWebUiCommit?.invoke()
+                if (webUiEndpointState.compareAndSet(current, current.copy(url = url))) return
+            }
+        } finally {
+            afterProxyWebUiCommit?.invoke()
+        }
+    }
 
     // Set by our own teardown, never by a peer EOF: already-queued stalls still drain on EOF.
     @Volatile private var locallyClosed: Boolean = false
@@ -1598,13 +1651,22 @@ class WraythClient(
 
     fun setProxy(proxy: WarlockProxy) {
         this.proxy = proxy
-        proxy.stdOut
-            .onEach {
-                logger.d { "Proxy output: $it" }
-                scriptDebug(it)
-            }.catch {
-                logger.e(it) { "Error reading stdout" }
-            }.launchIn(scope)
+        val generation = startWebUiGeneration()
+        proxyStdOutJob?.cancel()
+        proxyStdOutJob = null
+        proxyStdOutJob =
+            proxy.stdOut
+                .onEach {
+                    logger.d { "Proxy output: $it" }
+                    LichWebUiUrl.parse(it)?.let { url ->
+                        commitWebUiUrl(generation, url)
+                    }
+                    scriptDebug(it)
+                }.catch {
+                    logger.e(it) { "Error reading stdout" }
+                }.onCompletion {
+                    commitWebUiUrl(generation, null)
+                }.launchIn(scope)
         proxy.stdErr
             .onEach {
                 logger.d { "Proxy error: $it" }
@@ -1649,7 +1711,10 @@ class WraythClient(
         locallyClosed = true
         retireFeedPublishers?.invoke()
         val claimed = claimDisconnect()
+        startWebUiGeneration()
         scope.cancel()
+        proxyStdOutJob?.cancel()
+        proxyStdOutJob = null
         // Off [scope], which was just cancelled: the logger is retired even after the session ends.
         CoroutineScope(ioDispatcher).launch {
             logMutex.withLock {

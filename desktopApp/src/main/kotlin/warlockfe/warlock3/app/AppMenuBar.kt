@@ -20,6 +20,7 @@ internal fun fileMenu(
     openNewWindow: () -> Unit,
     openNewTab: () -> Unit,
     runScript: () -> Unit,
+    showWebUi: (() -> Unit)? = null,
     exportSettings: () -> Unit,
     exportCharacter: (() -> Unit)?,
     importSettings: () -> Unit,
@@ -34,6 +35,7 @@ internal fun fileMenu(
                 AppMenuItem("New window", onClick = openNewWindow),
                 AppMenuItem("New tab", onClick = openNewTab),
                 AppMenuItem("Run script...", enabled = isConnected, onClick = runScript),
+                showWebUi?.let { AppMenuItem("Lich WebUI", onClick = it) },
                 null,
                 AppMenuItem(label = "Export all settings...", onClick = exportSettings),
                 AppMenuItem(

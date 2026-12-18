@@ -1,6 +1,8 @@
 package warlockfe.warlock3.app
 
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -11,7 +13,9 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.ViewModelStoreProvider
 import dev.nucleusframework.window.DecoratedWindowScope
 import io.github.vinceglb.filekit.PlatformFile
@@ -34,12 +38,17 @@ import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.shim.WarlockAlertDialog
 import warlockfe.warlock3.compose.shim.WarlockButton
+import warlockfe.warlock3.compose.shim.WarlockDialog
 import warlockfe.warlock3.compose.ui.settings.SettingsPage
 import warlockfe.warlock3.compose.ui.settings.WindowSettingsLiveContext
+import warlockfe.warlock3.compose.ui.webui.LichWebUiDialog
+import warlockfe.warlock3.compose.ui.webui.LichWebUiDialogController
 import warlockfe.warlock3.compose.util.createPlatformDialogSettings
 import warlockfe.warlock3.core.client.GameCharacter
 import warlockfe.warlock3.core.prefs.export.WarlockExportFile
 import warlockfe.warlock3.core.sge.SgeSettings
+import warlockfe.warlock3.core.webui.LichWebUiClient
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
 internal fun FrameTimingEffect(
@@ -126,6 +135,10 @@ internal fun DecoratedWindowScope.WarlockApp(
     // Mounts the title bar's window actions through a test renderer instead of the native window chrome, which Jewel's class file needs a
     // newer JVM than the tests run on. It is handed production's own bindings, so clicking them exercises the real wiring.
     titleBarContent: (@Composable (menus: List<AppMenu>, goToDashboard: () -> Unit) -> Unit)? = null,
+    // The WebUI transport factory is injectable so a test can observe which endpoints the host opens.
+    webUiClientFactory: (AppContainer) -> LichWebUiClient = { LichWebUiClient(it.mudMobileHttpClient) },
+    // Mounts the Lich WebUI dialog through a test renderer instead of a native Nucleus dialog window.
+    webUiDialogHost: (@Composable (title: String, onCloseRequest: () -> Unit, content: @Composable () -> Unit) -> Unit)? = null,
     // Mounts the app's wiring with plain content: the navigation host also needs the desktop UI stack.
     content: (@Composable () -> Unit)? = null,
 ) {
@@ -207,6 +220,39 @@ internal fun DecoratedWindowScope.WarlockApp(
     val disconnected by disconnectedFlow.collectAsState()
     val reconnectingFlow = remember(gameViewModel) { gameViewModel?.reconnecting ?: MutableStateFlow(false) }
     val reconnecting by reconnectingFlow.collectAsState()
+    val lichWebUiController =
+        remember(appContainer, gameViewModel) {
+            LichWebUiDialogController(
+                client = webUiClientFactory(appContainer),
+                scope = scope,
+            )
+        }
+    val controllerDisposed = remember(lichWebUiController) { AtomicBoolean(false) }
+    var liveWebUiUrl by remember(lichWebUiController) { mutableStateOf<String?>(null) }
+    // Collect the replacement client's flow directly in the effect that owns its controller: collectAsState
+    // can still hold the previous client's URL when the tab's game (and controller) is replaced.
+    LaunchedEffect(lichWebUiController, gameViewModel) {
+        val flow = gameViewModel?.webUiUrl
+        if (flow == null) {
+            liveWebUiUrl = null
+            return@LaunchedEffect
+        }
+        flow.collect { url ->
+            liveWebUiUrl = url
+            if (url != null) {
+                lichWebUiController.open(url)
+            } else if (lichWebUiController.state.value.isOpen) {
+                lichWebUiController.close()
+            }
+        }
+    }
+    DisposableEffect(lichWebUiController) {
+        onDispose {
+            controllerDisposed.set(true)
+            lichWebUiController.dispose()
+        }
+    }
+    val lichWebUiDialogState by lichWebUiController.state.collectAsState()
     val scriptFilePickerLauncher =
         rememberFilePickerLauncher(
             dialogSettings = FileKitDialogSettings.createPlatformDialogSettings("Run script"),
@@ -256,6 +302,23 @@ internal fun DecoratedWindowScope.WarlockApp(
                 openNewWindow = openNewWindow,
                 openNewTab = openNewTab,
                 runScript = { scriptFilePickerLauncher.launch() },
+                showWebUi =
+                    liveWebUiUrl?.takeUnless { lichWebUiDialogState.isOpen }?.let {
+                        {
+                            // The menu can outlive both this controller and the client it was built
+                            // for: ignore clicks once the controller is disposed or replaced on the tab.
+                            val activeViewModel = (gameState.screen as? GameScreen.ConnectedGameState)?.viewModel
+                            val url = activeViewModel?.webUiUrl?.value
+                            if (!controllerDisposed.get() &&
+                                activeViewModel != null &&
+                                activeViewModel === gameViewModel &&
+                                url != null &&
+                                !lichWebUiController.state.value.isOpen
+                            ) {
+                                lichWebUiController.open(url)
+                            }
+                        }
+                    },
                 exportSettings = { exportFileSaveLauncher.launch(suggestedName = "settings", defaultExtension = "json") },
                 exportCharacter =
                     currentCharacter?.let { character ->
@@ -384,6 +447,25 @@ internal fun DecoratedWindowScope.WarlockApp(
     }
     if (reconnecting) {
         DesktopReconnectingDialog(onGoToDashboard = goToDashboard)
+    }
+    if (lichWebUiDialogState.isOpen) {
+        val dialogContent: @Composable () -> Unit = {
+            LichWebUiDialog(
+                controller = lichWebUiController,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        if (webUiDialogHost != null) {
+            webUiDialogHost("Lich WebUI", lichWebUiController::close, dialogContent)
+        } else {
+            WarlockDialog(
+                title = "Lich WebUI",
+                onCloseRequest = lichWebUiController::close,
+                width = 720.dp,
+                height = 520.dp,
+                content = dialogContent,
+            )
+        }
     }
 
     if (content != null) {

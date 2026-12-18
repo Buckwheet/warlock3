@@ -1,12 +1,16 @@
 package warlockfe.warlock3.core.client
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import warlockfe.warlock3.core.text.StyledString
 import warlockfe.warlock3.core.window.TextStream
 import warlockfe.warlock3.core.window.WindowInfo
 import kotlin.time.Instant
+
+// Clients that never launch a Lich WebUI proxy report no endpoint.
+private val noWebUiUrl: StateFlow<String?> = MutableStateFlow(null)
 
 interface WarlockClient {
     // Text events here are the main window's lines: main-stream text, and that of any stream that
@@ -56,6 +60,10 @@ interface WarlockClient {
     fun getCurrentTime(): Instant
 
     val disconnected: StateFlow<Boolean>
+
+    // The loopback Lich WebUI endpoint announced by a proxy's stdout, if one is running.
+    val webUiUrl: StateFlow<String?>
+        get() = noWebUiUrl
 
     suspend fun connect(key: String)
 
