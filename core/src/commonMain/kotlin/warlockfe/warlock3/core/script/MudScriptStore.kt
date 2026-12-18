@@ -382,7 +382,10 @@ private suspend fun validatedAddresses(
 ): List<String> {
     val name = MudScriptStore.normalizeHost(host)
     if (name.isEmpty()) throw IOException("the URL has no host")
-    if (!(allowLoopback && MudScriptStore.isLoopback(name))) {
+    // The loopback opt-in is granted to the host name, so every address that name resolves to
+    // must still be loopback; a public answer must not smuggle a request off this machine.
+    val loopbackOptIn = allowLoopback && MudScriptStore.isLoopback(name)
+    if (!loopbackOptIn) {
         MudScriptStore.unsafeHostReason(name)?.let { throw IOException("Refusing to connect to $host: $it") }
     }
     if (MudScriptStore.isIpLiteral(name)) return listOf(name)
@@ -392,7 +395,11 @@ private suspend fun validatedAddresses(
         if (!MudScriptStore.isIpLiteral(address)) {
             throw IOException("Refusing to connect to $host: the resolved address is malformed")
         }
-        if (!(allowLoopback && MudScriptStore.isLoopback(address))) {
+        if (loopbackOptIn) {
+            if (!MudScriptStore.isLoopback(address)) {
+                throw IOException("Refusing to connect to $host: it resolves to $address, which is not a loopback address")
+            }
+        } else if (!(allowLoopback && MudScriptStore.isLoopback(address))) {
             MudScriptStore.unsafeHostReason(address)?.let {
                 throw IOException("Refusing to connect to $host: it resolves to $address, which is $it")
             }

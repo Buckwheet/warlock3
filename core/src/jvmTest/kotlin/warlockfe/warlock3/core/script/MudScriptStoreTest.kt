@@ -1,6 +1,8 @@
 package warlockfe.warlock3.core.script
 
 import io.ktor.utils.io.ByteReadChannel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.IOException
@@ -207,6 +209,75 @@ class MudScriptStoreTest {
                 } finally {
                     client.close()
                 }
+            }
+        }
+
+    @Test
+    fun theApprovedAddressIsTheOneConnectedToAndABlockedAnswerStopsTheNextConnection() =
+        runBlocking<Unit> {
+            ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+                server.soTimeout = 5_000
+                var answer = listOf("127.0.0.1")
+                val client =
+                    newMudScriptHttpClient(allowLoopback = true) { host ->
+                        if (host == "approved.example") {
+                            answer
+                        } else {
+                            throw IOException("unexpected host $host")
+                        }
+                    }
+                try {
+                    // The approved address is the local server: the fact that it accepts a
+                    // connection proves the client went to the resolved address, not the name.
+                    val firstFetch =
+                        async(Dispatchers.Default) {
+                            runCatching {
+                                withTimeout(5_000) {
+                                    HttpMudScriptFetcher(client).fetch("https://approved.example:${server.localPort}/s.lua")
+                                }
+                            }
+                        }
+                    server.accept().use { it.close() }
+                    firstFetch.await()
+
+                    // A later answer that resolves to a private address must not be connected to.
+                    answer = listOf("10.0.0.2")
+                    val failure =
+                        assertFailsWith<IOException> {
+                            withTimeout(3_000) {
+                                HttpMudScriptFetcher(client).fetch("https://approved.example:${server.localPort}/s.lua")
+                            }
+                        }
+                    assertTrue(failure.message.orEmpty().contains("Refusing to connect"), failure.message)
+                    server.soTimeout = 500
+                    assertFailsWith<SocketTimeoutException> { server.accept() }
+                } finally {
+                    client.close()
+                }
+            }
+        }
+
+    @Test
+    fun anOptedInLoopbackNameMustResolveToLoopbackAddresses() =
+        runBlocking<Unit> {
+            val client =
+                newMudScriptHttpClient(allowLoopback = true) { host ->
+                    if (host == "dev.localhost") {
+                        listOf("203.0.113.7")
+                    } else {
+                        throw IOException("unexpected host $host")
+                    }
+                }
+            try {
+                val failure =
+                    assertFailsWith<IOException> {
+                        withTimeout(3_000) {
+                            HttpMudScriptFetcher(client).fetch("http://dev.localhost/s.lua")
+                        }
+                    }
+                assertTrue(failure.message.orEmpty().contains("not a loopback address"), failure.message)
+            } finally {
+                client.close()
             }
         }
 
