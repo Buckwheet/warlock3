@@ -1,6 +1,7 @@
 package warlockfe.warlock3.core.webui
 
 import org.junit.Assume.assumeTrue
+import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -172,6 +173,14 @@ class GtkWebUiShimTest {
             button.emit('focus-out-event')
             check.call('negative control stays silent', fired == [:delete])
 
+            fired_hyphen = []
+            hyphen = Gtk::Button.new
+            hyphen.signal_connect('delete-event') { fired_hyphen << :delete }
+            hyphen.emit('delete_event')
+            check.call('delete-event fires on delete_event', fired_hyphen == [:delete])
+            hyphen.emit('focus-out-event')
+            check.call('hyphen negative control stays silent', fired_hyphen == [:delete])
+
             fired.clear
             other = Gtk::Button.new
             other.signal_connect('focus_out_event') { fired << :focus }
@@ -233,14 +242,25 @@ class GtkWebUiShimTest {
     }
 
     private fun runRubyShimScript(script: String) {
-        val rubyAvailable =
+        val probe =
             try {
-                val probe = ProcessBuilder("ruby", "--version").redirectErrorStream(true).start()
-                val finished = probe.waitFor(5, TimeUnit.SECONDS)
-                if (!finished) probe.destroyForcibly()
-                finished && probe.exitValue() == 0
-            } catch (e: Exception) {
+                ProcessBuilder("ruby", "--version").redirectErrorStream(true).start()
+            } catch (e: IOException) {
+                null
+            }
+        val rubyAvailable =
+            if (probe == null) {
                 false
+            } else {
+                try {
+                    val finished = probe.waitFor(5, TimeUnit.SECONDS)
+                    finished && probe.exitValue() == 0
+                } finally {
+                    if (probe.isAlive) probe.destroyForcibly()
+                    probe.inputStream.close()
+                    probe.errorStream.close()
+                    probe.outputStream.close()
+                }
             }
         assumeTrue("ruby is not available on PATH", rubyAvailable)
 
@@ -251,14 +271,26 @@ class GtkWebUiShimTest {
                 ProcessBuilder("ruby", "-e", script, shim.toString())
                     .redirectErrorStream(true)
                     .start()
-            val finished = process.waitFor(30, TimeUnit.SECONDS)
-            if (!finished) {
-                process.destroyForcibly()
-                process.waitFor(5, TimeUnit.SECONDS)
+            try {
+                val finished = process.waitFor(30, TimeUnit.SECONDS)
+                if (!finished) {
+                    process.destroyForcibly()
+                    process.waitFor(5, TimeUnit.SECONDS)
+                }
+                val output =
+                    if (process.isAlive) {
+                        ""
+                    } else {
+                        process.inputStream.readBytes().toString(Charsets.UTF_8)
+                    }
+                assertTrue(finished, "ruby shim assertions timed out: $output")
+                assertEquals(0, process.exitValue(), "ruby shim assertions failed: $output")
+            } finally {
+                if (process.isAlive) process.destroyForcibly()
+                process.inputStream.close()
+                process.errorStream.close()
+                process.outputStream.close()
             }
-            val output = process.inputStream.readBytes().toString(Charsets.UTF_8)
-            assertTrue(finished, "ruby shim assertions timed out: $output")
-            assertEquals(0, process.exitValue(), "ruby shim assertions failed: $output")
         } finally {
             Files.walk(directory).sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
         }
