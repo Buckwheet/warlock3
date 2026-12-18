@@ -721,10 +721,11 @@ class LuaScriptInstanceTest {
                 local fromGlobal = load("return textGlobal + 1")()
                 local fromEnv = load("return x + 1", "=chunk", "t", { x = 6 })()
                 local explicitNil = load("return textGlobal", "=chunk", "t", nil)
-                echo(tostring(sum) .. "," .. tostring(fromGlobal) .. "," .. tostring(fromEnv) .. "," .. tostring(pcall(explicitNil)))
+                local explicitNilOk = pcall(explicitNil)
+                echo(tostring(sum) .. "," .. tostring(fromGlobal) .. "," .. tostring(fromEnv) .. "," .. type(explicitNil) .. "," .. tostring(explicitNilOk))
                 """.trimIndent(),
             )
-        assertContains(client.printedText(), "3,42,7,false")
+        assertContains(client.printedText(), "3,42,7,function,false")
         assertFalse(client.printedText().any { it.contains("Script error") }, client.printedText().toString())
     }
 
@@ -764,11 +765,14 @@ class LuaScriptInstanceTest {
             )
         runBlocking {
             instance.start(client, "", onStop = {}, commandHandler = { client.sendCommand(it) })
-            client.emitUntil(ClientGmcpEvent("Char.Vitals", """{"hp":10}""")) {
-                client.printedText().contains("Char.Vitals hp=10")
+            try {
+                client.emitUntil(ClientGmcpEvent("Char.Vitals", """{"hp":10}""")) {
+                    client.printedText().contains("Char.Vitals hp=10")
+                }
+            } finally {
+                client.disconnected.value = true
+                instance.awaitStopped(10.seconds)
             }
-            client.disconnected.value = true
-            instance.awaitStopped(10.seconds)
         }
         assertFalse(client.printedText().any { it.contains("Script error") }, client.printedText().toString())
     }
