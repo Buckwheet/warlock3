@@ -109,7 +109,7 @@ private fun RenderNode(
             ) {
                 node.children.forEach { child ->
                     val childModifier =
-                        if (child.type == "select" || child.type == "table") {
+                        if (child.isRowFlexible()) {
                             Modifier.weight(1f, fill = false)
                         } else {
                             Modifier
@@ -299,10 +299,15 @@ private fun RenderNode(
             val enabled = node.booleanProp("disabled") != true
             var open by remember(node.cid) { mutableStateOf(false) }
             val textColor = if (enabled) colors.text else colors.mutedText
+            val selectedOption = options.getOrNull(active)
+            val placeholder =
+                node.stringProp("placeholder")?.takeIf { it.isNotBlank() }
+                    ?: node.stringProp("label")?.takeIf { it.isNotBlank() }
+                    ?: "Select..."
+            val triggerText = selectedOption ?: placeholder
+            val triggerColor = if (enabled && selectedOption != null) colors.text else colors.mutedText
             Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                BasicText(
-                    text = options.getOrNull(active) ?: "",
-                    style = TextStyle(color = textColor),
+                Row(
                     modifier =
                         Modifier
                             .background(colors.inputBackground)
@@ -310,8 +315,20 @@ private fun RenderNode(
                             .clickable(enabled = enabled, role = Role.Button) { open = !open }
                             .padding(horizontal = 8.dp, vertical = 6.dp)
                             .testTag("webui-select"),
-                )
-                if (open) {
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    BasicText(
+                        text = triggerText,
+                        style = TextStyle(color = triggerColor),
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    BasicText(
+                        text = if (open) "^" else "v",
+                        style = TextStyle(color = colors.mutedText),
+                    )
+                }
+                if (open && options.isNotEmpty()) {
                     Column(modifier = Modifier.background(colors.surface).border(1.dp, colors.border)) {
                         options.forEachIndexed { index, option ->
                             val selected = index == active
@@ -898,3 +915,43 @@ private fun WebUiNode.tableRows(): List<List<String>> =
     (props["rows"] as? JsonArray)?.map { row ->
         (row as? JsonArray)?.map { cell -> (cell as? JsonPrimitive)?.contentOrNull ?: "" } ?: emptyList()
     } ?: emptyList()
+
+private fun WebUiNode.isRowFlexible(): Boolean =
+    when (type) {
+        "input",
+        "text_input",
+        "select",
+        "table",
+        "grid",
+        "notebook",
+        "divider",
+        "scrolled",
+        "scrolled_window",
+        -> true
+
+        "expander" -> booleanProp("expanded") == true && children.any { it.isRowFlexible() }
+
+        "column",
+        "vstack",
+        "page",
+        "form",
+        "row",
+        "hstack",
+        "card",
+        "section",
+        "menu",
+        -> children.any { it.isRowFlexible() }
+
+        "text",
+        "label",
+        "heading",
+        "button",
+        "checkbox",
+        "toggle",
+        "image",
+        "canvas",
+        "menu_item",
+        -> false
+
+        else -> children.any { it.isRowFlexible() }
+    }

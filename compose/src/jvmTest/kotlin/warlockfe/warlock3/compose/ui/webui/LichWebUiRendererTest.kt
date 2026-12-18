@@ -16,6 +16,7 @@ import androidx.compose.ui.graphics.PixelMap
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHeightIsEqualTo
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
@@ -43,6 +44,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
 import warlockfe.warlock3.core.webui.LichWebUiConnectionState
 import warlockfe.warlock3.core.webui.WebUiNode
 import warlockfe.warlock3.core.webui.WebUiPageDescriptor
@@ -874,6 +876,65 @@ class LichWebUiRendererTest {
 
     @OptIn(ExperimentalTestApi::class)
     @Test
+    fun `unselected select shows accessible label and indicator and selects first option`() =
+        runComposeUiTest {
+            val events = mutableListOf<Event>()
+            var active by mutableIntStateOf(-1)
+            setContent {
+                Box(modifier = Modifier.background(Color.White)) {
+                    LichWebUiNodeView(
+                        node =
+                            WebUiNode(
+                                cid = "select-unselected",
+                                type = "select",
+                                props =
+                                    mapOf(
+                                        "options" to
+                                            buildJsonArray {
+                                                add(JsonPrimitive("Alpha"))
+                                                add(JsonPrimitive("Beta"))
+                                            },
+                                        "active" to JsonPrimitive(active),
+                                        "disabled" to JsonPrimitive(false),
+                                    ),
+                            ),
+                        onEvent = { cid, event, payload ->
+                            events.add(Event(cid, event, payload))
+                            if (event == "change") {
+                                active = (payload as? JsonPrimitive)?.intOrNull ?: -1
+                            }
+                        },
+                    )
+                }
+            }
+
+            val trigger =
+                onNodeWithTag("webui-select")
+                    .assertIsDisplayed()
+                    .assertHasClickAction()
+            val triggerBounds = trigger.fetchSemanticsNode().boundsInRoot
+            assertTrue(triggerBounds.width > 16f && triggerBounds.height > 12f, "unselected select should have labeled trigger bounds")
+            onNodeWithText("Select...").assertIsDisplayed().assertHasClickAction()
+            onNodeWithText("v", useUnmergedTree = true).assertIsDisplayed()
+            onNodeWithText("Alpha").assertDoesNotExist()
+
+            trigger.performTouchInput { click() }
+            waitForIdle()
+            onNodeWithText("^", useUnmergedTree = true).assertIsDisplayed()
+            onNodeWithText("Alpha").assertIsDisplayed().performTouchInput { click() }
+            waitForIdle()
+
+            assertEquals(
+                listOf(Event("select-unselected", "change", JsonPrimitive(0))),
+                events,
+            )
+            onNodeWithText("Alpha").assertIsDisplayed()
+            onNodeWithText("Beta").assertDoesNotExist()
+            onNodeWithText("v", useUnmergedTree = true).assertIsDisplayed()
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
     fun `expander hides children while collapsed and dispatches toggle`() =
         runComposeUiTest {
             val events = mutableListOf<Event>()
@@ -1069,7 +1130,7 @@ class LichWebUiRendererTest {
 
     @OptIn(ExperimentalTestApi::class)
     @Test
-    fun `select and table in a row leave room for a following button`() =
+    fun `select and table in a row share width with input and leave room for button`() =
         runComposeUiTest {
             val events = mutableListOf<Event>()
             val longOption =
@@ -1091,6 +1152,11 @@ class LichWebUiRendererTest {
                                 type = "row",
                                 children =
                                     listOf(
+                                        WebUiNode(
+                                            cid = "row-select-input",
+                                            type = "input",
+                                            props = mapOf("value" to JsonPrimitive("Query")),
+                                        ),
                                         WebUiNode(
                                             cid = "row-select",
                                             type = "select",
@@ -1115,6 +1181,11 @@ class LichWebUiRendererTest {
                                 type = "row",
                                 children =
                                     listOf(
+                                        WebUiNode(
+                                            cid = "row-table-input",
+                                            type = "input",
+                                            props = mapOf("value" to JsonPrimitive("Filter")),
+                                        ),
                                         WebUiNode(
                                             cid = "row-table",
                                             type = "table",
@@ -1151,7 +1222,7 @@ class LichWebUiRendererTest {
                         ),
                 )
             setContent {
-                Box(modifier = Modifier.size(width = 320.dp, height = 400.dp)) {
+                Box(modifier = Modifier.size(width = 320.dp, height = 800.dp)) {
                     LichWebUiNodeView(
                         node = tree,
                         onEvent = { cid, event, payload ->
@@ -1161,18 +1232,30 @@ class LichWebUiRendererTest {
                 }
             }
 
-            onNodeWithText("Short").assertIsDisplayed().performClick()
-            onNodeWithText(longOption).assertIsDisplayed()
+            onNode(hasSetTextAction() and hasText("Query")).assertIsDisplayed()
+            onNode(hasSetTextAction() and hasText("Filter")).assertIsDisplayed()
+
+            val selectTrigger = onNodeWithTag("webui-select").assertIsDisplayed()
+            assertTrue(selectTrigger.fetchSemanticsNode().boundsInRoot.width > 1f, "select should get non-zero width")
+            selectTrigger.performTouchInput { click() }
+            onNodeWithText(longOption).assertIsDisplayed().performTouchInput { click() }
+
             val selectButton = onNodeWithText("After select").assertIsDisplayed()
             val tableButton = onNodeWithText("After table").assertIsDisplayed()
             assertTrue(selectButton.fetchSemanticsNode().boundsInRoot.width > 1f, "button after select should be visible")
             assertTrue(tableButton.fetchSemanticsNode().boundsInRoot.width > 1f, "button after table should be visible")
+
+            val tableRow = onNodeWithText("Bob", useUnmergedTree = true).assertIsDisplayed()
+            assertTrue(tableRow.fetchSemanticsNode().boundsInRoot.width > 1f, "table should get non-zero width")
+            tableRow.performTouchInput { click() }
 
             selectButton.performTouchInput { click() }
             tableButton.performTouchInput { click() }
 
             assertEquals(
                 listOf(
+                    Event("row-select", "change", JsonPrimitive(1)),
+                    Event("row-table", "select_row", JsonPrimitive(1)),
                     Event("after-select", "click", null),
                     Event("after-table", "click", null),
                 ),
