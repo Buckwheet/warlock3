@@ -1523,8 +1523,40 @@ unless defined?(Gtk)
       end
     end
 
+    @main_level = 0
+    @main_quit_queue = Queue.new
+
     def self.queue(&block)
       Shim.queue(&block)
+    end
+
+    def self.main
+      @main_level += 1
+      @main_quit_queue.pop
+      nil
+    ensure
+      @main_level -= 1 if @main_level > 0
+    end
+
+    def self.main_quit
+      @main_quit_queue.push(:quit)
+      nil
+    end
+
+    def self.main_level
+      @main_level
+    end
+
+    def self.events_pending?
+      false
+    end
+
+    def self.main_iteration
+      false
+    end
+
+    def self.main_iteration_do(_blocking = false)
+      false
     end
 
     Shim.start_server
