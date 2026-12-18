@@ -22,6 +22,40 @@ unless defined?(Gtk)
       STRING = '3.24.0'
     end
 
+    class Settings
+      attr_accessor :gtk_application_prefer_dark_theme
+
+      def self.default
+        @default ||= new
+      end
+
+      def initialize
+        @props = {}
+        @gtk_application_prefer_dark_theme = false
+      end
+
+      def set_property(name, value)
+        @props[name.to_s] = value
+      end
+
+      def get_property(name)
+        @props[name.to_s]
+      end
+
+      def method_missing(name, *args)
+        key = name.to_s
+        if key.end_with?('=')
+          @props[key.chop] = args.first
+        else
+          @props[key]
+        end
+      end
+
+      def respond_to_missing?(_name, _include_private = false)
+        true
+      end
+    end
+
     WEBUI_CONTRACT_VERSION = 1
     WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
