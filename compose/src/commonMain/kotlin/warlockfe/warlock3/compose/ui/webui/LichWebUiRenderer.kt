@@ -108,7 +108,13 @@ private fun RenderNode(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 node.children.forEach { child ->
-                    RenderNode(node = child, onEvent = onEvent)
+                    val childModifier =
+                        if (child.type == "select" || child.type == "table") {
+                            Modifier.weight(1f, fill = false)
+                        } else {
+                            Modifier
+                        }
+                    RenderNode(node = child, onEvent = onEvent, modifier = childModifier)
                 }
             }
         }
@@ -352,17 +358,39 @@ private fun RenderNode(
             val rows = node.tableRows()
             val selectedRow = node.intProp("selected_row") ?: -1
             val columnCount = maxOf(columns.size, rows.maxOfOrNull { it.size } ?: 0)
-            Row(modifier = modifier.border(1.dp, colors.border)) {
-                repeat(columnCount) { column ->
-                    Column {
-                        TableCell(columns.getOrElse(column) { "" }, colors.mutedText, colors.surface)
-                        rows.forEachIndexed { rowIndex, row ->
-                            val selected = rowIndex == selectedRow
+            Column(modifier = modifier.border(1.dp, colors.border)) {
+                if (columnCount > 0) {
+                    Row(
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .background(colors.surface),
+                    ) {
+                        repeat(columnCount) { column ->
+                            TableCell(
+                                text = columns.getOrElse(column) { "" },
+                                color = colors.mutedText,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+                rows.forEachIndexed { rowIndex, row ->
+                    val selected = rowIndex == selectedRow
+                    Row(
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .background(if (selected) colors.accent else colors.inputBackground)
+                                .clickable { onEvent(node.cid, "select_row", JsonPrimitive(rowIndex)) }
+                                .testTag("webui-table-row-$rowIndex"),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        repeat(columnCount) { column ->
                             TableCell(
                                 text = row.getOrElse(column) { "" },
                                 color = if (selected) Color.White else colors.text,
-                                background = if (selected) colors.accent else colors.inputBackground,
-                                onClick = { onEvent(node.cid, "select_row", JsonPrimitive(rowIndex)) },
+                                modifier = Modifier.weight(1f),
                             )
                         }
                     }
@@ -595,16 +623,9 @@ private fun RenderImageOrCanvas(
 private fun TableCell(
     text: String,
     color: Color,
-    background: Color,
-    onClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
 ) {
-    Box(
-        modifier =
-            Modifier
-                .background(background)
-                .clickable(enabled = onClick != null, onClick = { onClick?.invoke() })
-                .padding(horizontal = 6.dp, vertical = 4.dp),
-    ) {
+    Box(modifier = modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
         BasicText(text = text, style = TextStyle(color = color))
     }
 }

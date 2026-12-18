@@ -23,6 +23,7 @@ import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertWidthIsEqualTo
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -31,6 +32,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -970,9 +972,116 @@ class LichWebUiRendererTest {
 
     @OptIn(ExperimentalTestApi::class)
     @Test
+    fun `table aligns cells across a row with multiline content and clicks the same row`() =
+        runComposeUiTest {
+            val events = mutableListOf<Event>()
+            val tree =
+                WebUiNode(
+                    cid = "table-1",
+                    type = "table",
+                    props =
+                        mapOf(
+                            "columns" to
+                                buildJsonArray {
+                                    add(JsonPrimitive("Name"))
+                                    add(JsonPrimitive("Level"))
+                                },
+                            "rows" to
+                                buildJsonArray {
+                                    add(
+                                        buildJsonArray {
+                                            add(JsonPrimitive("Long\nmultiline\ncell"))
+                                            add(JsonPrimitive("10"))
+                                        },
+                                    )
+                                    add(
+                                        buildJsonArray {
+                                            add(JsonPrimitive("Bob"))
+                                            add(JsonPrimitive("20"))
+                                        },
+                                    )
+                                },
+                            "selected_row" to JsonPrimitive(-1),
+                        ),
+                )
+            setContent {
+                Box(modifier = Modifier.size(width = 240.dp, height = 240.dp)) {
+                    LichWebUiNodeView(
+                        node = tree,
+                        onEvent = { cid, event, payload ->
+                            events.add(Event(cid, event, payload))
+                        },
+                    )
+                }
+            }
+
+            val row0Col0 =
+                onNodeWithText("Long\nmultiline\ncell", useUnmergedTree = true)
+                    .assertIsDisplayed()
+                    .fetchSemanticsNode()
+                    .boundsInRoot
+            val row0Col1 =
+                onNodeWithText("10", useUnmergedTree = true)
+                    .assertIsDisplayed()
+                    .fetchSemanticsNode()
+                    .boundsInRoot
+            val row1Col0 =
+                onNodeWithText("Bob", useUnmergedTree = true)
+                    .assertIsDisplayed()
+                    .fetchSemanticsNode()
+                    .boundsInRoot
+            val row1Col1 =
+                onNodeWithText("20", useUnmergedTree = true)
+                    .assertIsDisplayed()
+                    .fetchSemanticsNode()
+                    .boundsInRoot
+
+            assertTrue(
+                kotlin.math.abs(row0Col0.left - row1Col0.left) < 2f,
+                "first column should align across rows",
+            )
+            assertTrue(
+                kotlin.math.abs(row0Col1.left - row1Col1.left) < 2f,
+                "second column should align across rows",
+            )
+            assertTrue(
+                kotlin.math.abs(row1Col0.top - row1Col1.top) < 2f,
+                "cells in the same row should share a top edge even when a cell wraps",
+            )
+            assertTrue(
+                row1Col0.top >= row0Col0.bottom - 1f,
+                "second row should sit below the multiline row",
+            )
+
+            onNodeWithText("10", useUnmergedTree = true).performTouchInput { click() }
+            onNodeWithText("Bob", useUnmergedTree = true).performTouchInput { click() }
+            onNodeWithText("20", useUnmergedTree = true).performTouchInput { click() }
+
+            assertEquals(
+                listOf(
+                    Event("table-1", "select_row", JsonPrimitive(0)),
+                    Event("table-1", "select_row", JsonPrimitive(1)),
+                    Event("table-1", "select_row", JsonPrimitive(1)),
+                ),
+                events,
+            )
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
     fun `select and table in a row leave room for a following button`() =
         runComposeUiTest {
             val events = mutableListOf<Event>()
+            val longOption =
+                "This is a very long dropdown option that should wrap instead of pushing the following button out of the row"
+            val wideColumns = listOf("Name", "Level", "Guild", "Status")
+            val wideRow =
+                listOf(
+                    "A rather long character name",
+                    "Champion level one hundred",
+                    "Order of the Long Guild",
+                    "Somewhere far away",
+                )
             val tree =
                 WebUiNode(
                     type = "column",
@@ -989,8 +1098,8 @@ class LichWebUiRendererTest {
                                                 mapOf(
                                                     "options" to
                                                         buildJsonArray {
-                                                            add(JsonPrimitive("One"))
-                                                            add(JsonPrimitive("Two"))
+                                                            add(JsonPrimitive("Short"))
+                                                            add(JsonPrimitive(longOption))
                                                         },
                                                     "active" to JsonPrimitive(0),
                                                 ),
@@ -1013,15 +1122,13 @@ class LichWebUiRendererTest {
                                                 mapOf(
                                                     "columns" to
                                                         buildJsonArray {
-                                                            add(JsonPrimitive("Name"))
-                                                            add(JsonPrimitive("Level"))
+                                                            wideColumns.forEach { add(JsonPrimitive(it)) }
                                                         },
                                                     "rows" to
                                                         buildJsonArray {
                                                             add(
                                                                 buildJsonArray {
-                                                                    add(JsonPrimitive("Alice"))
-                                                                    add(JsonPrimitive("10"))
+                                                                    wideRow.forEach { add(JsonPrimitive(it)) }
                                                                 },
                                                             )
                                                             add(
@@ -1044,7 +1151,7 @@ class LichWebUiRendererTest {
                         ),
                 )
             setContent {
-                Box(modifier = Modifier.size(width = 320.dp, height = 240.dp)) {
+                Box(modifier = Modifier.size(width = 320.dp, height = 400.dp)) {
                     LichWebUiNodeView(
                         node = tree,
                         onEvent = { cid, event, payload ->
@@ -1054,13 +1161,15 @@ class LichWebUiRendererTest {
                 }
             }
 
+            onNodeWithText("Short").assertIsDisplayed().performClick()
+            onNodeWithText(longOption).assertIsDisplayed()
             val selectButton = onNodeWithText("After select").assertIsDisplayed()
             val tableButton = onNodeWithText("After table").assertIsDisplayed()
             assertTrue(selectButton.fetchSemanticsNode().boundsInRoot.width > 1f, "button after select should be visible")
             assertTrue(tableButton.fetchSemanticsNode().boundsInRoot.width > 1f, "button after table should be visible")
 
-            selectButton.performClick()
-            tableButton.performClick()
+            selectButton.performTouchInput { click() }
+            tableButton.performTouchInput { click() }
 
             assertEquals(
                 listOf(
