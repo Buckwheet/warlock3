@@ -4,6 +4,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PixelMap
@@ -12,6 +15,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertHeightIsEqualTo
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertWidthIsEqualTo
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasSetTextAction
@@ -478,6 +483,100 @@ class LichWebUiRendererTest {
             }
 
             onNodeWithText("Child text").assertIsDisplayed()
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `notebook renders only active tab content and dispatches select_tab`() =
+        runComposeUiTest {
+            val events = mutableListOf<Event>()
+            val tree =
+                WebUiNode(
+                    cid = "nb-1",
+                    type = "notebook",
+                    props =
+                        mapOf(
+                            "active_tab" to JsonPrimitive(0),
+                            "tab_labels" to
+                                buildJsonArray {
+                                    add(JsonPrimitive("First"))
+                                    add(JsonPrimitive("Second"))
+                                },
+                        ),
+                    children =
+                        listOf(
+                            WebUiNode(type = "text", props = mapOf("text" to JsonPrimitive("Tab zero content"))),
+                            WebUiNode(type = "text", props = mapOf("text" to JsonPrimitive("Tab one content"))),
+                        ),
+                )
+            setContent {
+                LichWebUiNodeView(
+                    node = tree,
+                    onEvent = { cid, event, payload ->
+                        events.add(Event(cid, event, payload))
+                    },
+                )
+            }
+
+            onNodeWithText("Tab zero content").assertIsDisplayed()
+            onNodeWithText("Tab one content").assertDoesNotExist()
+            onNodeWithText("First").assertIsDisplayed()
+            onNodeWithText("Second").assertIsDisplayed().performClick()
+
+            assertEquals(
+                listOf(Event("nb-1", "select_tab", JsonPrimitive(1))),
+                events,
+            )
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `switching notebook tab while field is focused does not focus incoming field`() =
+        runComposeUiTest {
+            var activeTab by mutableIntStateOf(0)
+
+            fun notebook(): WebUiNode =
+                WebUiNode(
+                    cid = "nb-1",
+                    type = "notebook",
+                    props =
+                        mapOf(
+                            "active_tab" to JsonPrimitive(activeTab),
+                            "tab_labels" to
+                                buildJsonArray {
+                                    add(JsonPrimitive("First"))
+                                    add(JsonPrimitive("Second"))
+                                },
+                        ),
+                    children =
+                        listOf(
+                            WebUiNode(
+                                cid = "inp-0",
+                                type = "input",
+                                props = mapOf("value" to JsonPrimitive("page zero")),
+                            ),
+                            WebUiNode(
+                                cid = "inp-1",
+                                type = "input",
+                                props = mapOf("value" to JsonPrimitive("page one")),
+                            ),
+                        ),
+                )
+            setContent {
+                LichWebUiNodeView(node = notebook(), onEvent = { _, _, _ -> })
+            }
+
+            onNode(hasSetTextAction() and hasText("page zero"))
+                .performClick()
+                .assertIsFocused()
+            mainClock.autoAdvance = false
+            activeTab = 1
+            mainClock.advanceTimeByFrame()
+            waitForIdle()
+
+            onNode(hasSetTextAction() and hasText("page one"))
+                .assertIsDisplayed()
+                .assertIsNotFocused()
         }
 
     private fun rgba(
