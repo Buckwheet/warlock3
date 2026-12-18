@@ -36,6 +36,7 @@ import kotlinx.coroutines.launch
 import org.jetbrains.jewel.ui.component.Text
 import warlockfe.warlock3.compose.AppContainer
 import warlockfe.warlock3.compose.MainScreenViewModels
+import warlockfe.warlock3.compose.desktop.theme.WarlockTitleBar
 import warlockfe.warlock3.compose.desktop.ui.DesktopMainScreen
 import warlockfe.warlock3.compose.desktop.ui.game.DesktopReconnectingDialog
 import warlockfe.warlock3.compose.desktop.ui.game.LeaderItem
