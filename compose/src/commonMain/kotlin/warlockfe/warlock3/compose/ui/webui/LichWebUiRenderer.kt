@@ -29,6 +29,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -113,11 +114,10 @@ private fun RenderNode(
         "grid" -> {
             val children = node.children
             val explicitTop = children.any { it.intProp("grid_top") != null }
-            val explicitLeft = children.any { it.intProp("grid_left") != null }
             val placements =
                 children.mapIndexed { index, child ->
                     val top = child.intProp("grid_top") ?: if (explicitTop) 0 else index
-                    val left = child.intProp("grid_left") ?: if (explicitLeft) 0 else index
+                    val left = child.intProp("grid_left") ?: 0
                     GridPlacement(
                         node = child,
                         order = index,
@@ -296,6 +296,7 @@ private fun RenderNode(
                         TextStyle(
                             color = if (enabled) colors.text else colors.mutedText,
                         ),
+                    cursorBrush = SolidColor(colors.accent),
                     modifier =
                         Modifier
                             .fillMaxWidth()

@@ -18,6 +18,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 
 data class LichWebUiColors(
@@ -88,7 +89,7 @@ internal fun WebUiVerticalScrollColumn(
         WebUiScrollbar(
             scrollState = scrollState,
             colors = colors,
-            modifier = Modifier.matchParentSize(),
+            modifier = Modifier.matchParentSize().testTag("webui-scrollbar"),
         )
     }
 }
@@ -104,12 +105,16 @@ private fun WebUiScrollbar(
         val viewport = size.height
         if (max <= 0 || viewport <= 0f) return@Canvas
         val trackWidth = 6.dp.toPx()
-        val margin = 2.dp.toPx()
+        val margin = 2.dp.toPx().coerceAtMost(viewport * 0.05f)
         val trackHeight = (viewport - margin * 2).coerceAtLeast(0f)
         if (trackHeight <= 0f) return@Canvas
         val trackLeft = size.width - trackWidth - margin
         val fraction = viewport / (viewport + max.toFloat())
-        val thumbHeight = (trackHeight * fraction).coerceAtLeast(24.dp.toPx()).coerceAtMost(trackHeight)
+        val minTravel = 2.dp.toPx().coerceAtMost(trackHeight * 0.25f)
+        val maxThumb = (trackHeight - minTravel).coerceAtLeast(0f)
+        if (maxThumb <= 0f) return@Canvas
+        val minThumb = 24.dp.toPx().coerceAtMost(maxThumb * 0.5f)
+        val thumbHeight = (trackHeight * fraction).coerceAtLeast(minThumb).coerceAtMost(maxThumb)
         val thumbTop =
             margin +
                 (trackHeight - thumbHeight) *

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -23,6 +24,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.JsonElement
+import warlockfe.warlock3.compose.util.LocalDarkTheme
 import warlockfe.warlock3.core.webui.LichWebUiConnectionState
 import warlockfe.warlock3.core.webui.WebUiPageDescriptor
 
@@ -33,13 +35,16 @@ fun LichWebUiDialog(
 ) {
     val state by controller.state.collectAsState()
     if (!state.isOpen) return
-    LichWebUiDialogContent(
-        state = state,
-        onSelectPage = controller::selectPage,
-        onEvent = controller::dispatchEvent,
-        onClose = controller::close,
-        modifier = modifier,
-    )
+    val colors = if (LocalDarkTheme.current) LichWebUiTheme.dark else LichWebUiTheme.light
+    CompositionLocalProvider(LocalLichWebUiColors provides colors) {
+        LichWebUiDialogContent(
+            state = state,
+            onSelectPage = controller::selectPage,
+            onEvent = controller::dispatchEvent,
+            onClose = controller::close,
+            modifier = modifier,
+        )
+    }
 }
 
 @Composable

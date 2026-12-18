@@ -468,10 +468,10 @@ class LichWebUiRendererTest {
                     type = "grid",
                     children =
                         listOf(
-                            gridText("row0-col1", left = 1, top = 0),
                             gridText("row1-col0", left = 0, top = 1),
-                            gridText("row0-col0", left = 0, top = 0),
+                            gridText("row0-col1", left = 1, top = 0),
                             gridText("row1-col1", left = 1, top = 1),
+                            gridText("row0-col0", left = 0, top = 0),
                         ),
                 )
             setContent {
@@ -572,10 +572,56 @@ class LichWebUiRendererTest {
             }
 
             waitForIdle()
+            val scrollbar = onAllNodesWithTag("webui-scrollbar")[0]
+            val beforeThumb = scrollbar.captureToImage().toPixelMap().scrollbarThumbRows()
             val bottom = onNodeWithText("Line 40")
             bottom.assertIsNotDisplayed()
             onNodeWithTag("webui-scrolled").performScrollToNode(hasText("Line 40"))
+            waitForIdle()
             bottom.assertIsDisplayed()
+            val afterThumb = scrollbar.captureToImage().toPixelMap().scrollbarThumbRows()
+            assertTrue(
+                afterThumb.first > beforeThumb.first,
+                "scrollbar thumb should move down as content scrolls (before=$beforeThumb after=$afterThumb)",
+            )
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `scrollbar thumb moves in a short scrolled viewport`() =
+        runComposeUiTest {
+            val tree =
+                WebUiNode(
+                    type = "scrolled",
+                    props = mapOf("height" to JsonPrimitive(24)),
+                    children =
+                        (1..40).map { line ->
+                            WebUiNode(
+                                type = "text",
+                                props = mapOf("text" to JsonPrimitive("Line $line")),
+                            )
+                        },
+                )
+            setContent {
+                Box(modifier = Modifier.size(width = 200.dp, height = 60.dp).background(Color.Black)) {
+                    LichWebUiNodeView(node = tree, onEvent = { _, _, _ -> })
+                }
+            }
+
+            waitForIdle()
+            val scrollbar = onNodeWithTag("webui-scrollbar")
+            val beforeThumb = scrollbar.captureToImage().toPixelMap().scrollbarThumbRows()
+            onNodeWithTag("webui-scrolled").performScrollToNode(hasText("Line 40"))
+            waitForIdle()
+            val afterThumb = scrollbar.captureToImage().toPixelMap().scrollbarThumbRows()
+            assertTrue(
+                afterThumb.first > beforeThumb.first,
+                "short viewport thumb should still have travel (before=$beforeThumb after=$afterThumb)",
+            )
+            assertTrue(
+                beforeThumb.last < 24 - 1 || afterThumb.last <= 24 - 1,
+                "thumb should stay inside the viewport",
+            )
         }
 
     @OptIn(ExperimentalTestApi::class)
@@ -593,7 +639,9 @@ class LichWebUiRendererTest {
                         ),
                 )
             setContent {
-                LichWebUiNodeView(node = tree, onEvent = { _, _, _ -> })
+                Box(modifier = Modifier.size(width = 300.dp, height = 200.dp)) {
+                    LichWebUiNodeView(node = tree, onEvent = { _, _, _ -> })
+                }
             }
 
             val first = onNodeWithText("first").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
@@ -601,6 +649,16 @@ class LichWebUiRendererTest {
             val third = onNodeWithText("third").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
             assertTrue(first.top < second.top, "fallback should stack children in order")
             assertTrue(second.top < third.top, "fallback should stack children in order")
+            assertTrue(kotlin.math.abs(first.left - second.left) < 2f, "fallback should share one full-width column")
+            assertTrue(kotlin.math.abs(second.left - third.left) < 2f, "fallback should share one full-width column")
+            assertTrue(
+                first.right - first.left > 250f,
+                "fallback children should use the full available width rather than one column each",
+            )
+            assertTrue(
+                kotlin.math.abs(second.right - third.right) < 2f,
+                "fallback children should share the same right edge",
+            )
         }
 
     @OptIn(ExperimentalTestApi::class)
@@ -762,6 +820,16 @@ class LichWebUiRendererTest {
     ): Boolean {
         val pixel = this[x, y]
         return pixel.alpha > 0.5f && (pixel.red < 0.9f || pixel.green < 0.9f || pixel.blue < 0.9f)
+    }
+
+    private fun PixelMap.scrollbarThumbRows(): IntRange {
+        val columns = (width - 12).coerceAtLeast(0) until width
+        val rows =
+            (0 until height).filter { y ->
+                columns.any { x -> this[x, y].red > 0.3f }
+            }
+        assertTrue(rows.isNotEmpty(), "scrollbar thumb should be drawn")
+        return rows.first()..rows.last()
     }
 
     private fun assertBorderDrawn(pixels: PixelMap) {
