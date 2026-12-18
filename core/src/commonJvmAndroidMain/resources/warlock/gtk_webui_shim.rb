@@ -1679,14 +1679,94 @@ unless defined?(Gtk)
     class Notebook < Container
       def initialize(*_args)
         super()
+        @tab_labels = []
+        @current_page = 0
       end
 
-      def append_page(child, _tab_label = nil)
+      def add(child)
+        result = super
+        @tab_labels << '' while @tab_labels.size < @children.size
+        result
+      end
+
+      def append_page(child, tab_label = nil)
         add(child)
+        @tab_labels[@children.size - 1] = notebook_tab_label_text(tab_label) unless @children.empty?
+        notify_tree_changed
+        self
       end
 
-      def node_type
-        'column'
+      def attach_tab_label(text)
+        return self if @children.empty?
+        @tab_labels[@children.size - 1] = text.to_s
+        notify_tree_changed
+        self
+      end
+
+      def page
+        @current_page
+      end
+      alias current_page page
+
+      def page=(value)
+        set_page(value)
+      end
+
+      def set_page(value)
+        index = clamp_page(value)
+        return self if index == @current_page
+        @current_page = index
+        notify_tree_changed
+        self
+      end
+
+      def remove_child(child)
+        index = @children.index(child)
+        super
+        @tab_labels.delete_at(index) if index
+      end
+
+      def handle_webui_event(event, payload, submission)
+        if event == 'select_tab'
+          return true if @children.empty?
+          @current_page = clamp_page(payload)
+          emit('switch-page', @current_page)
+          notify_tree_changed
+          true
+        else
+          super
+        end
+      end
+
+      def to_webui_node
+        {
+          cid: @cid,
+          type: 'notebook',
+          props: {
+            'active_tab' => clamp_page(@current_page),
+            'tab_labels' => @tab_labels.map(&:to_s),
+          },
+          children: @children.map(&:to_webui_node),
+        }
+      end
+
+      private
+
+      def clamp_page(value)
+        return 0 if @children.empty?
+        index = value.respond_to?(:to_i) ? value.to_i : value.to_s.to_i
+        index.clamp(0, @children.size - 1)
+      end
+
+      def notebook_tab_label_text(tab_label)
+        return '' if tab_label.nil?
+        if tab_label.respond_to?(:text)
+          tab_label.text.to_s
+        elsif tab_label.respond_to?(:label)
+          tab_label.label.to_s
+        else
+          tab_label.to_s
+        end
       end
     end
 
@@ -2893,11 +2973,35 @@ unless defined?(Gtk)
           when 'signal'
             @pending_signals << [object, child.attributes['name'], child.attributes['handler']]
           when 'child'
-            child.elements.each('object') { |nested| build_object(nested, object) }
+            if child.attributes['type'] == 'tab' && object.respond_to?(:attach_tab_label)
+              label = nil
+              child.elements.each('object') do |nested|
+                built = build_object(nested, nil)
+                label ||= built
+              end
+              object.attach_tab_label(extract_tab_label_text(label))
+            else
+              child.elements.each('object') { |nested| build_object(nested, object) }
+            end
           end
         end
         parent.add(object) if parent && parent.respond_to?(:add)
         object
+      end
+
+      def extract_tab_label_text(object)
+        return '' if object.nil?
+        return object.text.to_s if object.respond_to?(:text)
+        if object.respond_to?(:each_child_widget)
+          found = nil
+          object.each_child_widget do |child|
+            next if found
+            text = extract_tab_label_text(child)
+            found = text unless text.empty?
+          end
+          return found unless found.nil?
+        end
+        object.respond_to?(:label) ? object.label.to_s : ''
       end
 
       def resolve_class(name)

@@ -5,6 +5,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
@@ -48,6 +50,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.floatOrNull
+import kotlinx.serialization.json.intOrNull
 import warlockfe.warlock3.core.webui.WebUiNode
 import kotlin.math.PI
 import kotlin.math.abs
@@ -202,6 +205,52 @@ private fun RenderNode(
 
         "image", "canvas" -> {
             RenderImageOrCanvas(node = node, onEvent = onEvent, modifier = modifier)
+        }
+
+        "notebook" -> {
+            val children = node.children
+            val activeIndex =
+                if (children.isEmpty()) {
+                    -1
+                } else {
+                    (node.intProp("active_tab") ?: 0).coerceIn(0, children.size - 1)
+                }
+            val tabLabels = node.stringListProp("tab_labels")
+            Column(
+                modifier = modifier,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (children.isNotEmpty()) {
+                    Row(
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        children.indices.forEach { index ->
+                            val label =
+                                tabLabels.getOrNull(index)?.takeIf { it.isNotBlank() }
+                                    ?: "Tab ${index + 1}"
+                            val active = index == activeIndex
+                            Box(
+                                modifier =
+                                    Modifier
+                                        .background(if (active) Color.Gray else Color.Transparent)
+                                        .clickable(role = Role.Tab) {
+                                            onEvent(node.cid, "select_tab", JsonPrimitive(index))
+                                        }.padding(horizontal = 8.dp, vertical = 4.dp),
+                            ) {
+                                BasicText(text = label)
+                            }
+                        }
+                    }
+                }
+                if (activeIndex in children.indices) {
+                    RenderNode(node = children[activeIndex], onEvent = onEvent)
+                }
+            }
         }
 
         "menu" -> {
@@ -607,4 +656,11 @@ private fun WebUiNode.stringProp(key: String): String? = (props[key] as? JsonPri
 
 private fun WebUiNode.booleanProp(key: String): Boolean? = (props[key] as? JsonPrimitive)?.booleanOrNull
 
+private fun WebUiNode.intProp(key: String): Int? = (props[key] as? JsonPrimitive)?.intOrNull
+
 private fun WebUiNode.numberProp(key: String): Float? = (props[key] as? JsonPrimitive)?.floatOrNull
+
+private fun WebUiNode.stringListProp(key: String): List<String> =
+    (props[key] as? JsonArray)?.mapNotNull { element ->
+        (element as? JsonPrimitive)?.contentOrNull
+    } ?: emptyList()

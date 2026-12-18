@@ -480,6 +480,50 @@ class LichWebUiRendererTest {
             onNodeWithText("Child text").assertIsDisplayed()
         }
 
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `notebook renders only active tab content and dispatches select_tab`() =
+        runComposeUiTest {
+            val events = mutableListOf<Event>()
+            val tree =
+                WebUiNode(
+                    cid = "nb-1",
+                    type = "notebook",
+                    props =
+                        mapOf(
+                            "active_tab" to JsonPrimitive(0),
+                            "tab_labels" to
+                                buildJsonArray {
+                                    add(JsonPrimitive("First"))
+                                    add(JsonPrimitive("Second"))
+                                },
+                        ),
+                    children =
+                        listOf(
+                            WebUiNode(type = "text", props = mapOf("text" to JsonPrimitive("Tab zero content"))),
+                            WebUiNode(type = "text", props = mapOf("text" to JsonPrimitive("Tab one content"))),
+                        ),
+                )
+            setContent {
+                LichWebUiNodeView(
+                    node = tree,
+                    onEvent = { cid, event, payload ->
+                        events.add(Event(cid, event, payload))
+                    },
+                )
+            }
+
+            onNodeWithText("Tab zero content").assertIsDisplayed()
+            onNodeWithText("Tab one content").assertDoesNotExist()
+            onNodeWithText("First").assertIsDisplayed()
+            onNodeWithText("Second").assertIsDisplayed().performClick()
+
+            assertEquals(
+                listOf(Event("nb-1", "select_tab", JsonPrimitive(1))),
+                events,
+            )
+        }
+
     private fun rgba(
         red: Float,
         green: Float,

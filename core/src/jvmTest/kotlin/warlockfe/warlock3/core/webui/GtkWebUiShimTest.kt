@@ -241,6 +241,73 @@ class GtkWebUiShimTest {
         )
     }
 
+    @Test
+    fun rubyShimNotebookEmitsTabsAndSelectTabUpdatesActivePage() {
+        runRubyShimScript(
+            """
+            load ARGV[0]
+            failures = []
+            check = ->(name, ok) { failures << name unless ok }
+
+            notebook = Gtk::Notebook.new
+            notebook.append_page(Gtk::Label.new('First page'), Gtk::Label.new('One'))
+            notebook.append_page(Gtk::Label.new('Second page'), 'Two')
+            node = notebook.to_webui_node
+            check.call('type notebook', node[:type] == 'notebook')
+            check.call('tab labels', node[:props]['tab_labels'] == ['One', 'Two'])
+            check.call('active tab defaults to 0', node[:props]['active_tab'] == 0)
+            check.call('children preserved', node[:children].size == 2)
+
+            switched = []
+            notebook.signal_connect('switch-page') { |index| switched << index }
+            check.call('select_tab handled', notebook.handle_webui_event('select_tab', 1, nil) == true)
+            check.call('active tab updated', notebook.to_webui_node[:props]['active_tab'] == 1)
+            check.call('switch-page emitted', switched == [1])
+
+            notebook.handle_webui_event('select_tab', 99, nil)
+            check.call('select_tab clamps high', notebook.to_webui_node[:props]['active_tab'] == 1)
+            notebook.handle_webui_event('select_tab', -5, nil)
+            check.call('select_tab clamps low', notebook.to_webui_node[:props]['active_tab'] == 0)
+            check.call('switch-page emitted again', switched == [1, 1, 0])
+
+            builder = Gtk::Builder.new
+            builder.add_from_string(<<~XML)
+              <interface>
+                <object class="GtkNotebook" id="built">
+                  <child>
+                    <object class="GtkLabel" id="page1">
+                      <property name="label">Page One</property>
+                    </object>
+                  </child>
+                  <child type="tab">
+                    <object class="GtkLabel" id="tab1">
+                      <property name="label">Builder Tab</property>
+                    </object>
+                  </child>
+                  <child>
+                    <object class="GtkLabel" id="page2">
+                      <property name="label">Page Two</property>
+                    </object>
+                  </child>
+                  <child type="tab">
+                    <object class="GtkLabel" id="tab2">
+                      <property name="label">Second Tab</property>
+                    </object>
+                  </child>
+                </object>
+              </interface>
+            XML
+            built = builder['built'].to_webui_node
+            check.call('builder type notebook', built[:type] == 'notebook')
+            check.call('builder labels', built[:props]['tab_labels'] == ['Builder Tab', 'Second Tab'])
+            check.call('builder excludes tab labels from pages', built[:children].size == 2)
+
+            abort("FAILED: #{failures.join(', ')}") unless failures.empty?
+            puts 'OK'
+            """.trimIndent(),
+        )
+    }
+
     private fun runRubyShimScript(script: String) {
         val probe =
             try {
