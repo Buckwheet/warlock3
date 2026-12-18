@@ -4,12 +4,10 @@ import java.nio.file.Files
 import java.nio.file.Path
 
 object GtkWebUiShim {
-    const val WEBUI_URL_PREFIX = "WARLOCK_WEBUI_URL="
+    const val WEBUI_URL_PREFIX = LichWebUiUrl.WEBUI_URL_PREFIX
 
     private const val SHIM_RESOURCE_PATH = "/warlock/gtk_webui_shim.rb"
     private const val SHIM_FILE_NAME = "gtk_webui_shim.rb"
-    private val loopbackUrl =
-        Regex("""^ws://(?:127\.0\.0\.1|localhost):[0-9]+(?:/[^\s]*)?$""")
 
     fun extractShimTo(directory: Path): Path {
         val resource =
@@ -25,10 +23,5 @@ object GtkWebUiShim {
         return target
     }
 
-    fun parseWebUiUrl(line: String): String? {
-        if (!line.startsWith(WEBUI_URL_PREFIX)) return null
-        val url = line.removePrefix(WEBUI_URL_PREFIX).trim()
-        if (!loopbackUrl.matches(url)) return null
-        return url
-    }
+    fun parseWebUiUrl(line: String): String? = LichWebUiUrl.parse(line)
 }

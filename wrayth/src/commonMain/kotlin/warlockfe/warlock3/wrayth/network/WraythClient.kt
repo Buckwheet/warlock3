@@ -73,6 +73,7 @@ import warlockfe.warlock3.core.text.WarlockStyle
 import warlockfe.warlock3.core.text.isBlank
 import warlockfe.warlock3.core.util.getIgnoringCase
 import warlockfe.warlock3.core.util.replaceOrAdd
+import warlockfe.warlock3.core.webui.LichWebUiUrl
 import warlockfe.warlock3.core.window.ClientBackgroundImage
 import warlockfe.warlock3.core.window.TextStream
 import warlockfe.warlock3.core.window.WindowInfo
@@ -354,6 +355,9 @@ class WraythClient(
 
     private val _disconnected = MutableStateFlow(false)
     override val disconnected = _disconnected.asStateFlow()
+
+    private val _webUiUrl = MutableStateFlow<String?>(null)
+    override val webUiUrl = _webUiUrl.asStateFlow()
     private val closeClaimed = MutableStateFlow(false)
 
     // Set by our own teardown, never by a peer EOF: already-queued stalls still drain on EOF.
@@ -1598,9 +1602,11 @@ class WraythClient(
 
     fun setProxy(proxy: WarlockProxy) {
         this.proxy = proxy
+        _webUiUrl.value = null
         proxy.stdOut
             .onEach {
                 logger.d { "Proxy output: $it" }
+                LichWebUiUrl.parse(it)?.let { url -> _webUiUrl.value = url }
                 scriptDebug(it)
             }.catch {
                 logger.e(it) { "Error reading stdout" }

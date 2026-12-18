@@ -29,6 +29,8 @@ class ConnectToGameUseCase(
     private val dirs: WarlockDirs,
     private val ioDispatcher: CoroutineDispatcher,
     private val selectorManager: SelectorManager,
+    // Supplies the extracted Lich GTK-to-WebUI shim path for `ruby -r` when a proxy disables GTK.
+    private val gtkWebUiShimPath: (() -> String?)? = null,
 ) {
     private val logger = Logger.withTag("ConnectToGameUseCase")
 
@@ -51,6 +53,17 @@ class ConnectToGameUseCase(
                         "{host}" to credentials.host,
                         "{port}" to credentials.port.toString(),
                     )
+                val gtkShimPath =
+                    if (proxySettings.disableGtk && proxySettings.launchCommand != null) {
+                        try {
+                            gtkWebUiShimPath?.invoke()
+                        } catch (e: Exception) {
+                            logger.e(e) { "Could not extract the Lich WebUI shim" }
+                            null
+                        }
+                    } else {
+                        null
+                    }
                 val proxyCommand =
                     proxySettings.launchCommand?.let {
                         formatProxyLaunchCommand(
@@ -59,6 +72,7 @@ class ConnectToGameUseCase(
                             host = credentials.host,
                             port = credentials.port,
                             disableGtk = proxySettings.disableGtk,
+                            gtkShimPath = gtkShimPath,
                         )
                     }
                 target =
@@ -166,9 +180,13 @@ class ConnectToGameUseCase(
 
 private val NO_GUI_FLAG = Regex("(?i)(?:^|\\s)--no-(?:gtk|gui)(?:\\s|$)")
 
+private val RUBY_EXECUTABLE_SUFFIXES = listOf("ruby", "ruby.exe", "rubyw", "rubyw.exe")
+
 /**
  * Builds the proxy launch command from [template]: substitutes `{home}`, `{host}` and `{port}`, and
- * appends `--no-gtk` when [disableGtk] is set unless the command already disables its GUI.
+ * appends `--no-gtk` when [disableGtk] is set unless the command already disables its GUI. When a
+ * [gtkShimPath] is supplied and the command launches a Ruby interpreter, `-r <shim>` is inserted
+ * right after the interpreter so Lich loads the GTK-to-WebUI shim.
  */
 internal fun formatProxyLaunchCommand(
     template: String,
@@ -176,6 +194,7 @@ internal fun formatProxyLaunchCommand(
     host: String,
     port: Int,
     disableGtk: Boolean,
+    gtkShimPath: String? = null,
 ): String {
     val command =
         template.substitute(
@@ -185,8 +204,43 @@ internal fun formatProxyLaunchCommand(
                 "{port}" to port.toString(),
             ),
         )
-    if (!disableGtk || NO_GUI_FLAG.containsMatchIn(command)) return command
-    return "$command --no-gtk"
+    if (!disableGtk) return command
+    val withShim =
+        if (!gtkShimPath.isNullOrBlank()) injectGtkShim(command, gtkShimPath) else command
+    if (NO_GUI_FLAG.containsMatchIn(withShim)) return withShim
+    return "$withShim --no-gtk"
+}
+
+private fun injectGtkShim(
+    command: String,
+    gtkShimPath: String,
+): String {
+    val tokenEnd = firstTokenEnd(command) ?: return command
+    val rawToken = command.substring(0, tokenEnd).trim()
+    val executable = rawToken.removeSurrounding("\"").lowercase()
+    if (RUBY_EXECUTABLE_SUFFIXES.none { executable.endsWith(it) }) return command
+    val shimArg = if (gtkShimPath.any { it.isWhitespace() }) "-r \"$gtkShimPath\"" else "-r $gtkShimPath"
+    return command.substring(0, tokenEnd) + " " + shimArg + command.substring(tokenEnd)
+}
+
+private fun firstTokenEnd(command: String): Int? {
+    var i = 0
+    while (i < command.length && command[i].isWhitespace()) i++
+    if (i >= command.length) return null
+    if (command[i] == '"') {
+        i++
+        while (i < command.length) {
+            if (command[i] == '\\' && i + 1 < command.length) {
+                i += 2
+                continue
+            }
+            if (command[i] == '"') return i + 1
+            i++
+        }
+        return null
+    }
+    while (i < command.length && !command[i].isWhitespace()) i++
+    return i
 }
 
 private fun String.substitute(substitutions: Map<String, String>): String {

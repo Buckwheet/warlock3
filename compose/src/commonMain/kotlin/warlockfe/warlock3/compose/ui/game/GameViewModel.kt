@@ -276,6 +276,10 @@ class GameViewModel(
     /** Where the docking bridge saves and loads the character's window arrangement. */
     internal val dockLayout = DockLayoutStore(client.characterId, characterSettingsRepository)
 
+    // The connection's web UI endpoint announced by a Lich proxy, if one is running.
+    val webUiUrl: StateFlow<String?>
+        get() = client.webUiUrl
+
     // The connected character's id, used by the settings dialog to decide whether its live window
     // info (titles, hidden-window list) applies to the character being edited.
     val connectedCharacterId: StateFlow<String?> get() = client.characterId

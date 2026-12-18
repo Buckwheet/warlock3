@@ -1,6 +1,8 @@
 package warlockfe.warlock3.app
 
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -11,7 +13,9 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.ViewModelStoreProvider
 import dev.nucleusframework.window.DecoratedWindowScope
 import io.github.vinceglb.filekit.PlatformFile
@@ -34,12 +38,16 @@ import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.shim.WarlockAlertDialog
 import warlockfe.warlock3.compose.shim.WarlockButton
+import warlockfe.warlock3.compose.shim.WarlockDialog
 import warlockfe.warlock3.compose.ui.settings.SettingsPage
 import warlockfe.warlock3.compose.ui.settings.WindowSettingsLiveContext
+import warlockfe.warlock3.compose.ui.webui.LichWebUiDialog
+import warlockfe.warlock3.compose.ui.webui.LichWebUiDialogController
 import warlockfe.warlock3.compose.util.createPlatformDialogSettings
 import warlockfe.warlock3.core.client.GameCharacter
 import warlockfe.warlock3.core.prefs.export.WarlockExportFile
 import warlockfe.warlock3.core.sge.SgeSettings
+import warlockfe.warlock3.core.webui.LichWebUiClient
 
 @Composable
 internal fun FrameTimingEffect(
@@ -207,6 +215,24 @@ internal fun DecoratedWindowScope.WarlockApp(
     val disconnected by disconnectedFlow.collectAsState()
     val reconnectingFlow = remember(gameViewModel) { gameViewModel?.reconnecting ?: MutableStateFlow(false) }
     val reconnecting by reconnectingFlow.collectAsState()
+    val webUiUrlFlow = remember(gameViewModel) { gameViewModel?.webUiUrl ?: MutableStateFlow(null) }
+    val webUiUrl by webUiUrlFlow.collectAsState()
+    val lichWebUiController =
+        remember(appContainer, gameViewModel) {
+            LichWebUiDialogController(
+                client = LichWebUiClient(appContainer.mudMobileHttpClient),
+                scope = scope,
+            )
+        }
+    LaunchedEffect(lichWebUiController, webUiUrl) {
+        webUiUrl?.let { lichWebUiController.open(it) }
+    }
+    DisposableEffect(lichWebUiController) {
+        onDispose {
+            if (lichWebUiController.state.value.isOpen) lichWebUiController.close()
+        }
+    }
+    val lichWebUiDialogState by lichWebUiController.state.collectAsState()
     val scriptFilePickerLauncher =
         rememberFilePickerLauncher(
             dialogSettings = FileKitDialogSettings.createPlatformDialogSettings("Run script"),
@@ -384,6 +410,19 @@ internal fun DecoratedWindowScope.WarlockApp(
     }
     if (reconnecting) {
         DesktopReconnectingDialog(onGoToDashboard = goToDashboard)
+    }
+    if (lichWebUiDialogState.isOpen) {
+        WarlockDialog(
+            title = "Lich WebUI",
+            onCloseRequest = lichWebUiController::close,
+            width = 720.dp,
+            height = 520.dp,
+        ) {
+            LichWebUiDialog(
+                controller = lichWebUiController,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
     }
 
     if (content != null) {
