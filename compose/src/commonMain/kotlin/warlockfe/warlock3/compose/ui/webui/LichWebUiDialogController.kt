@@ -47,6 +47,7 @@ class LichWebUiDialogController(
     private data class ControllerState(
         val sessionId: Long = 0L,
         val handshakeReady: Boolean = false,
+        val disposed: Boolean = false,
         val dialog: LichWebUiDialogState = LichWebUiDialogState(),
     )
 
@@ -91,17 +92,22 @@ class LichWebUiDialogController(
     fun open(url: String) {
         val next =
             controllerState.updateAndGet { current ->
-                current.copy(
-                    sessionId = current.sessionId + 1,
-                    handshakeReady = false,
-                    dialog =
-                        current.dialog.copy(
-                            isOpen = true,
-                            url = url,
-                            selectedPageAddress = null,
-                        ),
-                )
+                if (current.disposed) {
+                    current
+                } else {
+                    current.copy(
+                        sessionId = current.sessionId + 1,
+                        handshakeReady = false,
+                        dialog =
+                            current.dialog.copy(
+                                isOpen = true,
+                                url = url,
+                                selectedPageAddress = null,
+                            ),
+                    )
+                }
             }
+        if (next.disposed) return
         val currentSession = next.sessionId
         observerJob?.cancel()
         observerJob = null
@@ -202,12 +208,17 @@ class LichWebUiDialogController(
         }
     }
 
-    fun close() {
+    fun close() = closeInternal(markDisposed = false)
+
+    fun dispose() = closeInternal(markDisposed = true)
+
+    private fun closeInternal(markDisposed: Boolean) {
         val closing =
             controllerState.updateAndGet { current ->
                 current.copy(
                     sessionId = current.sessionId + 1,
                     handshakeReady = false,
+                    disposed = current.disposed || markDisposed,
                     dialog =
                         current.dialog.copy(
                             isOpen = false,

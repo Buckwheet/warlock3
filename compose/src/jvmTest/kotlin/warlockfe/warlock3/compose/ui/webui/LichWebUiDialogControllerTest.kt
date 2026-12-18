@@ -709,6 +709,37 @@ class LichWebUiDialogControllerTest {
             }
         }
 
+    @Test
+    fun `dispose closes controller and ignores subsequent open calls`() =
+        runBlocking {
+            val fake = FakeTransport()
+            var openCalls = 0
+            val client =
+                LichWebUiClient {
+                    openCalls++
+                    fake
+                }
+            val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val controller = LichWebUiDialogController(client, controllerScope)
+            try {
+                controller.open("ws://dispose-first")
+                fake.emit(helloJson(pages = emptyList()))
+                controller.awaitState { it.connectionState is LichWebUiConnectionState.Connected }
+                assertEquals(1, openCalls)
+
+                controller.dispose()
+                fake.awaitClosed()
+                controller.awaitState { it.connectionState is LichWebUiConnectionState.Disconnected }
+                assertFalse(controller.state.value.isOpen)
+
+                controller.open("ws://dispose-second")
+                assertFalse(controller.state.value.isOpen)
+                assertEquals(1, openCalls)
+            } finally {
+                controllerScope.cancel()
+            }
+        }
+
     private fun helloJson(pages: List<String>): String {
         val encoded =
             pages.joinToString(",") { address ->

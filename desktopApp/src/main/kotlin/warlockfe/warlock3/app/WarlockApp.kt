@@ -48,6 +48,7 @@ import warlockfe.warlock3.core.client.GameCharacter
 import warlockfe.warlock3.core.prefs.export.WarlockExportFile
 import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.webui.LichWebUiClient
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
 internal fun FrameTimingEffect(
@@ -226,6 +227,7 @@ internal fun DecoratedWindowScope.WarlockApp(
                 scope = scope,
             )
         }
+    val controllerDisposed = remember(lichWebUiController) { AtomicBoolean(false) }
     var liveWebUiUrl by remember(lichWebUiController) { mutableStateOf<String?>(null) }
     // Collect the replacement client's flow directly in the effect that owns its controller: collectAsState
     // can still hold the previous client's URL when the tab's game (and controller) is replaced.
@@ -246,7 +248,8 @@ internal fun DecoratedWindowScope.WarlockApp(
     }
     DisposableEffect(lichWebUiController) {
         onDispose {
-            if (lichWebUiController.state.value.isOpen) lichWebUiController.close()
+            controllerDisposed.set(true)
+            lichWebUiController.dispose()
         }
     }
     val lichWebUiDialogState by lichWebUiController.state.collectAsState()
@@ -302,10 +305,16 @@ internal fun DecoratedWindowScope.WarlockApp(
                 showWebUi =
                     liveWebUiUrl?.takeUnless { lichWebUiDialogState.isOpen }?.let {
                         {
-                            // The menu can outlive the endpoint it was built for: read the live
-                            // client's URL at click time so a cleared endpoint is never reopened.
-                            val url = gameViewModel?.webUiUrl?.value
-                            if (url != null && !lichWebUiController.state.value.isOpen) {
+                            // The menu can outlive both this controller and the client it was built
+                            // for: ignore clicks once the controller is disposed or replaced on the tab.
+                            val activeViewModel = (gameState.screen as? GameScreen.ConnectedGameState)?.viewModel
+                            val url = activeViewModel?.webUiUrl?.value
+                            if (!controllerDisposed.get() &&
+                                activeViewModel != null &&
+                                activeViewModel === gameViewModel &&
+                                url != null &&
+                                !lichWebUiController.state.value.isOpen
+                            ) {
                                 lichWebUiController.open(url)
                             }
                         }
