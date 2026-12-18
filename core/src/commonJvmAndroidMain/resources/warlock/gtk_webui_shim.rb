@@ -1513,7 +1513,7 @@ unless defined?(Gtk)
       end
 
       def node_children
-        @children.map(&:to_webui_node)
+        @children.select { |c| c.respond_to?(:to_webui_node) }.map(&:to_webui_node)
       end
 
       def add(child)
@@ -2324,7 +2324,14 @@ unless defined?(Gtk)
       end
 
       def active=(index)
-        index = index.to_i
+        index =
+          if index == false
+            0
+          elsif index == true
+            1
+          else
+            index.to_i
+          end
         if index >= 0 && index < @items.length
           @active = index
           @active_text = @items[index]
@@ -2445,7 +2452,7 @@ unless defined?(Gtk)
     end
 
     class TreeSelection
-      def initialize(tree_view)
+      def initialize(tree_view = nil)
         @tree_view = tree_view
       end
 
@@ -2498,7 +2505,7 @@ unless defined?(Gtk)
       end
 
       def node_props
-        rows = @model ? @model.rows : []
+        rows = @model && @model.respond_to?(:rows) ? @model.rows : []
         {
           'columns' => @columns.map { |column| column.title.to_s },
           'rows' => rows.map { |row| row.map(&:to_s) },
@@ -3225,6 +3232,11 @@ unless defined?(Gtk)
         when 'ComboBox' then ComboBox
         when 'ComboBoxText' then ComboBoxText
         when 'TreeView' then TreeView
+        when 'ListStore' then ListStore
+        when 'TreeViewColumn' then TreeViewColumn
+        when 'TreeSelection' then TreeSelection
+        when 'Expander' then Expander
+        when 'Adjustment' then Adjustment
         when 'Expander' then Expander
         when 'Image' then Image
         when 'Layout' then Layout
