@@ -713,8 +713,18 @@ class LuaScriptInstanceTest {
 
     @Test
     fun loadStillRunsTextChunks() {
-        val client = runScript("""echo(tostring(load("return 1 + 2")()))""")
-        assertContains(client.printedText(), "3")
+        val client =
+            runScript(
+                """
+                textGlobal = 41
+                local sum = load("return 1 + 2")()
+                local fromGlobal = load("return textGlobal + 1")()
+                local fromEnv = load("return x + 1", "=chunk", "t", { x = 6 })()
+                local explicitNil = load("return textGlobal", "=chunk", "t", nil)
+                echo(tostring(sum) .. "," .. tostring(fromGlobal) .. "," .. tostring(fromEnv) .. "," .. tostring(pcall(explicitNil)))
+                """.trimIndent(),
+            )
+        assertContains(client.printedText(), "3,42,7,false")
         assertFalse(client.printedText().any { it.contains("Script error") }, client.printedText().toString())
     }
 
@@ -723,12 +733,43 @@ class LuaScriptInstanceTest {
         val client =
             runScript(
                 """
-                local explicit = load("\27LuaQ\0\1\4\8\0", "bin", "b")
-                local defaultMode = load("\27LuaQ\0\1\4\8\0", "bin")
-                echo(tostring(explicit) .. "," .. tostring(defaultMode))
+                local dumped = string.dump(function() return 42 end)
+                local explicit, explicitMessage = load(dumped, "bin", "b")
+                local omitted, omittedMessage = load(dumped, "bin")
+                local text, textMessage = load(dumped, "bin", "t")
+                echo(tostring(explicit) .. "," .. tostring(omitted) .. "," .. tostring(text))
+                echo(tostring(explicitMessage) .. "|" .. tostring(omittedMessage) .. "|" .. tostring(textMessage))
                 """.trimIndent(),
             )
-        assertContains(client.printedText(), "nil,nil")
+        assertContains(client.printedText(), "nil,nil,nil")
+        assertContains(
+            client.printedText(),
+            "binary bytecode loading is disabled|binary bytecode loading is disabled|binary bytecode loading is disabled",
+        )
+        assertFalse(client.printedText().any { it.contains("Script error") }, client.printedText().toString())
+    }
+
+    @Test
+    fun gmcpDispatchSurvivesTheScriptReassigningLoad() {
+        val client = FakeScriptableClient()
+        val instance =
+            createInlineInstance(
+                """
+                onGmcp("Char.Vitals", function(data, name)
+                    echo(name .. " hp=" .. data.hp)
+                end)
+                load = function() error("reassigned load") end
+                echo("registered")
+                """.trimIndent(),
+            )
+        runBlocking {
+            instance.start(client, "", onStop = {}, commandHandler = { client.sendCommand(it) })
+            client.emitUntil(ClientGmcpEvent("Char.Vitals", """{"hp":10}""")) {
+                client.printedText().contains("Char.Vitals hp=10")
+            }
+            client.disconnected.value = true
+            instance.awaitStopped(10.seconds)
+        }
         assertFalse(client.printedText().any { it.contains("Script error") }, client.printedText().toString())
     }
 
