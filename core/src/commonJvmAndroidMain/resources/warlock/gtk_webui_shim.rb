@@ -722,6 +722,8 @@ unless defined?(Gtk)
     end
   end
 
+  HAVE_GTK = true unless defined?(HAVE_GTK)
+
   module Gtk
     module Version
       MAJOR = 3

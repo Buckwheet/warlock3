@@ -1,6 +1,7 @@
 package warlockfe.warlock3.app
 
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -13,6 +14,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.dp
@@ -31,6 +33,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import org.jetbrains.jewel.ui.component.Text
 import warlockfe.warlock3.compose.AppContainer
 import warlockfe.warlock3.compose.MainScreenViewModels
 import warlockfe.warlock3.compose.desktop.ui.DesktopMainScreen
@@ -465,6 +468,12 @@ internal fun DecoratedWindowScope.WarlockApp(
                 onCloseRequest = lichWebUiController::close,
                 state = webUiWindowState,
             ) {
+                WarlockTitleBar {
+                    Text(
+                        text = "Lich WebUI",
+                        modifier = Modifier.align(Alignment.Start).padding(start = 12.dp),
+                    )
+                }
                 dialogContent()
             }
         }
