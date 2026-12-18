@@ -712,6 +712,42 @@ class LuaScriptInstanceTest {
     }
 
     @Test
+    fun loadStillRunsTextChunks() {
+        val client = runScript("""echo(tostring(load("return 1 + 2")()))""")
+        assertContains(client.printedText(), "3")
+        assertFalse(client.printedText().any { it.contains("Script error") }, client.printedText().toString())
+    }
+
+    @Test
+    fun loadRejectsBinaryBytecode() {
+        val client =
+            runScript(
+                """
+                local explicit = load("\27LuaQ\0\1\4\8\0", "bin", "b")
+                local defaultMode = load("\27LuaQ\0\1\4\8\0", "bin")
+                echo(tostring(explicit) .. "," .. tostring(defaultMode))
+                """.trimIndent(),
+            )
+        assertContains(client.printedText(), "nil,nil")
+        assertFalse(client.printedText().any { it.contains("Script error") }, client.printedText().toString())
+    }
+
+    @Test
+    fun loadRejectsModesThatAllowBytecode() {
+        val client =
+            runScript(
+                """
+                local bt = load("return 1", "t", "bt")
+                local b = load("return 1", "t", "b")
+                local t = load("return 1", "t", "t")
+                echo(tostring(bt) .. "," .. tostring(b) .. "," .. tostring(t and t()))
+                """.trimIndent(),
+            )
+        assertContains(client.printedText(), "nil,nil,1")
+        assertFalse(client.printedText().any { it.contains("Script error") }, client.printedText().toString())
+    }
+
+    @Test
     fun theStatusFunctionsNeedATelnetConnection() {
         val client = runScript("""setRoundTime(3)""")
         assertTrue(

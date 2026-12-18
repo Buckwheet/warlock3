@@ -653,7 +653,7 @@ private val WARLOCK_BOOTSTRAP =
     __keepAlive = nil
 
     -- Kept here so a script that reassigns these globals cannot break the dispatchers.
-    local load, ipairs, pcall, error, type = load, ipairs, pcall, error, type
+    local ipairs, pcall, error, type = ipairs, pcall, error, type
     local lower, sub, match = string.lower, string.sub, string.match
     local pack, unpack = table.pack, table.unpack
 
@@ -818,4 +818,17 @@ private val WARLOCK_BOOTSTRAP =
     -- The base library can read files; keep scripts inside the client sandbox.
     dofile = nil
     loadfile = nil
+
+    -- load() accepts precompiled binary bytecode by default, which can crash the VM or escape
+    -- the sandbox; force text-only chunks.
+    local raw_load = load
+    function load(chunk, chunkname, mode, env)
+        if mode ~= nil and mode ~= "t" then
+            return nil, "binary bytecode loading is disabled"
+        end
+        if type(chunk) == "string" and sub(chunk, 1, 1) == "\27" then
+            return nil, "binary bytecode loading is disabled"
+        end
+        return raw_load(chunk, chunkname, "t", env)
+    end
     """.trimIndent()
