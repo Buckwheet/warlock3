@@ -287,6 +287,45 @@ class MudScriptStoreTest {
     }
 
     @Test
+    fun aPublicNat64AddressIsAllowedWhilePrivateAndMappedAddressesAreNot() {
+        assertNull(MudScriptStore.unsafeUrlReason("https://[64:ff9b::808:808]/script.lua"))
+        assertTrue(MudScriptStore.unsafeUrlReason("https://[64:ff9b::a00:1]/script.lua") != null)
+        assertTrue(MudScriptStore.unsafeUrlReason("https://[::ffff:808:808]/script.lua") != null)
+        assertTrue(MudScriptStore.unsafeUrlReason("https://[::ffff:8.8.8.8]/script.lua") != null)
+    }
+
+    @Test
+    fun aRefusedResolvedAddressFallsBackToTheNextValidatedAddress() =
+        runBlocking<Unit> {
+            ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+                server.soTimeout = 5_000
+                val client =
+                    newMudScriptHttpClient(allowLoopback = true) { host ->
+                        if (host == "fallback.example") {
+                            listOf("::1", "127.0.0.1")
+                        } else {
+                            throw IOException("unexpected host $host")
+                        }
+                    }
+                try {
+                    val fetch =
+                        async(Dispatchers.Default) {
+                            runCatching {
+                                withTimeout(5_000) {
+                                    HttpMudScriptFetcher(client).fetch("https://fallback.example:${server.localPort}/s.lua")
+                                }
+                            }
+                        }
+                    // The first address has no listener; the accept proves the second was reached.
+                    server.accept().use { it.close() }
+                    fetch.await()
+                } finally {
+                    client.close()
+                }
+            }
+        }
+
+    @Test
     fun theCopyOnDiskIsOneFileWithItsVersionOnTheFirstLine() =
         runBlocking {
             store().load("mud.example:bob", MudScriptOffer("3", url = url))

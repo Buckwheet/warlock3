@@ -2,16 +2,25 @@ package warlockfe.warlock3.core.script
 
 import co.touchlab.kermit.Logger
 import io.ktor.client.HttpClient
+import io.ktor.client.engine.HttpClientEngine
+import io.ktor.client.engine.HttpClientEngineBase
+import io.ktor.client.engine.HttpClientEngineConfig
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.HttpTimeoutCapability
+import io.ktor.client.request.HttpRequestData
+import io.ktor.client.request.HttpResponseData
 import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.Url
 import io.ktor.http.contentLength
 import io.ktor.http.isSuccess
 import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.InternalAPI
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.io.Buffer
 import kotlinx.io.IOException
 import kotlinx.io.buffered
@@ -276,11 +285,12 @@ class MudScriptStore(
                 return "the address is an IPv4-mapped IPv6 address"
             }
             // IPv4-compatible (::a.b.c.d) and NAT64 (64:ff9b::a.b.c.d) carry an IPv4 address.
+            // Public embedded addresses are legitimate (DNS64 networks use NAT64 to reach
+            // IPv4-only hosts), so apply the IPv4 policy rather than refusing all of them.
             val embeddedIsZeroPrefix = words.sliceArray(0..5).all { it == 0 }
             val isNat64 = words[0] == 0x0064 && words[1] == 0xff9b && (2..5).all { words[it] == 0 }
             if (embeddedIsZeroPrefix || isNat64) {
-                val v4 = ipv4FromWords(words[6], words[7])
-                return unsafeIpv4Reason(v4) ?: "the address is an IPv4-embedded IPv6 address"
+                return unsafeIpv4Reason(ipv4FromWords(words[6], words[7]))
             }
             return when {
                 (words[0] and 0xfe00) == 0xfc00 -> "the address is a private address"
@@ -356,19 +366,64 @@ class MudScriptStore(
  * kept for TLS (SNI and certificate verification); the connection uses only an address that
  * passed [MudScriptStore.unsafeHostReason], so a host name that resolves to a private or loopback
  * address - including one that changes its answer between requests (DNS rebinding) - is refused
- * before a socket opens.
+ * before a socket opens. If a validated address refuses the connection, the next validated
+ * address is tried while the request keeps the original host name.
  */
 fun newMudScriptHttpClient(
     allowLoopback: Boolean = false,
     resolveHost: suspend (String) -> List<String> = ::resolveHostAddresses,
 ): HttpClient =
-    HttpClient(CIO) {
+    HttpClient(ValidatingAddressEngine(allowLoopback, resolveHost)) {
         followRedirects = false
         install(HttpTimeout) { requestTimeoutMillis = 15_000 }
-        engine {
-            dnsResolver = { host -> validatedAddresses(host, allowLoopback, resolveHost) }
-        }
     }
+
+/**
+ * An engine wrapper that resolves and validates the request host for each request, then connects
+ * to the validated addresses in order until one accepts. Each address gets a CIO engine whose
+ * resolver always returns that address, so [HttpRequestData.url] and the TLS server name stay the
+ * original host name.
+ */
+@OptIn(InternalAPI::class)
+private class ValidatingAddressEngine(
+    private val allowLoopback: Boolean,
+    private val resolveHost: suspend (String) -> List<String>,
+) : HttpClientEngineBase("mud-script") {
+    override val config: HttpClientEngineConfig = HttpClientEngineConfig()
+    override val supportedCapabilities = setOf(HttpTimeoutCapability)
+    private val engines = mutableMapOf<String, HttpClientEngine>()
+    private val enginesLock = Mutex()
+
+    override suspend fun execute(data: HttpRequestData): HttpResponseData {
+        val addresses = validatedAddresses(data.url.host, allowLoopback, resolveHost)
+        var failure: Exception? = null
+        for (address in addresses) {
+            try {
+                return engineFor(address).execute(data)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failure = e
+            }
+        }
+        throw failure ?: IOException("Could not connect to ${data.url.host}")
+    }
+
+    private suspend fun engineFor(address: String): HttpClientEngine =
+        enginesLock.withLock {
+            engines.getOrPut(address) {
+                CIO.create {
+                    dnsResolver = { _ -> listOf(address) }
+                }
+            }
+        }
+
+    override fun close() {
+        engines.values.toList().forEach { it.close() }
+        engines.clear()
+        super.close()
+    }
+}
 
 /**
  * Resolves [host] for a script connection, refusing the host itself or any address it resolves to
