@@ -21,9 +21,12 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -105,7 +108,13 @@ private fun RenderNode(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 node.children.forEach { child ->
-                    RenderNode(node = child, onEvent = onEvent)
+                    val childModifier =
+                        if (child.isRowFlexible()) {
+                            Modifier.weight(1f, fill = false)
+                        } else {
+                            Modifier
+                        }
+                    RenderNode(node = child, onEvent = onEvent, modifier = childModifier)
                 }
             }
         }
@@ -281,6 +290,128 @@ private fun RenderNode(
                             .border(1.dp, colors.border)
                             .padding(horizontal = 8.dp, vertical = 6.dp),
                 )
+            }
+        }
+
+        "select" -> {
+            val options = node.stringListProp("options")
+            val active = node.intProp("active") ?: -1
+            val enabled = node.booleanProp("disabled") != true
+            var open by remember(node.cid) { mutableStateOf(false) }
+            val textColor = if (enabled) colors.text else colors.mutedText
+            val selectedOption = options.getOrNull(active)
+            val placeholder =
+                node.stringProp("placeholder")?.takeIf { it.isNotBlank() }
+                    ?: node.stringProp("label")?.takeIf { it.isNotBlank() }
+                    ?: "Select..."
+            val triggerText = selectedOption ?: placeholder
+            val triggerColor = if (enabled && selectedOption != null) colors.text else colors.mutedText
+            Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    modifier =
+                        Modifier
+                            .background(colors.inputBackground)
+                            .border(1.dp, colors.border)
+                            .clickable(enabled = enabled, role = Role.Button) { open = !open }
+                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                            .testTag("webui-select"),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    BasicText(
+                        text = triggerText,
+                        style = TextStyle(color = triggerColor),
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    BasicText(
+                        text = if (open) "^" else "v",
+                        style = TextStyle(color = colors.mutedText),
+                    )
+                }
+                if (open && options.isNotEmpty()) {
+                    Column(modifier = Modifier.background(colors.surface).border(1.dp, colors.border)) {
+                        options.forEachIndexed { index, option ->
+                            val selected = index == active
+                            BasicText(
+                                text = option,
+                                style = TextStyle(color = if (selected) Color.White else textColor),
+                                modifier =
+                                    Modifier
+                                        .background(if (selected) colors.accent else colors.surface)
+                                        .clickable(enabled = enabled) {
+                                            open = false
+                                            onEvent(node.cid, "change", JsonPrimitive(index))
+                                        }.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        .testTag("webui-select-option-$index"),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        "expander" -> {
+            val expanded = node.booleanProp("expanded") == true
+            val label = node.stringProp("label") ?: ""
+            Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                BasicText(
+                    text = if (expanded) "v $label" else "> $label",
+                    style = TextStyle(color = colors.text),
+                    modifier =
+                        Modifier
+                            .clickable(role = Role.Button) {
+                                onEvent(node.cid, "toggle", JsonPrimitive(!expanded))
+                            }.padding(vertical = 4.dp)
+                            .testTag("webui-expander"),
+                )
+                if (expanded) {
+                    node.children.forEach { RenderNode(node = it, onEvent = onEvent) }
+                }
+            }
+        }
+
+        "table" -> {
+            val columns = node.stringListProp("columns")
+            val rows = node.tableRows()
+            val selectedRow = node.intProp("selected_row") ?: -1
+            val columnCount = maxOf(columns.size, rows.maxOfOrNull { it.size } ?: 0)
+            Column(modifier = modifier.border(1.dp, colors.border)) {
+                if (columnCount > 0) {
+                    Row(
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .background(colors.surface),
+                    ) {
+                        repeat(columnCount) { column ->
+                            TableCell(
+                                text = columns.getOrElse(column) { "" },
+                                color = colors.mutedText,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+                rows.forEachIndexed { rowIndex, row ->
+                    val selected = rowIndex == selectedRow
+                    Row(
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .background(if (selected) colors.accent else colors.inputBackground)
+                                .clickable { onEvent(node.cid, "select_row", JsonPrimitive(rowIndex)) }
+                                .testTag("webui-table-row-$rowIndex"),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        repeat(columnCount) { column ->
+                            TableCell(
+                                text = row.getOrElse(column) { "" },
+                                color = if (selected) Color.White else colors.text,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -502,6 +633,17 @@ private fun RenderImageOrCanvas(
         Canvas(modifier = Modifier.matchParentSize()) {
             drawMarkers(markers)
         }
+    }
+}
+
+@Composable
+private fun TableCell(
+    text: String,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    Box(modifier = modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
+        BasicText(text = text, style = TextStyle(color = color))
     }
 }
 
@@ -768,3 +910,48 @@ private fun WebUiNode.stringListProp(key: String): List<String> =
     (props[key] as? JsonArray)?.mapNotNull { element ->
         (element as? JsonPrimitive)?.contentOrNull
     } ?: emptyList()
+
+private fun WebUiNode.tableRows(): List<List<String>> =
+    (props["rows"] as? JsonArray)?.map { row ->
+        (row as? JsonArray)?.map { cell -> (cell as? JsonPrimitive)?.contentOrNull ?: "" } ?: emptyList()
+    } ?: emptyList()
+
+private fun WebUiNode.isRowFlexible(): Boolean =
+    when (type) {
+        "input",
+        "text_input",
+        "select",
+        "table",
+        "grid",
+        "notebook",
+        "divider",
+        "scrolled",
+        "scrolled_window",
+        -> true
+
+        "expander" -> booleanProp("expanded") == true && children.any { it.isRowFlexible() }
+
+        "column",
+        "vstack",
+        "page",
+        "form",
+        "row",
+        "hstack",
+        "card",
+        "section",
+        "menu",
+        -> children.any { it.isRowFlexible() }
+
+        "text",
+        "label",
+        "heading",
+        "button",
+        "checkbox",
+        "toggle",
+        "image",
+        "canvas",
+        "menu_item",
+        -> false
+
+        else -> children.any { it.isRowFlexible() }
+    }

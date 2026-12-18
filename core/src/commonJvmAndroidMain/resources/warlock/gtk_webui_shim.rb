@@ -2222,11 +2222,48 @@ unless defined?(Gtk)
       end
     end
 
+    class Adjustment
+      attr_reader :value, :lower, :upper, :step_increment, :page_increment
+
+      def initialize(value = 0, lower = 0, upper = 0, step_increment = 1, page_increment = 10, _page_size = nil)
+        @lower = lower
+        @upper = upper
+        @step_increment = step_increment
+        @page_increment = page_increment
+        @value = 0
+        self.value = value
+      end
+
+      def value=(new_value)
+        numeric = Float(new_value)
+        @value = numeric < @lower ? @lower : (numeric > @upper ? @upper : new_value)
+      rescue ArgumentError, TypeError
+        @value
+      end
+    end
+
     class SpinButton < Widget
       include TextLike
 
-      def initialize(*_args)
+      def initialize(*args)
         super(nil)
+        self.adjustment = args.first if args.first.is_a?(Adjustment)
+      end
+
+      attr_reader :adjustment
+
+      def adjustment=(value)
+        @adjustment = value
+        self.value = value.value if value
+      end
+      alias set_adjustment adjustment=
+
+      def value=(value)
+        if @adjustment
+          @adjustment.value = value
+          value = @adjustment.value
+        end
+        self.text = value
       end
 
       def set_value(value)
@@ -2313,14 +2350,15 @@ unless defined?(Gtk)
       alias set_active_text active_text=
 
       def node_type
-        'input'
+        'select'
       end
 
       def node_props
-        props = { 'value' => @active_text.to_s, 'options' => @items }
-        props['label'] = @label if @label
-        props['disabled'] = true unless sensitive?
-        props
+        {
+          'options' => @items.map(&:to_s),
+          'active' => @active,
+          'disabled' => !sensitive?,
+        }
       end
 
       def label
@@ -2373,36 +2411,133 @@ unless defined?(Gtk)
       end
     end
 
-    class TreeView < Container
-      class Selection
-        attr_accessor :mode
+    class ListStore
+      attr_reader :rows
+
+      def initialize(*_types)
+        @rows = []
       end
+
+      def append(*values)
+        @rows << (values.length == 1 && values.first.is_a?(Array) ? values.first : values)
+        @rows.length - 1
+      end
+
+      def clear
+        @rows.clear
+      end
+
+      def each(&block)
+        @rows.each(&block)
+      end
+    end
+
+    class TreeViewColumn
+      attr_accessor :title
+
+      def initialize(title = nil, *_args)
+        @title = title.to_s
+      end
+    end
+
+    class TreeSelection
+      def initialize(tree_view)
+        @tree_view = tree_view
+      end
+
+      def signal_connect(signal, &block)
+        @tree_view.signal_connect(signal, &block)
+      end
+
+      def selected
+        @tree_view.selected_row
+      end
+
+      def select_iter(iter)
+        @tree_view.select_row(iter.to_i)
+      end
+    end
+
+    class TreeView < Container
+      attr_reader :selection, :model, :selected_row
 
       def initialize(*_args)
         super()
-        @selection = Selection.new
+        @model = nil
+        @columns = []
+        @selected_row = -1
+        @selection = TreeSelection.new(self)
       end
 
-      attr_reader :selection
+      def model=(model)
+        @model = model
+        @selected_row = -1
+        notify_tree_changed
+      end
+      alias set_model model=
+
+      def append_column(column)
+        @columns << column
+        notify_tree_changed
+      end
+
+      def select_row(index)
+        index = index.to_i
+        count = @model ? @model.rows.length : 0
+        @selected_row = index >= 0 && index < count ? index : -1
+        notify_tree_changed
+        emit('changed', @selected_row)
+      end
 
       def node_type
-        'column'
+        'table'
       end
 
-      def model
-        nil
+      def node_props
+        rows = @model ? @model.rows : []
+        {
+          'columns' => @columns.map { |column| column.title.to_s },
+          'rows' => rows.map { |row| row.map(&:to_s) },
+          'selected_row' => @selected_row,
+        }
       end
 
-      def model=(_model)
-        nil
+      def handle_webui_event(event, payload, _submission)
+        return super unless event == 'select_row'
+        select_row(payload.to_i) unless payload.nil?
+        true
+      end
+    end
+
+    class Expander < Container
+      attr_accessor :label
+      attr_reader :expanded
+      alias expanded? expanded
+
+      def initialize(label = nil, *_args)
+        super()
+        @label = label.to_s
+        @expanded = false
       end
 
-      def set_model(_model)
-        nil
+      def expanded=(value)
+        @expanded = Shim.truthy?(value)
+        notify_tree_changed
       end
 
-      def append_column(_column)
-        nil
+      def node_type
+        'expander'
+      end
+
+      def node_props
+        { 'label' => @label, 'expanded' => @expanded }
+      end
+
+      def handle_webui_event(event, payload, _submission)
+        return super unless event == 'toggle'
+        self.expanded = payload.nil? ? !@expanded : payload
+        emit('toggled', @expanded)
+        true
       end
     end
 
@@ -2934,7 +3069,8 @@ unless defined?(Gtk)
     class Builder
       BOOLEAN_PROPERTIES =
         %w[active sensitive visible can_focus editable wrap hexpand vexpand has_frame
-           has_tooltip above_child visible_window use_underline draw_as_radio].freeze
+           has_tooltip above_child visible_window use_underline draw_as_radio
+           expanded].freeze
       INTEGER_PROPERTIES =
         %w[width_request height_request margin margin_left margin_right margin_top margin_bottom spacing
            max_width_chars width_chars digits columns].freeze
@@ -3085,6 +3221,7 @@ unless defined?(Gtk)
         when 'ComboBox' then ComboBox
         when 'ComboBoxText' then ComboBoxText
         when 'TreeView' then TreeView
+        when 'Expander' then Expander
         when 'Image' then Image
         when 'Layout' then Layout
         when 'EventBox' then EventBox

@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -15,6 +16,7 @@ import androidx.compose.ui.graphics.PixelMap
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHeightIsEqualTo
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
@@ -22,6 +24,7 @@ import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertWidthIsEqualTo
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -30,6 +33,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -37,8 +41,10 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
 import warlockfe.warlock3.core.webui.LichWebUiConnectionState
 import warlockfe.warlock3.core.webui.WebUiNode
 import warlockfe.warlock3.core.webui.WebUiPageDescriptor
@@ -825,6 +831,436 @@ class LichWebUiRendererTest {
             onNode(hasSetTextAction() and hasText("page one"))
                 .assertIsDisplayed()
                 .assertIsNotFocused()
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `select toggles options and dispatches change index`() =
+        runComposeUiTest {
+            val events = mutableListOf<Event>()
+            val tree =
+                WebUiNode(
+                    cid = "select-1",
+                    type = "select",
+                    props =
+                        mapOf(
+                            "options" to
+                                buildJsonArray {
+                                    add(JsonPrimitive("Alpha"))
+                                    add(JsonPrimitive("Beta"))
+                                },
+                            "active" to JsonPrimitive(0),
+                            "disabled" to JsonPrimitive(false),
+                        ),
+                )
+            setContent {
+                LichWebUiNodeView(
+                    node = tree,
+                    onEvent = { cid, event, payload ->
+                        events.add(Event(cid, event, payload))
+                    },
+                )
+            }
+
+            onNodeWithText("Alpha").assertIsDisplayed()
+            onNodeWithText("Beta").assertDoesNotExist()
+            onNodeWithText("Alpha").performClick()
+            onNodeWithText("Beta").assertIsDisplayed().performClick()
+
+            assertEquals(
+                listOf(Event("select-1", "change", JsonPrimitive(1))),
+                events,
+            )
+            onNodeWithText("Beta").assertDoesNotExist()
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `unselected select shows accessible label and indicator and selects first option`() =
+        runComposeUiTest {
+            val events = mutableListOf<Event>()
+            var active by mutableIntStateOf(-1)
+            setContent {
+                Box(modifier = Modifier.background(Color.White)) {
+                    LichWebUiNodeView(
+                        node =
+                            WebUiNode(
+                                cid = "select-unselected",
+                                type = "select",
+                                props =
+                                    mapOf(
+                                        "options" to
+                                            buildJsonArray {
+                                                add(JsonPrimitive("Alpha"))
+                                                add(JsonPrimitive("Beta"))
+                                            },
+                                        "active" to JsonPrimitive(active),
+                                        "disabled" to JsonPrimitive(false),
+                                    ),
+                            ),
+                        onEvent = { cid, event, payload ->
+                            events.add(Event(cid, event, payload))
+                            if (event == "change") {
+                                active = (payload as? JsonPrimitive)?.intOrNull ?: -1
+                            }
+                        },
+                    )
+                }
+            }
+
+            val trigger =
+                onNodeWithTag("webui-select")
+                    .assertIsDisplayed()
+                    .assertHasClickAction()
+            val triggerBounds = trigger.fetchSemanticsNode().boundsInRoot
+            assertTrue(triggerBounds.width > 16f && triggerBounds.height > 12f, "unselected select should have labeled trigger bounds")
+            onNodeWithText("Select...").assertIsDisplayed().assertHasClickAction()
+            onNodeWithText("v", useUnmergedTree = true).assertIsDisplayed()
+            onNodeWithText("Alpha").assertDoesNotExist()
+
+            trigger.performTouchInput { click() }
+            waitForIdle()
+            onNodeWithText("^", useUnmergedTree = true).assertIsDisplayed()
+            onNodeWithText("Alpha").assertIsDisplayed().performTouchInput { click() }
+            waitForIdle()
+
+            assertEquals(
+                listOf(Event("select-unselected", "change", JsonPrimitive(0))),
+                events,
+            )
+            onNodeWithText("Alpha").assertIsDisplayed()
+            onNodeWithText("Beta").assertDoesNotExist()
+            onNodeWithText("v", useUnmergedTree = true).assertIsDisplayed()
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `expander hides children while collapsed and dispatches toggle`() =
+        runComposeUiTest {
+            val events = mutableListOf<Event>()
+            var expanded by mutableStateOf(false)
+            setContent {
+                LichWebUiNodeView(
+                    node =
+                        WebUiNode(
+                            cid = "exp-1",
+                            type = "expander",
+                            props =
+                                mapOf(
+                                    "label" to JsonPrimitive("Details"),
+                                    "expanded" to JsonPrimitive(expanded),
+                                ),
+                            children =
+                                listOf(
+                                    WebUiNode(type = "text", props = mapOf("text" to JsonPrimitive("Hidden child"))),
+                                ),
+                        ),
+                    onEvent = { cid, event, payload ->
+                        events.add(Event(cid, event, payload))
+                        if (event == "toggle") {
+                            expanded = (payload as? JsonPrimitive)?.booleanOrNull ?: false
+                        }
+                    },
+                )
+            }
+
+            onNodeWithText("> Details").assertIsDisplayed()
+            onNodeWithText("Hidden child").assertDoesNotExist()
+            onNodeWithText("> Details").performClick()
+            waitForIdle()
+
+            onNodeWithText("v Details").assertIsDisplayed()
+            onNodeWithText("Hidden child").assertIsDisplayed()
+            assertEquals(
+                listOf(Event("exp-1", "toggle", JsonPrimitive(true))),
+                events,
+            )
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `table renders header and rows and dispatches select_row`() =
+        runComposeUiTest {
+            val events = mutableListOf<Event>()
+            val tree =
+                WebUiNode(
+                    cid = "table-1",
+                    type = "table",
+                    props =
+                        mapOf(
+                            "columns" to
+                                buildJsonArray {
+                                    add(JsonPrimitive("Name"))
+                                    add(JsonPrimitive("Level"))
+                                },
+                            "rows" to
+                                buildJsonArray {
+                                    add(
+                                        buildJsonArray {
+                                            add(JsonPrimitive("Alice"))
+                                            add(JsonPrimitive("10"))
+                                        },
+                                    )
+                                    add(
+                                        buildJsonArray {
+                                            add(JsonPrimitive("Bob"))
+                                            add(JsonPrimitive("20"))
+                                        },
+                                    )
+                                },
+                            "selected_row" to JsonPrimitive(0),
+                        ),
+                )
+            setContent {
+                LichWebUiNodeView(
+                    node = tree,
+                    onEvent = { cid, event, payload ->
+                        events.add(Event(cid, event, payload))
+                    },
+                )
+            }
+
+            onNodeWithText("Name").assertIsDisplayed()
+            onNodeWithText("Level").assertIsDisplayed()
+            onNodeWithText("Alice").assertIsDisplayed()
+            onNodeWithText("Bob").assertIsDisplayed().performClick()
+
+            assertEquals(
+                listOf(Event("table-1", "select_row", JsonPrimitive(1))),
+                events,
+            )
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `table aligns cells across a row with multiline content and clicks the same row`() =
+        runComposeUiTest {
+            val events = mutableListOf<Event>()
+            val tree =
+                WebUiNode(
+                    cid = "table-1",
+                    type = "table",
+                    props =
+                        mapOf(
+                            "columns" to
+                                buildJsonArray {
+                                    add(JsonPrimitive("Name"))
+                                    add(JsonPrimitive("Level"))
+                                },
+                            "rows" to
+                                buildJsonArray {
+                                    add(
+                                        buildJsonArray {
+                                            add(JsonPrimitive("Long\nmultiline\ncell"))
+                                            add(JsonPrimitive("10"))
+                                        },
+                                    )
+                                    add(
+                                        buildJsonArray {
+                                            add(JsonPrimitive("Bob"))
+                                            add(JsonPrimitive("20"))
+                                        },
+                                    )
+                                },
+                            "selected_row" to JsonPrimitive(-1),
+                        ),
+                )
+            setContent {
+                Box(modifier = Modifier.size(width = 240.dp, height = 240.dp)) {
+                    LichWebUiNodeView(
+                        node = tree,
+                        onEvent = { cid, event, payload ->
+                            events.add(Event(cid, event, payload))
+                        },
+                    )
+                }
+            }
+
+            val row0Col0 =
+                onNodeWithText("Long\nmultiline\ncell", useUnmergedTree = true)
+                    .assertIsDisplayed()
+                    .fetchSemanticsNode()
+                    .boundsInRoot
+            val row0Col1 =
+                onNodeWithText("10", useUnmergedTree = true)
+                    .assertIsDisplayed()
+                    .fetchSemanticsNode()
+                    .boundsInRoot
+            val row1Col0 =
+                onNodeWithText("Bob", useUnmergedTree = true)
+                    .assertIsDisplayed()
+                    .fetchSemanticsNode()
+                    .boundsInRoot
+            val row1Col1 =
+                onNodeWithText("20", useUnmergedTree = true)
+                    .assertIsDisplayed()
+                    .fetchSemanticsNode()
+                    .boundsInRoot
+
+            assertTrue(
+                kotlin.math.abs(row0Col0.left - row1Col0.left) < 2f,
+                "first column should align across rows",
+            )
+            assertTrue(
+                kotlin.math.abs(row0Col1.left - row1Col1.left) < 2f,
+                "second column should align across rows",
+            )
+            assertTrue(
+                kotlin.math.abs(row1Col0.top - row1Col1.top) < 2f,
+                "cells in the same row should share a top edge even when a cell wraps",
+            )
+            assertTrue(
+                row1Col0.top >= row0Col0.bottom - 1f,
+                "second row should sit below the multiline row",
+            )
+
+            onNodeWithText("10", useUnmergedTree = true).performTouchInput { click() }
+            onNodeWithText("Bob", useUnmergedTree = true).performTouchInput { click() }
+            onNodeWithText("20", useUnmergedTree = true).performTouchInput { click() }
+
+            assertEquals(
+                listOf(
+                    Event("table-1", "select_row", JsonPrimitive(0)),
+                    Event("table-1", "select_row", JsonPrimitive(1)),
+                    Event("table-1", "select_row", JsonPrimitive(1)),
+                ),
+                events,
+            )
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `select and table in a row share width with input and leave room for button`() =
+        runComposeUiTest {
+            val events = mutableListOf<Event>()
+            val longOption =
+                "This is a very long dropdown option that should wrap instead of pushing the following button out of the row"
+            val wideColumns = listOf("Name", "Level", "Guild", "Status")
+            val wideRow =
+                listOf(
+                    "A rather long character name",
+                    "Champion level one hundred",
+                    "Order of the Long Guild",
+                    "Somewhere far away",
+                )
+            val tree =
+                WebUiNode(
+                    type = "column",
+                    children =
+                        listOf(
+                            WebUiNode(
+                                type = "row",
+                                children =
+                                    listOf(
+                                        WebUiNode(
+                                            cid = "row-select-input",
+                                            type = "input",
+                                            props = mapOf("value" to JsonPrimitive("Query")),
+                                        ),
+                                        WebUiNode(
+                                            cid = "row-select",
+                                            type = "select",
+                                            props =
+                                                mapOf(
+                                                    "options" to
+                                                        buildJsonArray {
+                                                            add(JsonPrimitive("Short"))
+                                                            add(JsonPrimitive(longOption))
+                                                        },
+                                                    "active" to JsonPrimitive(0),
+                                                ),
+                                        ),
+                                        WebUiNode(
+                                            cid = "after-select",
+                                            type = "button",
+                                            props = mapOf("label" to JsonPrimitive("After select")),
+                                        ),
+                                    ),
+                            ),
+                            WebUiNode(
+                                type = "row",
+                                children =
+                                    listOf(
+                                        WebUiNode(
+                                            cid = "row-table-input",
+                                            type = "input",
+                                            props = mapOf("value" to JsonPrimitive("Filter")),
+                                        ),
+                                        WebUiNode(
+                                            cid = "row-table",
+                                            type = "table",
+                                            props =
+                                                mapOf(
+                                                    "columns" to
+                                                        buildJsonArray {
+                                                            wideColumns.forEach { add(JsonPrimitive(it)) }
+                                                        },
+                                                    "rows" to
+                                                        buildJsonArray {
+                                                            add(
+                                                                buildJsonArray {
+                                                                    wideRow.forEach { add(JsonPrimitive(it)) }
+                                                                },
+                                                            )
+                                                            add(
+                                                                buildJsonArray {
+                                                                    add(JsonPrimitive("Bob"))
+                                                                    add(JsonPrimitive("20"))
+                                                                },
+                                                            )
+                                                        },
+                                                    "selected_row" to JsonPrimitive(-1),
+                                                ),
+                                        ),
+                                        WebUiNode(
+                                            cid = "after-table",
+                                            type = "button",
+                                            props = mapOf("label" to JsonPrimitive("After table")),
+                                        ),
+                                    ),
+                            ),
+                        ),
+                )
+            setContent {
+                Box(modifier = Modifier.size(width = 320.dp, height = 800.dp)) {
+                    LichWebUiNodeView(
+                        node = tree,
+                        onEvent = { cid, event, payload ->
+                            events.add(Event(cid, event, payload))
+                        },
+                    )
+                }
+            }
+
+            onNode(hasSetTextAction() and hasText("Query")).assertIsDisplayed()
+            onNode(hasSetTextAction() and hasText("Filter")).assertIsDisplayed()
+
+            val selectTrigger = onNodeWithTag("webui-select").assertIsDisplayed()
+            assertTrue(selectTrigger.fetchSemanticsNode().boundsInRoot.width > 1f, "select should get non-zero width")
+            selectTrigger.performTouchInput { click() }
+            onNodeWithText(longOption).assertIsDisplayed().performTouchInput { click() }
+
+            val selectButton = onNodeWithText("After select").assertIsDisplayed()
+            val tableButton = onNodeWithText("After table").assertIsDisplayed()
+            assertTrue(selectButton.fetchSemanticsNode().boundsInRoot.width > 1f, "button after select should be visible")
+            assertTrue(tableButton.fetchSemanticsNode().boundsInRoot.width > 1f, "button after table should be visible")
+
+            val tableRow = onNodeWithText("Bob", useUnmergedTree = true).assertIsDisplayed()
+            assertTrue(tableRow.fetchSemanticsNode().boundsInRoot.width > 1f, "table should get non-zero width")
+            tableRow.performTouchInput { click() }
+
+            selectButton.performTouchInput { click() }
+            tableButton.performTouchInput { click() }
+
+            assertEquals(
+                listOf(
+                    Event("row-select", "change", JsonPrimitive(1)),
+                    Event("row-table", "select_row", JsonPrimitive(1)),
+                    Event("after-select", "click", null),
+                    Event("after-table", "click", null),
+                ),
+                events,
+            )
         }
 
     private fun gridText(
