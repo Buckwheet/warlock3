@@ -3,6 +3,8 @@ package warlockfe.warlock3.compose.ui.webui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -16,6 +18,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertHeightIsEqualTo
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertWidthIsEqualTo
 import androidx.compose.ui.test.captureToImage
@@ -25,6 +28,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.Density
@@ -35,7 +39,10 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import warlockfe.warlock3.core.webui.LichWebUiConnectionState
 import warlockfe.warlock3.core.webui.WebUiNode
+import warlockfe.warlock3.core.webui.WebUiPageDescriptor
+import warlockfe.warlock3.core.webui.WebUiServerMessage
 import java.awt.image.BufferedImage
 import java.nio.file.Files
 import javax.imageio.ImageIO
@@ -454,6 +461,247 @@ class LichWebUiRendererTest {
 
     @OptIn(ExperimentalTestApi::class)
     @Test
+    fun `grid lays out children in rows and columns by placement props`() =
+        runComposeUiTest {
+            val tree =
+                WebUiNode(
+                    type = "grid",
+                    children =
+                        listOf(
+                            gridText("row1-col0", left = 0, top = 1),
+                            gridText("row0-col1", left = 1, top = 0),
+                            gridText("row1-col1", left = 1, top = 1),
+                            gridText("row0-col0", left = 0, top = 0),
+                        ),
+                )
+            setContent {
+                LichWebUiNodeView(node = tree, onEvent = { _, _, _ -> })
+            }
+
+            val row0col0 = onNodeWithText("row0-col0").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val row0col1 = onNodeWithText("row0-col1").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val row1col0 = onNodeWithText("row1-col0").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val row1col1 = onNodeWithText("row1-col1").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+
+            assertTrue(row0col0.left < row0col1.left, "second column should sit to the right of the first")
+            assertTrue(kotlin.math.abs(row0col0.top - row0col1.top) < 2f, "same row should share a top edge")
+            assertTrue(row1col0.top > row0col0.top, "second row should sit below the first")
+            assertTrue(row1col1.left < row1col1.right && row1col1.left > row1col0.left)
+            assertTrue(kotlin.math.abs(row0col0.left - row1col0.left) < 2f, "columns should align across rows")
+            assertTrue(kotlin.math.abs(row0col1.left - row1col1.left) < 2f, "columns should align across rows")
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `grid aligns columns across rows with different cell counts and spans`() =
+        runComposeUiTest {
+            val tree =
+                WebUiNode(
+                    type = "grid",
+                    children =
+                        listOf(
+                            gridText("r0c0", left = 0, top = 0),
+                            gridText("r0c1", left = 1, top = 0),
+                            gridText("r0c2", left = 2, top = 0),
+                            gridText("r1c0", left = 0, top = 1),
+                            gridText("r1span", left = 1, top = 1, width = 2),
+                            gridText("r2c0", left = 0, top = 2),
+                            gridText("r2c2", left = 2, top = 2),
+                        ),
+                )
+            setContent {
+                LichWebUiNodeView(node = tree, onEvent = { _, _, _ -> })
+            }
+
+            val r0c0 = onNodeWithText("r0c0").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val r0c1 = onNodeWithText("r0c1").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val r0c2 = onNodeWithText("r0c2").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val r1c0 = onNodeWithText("r1c0").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val r1span = onNodeWithText("r1span").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val r2c0 = onNodeWithText("r2c0").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val r2c2 = onNodeWithText("r2c2").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+
+            assertTrue(kotlin.math.abs(r0c0.left - r1c0.left) < 2f, "column 0 should align across rows")
+            assertTrue(kotlin.math.abs(r0c0.left - r2c0.left) < 2f, "column 0 should align across rows")
+            assertTrue(
+                kotlin.math.abs(r0c1.left - r1span.left) < 2f,
+                "spanning cell should start at column 1 rather than halfway across the row",
+            )
+            assertTrue(
+                kotlin.math.abs(r0c2.left - r2c2.left) < 2f,
+                "column 2 should align even when the middle column is empty",
+            )
+            assertTrue(r1span.right > r0c1.right, "spanning cell should be wider than one column")
+            assertTrue(r1span.right <= r0c2.right + 1f, "spanning cell should end at column 2")
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `grid preserves signed coordinates crossing zero on both axes`() =
+        runComposeUiTest {
+            val tree =
+                WebUiNode(
+                    type = "grid",
+                    children =
+                        listOf(
+                            gridText("r0-c0", left = 0, top = 0),
+                            gridText("r-1-c-1", left = -1, top = -1),
+                            gridText("r-1-c0", left = 0, top = -1),
+                            gridText("r0-c-1", left = -1, top = 0),
+                            gridText("r1-c1", left = 1, top = 1),
+                        ),
+                )
+            setContent {
+                Box(modifier = Modifier.size(width = 300.dp, height = 200.dp)) {
+                    LichWebUiNodeView(node = tree, onEvent = { _, _, _ -> })
+                }
+            }
+
+            val topLeft = onNodeWithText("r-1-c-1").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val topMid = onNodeWithText("r-1-c0").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val midLeft = onNodeWithText("r0-c-1").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val midMid = onNodeWithText("r0-c0").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val botRight = onNodeWithText("r1-c1").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+
+            assertTrue(topLeft.top < midLeft.top, "row -1 should sit above row 0")
+            assertTrue(midLeft.top < botRight.top, "row 0 should sit above row 1")
+            assertTrue(kotlin.math.abs(topLeft.top - topMid.top) < 2f, "row -1 cells should share a top edge")
+            assertTrue(kotlin.math.abs(midLeft.top - midMid.top) < 2f, "row 0 cells should share a top edge")
+            assertTrue(topLeft.left < topMid.left, "column -1 should sit left of column 0")
+            assertTrue(midLeft.left < midMid.left, "row 0 column -1 should sit left of column 0")
+            assertTrue(midMid.right < botRight.left, "column 1 should sit right of column 0")
+            assertTrue(kotlin.math.abs(topLeft.left - midLeft.left) < 2f, "column -1 should align across rows")
+            assertTrue(kotlin.math.abs(topMid.left - midMid.left) < 2f, "column 0 should align across rows")
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `heightless scrolled node scrolls inside dialog without unbounded measurement`() =
+        runComposeUiTest {
+            val tree =
+                WebUiNode(
+                    type = "scrolled",
+                    children =
+                        (1..40).map { line ->
+                            WebUiNode(
+                                type = "text",
+                                props = mapOf("text" to JsonPrimitive("Line $line")),
+                            )
+                        },
+                )
+            val state =
+                LichWebUiDialogState(
+                    isOpen = true,
+                    connectionState =
+                        LichWebUiConnectionState.Connected(viewer = "viewer", contractVersion = 1),
+                    pages = listOf(WebUiPageDescriptor(address = "p1", title = "Page One")),
+                    selectedPageAddress = "p1",
+                    activeRender = WebUiServerMessage.Render(page = "p1", generation = 1, tree = tree),
+                )
+            setContent {
+                Box(modifier = Modifier.size(width = 400.dp, height = 500.dp)) {
+                    LichWebUiDialogContent(
+                        state = state,
+                        onSelectPage = {},
+                        onEvent = { _, _, _ -> },
+                        onClose = {},
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+
+            waitForIdle()
+            val scrollbar = onAllNodesWithTag("webui-scrollbar")[0]
+            val beforeThumb = scrollbar.captureToImage().toPixelMap().scrollbarThumbRows()
+            val bottom = onNodeWithText("Line 40")
+            bottom.assertIsNotDisplayed()
+            onNodeWithTag("webui-scrolled").performScrollToNode(hasText("Line 40"))
+            waitForIdle()
+            bottom.assertIsDisplayed()
+            val afterThumb = scrollbar.captureToImage().toPixelMap().scrollbarThumbRows()
+            assertTrue(
+                afterThumb.first > beforeThumb.first,
+                "scrollbar thumb should move down as content scrolls (before=$beforeThumb after=$afterThumb)",
+            )
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `scrollbar thumb moves in a short scrolled viewport`() =
+        runComposeUiTest {
+            val tree =
+                WebUiNode(
+                    type = "scrolled",
+                    props = mapOf("height" to JsonPrimitive(24)),
+                    children =
+                        (1..40).map { line ->
+                            WebUiNode(
+                                type = "text",
+                                props = mapOf("text" to JsonPrimitive("Line $line")),
+                            )
+                        },
+                )
+            setContent {
+                Box(modifier = Modifier.size(width = 200.dp, height = 60.dp).background(Color.Black)) {
+                    LichWebUiNodeView(node = tree, onEvent = { _, _, _ -> })
+                }
+            }
+
+            waitForIdle()
+            val scrollbar = onNodeWithTag("webui-scrollbar")
+            val beforeThumb = scrollbar.captureToImage().toPixelMap().scrollbarThumbRows()
+            onNodeWithTag("webui-scrolled").performScrollToNode(hasText("Line 40"))
+            waitForIdle()
+            val afterThumb = scrollbar.captureToImage().toPixelMap().scrollbarThumbRows()
+            assertTrue(
+                afterThumb.first > beforeThumb.first,
+                "short viewport thumb should still have travel (before=$beforeThumb after=$afterThumb)",
+            )
+            assertTrue(
+                beforeThumb.last < 24 - 1 || afterThumb.last <= 24 - 1,
+                "thumb should stay inside the viewport",
+            )
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `grid without placement props renders children in order`() =
+        runComposeUiTest {
+            val tree =
+                WebUiNode(
+                    type = "grid",
+                    children =
+                        listOf(
+                            gridText("first"),
+                            gridText("second"),
+                            gridText("third"),
+                        ),
+                )
+            setContent {
+                Box(modifier = Modifier.size(width = 300.dp, height = 200.dp)) {
+                    LichWebUiNodeView(node = tree, onEvent = { _, _, _ -> })
+                }
+            }
+
+            val first = onNodeWithText("first").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val second = onNodeWithText("second").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val third = onNodeWithText("third").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            assertTrue(first.top < second.top, "fallback should stack children in order")
+            assertTrue(second.top < third.top, "fallback should stack children in order")
+            assertTrue(kotlin.math.abs(first.left - second.left) < 2f, "fallback should share one full-width column")
+            assertTrue(kotlin.math.abs(second.left - third.left) < 2f, "fallback should share one full-width column")
+            assertTrue(
+                first.right - first.left > 250f,
+                "fallback children should use the full available width rather than one column each",
+            )
+            assertTrue(
+                kotlin.math.abs(second.right - third.right) < 2f,
+                "fallback children should share the same right edge",
+            )
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
     fun `unknown node type without children renders unsupported fallback`() =
         runComposeUiTest {
             val tree = WebUiNode(type = "mystery")
@@ -579,6 +827,19 @@ class LichWebUiRendererTest {
                 .assertIsNotFocused()
         }
 
+    private fun gridText(
+        text: String,
+        left: Int? = null,
+        top: Int? = null,
+        width: Int? = null,
+    ): WebUiNode {
+        val props = mutableMapOf<String, JsonElement>("text" to JsonPrimitive(text))
+        if (left != null) props["grid_left"] = JsonPrimitive(left)
+        if (top != null) props["grid_top"] = JsonPrimitive(top)
+        if (width != null) props["grid_width"] = JsonPrimitive(width)
+        return WebUiNode(type = "text", props = props)
+    }
+
     private fun rgba(
         red: Float,
         green: Float,
@@ -598,6 +859,16 @@ class LichWebUiRendererTest {
     ): Boolean {
         val pixel = this[x, y]
         return pixel.alpha > 0.5f && (pixel.red < 0.9f || pixel.green < 0.9f || pixel.blue < 0.9f)
+    }
+
+    private fun PixelMap.scrollbarThumbRows(): IntRange {
+        val columns = (width - 12).coerceAtLeast(0) until width
+        val rows =
+            (0 until height).filter { y ->
+                columns.any { x -> this[x, y].red > 0.3f }
+            }
+        assertTrue(rows.isNotEmpty(), "scrollbar thumb should be drawn")
+        return rows.first()..rows.last()
     }
 
     private fun assertBorderDrawn(pixels: PixelMap) {

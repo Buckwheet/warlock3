@@ -1615,14 +1615,34 @@ unless defined?(Gtk)
     class Grid < Container
       def initialize(*_args)
         super()
+        @attachments = {}
       end
 
-      def attach(*_args)
-        nil
+      def attach(child = nil, left = 0, top = 0, width = 1, height = 1)
+        return self unless child
+        @attachments[child] = {
+          'grid_left' => left.to_i,
+          'grid_top' => top.to_i,
+          'grid_width' => [width.to_i, 1].max,
+          'grid_height' => [height.to_i, 1].max,
+        }
+        add(child)
+        self
       end
 
       def node_type
-        'column'
+        'grid'
+      end
+
+      def to_webui_node
+        node = super
+        node[:children] =
+          node[:children].each_with_index.map do |child_node, index|
+            attachment = @attachments[@children[index]]
+            next child_node unless attachment
+            child_node.merge(props: (child_node[:props] || {}).merge(attachment))
+          end
+        node
       end
     end
 
@@ -1672,7 +1692,14 @@ unless defined?(Gtk)
       end
 
       def node_type
-        'column'
+        'scrolled'
+      end
+
+      def node_props
+        props = {}
+        props['width'] = width_request if width_request && width_request > 0
+        props['height'] = height_request if height_request && height_request > 0
+        props
       end
     end
 
@@ -2981,12 +3008,42 @@ unless defined?(Gtk)
               end
               object.attach_tab_label(extract_tab_label_text(label))
             else
-              child.elements.each('object') { |nested| build_object(nested, object) }
+              packing = parse_packing(child.elements['packing'])
+              child.elements.each('object') do |nested|
+                built = build_object(nested, object)
+                apply_packing(object, built, packing)
+              end
             end
           end
         end
         parent.add(object) if parent && parent.respond_to?(:add)
         object
+      end
+
+      def parse_packing(element)
+        return nil unless element
+        values = {}
+        element.elements.each('property') do |prop|
+          value = prop.text.to_i
+          case prop.attributes['name'].to_s.tr('_', '-')
+          when 'left-attach' then values[:left] = value
+          when 'top-attach' then values[:top] = value
+          when 'width' then values[:width] = value
+          when 'height' then values[:height] = value
+          end
+        end
+        values.empty? ? nil : values
+      end
+
+      def apply_packing(parent, child, packing)
+        return unless packing && child && parent.respond_to?(:attach)
+        parent.attach(
+          child,
+          packing.fetch(:left, 0),
+          packing.fetch(:top, 0),
+          packing.fetch(:width, 1),
+          packing.fetch(:height, 1),
+        )
       end
 
       def extract_tab_label_text(object)

@@ -10,8 +10,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -27,6 +29,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -38,6 +41,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import coil3.compose.LocalPlatformContext
 import coil3.compose.rememberAsyncImagePainter
@@ -67,12 +71,21 @@ fun LichWebUiNodeView(
     RenderNode(node = node, onEvent = onEvent, modifier = modifier)
 }
 
+private data class GridPlacement(
+    val node: WebUiNode,
+    val order: Int,
+    val left: Int,
+    val top: Int,
+    val width: Int,
+)
+
 @Composable
 private fun RenderNode(
     node: WebUiNode,
     onEvent: (cid: String, event: String, payload: JsonElement?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val colors = LocalLichWebUiColors.current
     when (node.type) {
         "column", "vstack", "page", "form" -> {
             Column(
@@ -97,16 +110,74 @@ private fun RenderNode(
             }
         }
 
+        "grid" -> {
+            val children = node.children
+            val explicitTop = children.any { it.intProp("grid_top") != null }
+            val placements =
+                children.mapIndexed { index, child ->
+                    GridPlacement(
+                        node = child,
+                        order = index,
+                        left = child.intProp("grid_left") ?: 0,
+                        top = child.intProp("grid_top") ?: if (explicitTop) 0 else index,
+                        width = (child.intProp("grid_width") ?: 1).coerceAtLeast(1),
+                    )
+                }
+            val minLeft = placements.minOfOrNull { it.left } ?: 0
+            val maxRight = placements.maxOfOrNull { it.left + it.width } ?: (minLeft + 1)
+            Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                placements
+                    .groupBy { it.top }
+                    .entries
+                    .sortedBy { it.key }
+                    .forEach { (_, row) ->
+                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                            var nextColumn = minLeft
+                            row.sortedWith(compareBy<GridPlacement> { it.left }.thenBy { it.order }).forEach { item ->
+                                val gapColumns = item.left - nextColumn
+                                if (gapColumns > 0) Spacer(Modifier.weight(gapColumns.toFloat()))
+                                RenderNode(
+                                    node = item.node,
+                                    onEvent = onEvent,
+                                    modifier = Modifier.weight(item.width.toFloat()).padding(horizontal = 4.dp),
+                                )
+                                nextColumn = maxOf(nextColumn, item.left + item.width)
+                            }
+                            val trailingColumns = maxRight - nextColumn
+                            if (trailingColumns > 0) Spacer(Modifier.weight(trailingColumns.toFloat()))
+                        }
+                    }
+            }
+        }
+
+        "scrolled", "scrolled_window" -> {
+            val density = LocalDensity.current
+            val heightModifier =
+                node.numberProp("height")?.takeIf { it > 0f }?.let { raw ->
+                    Modifier.height((raw / density.density).dp)
+                } ?: Modifier.heightIn(max = 240.dp)
+            WebUiVerticalScrollColumn(
+                modifier = modifier.then(heightModifier),
+                scrollModifier = Modifier.testTag("webui-scrolled"),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                node.children.forEach { child ->
+                    RenderNode(node = child, onEvent = onEvent)
+                }
+            }
+        }
+
         "card", "section" -> {
             Column(
                 modifier =
                     modifier
-                        .border(1.dp, Color.Gray)
+                        .background(colors.surface)
+                        .border(1.dp, colors.border)
                         .padding(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 node.stringProp("title")?.let { title ->
-                    BasicText(text = title)
+                    BasicText(text = title, style = TextStyle(color = colors.text))
                 }
                 node.children.forEach { child ->
                     RenderNode(node = child, onEvent = onEvent)
@@ -117,6 +188,7 @@ private fun RenderNode(
         "text", "label", "heading" -> {
             BasicText(
                 text = node.stringProp("text") ?: node.stringProp("label") ?: "",
+                style = TextStyle(color = colors.text),
                 modifier = modifier,
             )
         }
@@ -125,14 +197,20 @@ private fun RenderNode(
             val enabled = node.booleanProp("disabled") != true
             Box(
                 modifier =
-                    modifier.clickable(
-                        enabled = enabled,
-                        role = Role.Button,
-                    ) {
-                        onEvent(node.cid, "click", null)
-                    },
+                    modifier
+                        .background(colors.inputBackground)
+                        .border(1.dp, colors.border)
+                        .clickable(
+                            enabled = enabled,
+                            role = Role.Button,
+                        ) {
+                            onEvent(node.cid, "click", null)
+                        }.padding(horizontal = 8.dp, vertical = 4.dp),
             ) {
-                BasicText(text = node.stringProp("label") ?: node.stringProp("text") ?: "Button")
+                BasicText(
+                    text = node.stringProp("label") ?: node.stringProp("text") ?: "Button",
+                    style = TextStyle(color = if (enabled) colors.text else colors.mutedText),
+                )
             }
         }
 
@@ -156,7 +234,7 @@ private fun RenderNode(
                     modifier =
                         Modifier
                             .size(16.dp)
-                            .border(1.dp, Color.Gray)
+                            .border(1.dp, if (checked) colors.accent else colors.border)
                             .testTag("checkbox-box"),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -165,31 +243,43 @@ private fun RenderNode(
                             modifier =
                                 Modifier
                                     .size(8.dp)
-                                    .background(Color.Gray)
+                                    .background(colors.accent)
                                     .testTag("checkbox-mark"),
                         )
                     }
                 }
                 node.stringProp("label")?.let { label ->
-                    BasicText(text = label)
+                    BasicText(
+                        text = label,
+                        style = TextStyle(color = if (enabled) colors.text else colors.mutedText),
+                    )
                 }
             }
         }
 
         "input", "text_input" -> {
+            val enabled = node.booleanProp("disabled") != true
             Column(
                 modifier = modifier,
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 node.stringProp("label")?.let { label ->
-                    BasicText(text = label)
+                    BasicText(text = label, style = TextStyle(color = colors.mutedText))
                 }
                 BasicTextField(
                     value = node.stringProp("value") ?: "",
                     onValueChange = { value ->
                         onEvent(node.cid, "change", JsonPrimitive(value))
                     },
-                    enabled = node.booleanProp("disabled") != true,
+                    enabled = enabled,
+                    textStyle = TextStyle(color = if (enabled) colors.text else colors.mutedText),
+                    cursorBrush = SolidColor(colors.accent),
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .background(colors.inputBackground)
+                            .border(1.dp, colors.border)
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
                 )
             }
         }
@@ -200,7 +290,7 @@ private fun RenderNode(
                     modifier
                         .fillMaxWidth()
                         .height(1.dp)
-                        .background(Color.Gray),
+                        .background(colors.border),
             )
         }
 
@@ -238,12 +328,16 @@ private fun RenderNode(
                             Box(
                                 modifier =
                                     Modifier
-                                        .background(if (active) Color.Gray else Color.Transparent)
+                                        .background(if (active) colors.accent else colors.surface)
+                                        .border(1.dp, if (active) colors.accent else colors.border)
                                         .clickable(role = Role.Tab) {
                                             onEvent(node.cid, "select_tab", JsonPrimitive(index))
                                         }.padding(horizontal = 8.dp, vertical = 4.dp),
                             ) {
-                                BasicText(text = label)
+                                BasicText(
+                                    text = label,
+                                    style = TextStyle(color = if (active) Color.White else colors.mutedText),
+                                )
                             }
                         }
                     }
@@ -261,13 +355,15 @@ private fun RenderNode(
             Column(
                 modifier =
                     modifier
-                        .border(1.dp, Color.Gray)
+                        .background(colors.surface)
+                        .border(1.dp, colors.border)
                         .padding(vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 node.stringProp("label")?.let { label ->
                     BasicText(
                         text = label,
+                        style = TextStyle(color = colors.mutedText),
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                     )
                 }
@@ -286,7 +382,7 @@ private fun RenderNode(
                             .fillMaxWidth()
                             .padding(vertical = 4.dp)
                             .height(1.dp)
-                            .background(Color.Gray),
+                            .background(colors.border),
                 )
             } else {
                 val label = node.stringProp("label") ?: node.stringProp("text") ?: ""
@@ -310,9 +406,12 @@ private fun RenderNode(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (checked) {
-                            BasicText(text = "✓")
+                            BasicText(text = "✓", style = TextStyle(color = colors.accent))
                         }
-                        BasicText(text = label)
+                        BasicText(
+                            text = label,
+                            style = TextStyle(color = if (enabled) colors.text else colors.mutedText),
+                        )
                     }
                     node.children.forEach { child ->
                         RenderNode(node = child, onEvent = onEvent)
@@ -325,6 +424,7 @@ private fun RenderNode(
             if (node.children.isEmpty()) {
                 BasicText(
                     text = "[unsupported: ${node.type}]",
+                    style = TextStyle(color = colors.mutedText),
                     modifier = modifier,
                 )
             } else {

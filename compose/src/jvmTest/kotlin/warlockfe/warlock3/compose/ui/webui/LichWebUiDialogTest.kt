@@ -1,16 +1,31 @@
 package warlockfe.warlock3.compose.ui.webui
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
+import warlockfe.warlock3.compose.util.LocalDarkTheme
 import warlockfe.warlock3.core.webui.LichWebUiClient
 import warlockfe.warlock3.core.webui.LichWebUiConnectionState
 import warlockfe.warlock3.core.webui.WebUiNode
@@ -106,6 +121,54 @@ class LichWebUiDialogTest {
 
             onNodeWithText("Refused: stale generation").assertIsDisplayed()
         }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `dialog palette follows Warlock active theme`() =
+        runComposeUiTest {
+            val lightHeader = captureDialogHeader(darkTheme = false)
+            assertTrue(
+                lightHeader.red > 0.9f && lightHeader.green > 0.9f && lightHeader.blue > 0.9f,
+                "light theme should produce a light header (was $lightHeader)",
+            )
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `dialog palette is dark when Warlock is in dark mode`() =
+        runComposeUiTest {
+            val darkHeader = captureDialogHeader(darkTheme = true)
+            assertTrue(
+                darkHeader.red < 0.5f && darkHeader.green < 0.5f && darkHeader.blue < 0.5f,
+                "dark theme should produce a dark header (was $darkHeader)",
+            )
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    private fun ComposeUiTest.captureDialogHeader(darkTheme: Boolean): Color {
+        val scopeJob = SupervisorJob()
+        val scope = CoroutineScope(scopeJob + Dispatchers.Unconfined)
+        val controller =
+            LichWebUiDialogController(
+                client = LichWebUiClient(openTransport = { awaitCancellation() }),
+                scope = scope,
+            )
+        return try {
+            controller.open("ws://example")
+            setContent {
+                Box(modifier = Modifier.size(width = 300.dp, height = 200.dp)) {
+                    CompositionLocalProvider(LocalDarkTheme provides darkTheme) {
+                        LichWebUiDialog(controller = controller, modifier = Modifier.fillMaxSize())
+                    }
+                }
+            }
+            waitForIdle()
+            onRoot().captureToImage().toPixelMap()[150, 4]
+        } finally {
+            controller.dispose()
+            runBlocking { scopeJob.cancelAndJoin() }
+        }
+    }
 
     @OptIn(ExperimentalTestApi::class)
     @Test
