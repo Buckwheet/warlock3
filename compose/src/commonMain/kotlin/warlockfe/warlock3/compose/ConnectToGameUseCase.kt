@@ -30,8 +30,6 @@ class ConnectToGameUseCase(
     private val dirs: WarlockDirs,
     private val ioDispatcher: CoroutineDispatcher,
     private val selectorManager: SelectorManager,
-    // Supplies the extracted Lich GTK-to-WebUI shim path for `ruby -r` when a proxy disables GTK.
-    private val gtkWebUiShimPath: (() -> String?)? = null,
 ) {
     private val logger = Logger.withTag("ConnectToGameUseCase")
 
@@ -54,17 +52,6 @@ class ConnectToGameUseCase(
                         "{host}" to credentials.host,
                         "{port}" to credentials.port.toString(),
                     )
-                val gtkShimPath =
-                    if (proxySettings.disableGtk && proxySettings.launchCommand != null) {
-                        try {
-                            gtkWebUiShimPath?.invoke()
-                        } catch (e: Exception) {
-                            logger.e(e) { "Could not extract the Lich WebUI shim" }
-                            null
-                        }
-                    } else {
-                        null
-                    }
                 val proxyCommand =
                     proxySettings.launchCommand?.let {
                         formatProxyLaunchCommand(
@@ -73,7 +60,6 @@ class ConnectToGameUseCase(
                             host = credentials.host,
                             port = credentials.port,
                             disableGtk = proxySettings.disableGtk,
-                            gtkShimPath = gtkShimPath,
                         )
                     }
                 target =

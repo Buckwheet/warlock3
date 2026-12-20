@@ -124,9 +124,6 @@ class AppPlatform(
     val crashReporting: CrashReporting,
     val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     val parentJob: Job? = null,
-    // Extracts the Lich GTK-to-WebUI Ruby shim and returns its path, for a proxy launch that
-    // disables GTK. Null on platforms without the shim.
-    val gtkWebUiShimPath: (() -> String?)? = null,
 )
 
 /**
@@ -143,7 +140,6 @@ class AppContainer private constructor(
     private val fileSystem = platform.fileSystem
     private val soundPlayer = platform.soundPlayer
     private val warlockProxyFactory = platform.warlockProxyFactory
-    private val gtkWebUiShimPath = platform.gtkWebUiShimPath
 
     /** Held here so the UI can reach it; see [AppPlatform.crashReporting]. */
     val crashReporting = platform.crashReporting
@@ -476,7 +472,6 @@ class AppContainer private constructor(
             dirs = warlockDirs,
             ioDispatcher = ioDispatcher,
             selectorManager = selectorManager,
-            gtkWebUiShimPath = gtkWebUiShimPath,
         )
     }
 

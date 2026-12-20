@@ -14,7 +14,6 @@ import warlockfe.warlock3.core.prefs.PrefsDatabase
 import warlockfe.warlock3.core.prefs.SettingsUnreadableException
 import warlockfe.warlock3.core.util.DesktopSoundPlayer
 import warlockfe.warlock3.core.util.WarlockDirs
-import warlockfe.warlock3.core.webui.GtkWebUiShim
 import java.io.File
 
 /**
@@ -51,9 +50,6 @@ internal fun openDesktopAppContainer(
                     soundPlayer = DesktopSoundPlayer(warlockDirs),
                     warlockProxyFactory = { JavaProxy(it) },
                     crashReporting = crashReporting,
-                    gtkWebUiShimPath = {
-                        GtkWebUiShim.extractShimTo(File(warlockDirs.dataDir, "webui").toPath()).toString()
-                    },
                 ),
             databaseDirectory = databaseDirectory,
             databaseBuilder = ::getPrefsDatabaseBuilder,
