@@ -22,6 +22,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.IOException
+import warlockfe.warlock3.core.network.SocketConnection
 import warlockfe.warlock3.core.network.openPlainSocket
 import warlockfe.warlock3.core.network.openTLSSocket
 import warlockfe.warlock3.core.sge.AutoConnectResult
@@ -50,6 +51,7 @@ class SgeClientImpl(
     // had to create its own closes it.
     private val ownsSelectorManager = selectorManager == null
     val selectorManager: SelectorManager = selectorManager ?: SelectorManager(ioDispatcher)
+    internal var connectionFactoryForTest: (suspend (SgeSettings) -> SocketConnection)? = null
     private var closeConnection: (() -> Unit)? = null
     private lateinit var receiveChannel: ByteReadChannel
     private lateinit var sendChannel: ByteWriteChannel
@@ -81,8 +83,8 @@ class SgeClientImpl(
         return withContext(ioDispatcher) {
             try {
                 logger.d { "connecting..." }
-                if (secure) {
-                    val conn =
+                val conn =
+                    connectionFactoryForTest?.invoke(settings) ?: if (secure) {
                         openTLSSocket(
                             selectorManager = selectorManager,
                             host = settings.host,
@@ -90,21 +92,17 @@ class SgeClientImpl(
                             certificate = settings.certificate,
                             coroutineContext = scope.coroutineContext,
                         )
-                    receiveChannel = conn.readChannel
-                    sendChannel = conn.writeChannel
-                    closeConnection = conn.close
-                } else {
-                    val conn =
+                    } else {
                         openPlainSocket(
                             selectorManager = selectorManager,
                             host = settings.host,
                             port = settings.port,
                             coroutineContext = scope.coroutineContext,
                         )
-                    receiveChannel = conn.readChannel
-                    sendChannel = conn.writeChannel
-                    closeConnection = conn.close
-                }
+                    }
+                receiveChannel = conn.readChannel
+                sendChannel = conn.writeChannel
+                closeConnection = conn.close
 
                 // request password hash
                 bufferPosition = 0
@@ -114,6 +112,7 @@ class SgeClientImpl(
 
                 if (!readPasswordHash()) {
                     logger.e { "Error reading password hash" }
+                    closeActiveConnection()
                     return@withContext false
                 }
 
@@ -138,6 +137,7 @@ class SgeClientImpl(
                 true
             } catch (_: Exception) {
                 logger.d { "SGE connection failed" }
+                closeActiveConnection()
                 false
             }
         }
@@ -177,7 +177,7 @@ class SgeClientImpl(
 
             is SgeResponse.SgeReadyToPlayResponse -> {
                 logger.d { "Received SGE launch response" }
-                closeLaunchConnection()
+                closeActiveConnection()
                 val credentials = SimuGameCredentials.fromSgeProperties(response.properties)
                 if (credentials == null) {
                     logger.d { "Invalid SGE launch properties" }
@@ -190,7 +190,7 @@ class SgeClientImpl(
 
             SgeResponse.SgeInvalidLaunchResponse -> {
                 logger.d { "Invalid SGE launch properties" }
-                closeLaunchConnection()
+                closeActiveConnection()
                 _eventFlow.emit(SgeEvent.SgeErrorEvent(SgeError.UNKNOWN_ERROR))
             }
 
@@ -202,7 +202,7 @@ class SgeClientImpl(
         }
     }
 
-    private fun closeLaunchConnection() {
+    private fun closeActiveConnection() {
         closeConnection?.invoke()
         closeConnection = null
     }
@@ -321,7 +321,7 @@ class SgeClientImpl(
             if (newlineIndex >= 0) {
                 // Only the LF is a line terminator; a CR before it is part of the line content.
                 val line = lineBuffer.substring(0, newlineIndex)
-                lineBuffer.delete(0, newlineIndex + 1)
+                lineBuffer.deleteRange(0, newlineIndex + 1)
                 return line
             }
             if (bufferPosition < bufferLength) {

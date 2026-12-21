@@ -1,16 +1,23 @@
 import co.touchlab.kermit.LogWriter
 import co.touchlab.kermit.Logger
 import co.touchlab.kermit.Severity
+import io.ktor.utils.io.ByteChannel
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.InternalAPI
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.io.Buffer
+import kotlinx.io.Source
+import warlockfe.warlock3.core.network.SocketConnection
 import warlockfe.warlock3.core.sge.AutoConnectResult
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
 import warlockfe.warlock3.core.sge.SgeError
@@ -316,36 +323,36 @@ class SgeClientImplTest {
     @Test
     fun waitsForResponseTerminatorBeforeParsing() =
         runBlocking {
-            withClient(
-                handler = { line ->
-                    when {
-                        line.startsWith("A\t") -> LOGIN_RESPONSE
-                        line.startsWith("L\t") -> READY_RESPONSE
-                        else -> null
+            val readChannel = ControlledReadChannel()
+            withControlledClient(readChannel) { client, events ->
+                val connect =
+                    async {
+                        client.connect(SgeSettings("127.0.0.1", 0, ByteArray(0), secure = false))
                     }
-                },
-                writeResponse = { output, response ->
-                    if (response == READY_RESPONSE) {
-                        val splitIndex = response.indexOf("\tCHARACTER=Example")
-                        output.write(response.substring(0, splitIndex).toByteArray(Charsets.ISO_8859_1))
-                        output.flush()
-                        Thread.sleep(250)
-                        output.write((response.substring(splitIndex) + "\n").toByteArray(Charsets.ISO_8859_1))
-                        output.flush()
-                    } else {
-                        output.write((response + "\n").toByteArray(Charsets.ISO_8859_1))
-                        output.flush()
-                    }
-                },
-            ) { client, port, events, _ ->
-                assertTrue(
-                    withTimeout(TIMEOUT) {
-                        client.connect(SgeSettings("127.0.0.1", port, ByteArray(0), secure = false))
-                    },
-                )
+                readChannel.awaitReaderWaiting()
+                assertFalse(connect.isCompleted)
+                readChannel.deliver(ByteArray(32) + byteArrayOf('\n'.code.toByte()))
+                assertTrue(withTimeout(TIMEOUT) { connect.await() })
+
+                readChannel.awaitReaderWaiting()
                 client.login("Example", TEST_PASSWORD)
+                readChannel.deliver((LOGIN_RESPONSE + "\n").toByteArray(Charsets.ISO_8859_1))
                 assertIs<SgeEvent.SgeLoginSucceededEvent>(withTimeout(TIMEOUT) { events.receive() })
+
+                readChannel.awaitReaderWaiting()
                 client.selectCharacter("Example")
+                val splitIndex = READY_RESPONSE.indexOf("\tCHARACTER=Example")
+                readChannel.deliver(
+                    READY_RESPONSE.substring(0, splitIndex).toByteArray(Charsets.ISO_8859_1),
+                )
+                // The reader consumed the partial line and parked at the next read: it must not
+                // parse or emit anything until the terminator arrives.
+                readChannel.awaitReaderWaiting()
+                assertNull(events.tryReceive().getOrNull())
+
+                readChannel.deliver(
+                    (READY_RESPONSE.substring(splitIndex) + "\n").toByteArray(Charsets.ISO_8859_1),
+                )
                 val event = withTimeout(TIMEOUT) { events.receive() }
                 assertIs<SgeEvent.SgeReadyToPlayEvent>(event)
                 assertLaunchCredentials(event.credentials)
@@ -382,8 +389,46 @@ class SgeClientImplTest {
 
     @Test
     fun readsChallengeTerminatorSplitAcrossReads() =
-        loginAndSelectCharacter(READY_RESPONSE) { event ->
-            assertLaunchCredentials(event.credentials)
+        runBlocking {
+            val readChannel = ControlledReadChannel()
+            withControlledClient(readChannel) { client, events ->
+                val connect =
+                    async {
+                        client.connect(SgeSettings("127.0.0.1", 0, ByteArray(0), secure = false))
+                    }
+                readChannel.awaitReaderWaiting()
+                assertFalse(connect.isCompleted)
+                readChannel.deliver(ByteArray(32))
+                // Parked waiting for the terminator: connect must not complete on a partial
+                // challenge.
+                readChannel.awaitReaderWaiting()
+                assertFalse(connect.isCompleted)
+                readChannel.deliver(byteArrayOf('\n'.code.toByte()))
+                assertTrue(withTimeout(TIMEOUT) { connect.await() })
+                // The terminator was consumed, so the response reader starts on a clean line and
+                // waits for server data rather than seeing an empty line.
+                readChannel.awaitReaderWaiting()
+                assertNull(events.tryReceive().getOrNull())
+            }
+        }
+
+    @Test
+    fun closesConnectionWhenChallengeTerminatorIsRejected() =
+        runBlocking {
+            withClient(
+                handler = { null },
+                challengeTerminator = 'X'.code.toByte(),
+            ) { client, port, events, server ->
+                assertFalse(
+                    withTimeout(TIMEOUT) {
+                        client.connect(SgeSettings("127.0.0.1", port, ByteArray(0), secure = false))
+                    },
+                )
+                // The client is still open; only closing the socket on handshake failure lets the
+                // peer observe EOF before fixture teardown.
+                server.awaitPeerClosed()
+                assertNull(events.tryReceive().getOrNull())
+            }
         }
 
     @Test
@@ -477,6 +522,7 @@ private fun assertNoSecretsInLogs(
 private suspend fun CoroutineScope.withClient(
     handler: (String) -> String?,
     writeResponse: ((OutputStream, String) -> Unit)? = null,
+    challengeTerminator: Byte = '\n'.code.toByte(),
     block: suspend (
         client: SgeClientImpl,
         port: Int,
@@ -484,7 +530,7 @@ private suspend fun CoroutineScope.withClient(
         server: FakeSgeServer,
     ) -> Unit,
 ) {
-    FakeSgeServer(handler, writeResponse).use { server ->
+    FakeSgeServer(handler, writeResponse, challengeTerminator).use { server ->
         val client = SgeClientImpl(Dispatchers.IO)
         val events = Channel<SgeEvent>(Channel.UNLIMITED)
         val collector =
@@ -501,9 +547,90 @@ private suspend fun CoroutineScope.withClient(
     }
 }
 
+private suspend fun CoroutineScope.withControlledClient(
+    readChannel: ControlledReadChannel,
+    block: suspend (client: SgeClientImpl, events: ReceiveChannel<SgeEvent>) -> Unit,
+) {
+    val client = SgeClientImpl(Dispatchers.IO)
+    val writeChannel = ByteChannel()
+    client.connectionFactoryForTest = {
+        SocketConnection(
+            readChannel = readChannel,
+            writeChannel = writeChannel,
+            close = {
+                readChannel.cancel(null)
+                writeChannel.cancel(null)
+            },
+        )
+    }
+    val events = Channel<SgeEvent>(Channel.UNLIMITED)
+    val collector =
+        launch(start = CoroutineStart.UNDISPATCHED) {
+            client.eventFlow.collect { events.send(it) }
+        }
+    try {
+        block(client, events)
+    } finally {
+        client.close()
+        collector.cancelAndJoin()
+    }
+}
+
+/**
+ * A server-to-client stream whose read boundaries are chosen by the test. [awaitReaderWaiting]
+ * returns only once the client has consumed every delivered byte and is parked waiting for more,
+ * making fragmentation tests independent of socket packet coalescing.
+ */
+@OptIn(InternalAPI::class)
+private class ControlledReadChannel : ByteReadChannel {
+    private val buffer = Buffer()
+    private val fragments = Channel<ByteArray>(Channel.UNLIMITED)
+    private val waitingForMore = Channel<Unit>(Channel.UNLIMITED)
+    private var closed = false
+
+    override val closedCause: Throwable? = null
+    override val isClosedForRead: Boolean get() = closed
+    override val readBuffer: Source get() = buffer
+
+    override suspend fun awaitContent(min: Int): Boolean {
+        if (!buffer.exhausted()) return true
+        if (closed) return false
+        val ready = fragments.tryReceive()
+        if (ready.isSuccess) {
+            val bytes = ready.getOrThrow()
+            buffer.write(bytes, 0, bytes.size)
+            return true
+        }
+        waitingForMore.send(Unit)
+        val next = fragments.receiveCatching()
+        if (next.isClosed) {
+            closed = true
+            return false
+        }
+        val bytes = next.getOrThrow()
+        buffer.write(bytes, 0, bytes.size)
+        return true
+    }
+
+    override fun cancel(cause: Throwable?) {
+        closed = true
+        fragments.close()
+        waitingForMore.close()
+    }
+
+    fun deliver(bytes: ByteArray) {
+        check(fragments.trySend(bytes).isSuccess) { "Controlled read channel is closed" }
+    }
+
+    suspend fun awaitReaderWaiting() {
+        withTimeout(TIMEOUT) { waitingForMore.receive() }
+    }
+}
+
 private class FakeSgeServer(
     private val handler: (String) -> String?,
     private val writeResponse: ((OutputStream, String) -> Unit)? = null,
+    private val challengeTerminator: Byte = '\n'.code.toByte(),
 ) : AutoCloseable {
     private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     val port: Int = server.localPort
@@ -524,13 +651,9 @@ private class FakeSgeServer(
                     clientSocket = socket
                     val input = socket.getInputStream()
                     val output = socket.getOutputStream()
-                    // The client asks for the password hash with a K request. Split the
-                    // fixed-length challenge from its line terminator across packets.
+                    // The client asks for the password hash with a K request.
                     readLine(input) ?: return@use
-                    output.write(ByteArray(32))
-                    output.flush()
-                    Thread.sleep(100)
-                    output.write('\n'.code)
+                    output.write(ByteArray(32) + byteArrayOf(challengeTerminator))
                     output.flush()
                     while (true) {
                         val line = readLine(input)
