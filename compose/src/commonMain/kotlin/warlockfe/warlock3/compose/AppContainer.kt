@@ -48,6 +48,7 @@ import warlockfe.warlock3.core.client.WarlockClient
 import warlockfe.warlock3.core.client.WarlockClientFactory
 import warlockfe.warlock3.core.client.WarlockProxy
 import warlockfe.warlock3.core.client.WarlockSocket
+import warlockfe.warlock3.core.lichvm.LichVmApi
 import warlockfe.warlock3.core.mudmobile.MudMobileApi
 import warlockfe.warlock3.core.mudmobile.WarlockSettingsSync
 import warlockfe.warlock3.core.prefs.MIGRATION_10_11
@@ -392,6 +393,31 @@ class AppContainer private constructor(
 
     val mudMobileApi by lazy { MudMobileApi(mudMobileHttpClient) }
 
+    private val lazyLichVmHttpClient = lazy(::newLichVmHttpClient)
+
+    /**
+     * Dedicated client for the Lich VM control plane: authenticated requests must not follow
+     * redirects, and creation can legitimately take longer than the MUD Mobile request timeout.
+     * No logging plugin is installed, since responses carry session credentials.
+     */
+    private fun newLichVmHttpClient(): HttpClient =
+        HttpClient(CIO) {
+            engine { dispatcher = cioDispatcher }
+            followRedirects = false
+            expectSuccess = false
+            install(HttpTimeout) {
+                requestTimeoutMillis = 30_000L
+                connectTimeoutMillis = 15_000L
+                socketTimeoutMillis = 30_000L
+            }
+        }
+
+    fun createLichVmApi(baseUrl: String): LichVmApi =
+        LichVmApi(
+            httpClient = lazyLichVmHttpClient.value,
+            baseUrl = baseUrl,
+        )
+
     /**
      * Keeps the scripts MUDs send. They are fetched by a client of their own, which does not
      * follow redirects: the store checks where a script is fetched from (never this machine or
@@ -494,18 +520,31 @@ class AppContainer private constructor(
     @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun close() {
         val selector = lazySelectorManager.takeIf { it.isInitialized() }?.value
-        val client = lazyMudMobileHttpClient.takeIf { it.isInitialized() }?.value
-        val engineJob = client?.engine?.coroutineContext?.get(Job)
+        val clients =
+            listOfNotNull(
+                lazyMudMobileHttpClient.takeIf { it.isInitialized() }?.value,
+                lazyLichVmHttpClient.takeIf { it.isInitialized() }?.value,
+            )
+        val engineJobs = clients.mapNotNull { it.engine.coroutineContext.get(Job) }
         selector?.close()
         selectorJob.complete()
         // HttpClient.close() only completes its job, so in-flight requests keep running until they
         // finish on their own. Cancel them, so the engine retires its connections and selector
         // before the joins below time out on work that is still in flight.
-        client?.coroutineContext?.get(Job)?.cancel(CancellationException("App shutting down"))
-        client?.close()
+        clients.forEach { it.coroutineContext.get(Job)?.cancel(CancellationException("App shutting down")) }
+        clients.forEach { it.close() }
         withTimeoutOrNull(2.seconds) {
-            (listOfNotNull(selectorJob, engineJob) + engineJob?.parent?.children.orEmpty() + cioDispatcher.activeJobs)
-                .filterNot { it.isCompleted }
+            (
+                listOfNotNull(selectorJob) +
+                    engineJobs +
+                    engineJobs.flatMap {
+                        it.parent
+                            ?.children
+                            .orEmpty()
+                            .toList()
+                    } +
+                    cioDispatcher.activeJobs
+            ).filterNot { it.isCompleted }
                 .forEach { it.join() }
         }
     }

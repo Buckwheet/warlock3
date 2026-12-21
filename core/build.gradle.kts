@@ -158,6 +158,13 @@ kotlin {
                 implementation(libs.lwjgl.openal)
             }
         }
+        commonTest {
+            dependencies {
+                implementation(kotlin("test"))
+                implementation(libs.kotlinx.coroutines.test)
+                implementation(libs.ktor.client.mock)
+            }
+        }
         getByName("commonJvmAndroidTest") {
             dependencies {
                 implementation(kotlin("test"))
