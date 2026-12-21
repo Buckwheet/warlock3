@@ -1,6 +1,7 @@
 import co.touchlab.kermit.LogWriter
 import co.touchlab.kermit.Logger
 import co.touchlab.kermit.Severity
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -21,6 +22,7 @@ import warlockfe.warlock3.wrayth.network.SgeClientImpl
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -38,7 +40,10 @@ import kotlin.time.Duration.Companion.seconds
 private val TIMEOUT = 5.seconds
 
 private const val SESSION_KEY = "unique-test-session-secret-152"
+private const val LOGIN_KEY = "unique-test-login-secret-152"
 private const val TEST_PASSWORD = "unique-test-password-152"
+
+private const val LOGIN_RESPONSE = "A\tExample\tOK\t$LOGIN_KEY"
 
 private const val READY_RESPONSE =
     "L\tOK" +
@@ -89,11 +94,11 @@ class SgeClientImplTest {
     ) = runBlocking {
         withClient({ line ->
             when {
-                line.startsWith("A\t") -> "A\tExample\tOK"
+                line.startsWith("A\t") -> LOGIN_RESPONSE
                 line.startsWith("L\t") -> response
                 else -> null
             }
-        }) { client, port, events ->
+        }) { client, port, events, _ ->
             assertTrue(
                 withTimeout(TIMEOUT) {
                     client.connect(SgeSettings("127.0.0.1", port, ByteArray(0), secure = false))
@@ -112,11 +117,11 @@ class SgeClientImplTest {
         runBlocking {
             withClient({ line ->
                 when {
-                    line.startsWith("A\t") -> "A\tExample\tOK"
+                    line.startsWith("A\t") -> LOGIN_RESPONSE
                     line.startsWith("L\t") -> response
                     else -> null
                 }
-            }) { client, port, events ->
+            }) { client, port, events, _ ->
                 assertTrue(
                     withTimeout(TIMEOUT) {
                         client.connect(SgeSettings("127.0.0.1", port, ByteArray(0), secure = false))
@@ -146,13 +151,13 @@ class SgeClientImplTest {
         runBlocking {
             withClient({ line ->
                 when {
-                    line.startsWith("A\t") -> "A\tExample\tOK"
+                    line.startsWith("A\t") -> LOGIN_RESPONSE
                     line.startsWith("G\t") -> "G\tOK"
                     line.startsWith("C") -> "C\t0\t0\t0\t0\tCHARCODE\tExample"
                     line.startsWith("L\t") -> READY_RESPONSE
                     else -> null
                 }
-            }) { client, port, _ ->
+            }) { client, port, _, _ ->
                 val result =
                     withTimeout(TIMEOUT) {
                         client.autoConnect(
@@ -211,7 +216,7 @@ class SgeClientImplTest {
         runBlocking {
             withClient({ line ->
                 if (line.startsWith("A\t")) "A\tExample\tPASSWORD" else null
-            }) { client, port, events ->
+            }) { client, port, events, _ ->
                 assertTrue(
                     withTimeout(TIMEOUT) {
                         client.connect(SgeSettings("127.0.0.1", port, ByteArray(0), secure = false))
@@ -235,11 +240,11 @@ class SgeClientImplTest {
                 Logger.setMinSeverity(Severity.Debug)
                 withClient({ line ->
                     when {
-                        line.startsWith("A\t") -> "A\tExample\tOK"
+                        line.startsWith("A\t") -> LOGIN_RESPONSE
                         line.startsWith("L\t") -> READY_RESPONSE
                         else -> null
                     }
-                }) { client, port, events ->
+                }) { client, port, events, _ ->
                     assertTrue(
                         withTimeout(TIMEOUT) {
                             client.connect(SgeSettings("127.0.0.1", port, ByteArray(0), secure = false))
@@ -258,7 +263,7 @@ class SgeClientImplTest {
                 Logger.mutableConfig.minSeverity = savedSeverity
             }
             val messages = capturedMessages(logs)
-            assertNoSecretsInLogs(messages, SESSION_KEY, TEST_PASSWORD)
+            assertNoSecretsInLogs(messages, SESSION_KEY, LOGIN_KEY, TEST_PASSWORD)
             assertTrue(
                 messages.any { "SGE launch credentials validated" in it },
                 "Expected debug log capture to record the validated launch",
@@ -276,11 +281,11 @@ class SgeClientImplTest {
                 Logger.setMinSeverity(Severity.Debug)
                 withClient({ line ->
                     when {
-                        line.startsWith("A\t") -> "A\tExample\tOK"
+                        line.startsWith("A\t") -> LOGIN_RESPONSE
                         line.startsWith("L\t") -> "$READY_RESPONSE\tbad-name=value"
                         else -> null
                     }
-                }) { client, port, events ->
+                }) { client, port, events, _ ->
                     assertTrue(
                         withTimeout(TIMEOUT) {
                             client.connect(SgeSettings("127.0.0.1", port, ByteArray(0), secure = false))
@@ -298,11 +303,78 @@ class SgeClientImplTest {
                 Logger.mutableConfig.minSeverity = savedSeverity
             }
             val messages = capturedMessages(logs)
-            assertNoSecretsInLogs(messages, SESSION_KEY, TEST_PASSWORD)
+            assertNoSecretsInLogs(messages, SESSION_KEY, LOGIN_KEY, TEST_PASSWORD)
             assertTrue(
                 messages.any { "Invalid SGE launch properties" in it },
                 "Expected debug log capture to record the invalid launch",
             )
+        }
+
+    @Test
+    fun waitsForResponseTerminatorBeforeParsing() =
+        runBlocking {
+            withClient(
+                handler = { line ->
+                    when {
+                        line.startsWith("A\t") -> LOGIN_RESPONSE
+                        line.startsWith("L\t") -> READY_RESPONSE
+                        else -> null
+                    }
+                },
+                writeResponse = { output, response ->
+                    if (response == READY_RESPONSE) {
+                        val splitIndex = response.indexOf("\tCHARACTER=Example")
+                        output.write(response.substring(0, splitIndex).toByteArray(Charsets.ISO_8859_1))
+                        output.flush()
+                        Thread.sleep(250)
+                        output.write((response.substring(splitIndex) + "\n").toByteArray(Charsets.ISO_8859_1))
+                        output.flush()
+                    } else {
+                        output.write((response + "\n").toByteArray(Charsets.ISO_8859_1))
+                        output.flush()
+                    }
+                },
+            ) { client, port, events, _ ->
+                assertTrue(
+                    withTimeout(TIMEOUT) {
+                        client.connect(SgeSettings("127.0.0.1", port, ByteArray(0), secure = false))
+                    },
+                )
+                client.login("Example", TEST_PASSWORD)
+                assertIs<SgeEvent.SgeLoginSucceededEvent>(withTimeout(TIMEOUT) { events.receive() })
+                client.selectCharacter("Example")
+                val event = withTimeout(TIMEOUT) { events.receive() }
+                assertIs<SgeEvent.SgeReadyToPlayEvent>(event)
+                assertLaunchCredentials(event.credentials)
+            }
+        }
+
+    @Test
+    fun rejectsLaunchFieldWithoutEqualsAndClosesConnection() =
+        runBlocking {
+            val malformed = READY_RESPONSE.replace("GAMEPORT=4900", "GAMEPORT")
+            withClient(
+                handler = { line ->
+                    when {
+                        line.startsWith("A\t") -> LOGIN_RESPONSE
+                        line.startsWith("L\t") -> malformed
+                        else -> null
+                    }
+                },
+            ) { client, port, events, server ->
+                assertTrue(
+                    withTimeout(TIMEOUT) {
+                        client.connect(SgeSettings("127.0.0.1", port, ByteArray(0), secure = false))
+                    },
+                )
+                client.login("Example", TEST_PASSWORD)
+                assertIs<SgeEvent.SgeLoginSucceededEvent>(withTimeout(TIMEOUT) { events.receive() })
+                client.selectCharacter("Example")
+                val event = withTimeout(TIMEOUT) { events.receive() }
+                assertIs<SgeEvent.SgeErrorEvent>(event)
+                assertEquals(SgeError.UNKNOWN_ERROR, event.errorCode)
+                server.awaitPeerClosed()
+            }
         }
 }
 
@@ -333,6 +405,7 @@ private fun capturedMessages(logs: MutableList<LogEntry>): List<String> =
 private fun assertNoSecretsInLogs(
     messages: List<String>,
     sessionKey: String,
+    loginKey: String,
     password: String,
 ) {
     assertTrue(
@@ -346,6 +419,11 @@ private fun assertNoSecretsInLogs(
     )
 
     assertFalse(
+        messages.any { loginKey in it },
+        "SGE login key appeared in log output",
+    )
+
+    assertFalse(
         messages.any { password in it },
         "Account password appeared in log output",
     )
@@ -353,9 +431,15 @@ private fun assertNoSecretsInLogs(
 
 private suspend fun CoroutineScope.withClient(
     handler: (String) -> String?,
-    block: suspend (client: SgeClientImpl, port: Int, events: ReceiveChannel<SgeEvent>) -> Unit,
+    writeResponse: ((OutputStream, String) -> Unit)? = null,
+    block: suspend (
+        client: SgeClientImpl,
+        port: Int,
+        events: ReceiveChannel<SgeEvent>,
+        server: FakeSgeServer,
+    ) -> Unit,
 ) {
-    FakeSgeServer(handler).use { server ->
+    FakeSgeServer(handler, writeResponse).use { server ->
         val client = SgeClientImpl(Dispatchers.IO)
         val events = Channel<SgeEvent>(Channel.UNLIMITED)
         val collector =
@@ -363,7 +447,7 @@ private suspend fun CoroutineScope.withClient(
                 client.eventFlow.collect { events.send(it) }
             }
         try {
-            block(client, server.port, events)
+            block(client, server.port, events, server)
         } finally {
             client.close()
             collector.cancelAndJoin()
@@ -374,13 +458,20 @@ private suspend fun CoroutineScope.withClient(
 
 private class FakeSgeServer(
     private val handler: (String) -> String?,
+    private val writeResponse: ((OutputStream, String) -> Unit)? = null,
 ) : AutoCloseable {
     private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     val port: Int = server.localPort
     private val failure = AtomicReference<Throwable?>(null)
+    private val peerClosed = CompletableDeferred<Unit>()
 
     @Volatile
     private var clientSocket: Socket? = null
+
+    suspend fun awaitPeerClosed() {
+        withTimeout(TIMEOUT) { peerClosed.await() }
+    }
+
     private val thread =
         thread(isDaemon = true, name = "FakeSgeServer") {
             try {
@@ -393,10 +484,18 @@ private class FakeSgeServer(
                     output.write(ByteArray(32))
                     output.flush()
                     while (true) {
-                        val line = readLine(input) ?: break
+                        val line = readLine(input)
+                        if (line == null) {
+                            peerClosed.complete(Unit)
+                            break
+                        }
                         val response = handler(line) ?: break
-                        output.write((response + "\n").toByteArray(Charsets.ISO_8859_1))
-                        output.flush()
+                        if (writeResponse != null) {
+                            writeResponse(output, response)
+                        } else {
+                            output.write((response + "\n").toByteArray(Charsets.ISO_8859_1))
+                            output.flush()
+                        }
                     }
                 }
             } catch (_: IOException) {

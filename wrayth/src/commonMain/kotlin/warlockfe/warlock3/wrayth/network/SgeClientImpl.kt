@@ -56,6 +56,7 @@ class SgeClientImpl(
     private val _eventFlow = MutableSharedFlow<SgeEvent>()
     override val eventFlow = _eventFlow.asSharedFlow()
     private val buffer = ByteArray(8192)
+    private val lineBuffer = StringBuilder()
     private val passwordHash: ByteArray = ByteArray(32)
     private var username: String? = null
     private var secure: Boolean = true
@@ -112,6 +113,7 @@ class SgeClientImpl(
                     return@withContext false
                 }
                 buffer.copyInto(passwordHash, endIndex = min(hashLength, PASSWORD_HASH_LENGTH))
+                lineBuffer.clear()
 
                 scope.launch {
                     try {
@@ -173,8 +175,7 @@ class SgeClientImpl(
 
             is SgeResponse.SgeReadyToPlayResponse -> {
                 logger.d { "Received SGE launch response" }
-                closeConnection?.invoke()
-                closeConnection = null
+                closeLaunchConnection()
                 val credentials = SimuGameCredentials.fromSgeProperties(response.properties)
                 if (credentials == null) {
                     logger.d { "Invalid SGE launch properties" }
@@ -185,12 +186,23 @@ class SgeClientImpl(
                 }
             }
 
+            SgeResponse.SgeInvalidLaunchResponse -> {
+                logger.d { "Invalid SGE launch properties" }
+                closeLaunchConnection()
+                _eventFlow.emit(SgeEvent.SgeErrorEvent(SgeError.UNKNOWN_ERROR))
+            }
+
             SgeResponse.SgeUnrecognizedResponse -> {
                 // Don't leave the login flow waiting on data we can't interpret; report it.
                 logger.w { "Unrecognized SGE response, treating as error" }
                 _eventFlow.emit(SgeEvent.SgeErrorEvent(SgeError.UNKNOWN_ERROR))
             }
         }
+    }
+
+    private fun closeLaunchConnection() {
+        closeConnection?.invoke()
+        closeConnection = null
     }
 
     private fun parseServerResponse(line: String): SgeResponse =
@@ -255,7 +267,7 @@ class SgeClientImpl(
                 for (element in tokens.drop(2)) {
                     val separator = element.indexOf('=')
                     if (separator <= 0) {
-                        return SgeResponse.SgeErrorResponse(SgeError.UNKNOWN_ERROR)
+                        return SgeResponse.SgeInvalidLaunchResponse
                     }
                     properties[element.substring(0, separator)] = element.substring(separator + 1)
                 }
@@ -273,12 +285,27 @@ class SgeClientImpl(
     }
 
     private suspend fun readline(): String? {
-        // TODO: should we implement readline for this?
-        val len = receiveChannel.readAvailable(buffer)
-        return if (len > 0) {
-            buffer.decodeWindows1252(0, len).trimEnd('\r', '\n')
-        } else {
-            null
+        while (true) {
+            val newlineIndex = lineBuffer.indexOf('\n')
+            if (newlineIndex >= 0) {
+                var end = newlineIndex
+                if (end > 0 && lineBuffer[end - 1] == '\r') {
+                    end--
+                }
+                val line = lineBuffer.substring(0, end)
+                lineBuffer.delete(0, newlineIndex + 1)
+                return line
+            }
+            val len = receiveChannel.readAvailable(buffer)
+            if (len <= 0) {
+                if (lineBuffer.isEmpty()) {
+                    return null
+                }
+                val line = lineBuffer.toString()
+                lineBuffer.clear()
+                return line
+            }
+            lineBuffer.append(buffer.decodeWindows1252(0, len))
         }
     }
 
@@ -428,6 +455,8 @@ sealed class SgeResponse {
     ) : SgeResponse()
 
     data object SgeUnrecognizedResponse : SgeResponse()
+
+    data object SgeInvalidLaunchResponse : SgeResponse()
 
     data class SgeErrorResponse(
         val error: SgeError,
