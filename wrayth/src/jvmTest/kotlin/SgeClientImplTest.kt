@@ -1,0 +1,426 @@
+import co.touchlab.kermit.LogWriter
+import co.touchlab.kermit.Logger
+import co.touchlab.kermit.Severity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import warlockfe.warlock3.core.sge.AutoConnectResult
+import warlockfe.warlock3.core.sge.ConnectionProxySettings
+import warlockfe.warlock3.core.sge.SgeError
+import warlockfe.warlock3.core.sge.SgeEvent
+import warlockfe.warlock3.core.sge.SgeSettings
+import warlockfe.warlock3.core.sge.SimuGameCredentials
+import warlockfe.warlock3.core.sge.StoredConnection
+import warlockfe.warlock3.wrayth.network.SgeClientImpl
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+
+private val TIMEOUT = 5.seconds
+
+private const val SESSION_KEY = "unique-test-session-secret-152"
+private const val TEST_PASSWORD = "unique-test-password-152"
+
+private const val READY_RESPONSE =
+    "L\tOK" +
+        "\tGAMEHOST=gs3.example.test" +
+        "\tGAMEPORT=4900" +
+        "\tKEY=$SESSION_KEY" +
+        "\tGAME=STORM" +
+        "\tGAMECODE=GS3" +
+        "\tCHARACTER=Example"
+
+private val malformedResponses =
+    listOf(
+        READY_RESPONSE.replace("\tGAME=STORM", ""),
+        READY_RESPONSE.replace("\tGAMECODE=GS3", ""),
+        READY_RESPONSE.replace("\tKEY=$SESSION_KEY", ""),
+        READY_RESPONSE.replace("\tGAMEHOST=gs3.example.test", ""),
+        READY_RESPONSE.replace("\tGAMEPORT=4900", ""),
+        READY_RESPONSE.replace("GAMEPORT=4900", "GAMEPORT=65536"),
+        READY_RESPONSE.replace("GAMEPORT=4900", "GAMEPORT=invalid"),
+        READY_RESPONSE.replace("GAMECODE=GS3", "GAMECODE=gs3"),
+        READY_RESPONSE.replace("GAME=STORM", "GAME=storm"),
+        "$READY_RESPONSE\tbad-name=value",
+    )
+
+class SgeClientImplTest {
+    private fun assertLaunchCredentials(credentials: SimuGameCredentials) {
+        assertEquals("gs3.example.test", credentials.host)
+        assertEquals(4900, credentials.port)
+        assertEquals(SESSION_KEY, credentials.key)
+
+        val expected =
+            setOf(
+                "GAMEHOST=gs3.example.test",
+                "GAMEPORT=4900",
+                "KEY=$SESSION_KEY",
+                "GAME=STORM",
+                "GAMECODE=GS3",
+                "CHARACTER=Example",
+            )
+
+        assertEquals(expected.size, credentials.salLines.size)
+        assertEquals(expected, credentials.salLines.toSet())
+    }
+
+    private fun loginAndSelectCharacter(
+        response: String,
+        check: suspend (SgeEvent.SgeReadyToPlayEvent) -> Unit,
+    ) = runBlocking {
+        withClient({ line ->
+            when {
+                line.startsWith("A\t") -> "A\tExample\tOK"
+                line.startsWith("L\t") -> response
+                else -> null
+            }
+        }) { client, port, events ->
+            assertTrue(
+                withTimeout(TIMEOUT) {
+                    client.connect(SgeSettings("127.0.0.1", port, ByteArray(0), secure = false))
+                },
+            )
+            client.login("Example", TEST_PASSWORD)
+            assertIs<SgeEvent.SgeLoginSucceededEvent>(withTimeout(TIMEOUT) { events.receive() })
+            client.selectCharacter("Example")
+            val event = withTimeout(TIMEOUT) { events.receive() }
+            assertIs<SgeEvent.SgeReadyToPlayEvent>(event)
+            check(event)
+        }
+    }
+
+    private fun rejectsMalformedResponse(response: String) =
+        runBlocking {
+            withClient({ line ->
+                when {
+                    line.startsWith("A\t") -> "A\tExample\tOK"
+                    line.startsWith("L\t") -> response
+                    else -> null
+                }
+            }) { client, port, events ->
+                assertTrue(
+                    withTimeout(TIMEOUT) {
+                        client.connect(SgeSettings("127.0.0.1", port, ByteArray(0), secure = false))
+                    },
+                )
+                client.login("Example", TEST_PASSWORD)
+                assertIs<SgeEvent.SgeLoginSucceededEvent>(withTimeout(TIMEOUT) { events.receive() })
+                client.selectCharacter("Example")
+                val event = withTimeout(TIMEOUT) { events.receive() }
+                assertIs<SgeEvent.SgeErrorEvent>(event)
+                assertEquals(SgeError.UNKNOWN_ERROR, event.errorCode)
+            }
+        }
+
+    @Test
+    fun manualLoginEmitsCompleteSalCredentials() =
+        loginAndSelectCharacter(READY_RESPONSE) { event ->
+            assertLaunchCredentials(event.credentials)
+            assertFalse(
+                event.credentials.salLines.any { TEST_PASSWORD in it },
+                "Account password must not be present in SAL data",
+            )
+        }
+
+    @Test
+    fun autoConnectEmitsCompleteSalCredentials() =
+        runBlocking {
+            withClient({ line ->
+                when {
+                    line.startsWith("A\t") -> "A\tExample\tOK"
+                    line.startsWith("G\t") -> "G\tOK"
+                    line.startsWith("C") -> "C\t0\t0\t0\t0\tCHARCODE\tExample"
+                    line.startsWith("L\t") -> READY_RESPONSE
+                    else -> null
+                }
+            }) { client, port, _ ->
+                val result =
+                    withTimeout(TIMEOUT) {
+                        client.autoConnect(
+                            SgeSettings("127.0.0.1", port, ByteArray(0), secure = false),
+                            StoredConnection(
+                                id = "1",
+                                name = "Example",
+                                username = "Example",
+                                password = TEST_PASSWORD,
+                                character = "Example",
+                                code = "GS3",
+                                proxySettings = ConnectionProxySettings.NONE,
+                            ),
+                        )
+                    }
+                val success = assertIs<AutoConnectResult.Success>(result)
+                assertLaunchCredentials(success.credentials)
+                assertFalse(
+                    success.credentials.salLines.any { TEST_PASSWORD in it },
+                    "Account password must not be present in SAL data",
+                )
+            }
+        }
+
+    @Test
+    fun rejectsMissingGame() = rejectsMalformedResponse(READY_RESPONSE.replace("\tGAME=STORM", ""))
+
+    @Test
+    fun rejectsMissingGameCode() = rejectsMalformedResponse(READY_RESPONSE.replace("\tGAMECODE=GS3", ""))
+
+    @Test
+    fun rejectsMissingKey() = rejectsMalformedResponse(READY_RESPONSE.replace("\tKEY=$SESSION_KEY", ""))
+
+    @Test
+    fun rejectsInvalidPort() = rejectsMalformedResponse(READY_RESPONSE.replace("GAMEPORT=4900", "GAMEPORT=65536"))
+
+    @Test
+    fun rejectsInvalidOptionalProperty() = rejectsMalformedResponse("$READY_RESPONSE\tbad-name=value")
+
+    @Test
+    fun rejectsEveryMalformedResponseVariant() {
+        for (response in malformedResponses) {
+            rejectsMalformedResponse(response)
+        }
+    }
+
+    @Test
+    fun preservesEqualsInKey() =
+        loginAndSelectCharacter(READY_RESPONSE.replace("KEY=$SESSION_KEY", "KEY=abc=def==")) { event ->
+            assertEquals("abc=def==", event.credentials.key)
+            assertTrue("KEY=abc=def==" in event.credentials.salLines)
+        }
+
+    @Test
+    fun loginFailureDoesNotEmitCredentials() =
+        runBlocking {
+            withClient({ line ->
+                if (line.startsWith("A\t")) "A\tExample\tPASSWORD" else null
+            }) { client, port, events ->
+                assertTrue(
+                    withTimeout(TIMEOUT) {
+                        client.connect(SgeSettings("127.0.0.1", port, ByteArray(0), secure = false))
+                    },
+                )
+                client.login("Example", TEST_PASSWORD)
+                val event = withTimeout(TIMEOUT) { events.receive() }
+                assertIs<SgeEvent.SgeErrorEvent>(event)
+                assertEquals(SgeError.INVALID_PASSWORD, event.errorCode)
+            }
+        }
+
+    @Test
+    fun launchResponseDoesNotLeakSecretsToLogs() =
+        runBlocking {
+            val logs = Collections.synchronizedList(mutableListOf<LogEntry>())
+            val savedWriters = Logger.config.logWriterList
+            val savedSeverity = Logger.mutableConfig.minSeverity
+            try {
+                Logger.setLogWriters(recordingWriter(logs))
+                Logger.setMinSeverity(Severity.Debug)
+                withClient({ line ->
+                    when {
+                        line.startsWith("A\t") -> "A\tExample\tOK"
+                        line.startsWith("L\t") -> READY_RESPONSE
+                        else -> null
+                    }
+                }) { client, port, events ->
+                    assertTrue(
+                        withTimeout(TIMEOUT) {
+                            client.connect(SgeSettings("127.0.0.1", port, ByteArray(0), secure = false))
+                        },
+                    )
+                    client.login("Example", TEST_PASSWORD)
+                    assertIs<SgeEvent.SgeLoginSucceededEvent>(withTimeout(TIMEOUT) { events.receive() })
+                    client.selectCharacter("Example")
+                    val event = withTimeout(TIMEOUT) { events.receive() }
+                    assertIs<SgeEvent.SgeReadyToPlayEvent>(event)
+                    assertLaunchCredentials(event.credentials)
+                    assertFalse(event.credentials.salLines.any { TEST_PASSWORD in it })
+                }
+            } finally {
+                Logger.mutableConfig.logWriterList = savedWriters
+                Logger.mutableConfig.minSeverity = savedSeverity
+            }
+            val messages = capturedMessages(logs)
+            assertNoSecretsInLogs(messages, SESSION_KEY, TEST_PASSWORD)
+            assertTrue(
+                messages.any { "SGE launch credentials validated" in it },
+                "Expected debug log capture to record the validated launch",
+            )
+        }
+
+    @Test
+    fun malformedResponseDoesNotLeakSecretsToLogs() =
+        runBlocking {
+            val logs = Collections.synchronizedList(mutableListOf<LogEntry>())
+            val savedWriters = Logger.config.logWriterList
+            val savedSeverity = Logger.mutableConfig.minSeverity
+            try {
+                Logger.setLogWriters(recordingWriter(logs))
+                Logger.setMinSeverity(Severity.Debug)
+                withClient({ line ->
+                    when {
+                        line.startsWith("A\t") -> "A\tExample\tOK"
+                        line.startsWith("L\t") -> "$READY_RESPONSE\tbad-name=value"
+                        else -> null
+                    }
+                }) { client, port, events ->
+                    assertTrue(
+                        withTimeout(TIMEOUT) {
+                            client.connect(SgeSettings("127.0.0.1", port, ByteArray(0), secure = false))
+                        },
+                    )
+                    client.login("Example", TEST_PASSWORD)
+                    assertIs<SgeEvent.SgeLoginSucceededEvent>(withTimeout(TIMEOUT) { events.receive() })
+                    client.selectCharacter("Example")
+                    val event = withTimeout(TIMEOUT) { events.receive() }
+                    assertIs<SgeEvent.SgeErrorEvent>(event)
+                    assertEquals(SgeError.UNKNOWN_ERROR, event.errorCode)
+                }
+            } finally {
+                Logger.mutableConfig.logWriterList = savedWriters
+                Logger.mutableConfig.minSeverity = savedSeverity
+            }
+            val messages = capturedMessages(logs)
+            assertNoSecretsInLogs(messages, SESSION_KEY, TEST_PASSWORD)
+            assertTrue(
+                messages.any { "Invalid SGE launch properties" in it },
+                "Expected debug log capture to record the invalid launch",
+            )
+        }
+}
+
+private class LogEntry(
+    val message: String,
+    val throwable: Throwable?,
+)
+
+private fun recordingWriter(logs: MutableList<LogEntry>): LogWriter =
+    object : LogWriter() {
+        override fun log(
+            severity: Severity,
+            message: String,
+            tag: String,
+            throwable: Throwable?,
+        ) {
+            logs += LogEntry(message, throwable)
+        }
+    }
+
+private fun capturedMessages(logs: MutableList<LogEntry>): List<String> =
+    synchronized(logs) {
+        logs.map { entry ->
+            entry.message + (entry.throwable?.let { "\n" + it.stackTraceToString() } ?: "")
+        }
+    }
+
+private fun assertNoSecretsInLogs(
+    messages: List<String>,
+    sessionKey: String,
+    password: String,
+) {
+    assertTrue(
+        messages.isNotEmpty(),
+        "Expected debug log capture to be active",
+    )
+
+    assertFalse(
+        messages.any { sessionKey in it },
+        "SGE session key appeared in log output",
+    )
+
+    assertFalse(
+        messages.any { password in it },
+        "Account password appeared in log output",
+    )
+}
+
+private suspend fun CoroutineScope.withClient(
+    handler: (String) -> String?,
+    block: suspend (client: SgeClientImpl, port: Int, events: ReceiveChannel<SgeEvent>) -> Unit,
+) {
+    FakeSgeServer(handler).use { server ->
+        val client = SgeClientImpl(Dispatchers.IO)
+        val events = Channel<SgeEvent>(Channel.UNLIMITED)
+        val collector =
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                client.eventFlow.collect { events.send(it) }
+            }
+        try {
+            block(client, server.port, events)
+        } finally {
+            client.close()
+            collector.cancelAndJoin()
+        }
+        assertNull(server.failureOrNull(), "the fake SGE server failed")
+    }
+}
+
+private class FakeSgeServer(
+    private val handler: (String) -> String?,
+) : AutoCloseable {
+    private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+    val port: Int = server.localPort
+    private val failure = AtomicReference<Throwable?>(null)
+
+    @Volatile
+    private var clientSocket: Socket? = null
+    private val thread =
+        thread(isDaemon = true, name = "FakeSgeServer") {
+            try {
+                server.accept().use { socket ->
+                    clientSocket = socket
+                    val input = socket.getInputStream()
+                    val output = socket.getOutputStream()
+                    // The client asks for the password hash with a K request.
+                    readLine(input) ?: return@use
+                    output.write(ByteArray(32))
+                    output.flush()
+                    while (true) {
+                        val line = readLine(input) ?: break
+                        val response = handler(line) ?: break
+                        output.write((response + "\n").toByteArray(Charsets.ISO_8859_1))
+                        output.flush()
+                    }
+                }
+            } catch (_: IOException) {
+                // The client hung up during teardown.
+            } catch (t: Throwable) {
+                failure.set(t)
+            }
+        }
+
+    fun failureOrNull(): Throwable? = failure.get()
+
+    private fun readLine(input: InputStream): String? {
+        val bytes = ByteArrayOutputStream()
+        while (true) {
+            val next = input.read()
+            if (next == -1) return if (bytes.size() == 0) null else bytes.toString(Charsets.ISO_8859_1)
+            if (next == '\n'.code) return bytes.toString(Charsets.ISO_8859_1).removeSuffix("\r")
+            bytes.write(next)
+        }
+    }
+
+    override fun close() {
+        runCatching { clientSocket?.close() }
+        runCatching { server.close() }
+        thread.join(2000)
+    }
+}

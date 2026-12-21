@@ -123,8 +123,8 @@ class SgeClientImpl(
                                 break
                             }
                         }
-                    } catch (e: IOException) {
-                        logger.d { "SGE exception: ${e.message}" }
+                    } catch (_: IOException) {
+                        logger.d { "SGE read failed" }
                         _eventFlow.emit(SgeEvent.SgeErrorEvent(SgeError.UNKNOWN_ERROR))
                     } finally {
                         logger.d { "Closing connection" }
@@ -132,15 +132,15 @@ class SgeClientImpl(
                     }
                 }
                 true
-            } catch (e: Exception) {
-                logger.d(e) { "SGE exception: ${e.message}" }
+            } catch (_: Exception) {
+                logger.d { "SGE connection failed" }
                 false
             }
         }
     }
 
     private suspend fun handleData(line: String) {
-        logger.d { "SGE receive: $line" }
+        logger.d { "Received SGE response" }
 
         when (val response = parseServerResponse(line)) {
             is SgeResponse.SgeErrorResponse -> {
@@ -172,21 +172,22 @@ class SgeClientImpl(
             }
 
             is SgeResponse.SgeReadyToPlayResponse -> {
+                logger.d { "Received SGE launch response" }
                 closeConnection?.invoke()
                 closeConnection = null
-                val properties = response.properties
-                val credentials =
-                    SimuGameCredentials(
-                        host = properties["GAMEHOST"]!!,
-                        port = properties["GAMEPORT"]!!.toInt(),
-                        key = properties["KEY"]!!,
-                    )
-                _eventFlow.emit(SgeEvent.SgeReadyToPlayEvent(credentials))
+                val credentials = SimuGameCredentials.fromSgeProperties(response.properties)
+                if (credentials == null) {
+                    logger.d { "Invalid SGE launch properties" }
+                    _eventFlow.emit(SgeEvent.SgeErrorEvent(SgeError.UNKNOWN_ERROR))
+                } else {
+                    logger.d { "SGE launch credentials validated" }
+                    _eventFlow.emit(SgeEvent.SgeReadyToPlayEvent(credentials))
+                }
             }
 
             SgeResponse.SgeUnrecognizedResponse -> {
                 // Don't leave the login flow waiting on data we can't interpret; report it.
-                logger.w { "Unrecognized SGE response, treating as error: $line" }
+                logger.w { "Unrecognized SGE response, treating as error" }
                 _eventFlow.emit(SgeEvent.SgeErrorEvent(SgeError.UNKNOWN_ERROR))
             }
         }
@@ -213,14 +214,6 @@ class SgeClientImpl(
         }
 
     private fun parseLoginResponse(line: String): SgeResponse {
-        logger.d { "A line ($line)" }
-        logger.d {
-            val bytes =
-                line
-                    .toByteArray()
-                    .map { it.toInt().toString(radix = 16).padStart(2, '0') }
-            "as bytes: $bytes"
-        }
         val tokens = line.split('\t')
         return when {
             tokens.size < 3 -> SgeResponse.SgeErrorResponse(SgeError.UNKNOWN_ERROR)
@@ -256,12 +249,15 @@ class SgeClientImpl(
     private fun parseReadyToPlay(line: String): SgeResponse {
         // status\tproperties
         val tokens = line.split("\t")
-        return when (tokens[1]) {
+        return when (tokens.getOrNull(1)) {
             "OK" -> {
                 val properties = mutableMapOf<String, String>()
                 for (element in tokens.drop(2)) {
-                    val property = element.split("=")
-                    properties[property[0]] = property[1]
+                    val separator = element.indexOf('=')
+                    if (separator <= 0) {
+                        return SgeResponse.SgeErrorResponse(SgeError.UNKNOWN_ERROR)
+                    }
+                    properties[element.substring(0, separator)] = element.substring(separator + 1)
                 }
                 SgeResponse.SgeReadyToPlayResponse(properties)
             }
@@ -280,7 +276,7 @@ class SgeClientImpl(
         // TODO: should we implement readline for this?
         val len = receiveChannel.readAvailable(buffer)
         return if (len > 0) {
-            buffer.decodeWindows1252(0, len)
+            buffer.decodeWindows1252(0, len).trimEnd('\r', '\n')
         } else {
             null
         }
@@ -288,14 +284,14 @@ class SgeClientImpl(
 
     private suspend fun send(string: String) {
         withContext(ioDispatcher) {
-            logger.d { "SGE send: $string" }
+            logger.d { "Sending SGE request" }
             sendChannel.writeByteArray(string.encodeWindows1252())
         }
     }
 
     private suspend fun send(bytes: ByteArray) {
         withContext(ioDispatcher) {
-            logger.d { "SGE send: ${bytes.decodeToString()}" }
+            logger.d { "Sending SGE login request" }
             sendChannel.writeByteArray(bytes)
         }
     }
