@@ -198,6 +198,9 @@ class SgeClientImplTest {
     fun rejectsInvalidOptionalProperty() = rejectsMalformedResponse("$READY_RESPONSE\tbad-name=value")
 
     @Test
+    fun rejectsCarriageReturnBeforeResponseTerminator() = rejectsMalformedResponse("$READY_RESPONSE\r")
+
+    @Test
     fun rejectsEveryMalformedResponseVariant() {
         for (response in malformedResponses) {
             rejectsMalformedResponse(response)
@@ -376,6 +379,48 @@ class SgeClientImplTest {
                 server.awaitPeerClosed()
             }
         }
+
+    @Test
+    fun readsChallengeTerminatorSplitAcrossReads() =
+        loginAndSelectCharacter(READY_RESPONSE) { event ->
+            assertLaunchCredentials(event.credentials)
+        }
+
+    @Test
+    fun closesPeerBeforeResponseTerminatorFailsLogin() =
+        runBlocking {
+            withClient(
+                handler = { line ->
+                    when {
+                        line.startsWith("A\t") -> LOGIN_RESPONSE
+                        line.startsWith("L\t") -> READY_RESPONSE
+                        else -> null
+                    }
+                },
+                writeResponse = { output, response ->
+                    if (response == READY_RESPONSE) {
+                        output.write(response.toByteArray(Charsets.ISO_8859_1))
+                        output.flush()
+                        output.close()
+                    } else {
+                        output.write((response + "\n").toByteArray(Charsets.ISO_8859_1))
+                        output.flush()
+                    }
+                },
+            ) { client, port, events, _ ->
+                assertTrue(
+                    withTimeout(TIMEOUT) {
+                        client.connect(SgeSettings("127.0.0.1", port, ByteArray(0), secure = false))
+                    },
+                )
+                client.login("Example", TEST_PASSWORD)
+                assertIs<SgeEvent.SgeLoginSucceededEvent>(withTimeout(TIMEOUT) { events.receive() })
+                client.selectCharacter("Example")
+                val event = withTimeout(TIMEOUT) { events.receive() }
+                assertIs<SgeEvent.SgeErrorEvent>(event)
+                assertEquals(SgeError.UNKNOWN_ERROR, event.errorCode)
+            }
+        }
 }
 
 private class LogEntry(
@@ -479,9 +524,13 @@ private class FakeSgeServer(
                     clientSocket = socket
                     val input = socket.getInputStream()
                     val output = socket.getOutputStream()
-                    // The client asks for the password hash with a K request.
+                    // The client asks for the password hash with a K request. Split the
+                    // fixed-length challenge from its line terminator across packets.
                     readLine(input) ?: return@use
                     output.write(ByteArray(32))
+                    output.flush()
+                    Thread.sleep(100)
+                    output.write('\n'.code)
                     output.flush()
                     while (true) {
                         val line = readLine(input)

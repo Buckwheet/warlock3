@@ -69,7 +69,8 @@ class SelectorOwnershipTests {
                     val host = "127.0.0.1"
                     val port = (server.localAddress as InetSocketAddress).port
                     val sge = RecordingSelectorManager(shared)
-                    launch { replyAfterRead(sge, { server.accept() }, "hi\n".encodeToByteArray()) }
+                    val challenge = ByteArray(32) + "\n".encodeToByteArray()
+                    launch { replyAfterRead(sge, { server.accept() }, challenge) }
                     SgeClientImpl(Dispatchers.IO, sge).also { client ->
                         try {
                             assertTrue(withTimeout(timeout) { client.connect(SgeSettings(host, port, ByteArray(0), secure = false)) })

@@ -56,6 +56,8 @@ class SgeClientImpl(
     private val _eventFlow = MutableSharedFlow<SgeEvent>()
     override val eventFlow = _eventFlow.asSharedFlow()
     private val buffer = ByteArray(8192)
+    private var bufferPosition = 0
+    private var bufferLength = 0
     private val lineBuffer = StringBuilder()
     private val passwordHash: ByteArray = ByteArray(32)
     private var username: String? = null
@@ -105,15 +107,15 @@ class SgeClientImpl(
                 }
 
                 // request password hash
+                bufferPosition = 0
+                bufferLength = 0
+                lineBuffer.clear()
                 send("K\n")
 
-                val hashLength = receiveChannel.readAvailable(buffer)
-                if (hashLength <= 0) {
+                if (!readPasswordHash()) {
                     logger.e { "Error reading password hash" }
                     return@withContext false
                 }
-                buffer.copyInto(passwordHash, endIndex = min(hashLength, PASSWORD_HASH_LENGTH))
-                lineBuffer.clear()
 
                 scope.launch {
                     try {
@@ -206,7 +208,7 @@ class SgeClientImpl(
     }
 
     private fun parseServerResponse(line: String): SgeResponse =
-        when (line[0]) {
+        when (line.firstOrNull()) {
             'A' -> parseLoginResponse(line)
 
             'M' -> parseGameList(line)
@@ -284,28 +286,59 @@ class SgeClientImpl(
         }
     }
 
+    // The K response is a fixed-length password hash followed by a line terminator. Consume both
+    // before starting to read responses so a split terminator cannot surface as an empty line.
+    private suspend fun readPasswordHash(): Boolean {
+        for (index in 0 until PASSWORD_HASH_LENGTH) {
+            val next = nextByte()
+            if (next < 0) return false
+            passwordHash[index] = next.toByte()
+        }
+        return when (nextByte()) {
+            '\n'.code -> true
+            '\r'.code -> nextByte() == '\n'.code
+            else -> false
+        }
+    }
+
+    private suspend fun nextByte(): Int {
+        if (bufferPosition >= bufferLength) {
+            val len = receiveChannel.readAvailable(buffer)
+            if (len <= 0) {
+                bufferPosition = 0
+                bufferLength = 0
+                return -1
+            }
+            bufferPosition = 0
+            bufferLength = len
+        }
+        return buffer[bufferPosition++].toInt() and 0xFF
+    }
+
     private suspend fun readline(): String? {
         while (true) {
             val newlineIndex = lineBuffer.indexOf('\n')
             if (newlineIndex >= 0) {
-                var end = newlineIndex
-                if (end > 0 && lineBuffer[end - 1] == '\r') {
-                    end--
-                }
-                val line = lineBuffer.substring(0, end)
+                // Only the LF is a line terminator; a CR before it is part of the line content.
+                val line = lineBuffer.substring(0, newlineIndex)
                 lineBuffer.delete(0, newlineIndex + 1)
                 return line
+            }
+            if (bufferPosition < bufferLength) {
+                lineBuffer.append(buffer.decodeWindows1252(bufferPosition, bufferLength - bufferPosition))
+                bufferPosition = bufferLength
+                continue
             }
             val len = receiveChannel.readAvailable(buffer)
             if (len <= 0) {
                 if (lineBuffer.isEmpty()) {
                     return null
                 }
-                val line = lineBuffer.toString()
-                lineBuffer.clear()
-                return line
+                // An unterminated line at EOF is a truncated response, not a complete message.
+                throw IOException("SGE connection closed with an incomplete response")
             }
-            lineBuffer.append(buffer.decodeWindows1252(0, len))
+            bufferPosition = 0
+            bufferLength = len
         }
     }
 
