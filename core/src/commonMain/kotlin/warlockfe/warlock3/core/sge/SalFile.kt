@@ -29,5 +29,9 @@ fun parseSalCredentials(content: String): SimuGameCredentials {
         values["KEY"]?.takeIf { it.isNotEmpty() }
             ?: throw IllegalArgumentException("Missing KEY in .sal file")
 
-    return SimuGameCredentials(host = host, port = port, key = key)
+    val credentials =
+        SimuGameCredentials.fromSgeProperties(values)
+            ?: SimuGameCredentials(host = host, port = port, key = key)
+
+    return credentials
 }
