@@ -84,9 +84,10 @@ Only choose files you intend to send to the service. Scripts and
 
 ### 3. Enable it on a connection
 
-Open a saved connection's settings dialog on the dashboard, check
-**Connect via Lich MicroVM**, and press **OK** to save the connection
-settings. The dashboard row then shows `code · Lich MicroVM`.
+In the dashboard, choose **Edit** from the saved connection's **⋯**
+overflow menu to open its settings dialog. Check **Connect via Lich
+MicroVM**, press **OK** to save, then use that connection's **Login**
+action to start it. The dashboard row then shows `code · Lich MicroVM`.
 
 Lich MicroVM is for saved Simutronics connections only. It is refused for
 telnet connections, and it is mutually exclusive with MUD Mobile and the
@@ -194,7 +195,8 @@ session.
 | `The Lich MicroVM timed out while starting.` | Control plane returned HTTP 504. | Retry; repeated timeouts may need service-side investigation. |
 | `Could not start the Lich MicroVM session.` | Another HTTP status, malformed response, network failure, or the 120 s session-creation timeout. | Check connectivity, proxy, DNS, firewall, and service URL; retry. |
 | `The Lich agent could not start the game.` | Agent WebSocket upgrade failed (including a rejected session token), the agent sent an `error` frame, the socket closed before `started`, or startup exceeded 30 s. | Retry. Startup agent error details are not shown separately in this build. |
-| SGE login error, `Could not log in to SGE.`, or `SGE did not return game credentials.` | Local Simutronics login failed. | Check the saved account password/character; no MicroVM session was created. |
+| `Could not connect to SGE` | Warlock could not reach Simutronics' SGE login server; the MicroVM service was never contacted. | Check internet, DNS, firewall, and proxy settings and retry. This is not a control-plane or API-token error (a rejected API token shows `Cloud authentication failed. Check your MicroVM control token.`). |
+| SGE login error, `Could not log in to SGE.`, `No password saved for ...`, or `SGE did not return game credentials.` | Local Simutronics login failed or was not attempted because no password is saved. | Check the saved account password and character; no MicroVM session was created. |
 | `The Lich agent could not start the game.` after changing uploads | Upload settings or service startup issue. | Try connecting without optional uploads. |
 | Upload error such as `The configured Lich scripts path is not a directory.`, `The configured lich.db3 is not a valid SQLite database.`, size/entry limit messages, or `Unable to read local Lich files. Check the configured paths and permissions.` | Local upload preparation failed. | Fix the path/permissions/contents; upload errors stop the attempt before login. |
 | Scripts or database missing in the remote session | Checkbox is off, path is blank/missing, scripts directory is empty or a symlink, or the client is mobile. | Check **Local files** on Desktop and re-save. Missing paths are skipped silently. |
