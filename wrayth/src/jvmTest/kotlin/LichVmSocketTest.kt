@@ -1,12 +1,19 @@
 import io.ktor.client.HttpClient
+import io.ktor.client.HttpClientConfig
 import io.ktor.client.engine.cio.CIO
+import io.ktor.client.engine.cio.CIOEngineConfig
+import io.ktor.client.plugins.logging.LogLevel
+import io.ktor.client.plugins.logging.Logger
+import io.ktor.client.plugins.logging.Logging
 import io.ktor.client.plugins.websocket.WebSockets
+import io.ktor.client.request.HttpSendPipeline
 import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
 import io.ktor.server.application.install
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.response.respondRedirect
+import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
 import io.ktor.server.websocket.DefaultWebSocketServerSession
@@ -40,7 +47,9 @@ import warlockfe.warlock3.wrayth.network.stripCommandPrefix
 import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.Test
@@ -198,6 +207,7 @@ class LichVmSocketTest {
     @Test
     fun reassemblesGameBytesAndSeparatesLogs() {
         val logReceived = CompletableDeferred<String>()
+        val release = CompletableDeferred<Unit>()
 
         withAgent(
             handler = {
@@ -234,6 +244,9 @@ class LichVmSocketTest {
                 )
 
                 send(Frame.Text("""{"type":"exit","character":"Aether","code":0}"""))
+                // Keep the peer open until the client has observed EOF, so peer close cannot
+                // satisfy the assertion if the client ignores the exit control frame.
+                release.await()
             },
         ) { client, scope, wsUrl ->
             val socket =
@@ -258,6 +271,7 @@ class LichVmSocketTest {
                     assertFalse(socket.isClosed)
                 }
             } finally {
+                release.complete(Unit)
                 socket.close()
             }
         }
@@ -622,6 +636,10 @@ class LichVmSocketTest {
                 listOf(
                     "http://example.invalid/v1/ws",
                     "ws://user:pass@example.invalid/v1/ws",
+                    "ws:///v1/ws",
+                    "wss:///v1/ws",
+                    "ws://",
+                    "ws:/v1/ws",
                     "not a url",
                 )
                 ) {
@@ -640,6 +658,88 @@ class LichVmSocketTest {
                 client.close()
             }
         }
+
+    @Test
+    fun rejectsHostlessUrlsBeforeStartingARequest() =
+        runBlocking {
+            val requests = AtomicInteger(0)
+            val client =
+                HttpClient(CIO) {
+                    install(WebSockets)
+                    install("requestCounter") {
+                        sendPipeline.intercept(HttpSendPipeline.Before) {
+                            requests.incrementAndGet()
+                            throw IllegalStateException("request reached the transport")
+                        }
+                    }
+                }
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                for (url in listOf("ws:///v1/ws", "wss:///v1/ws", "ws://", "ws:/v1/ws")) {
+                    assertFailsWith<IllegalArgumentException>(url) {
+                        LichVmSocket.connect(
+                            client = client,
+                            scope = scope,
+                            wsUrl = url,
+                            sessionToken = "test-session-token",
+                            request = startRequest(),
+                        )
+                    }
+                }
+                assertEquals(0, requests.get(), "a hostless URL reached the transport")
+            } finally {
+                scope.cancel()
+                client.close()
+            }
+        }
+
+    @Test
+    fun upgradeDoesNotInheritClientLoggingCredentials() {
+        val logs = CopyOnWriteArrayList<String>()
+        val capturingLogger =
+            object : Logger {
+                override fun log(message: String) {
+                    logs += message
+                }
+            }
+        val stopFrame = CompletableDeferred<Frame>()
+
+        withAgent(
+            handler = {
+                incoming.receive()
+                send(Frame.Text("""{"type":"started"}"""))
+                stopFrame.complete(incoming.receive())
+            },
+            configureClient = {
+                install(Logging) {
+                    logger = capturingLogger
+                    level = LogLevel.HEADERS
+                }
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val socket =
+                    connect(
+                        client = client,
+                        scope = scope,
+                        wsUrl = wsUrl,
+                        sessionToken = "session-secret-token",
+                        request = startRequest(key = "sal-secret-key"),
+                    )
+                socket.close()
+                assertIs<Frame.Text>(stopFrame.await())
+
+                assertTrue(logs.isEmpty(), "the credential-bearing upgrade was logged: $logs")
+
+                // Positive control: the injected client still logs through the same logger.
+                val healthUrl = wsUrl.replaceFirst("ws://", "http://").removeSuffix("/v1/ws") + "/health"
+                assertEquals("ok", client.get(healthUrl).bodyAsText())
+                assertTrue(logs.any { it.contains("REQUEST:") }, "the injected client's logger captured nothing")
+                assertFalse(logs.any { it.contains("session-secret-token") }, "bearer token leaked: $logs")
+                assertFalse(logs.any { it.contains("sal-secret-key") }, "SAL key leaked: $logs")
+            }
+        }
+    }
 
     @Test
     fun closeCancelsGameStreamWhenReaderDoesNotStop() {
@@ -827,12 +927,16 @@ class LichVmSocketTest {
 
     private fun withAgent(
         handler: suspend DefaultWebSocketServerSession.() -> Unit,
+        configureClient: HttpClientConfig<CIOEngineConfig>.() -> Unit = {},
         test: suspend (HttpClient, CoroutineScope, String) -> Unit,
     ) = runBlocking {
         val server =
             embeddedServer(ServerCIO, port = 0) {
                 install(ServerWebSockets)
                 routing {
+                    get("/health") {
+                        call.respondText("ok")
+                    }
                     webSocket("/v1/ws") {
                         handler()
                     }
@@ -841,6 +945,7 @@ class LichVmSocketTest {
         val client =
             HttpClient(CIO) {
                 install(WebSockets)
+                configureClient()
             }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {

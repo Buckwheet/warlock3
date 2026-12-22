@@ -2,12 +2,16 @@ package warlockfe.warlock3.wrayth.network
 
 import co.touchlab.kermit.Logger
 import io.ktor.client.HttpClient
+import io.ktor.client.plugins.logging.LogLevel
+import io.ktor.client.plugins.logging.Logging
 import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.prepareRequest
 import io.ktor.client.request.url
+import io.ktor.http.URLBuilder
 import io.ktor.http.URLProtocol
 import io.ktor.http.Url
+import io.ktor.http.takeFrom
 import io.ktor.utils.io.ByteChannel
 import io.ktor.utils.io.availableForRead
 import io.ktor.utils.io.writeFully
@@ -333,10 +337,18 @@ class LichVmSocket private constructor(
             request: LichVmStartRequest,
             onLog: (String) -> Unit = {},
         ): LichVmSocket {
-            validateWebSocketUrl(wsUrl)
+            val validatedUrl = validateWebSocketUrl(wsUrl)
             // Redirects are off for this connection: the bearer token and SAL start frame must
             // only ever reach the endpoint the caller (or its trusted orchestrator) addressed.
-            val ownedClient = client.config { followRedirects = false }
+            // The derived client also disables HTTP logging because the upgrade carries the
+            // bearer token and the start frame carries the SAL key.
+            val ownedClient =
+                client.config {
+                    followRedirects = false
+                    installOrReplace(Logging) {
+                        level = LogLevel.NONE
+                    }
+                }
             var attemptJob: Job? = null
             var socket: LichVmSocket? = null
             try {
@@ -360,7 +372,9 @@ class LichVmSocket private constructor(
                             try {
                                 val statement =
                                     ownedClient.prepareRequest {
-                                        url(wsUrl)
+                                        url {
+                                            takeFrom(validatedUrl)
+                                        }
                                         bearerAuth(sessionToken)
                                     }
                                 statement.body<DefaultClientWebSocketSession, Unit> { session ->
@@ -446,22 +460,40 @@ class LichVmSocket private constructor(
     }
 }
 
-private fun validateWebSocketUrl(wsUrl: String) {
-    val url =
-        try {
-            Url(wsUrl)
-        } catch (cause: Exception) {
-            throw IllegalArgumentException("Invalid Lich MicroVM WebSocket URL", cause)
-        }
-    if (url.protocol != URLProtocol.WS && url.protocol != URLProtocol.WSS) {
+private fun validateWebSocketUrl(wsUrl: String): Url {
+    val trimmed = wsUrl.trim()
+    val schemeEnd = trimmed.indexOf("://")
+    if (schemeEnd <= 0) {
         throw IllegalArgumentException("Lich MicroVM WebSocket URL must use ws or wss")
     }
-    if (url.host.isBlank()) {
+    val authorityStart = schemeEnd + 3
+    val authorityEnd =
+        trimmed.indexOfAny(charArrayOf('/', '?', '#'), authorityStart).let {
+            if (it == -1) trimmed.length else it
+        }
+    // Check the authority itself before Ktor's URL parser fills in its default origin host or
+    // consumes extra leading slashes as part of a host.
+    if (authorityStart >= trimmed.length || authorityEnd <= authorityStart) {
         throw IllegalArgumentException("Lich MicroVM WebSocket URL must include a host")
     }
-    if (!url.user.isNullOrEmpty() || !url.password.isNullOrEmpty()) {
+    // Parse into an explicit builder and check the host before build()/Url() fill in Ktor's
+    // default origin host, which would otherwise turn a hostless URL into localhost.
+    val builder = URLBuilder()
+    try {
+        builder.takeFrom(trimmed)
+    } catch (cause: Exception) {
+        throw IllegalArgumentException("Invalid Lich MicroVM WebSocket URL", cause)
+    }
+    if (builder.protocolOrNull != URLProtocol.WS && builder.protocolOrNull != URLProtocol.WSS) {
+        throw IllegalArgumentException("Lich MicroVM WebSocket URL must use ws or wss")
+    }
+    if (builder.host.isBlank()) {
+        throw IllegalArgumentException("Lich MicroVM WebSocket URL must include a host")
+    }
+    if (!builder.user.isNullOrEmpty() || !builder.password.isNullOrEmpty()) {
         throw IllegalArgumentException("Lich MicroVM WebSocket URL must not embed credentials")
     }
+    return builder.build()
 }
 
 internal fun stripCommandPrefix(bytes: ByteArray): ByteArray {
