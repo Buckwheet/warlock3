@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -337,6 +338,31 @@ private class WarlockCommand : CliktCommand() {
 
                 AppImageIntegrationPrompt(clientSettings = clientSettings, logger = logger)
 
+                val syncWarnings by appContainer.lichVmSyncWarnings.collectAsState()
+                LichVmSyncWarningHost(
+                    warning = syncWarnings.firstOrNull(),
+                    hasOpenWindows = windowGroups.isNotEmpty(),
+                    scripted = scripted,
+                    onDismiss = {
+                        appContainer.dismissLichVmSyncWarning()
+                        if (windowGroups.isEmpty() && appContainer.lichVmSyncWarnings.value.isEmpty()) {
+                            exitApplication()
+                        }
+                    },
+                    showDialog = { title, text, dismiss ->
+                        WarlockAlertDialog(
+                            title = title,
+                            text = text,
+                            onDismissRequest = dismiss,
+                            confirmButton = { WarlockButton(onClick = dismiss, text = "OK") },
+                            height = 220.dp,
+                        )
+                    },
+                    showExitWindow = { title, text, dismiss ->
+                        NoticeWindow(title, text, "OK", dismiss, DpSize(460.dp, 220.dp), appIcon)
+                    },
+                )
+
                 // Asked once, and until it is answered nothing is sent. Closing it without choosing
                 // leaves the question for next launch. Shown from inside the first game window
                 // below rather than out here: a dialog opened at the application level has no owner,
@@ -348,7 +374,11 @@ private class WarlockCommand : CliktCommand() {
                 val actions =
                     remember {
                         // No forwarded launches to admit: each launch is its own process.
-                        WindowGroupActions(windowGroups, Any(), scope, {}) { exitApplication() }
+                        WindowGroupActions(windowGroups, Any(), scope, {}) {
+                            if (shouldExitApplicationOnLastWindowClose(scripted, appContainer.lichVmSyncWarnings.value)) {
+                                exitApplication()
+                            }
+                        }
                     }
 
                 fun addGroup(tab: GameState) {
@@ -651,3 +681,26 @@ fun main(args: Array<String>) =
         // Electron binary. We're a JVM app with no sandbox to disable, so drop the flag rather than
         // abort startup on an unknown option.
         .main(args.filterNot { it == "--no-sandbox" })
+
+internal fun shouldExitApplicationOnLastWindowClose(
+    scripted: Boolean,
+    pendingSyncWarnings: List<String>,
+): Boolean = scripted || pendingSyncWarnings.isEmpty()
+
+@Suppress("ktlint:compose:modifier-missing-check")
+@Composable
+internal fun LichVmSyncWarningHost(
+    warning: String?,
+    hasOpenWindows: Boolean,
+    scripted: Boolean,
+    onDismiss: () -> Unit,
+    showDialog: @Composable (title: String, text: String, onDismiss: () -> Unit) -> Unit,
+    showExitWindow: @Composable (title: String, text: String, onDismiss: () -> Unit) -> Unit,
+) {
+    if (warning == null || scripted) return
+    if (hasOpenWindows) {
+        showDialog("Lich database sync", warning, onDismiss)
+    } else {
+        showExitWindow("Lich database sync", warning, onDismiss)
+    }
+}

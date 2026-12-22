@@ -81,6 +81,47 @@ class LichVmDb3SyncBackTest {
         }
 
     @Test
+    fun productionAgentSurfacesSyncWarningThroughAppContainer() =
+        syncTest { httpClient, _, target, _ ->
+            val original = sqliteBytes("original")
+            Files.write(target, original)
+            val container =
+                testAppContainer(
+                    dir = Files.createDirectories(root.resolve("production-wiring")),
+                    ioDispatcher = Dispatchers.IO,
+                    lichVmClientFactory = { httpClient },
+                )
+            val script =
+                AgentScript(
+                    stopResponse = StopResponse.Stopped(lichDb3Base64 = "not-a-valid-sqlite-payload"),
+                )
+            withFakeLichVmAgent(script) { fake ->
+                container.createLichVmApi("https://lich.example.test")
+                val agent = container.createLichVmSocketAgent()
+                try {
+                    agent.configureSyncBack(
+                        LichVmDb3SyncSettings(enabled = true, databasePath = target.toString()),
+                        LichVmDb3SyncWriter(Dispatchers.IO),
+                    )
+                    startAgent(agent, fake)
+
+                    agent.close()
+
+                    val warning = container.lichVmSyncWarnings.value.single()
+                    assertTrue(warning.contains("lich.db3"), "warning did not reach UI state: $warning")
+                    assertTrue(warning.contains("not changed", ignoreCase = true), "unexpected warning: $warning")
+                    assertContentEquals(original, Files.readAllBytes(target))
+                    assertFalse(Files.exists(target.resolveSibling("lich.db3.bak")))
+                    container.dismissLichVmSyncWarning()
+                    assertTrue(container.lichVmSyncWarnings.value.isEmpty())
+                } finally {
+                    runCatching { agent.abort() }
+                    runCatching { container.close() }
+                }
+            }
+        }
+
+    @Test
     fun refusedHandoffLeavesLocalDatabaseAndBackupUntouched() =
         syncTest { httpClient, scope, _, _ ->
             val target = root.resolve("lich.db3")

@@ -26,6 +26,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
@@ -198,6 +199,17 @@ class AppContainer private constructor(
      * matter and never gets here: it stops the launch (see [SettingsUnreadableException]).
      */
     val settingsProblems = SettingsProblems(warlockDirs.configDir)
+
+    private val _lichVmSyncWarnings = MutableStateFlow<List<String>>(emptyList())
+    val lichVmSyncWarnings: StateFlow<List<String>> = _lichVmSyncWarnings.asStateFlow()
+
+    fun reportLichVmSyncWarning(message: String) {
+        _lichVmSyncWarnings.update { it + message }
+    }
+
+    fun dismissLichVmSyncWarning() {
+        _lichVmSyncWarnings.update { it.drop(1) }
+    }
 
     val variableRepository = VariableRepository(characterConfigStore)
     val characterRepository = CharacterRepository(clientConfigStore)
@@ -467,6 +479,14 @@ class AppContainer private constructor(
             apiForBaseUrl = ::createLichVmApi,
         )
 
+    internal fun createLichVmSocketAgent(): LichVmSocketAgent =
+        LichVmSocketAgent(
+            httpClient = { lazyLichVmHttpClientSlot.get() },
+            scope = externalScope,
+            onLog = { line -> lichVmLogger.d { line } },
+            onSyncWarning = ::reportLichVmSyncWarning,
+        )
+
     val lichVmConnectUseCase by lazy {
         LichVmConnectUseCase(
             api = lichVmSessionApi,
@@ -474,13 +494,7 @@ class AppContainer private constructor(
             uploadPreparer = lichVmUploadPreparer,
             db3SyncHandler = lichVmDb3SyncHandler,
             authenticate = ::authenticateLichVmConnection,
-            createAgent = {
-                LichVmSocketAgent(
-                    httpClient = { lazyLichVmHttpClientSlot.get() },
-                    scope = externalScope,
-                    onLog = { line -> lichVmLogger.d { line } },
-                )
-            },
+            createAgent = ::createLichVmSocketAgent,
             createGame = { agent, reconnect, starter ->
                 createLichVmGameHandle(
                     agent = agent,

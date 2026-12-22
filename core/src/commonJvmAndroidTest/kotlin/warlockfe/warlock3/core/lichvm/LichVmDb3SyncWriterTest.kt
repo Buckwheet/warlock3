@@ -1,5 +1,8 @@
 package warlockfe.warlock3.core.lichvm
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import java.nio.file.AtomicMoveNotSupportedException
@@ -159,6 +162,57 @@ class LichVmDb3SyncWriterTest {
                         paths.map { it.fileName.toString() }.toList()
                     }.filter { it.endsWith(".tmp") }
             assertTrue(leftovers.isEmpty(), "temporary files left behind: $leftovers")
+        }
+
+    @Test
+    fun concurrentSyncsBackUpTheVersionActuallyReplaced() =
+        runTest {
+            val target = root.resolve("lich.db3")
+            val original = sqliteBytes("original")
+            val first = sqliteBytes("first-session")
+            val second = sqliteBytes("second-session")
+            Files.write(target, original)
+            val writer =
+                LichVmDb3SyncWriter(
+                    ioDispatcher = Dispatchers.IO,
+                    moveAtomic = { source, destination ->
+                        // Widen the window between reading the existing file and replacing it so
+                        // unsynchronized writers race here instead of differing only by chance.
+                        Thread.sleep(200)
+                        Files.move(
+                            source,
+                            destination,
+                            StandardCopyOption.ATOMIC_MOVE,
+                            StandardCopyOption.REPLACE_EXISTING,
+                        )
+                    },
+                )
+            val start = CompletableDeferred<Unit>()
+            val firstWrite =
+                async(Dispatchers.Default) {
+                    start.await()
+                    writer.write(target.toString(), encode(first))
+                }
+            val secondWrite =
+                async(Dispatchers.Default) {
+                    start.await()
+                    writer.write(target.toString(), encode(second))
+                }
+            start.complete(Unit)
+
+            assertEquals(LichVmDb3SyncResult.Written, firstWrite.await())
+            assertEquals(LichVmDb3SyncResult.Written, secondWrite.await())
+            val finalBytes = Files.readAllBytes(target)
+            val backupBytes = Files.readAllBytes(target.resolveSibling("lich.db3.bak"))
+            assertFalse(
+                backupBytes.contentEquals(original),
+                "a concurrent replacement was overwritten without being backed up",
+            )
+            assertTrue(
+                (finalBytes.contentEquals(first) && backupBytes.contentEquals(second)) ||
+                    (finalBytes.contentEquals(second) && backupBytes.contentEquals(first)),
+                "target and .bak must hold the two replaced versions",
+            )
         }
 
     @Test

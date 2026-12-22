@@ -113,6 +113,18 @@ fun WarlockApp(
             )
         }
 
+        val lichVmSyncWarnings by appContainer.lichVmSyncWarnings.collectAsState()
+        lichVmSyncWarnings.firstOrNull()?.let { warning ->
+            AlertDialog(
+                title = { Text("Lich database sync") },
+                text = { Text(warning) },
+                onDismissRequest = { appContainer.dismissLichVmSyncWarning() },
+                confirmButton = {
+                    TextButton(onClick = { appContainer.dismissLichVmSyncWarning() }) { Text("OK") }
+                },
+            )
+        }
+
         // Asked once, and until it is answered nothing is sent. Dismissing it without choosing leaves
         // the question for next launch.
         val crashReportingConsent by appContainer.crashReporting.consent.collectAsState()

@@ -540,7 +540,13 @@ class LichVmSocketTest {
                 assertEquals("request-1", outcome.requestId)
                 assertEquals(payload, outcome.lichDb3Base64)
                 assertFalse(outcome.toString().contains(payload))
-                assertEquals(outcome, socket.awaitStopped())
+                // The database payload is delivered once via onStopped; the socket keeps only a
+                // payload-free completion result so disconnected tabs do not retain it.
+                val summary = assertIs<LichVmStopResult.Stopped>(socket.awaitStopped())
+                assertEquals("request-1", summary.requestId)
+                assertTrue(summary.cleanShutdown)
+                assertNull(summary.lichDb3Base64)
+                assertFalse(summary.toString().contains(payload))
 
                 val stop = assertIs<Frame.Text>(stopFrame.await())
                 val stopJson = Json.parseToJsonElement(stop.readText()).jsonObject

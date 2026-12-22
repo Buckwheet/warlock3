@@ -2,6 +2,8 @@ package warlockfe.warlock3.core.lichvm
 
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException
@@ -42,8 +44,20 @@ class LichVmDb3SyncWriter internal constructor(
                 is PayloadValidation.Invalid -> return LichVmDb3SyncResult.Rejected(validation.message)
             }
 
-        return withContext(ioDispatcher) {
-            writeAtomically(path, bytes)
+        val target =
+            try {
+                Paths.get(path).toAbsolutePath().normalize()
+            } catch (_: InvalidPathException) {
+                return LichVmDb3SyncResult.Rejected("the configured lich.db3 path is invalid")
+            } catch (_: SecurityException) {
+                return LichVmDb3SyncResult.Failed("permission denied while resolving the lich.db3 path")
+            }
+
+        val mutex = lockFor(target)
+        return mutex.withLock {
+            withContext(ioDispatcher) {
+                writeAtomically(target, bytes)
+            }
         }
     }
 
@@ -80,18 +94,9 @@ class LichVmDb3SyncWriter internal constructor(
     }
 
     private fun writeAtomically(
-        rawPath: String,
+        target: Path,
         bytes: ByteArray,
     ): LichVmDb3SyncResult {
-        val target =
-            try {
-                Paths.get(rawPath).toAbsolutePath()
-            } catch (exception: InvalidPathException) {
-                return LichVmDb3SyncResult.Rejected("the configured lich.db3 path is invalid")
-            } catch (exception: SecurityException) {
-                return LichVmDb3SyncResult.Failed("permission denied while resolving the lich.db3 path")
-            }
-
         val parent =
             target.parent
                 ?: return LichVmDb3SyncResult.Rejected("the configured lich.db3 path has no parent directory")
@@ -165,6 +170,9 @@ class LichVmDb3SyncWriter internal constructor(
         val MAX_BASE64_LENGTH: Int =
             (((LichVmUploadLimits.MAX_SYNC_DATABASE_BYTES + 2) / 3) * 4).toInt()
         const val TOO_LARGE_MESSAGE = "the remote lich.db3 exceeds the 32 MiB sync limit"
+        val destinationLocks = Array(64) { Mutex() }
+
+        fun lockFor(target: Path): Mutex = destinationLocks[(target.hashCode() and Int.MAX_VALUE) % destinationLocks.size]
     }
 }
 

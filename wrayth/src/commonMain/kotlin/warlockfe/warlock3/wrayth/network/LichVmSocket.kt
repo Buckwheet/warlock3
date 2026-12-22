@@ -46,6 +46,7 @@ import warlockfe.warlock3.core.lichvm.LichVmStartRequest
 import warlockfe.warlock3.core.util.encodeWindows1252
 import kotlin.concurrent.Volatile
 import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 class LichVmException(
@@ -108,8 +109,11 @@ class LichVmSocket private constructor(
     private val stopOutcome = CompletableDeferred<LichVmStopResult>()
     private val closeCompletion = CompletableDeferred<Unit>()
     private val stopPending = AtomicBoolean(false)
+    private val stopResolved = AtomicBoolean(false)
     private val shutdownAuthorized = AtomicBoolean(false)
     private val stopDeliveryClaimed = AtomicBoolean(false)
+    private val stopDeliveryDone = CompletableDeferred<Unit>()
+    private val pendingStopPayload = AtomicReference<String?>(null)
     private val gameFrames = Channel<GameChunk>(capacity = 1)
     private val writeMutex = Mutex()
     private val cleanupClaimed = AtomicBoolean(false)
@@ -203,14 +207,17 @@ class LichVmSocket private constructor(
                                     false
                                 }
                             if (!sent) {
-                                stopOutcome.complete(LichVmStopResult.Disconnected)
+                                if (stopResolved.compareAndSet(false, true)) {
+                                    stopOutcome.complete(LichVmStopResult.Disconnected)
+                                }
                                 stopOutcome.await()
                             } else {
                                 withTimeoutOrNull(stopAckTimeoutMillis) {
                                     stopOutcome.await()
-                                } ?: if (stopOutcome.complete(LichVmStopResult.TimedOut)) {
-                                    LichVmStopResult.TimedOut
-                                } else {
+                                } ?: run {
+                                    if (stopResolved.compareAndSet(false, true)) {
+                                        stopOutcome.complete(LichVmStopResult.TimedOut)
+                                    }
                                     stopOutcome.await()
                                 }
                             }
@@ -239,11 +246,25 @@ class LichVmSocket private constructor(
     suspend fun awaitStopped(): LichVmStopResult = stopOutcome.await()
 
     private suspend fun deliverStopOutcome(outcome: LichVmStopResult) {
-        if (!stopDeliveryClaimed.compareAndSet(false, true)) return
+        if (!stopDeliveryClaimed.compareAndSet(false, true)) {
+            stopDeliveryDone.await()
+            return
+        }
         try {
-            onStopped(outcome)
-        } catch (_: Exception) {
-            logger.d { "Lich MicroVM stop callback failed" }
+            val payload = pendingStopPayload.exchange(null)
+            val delivered =
+                if (outcome is LichVmStopResult.Stopped) {
+                    outcome.copy(lichDb3Base64 = payload)
+                } else {
+                    outcome
+                }
+            try {
+                onStopped(delivered)
+            } catch (_: Exception) {
+                logger.d { "Lich MicroVM stop callback failed" }
+            }
+        } finally {
+            stopDeliveryDone.complete(Unit)
         }
     }
 
@@ -379,7 +400,10 @@ class LichVmSocket private constructor(
                     "Lich MicroVM disconnected before startup",
                 ),
             )
-            val abnormal = stopOutcome.complete(LichVmStopResult.Disconnected)
+            val abnormal = stopResolved.compareAndSet(false, true)
+            if (abnormal) {
+                stopOutcome.complete(LichVmStopResult.Disconnected)
+            }
             // No more game frames will be produced; the writer drains what was queued first.
             gameFrames.close()
             cleanup(cancelReader = false, fromReader = true, failure = failure)
@@ -474,14 +498,18 @@ class LichVmSocket private constructor(
                 }
                 // A `stopped` frame may only authorize a local overwrite while our own stop is
                 // pending; an unsolicited one must not complete the outcome.
-                if (!stopPending.load()) {
+                if (!stopPending.load() || !stopResolved.compareAndSet(false, true)) {
                     return true
                 }
+                val cleanShutdown = shutdownAuthorized.load()
+                // Deliver the Base64 payload once via onStopped; keep only the payload-free summary
+                // on stopOutcome so disconnected tabs do not retain megabytes of database text.
+                pendingStopPayload.store(if (cleanShutdown) control.lichDb3Base64 else null)
                 stopOutcome.complete(
                     LichVmStopResult.Stopped(
                         requestId = control.requestId,
-                        lichDb3Base64 = if (shutdownAuthorized.load()) control.lichDb3Base64 else null,
-                        cleanShutdown = shutdownAuthorized.load(),
+                        lichDb3Base64 = null,
+                        cleanShutdown = cleanShutdown,
                     ),
                 )
             }
