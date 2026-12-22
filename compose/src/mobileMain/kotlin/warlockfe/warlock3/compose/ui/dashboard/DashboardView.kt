@@ -186,11 +186,7 @@ fun DashboardView(
                 },
             confirmText = if (connection.mudMobile) "Play" else "Login",
             onConnect = { password ->
-                if (connection.mudMobile) {
-                    viewModel.connectMudMobile(connection, password)
-                } else {
-                    viewModel.updatePasswordAndConnect(connection, password)
-                }
+                viewModel.updatePasswordAndConnect(connection, password)
                 passwordPrompt = null
             },
             onDismiss = { passwordPrompt = null },

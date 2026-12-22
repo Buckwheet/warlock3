@@ -153,8 +153,12 @@ class LichVmDashboardTest {
         authenticate: suspend (SgeSettings, StoredConnection, String) -> List<String>,
         createAgent: () -> LichVmAgent,
         createGame: suspend (LichVmAgent, suspend () -> GameConnectResult, GameStarter) -> LichVmClientHandle<Unit>,
+        settingsProvider: () -> LichVmSettings = {
+            LichVmSettings("https://lich.example.com", "test-control-token")
+        },
     ) = LichVmConnectUseCase(
         api = api,
+        settingsProvider = settingsProvider,
         authenticate = authenticate,
         createAgent = createAgent,
         createGame = createGame,
@@ -635,6 +639,90 @@ class LichVmDashboardTest {
 
             assertEquals(1, api.created.size)
             assertNull(viewModel.connectError)
+        }
+
+    @Test
+    fun passwordConfirmationWithConflictingModesProvisionsNothing() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
+            val gameState = GameState(startupConnection = null)
+            val api = RecordingApi()
+            var logins = 0
+            val lichVm =
+                useCase(
+                    api = api,
+                    authenticate = { _, _, _ ->
+                        logins++
+                        listOf("GAME=GS3", "KEY=fake-key")
+                    },
+                    createAgent = { RecordingAgent() },
+                    createGame = { _, _, _ -> error("should not create a game") },
+                )
+            val viewModel = dashboard(gameState, container, lichVm)
+            // Drain the dashboard's startup work before connecting the MUD Mobile account, so its
+            // init observer does not start a real character refresh against the network.
+            runCurrent()
+            container.clientSettings.putMudMobileToken("mud-mobile-token")
+
+            viewModel.updatePasswordAndConnect(
+                connection().copy(mudMobile = true, password = ""),
+                "pw",
+            )
+            runCurrent()
+
+            assertFalse(viewModel.mudMobileConnecting)
+            awaitUntil { viewModel.connectError != null }
+            assertNotNull(viewModel.connectError)
+            assertFalse(viewModel.mudMobileConnecting)
+            assertEquals(0, logins)
+            assertTrue(api.created.isEmpty())
+            assertFalse(viewModel.busy)
+            assertEquals(GameScreen.Dashboard, gameState.screen)
+        }
+
+    @Test
+    fun reconnectReadsChangedAndClearedSettings() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
+            val gameState = GameState(startupConnection = null)
+            val api = RecordingApi()
+            val reconnects = mutableListOf<suspend () -> GameConnectResult>()
+            val lichVm =
+                useCase(
+                    api = api,
+                    authenticate = { _, _, _ -> listOf("GAME=GS3", "KEY=fake-key") },
+                    createAgent = { RecordingAgent() },
+                    createGame = { _, reconnect, _ ->
+                        reconnects += reconnect
+                        LichVmClientHandle(Unit) {}
+                    },
+                    settingsProvider = { container.clientSettings.getLichVmSettings() },
+                )
+            val viewModel = dashboard(gameState, container, lichVm)
+
+            viewModel.connect(connection())
+            awaitUntil { !viewModel.busy }
+            assertEquals(
+                listOf(LichVmSettings("https://lich.example.com", "test-control-token")),
+                api.sessionSettings,
+            )
+
+            container.clientSettings
+                .saveLichVmSettings(LichVmSettings("https://other.example.com", "other-control-token"))
+                .getOrThrow()
+            assertEquals(GameConnectResult.Started, reconnects.single().invoke())
+            assertEquals(
+                LichVmSettings("https://other.example.com", "other-control-token"),
+                api.sessionSettings.last(),
+            )
+
+            container.clientSettings
+                .saveLichVmSettings(LichVmSettings(baseUrl = "", controlToken = "other-control-token"))
+                .getOrThrow()
+            assertIs<GameConnectResult.Failure>(reconnects.last().invoke())
+            assertEquals(2, api.sessionSettings.size)
         }
 
     @Test

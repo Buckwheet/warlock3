@@ -424,7 +424,6 @@ class DashboardViewModel(
                         connection = connection,
                         password = connection.password ?: "",
                         starter = gameStarter,
-                        lichVmSettings = settings,
                         onStatus = { status ->
                             if (attemptJob.isActive) message = status
                         },

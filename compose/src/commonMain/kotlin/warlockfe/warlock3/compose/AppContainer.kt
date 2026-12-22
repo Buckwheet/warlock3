@@ -464,6 +464,7 @@ class AppContainer private constructor(
     val lichVmConnectUseCase by lazy {
         LichVmConnectUseCase(
             api = lichVmSessionApi,
+            settingsProvider = clientSettings::getLichVmSettings,
             authenticate = ::authenticateLichVmConnection,
             createAgent = {
                 LichVmSocketAgent(

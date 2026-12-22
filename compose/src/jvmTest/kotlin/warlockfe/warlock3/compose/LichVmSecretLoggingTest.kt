@@ -182,9 +182,11 @@ class LichVmSecretLoggingTest {
                                 apiForBaseUrl = { LichVmApi(httpClient, it) },
                             )
                         val agentLogs = Collections.synchronizedList(mutableListOf<String>())
+                        val lichVmSettings = LichVmSettings(control.baseUrl, controlToken)
                         val lichVm =
                             LichVmConnectUseCase(
                                 api = api,
+                                settingsProvider = { lichVmSettings },
                                 authenticate = { _, _, suppliedPassword ->
                                     assertEquals(password, suppliedPassword)
                                     listOf("GAME=GS3", "KEY=$sgeKey")
@@ -216,7 +218,6 @@ class LichVmSecretLoggingTest {
                                 connection = connection(password),
                                 password = password,
                                 starter = container.gameViewModelFactory.starter(gameState),
-                                lichVmSettings = LichVmSettings(control.baseUrl, controlToken),
                             )
 
                         assertEquals(GameConnectResult.Started, result)
@@ -295,9 +296,11 @@ class LichVmSecretLoggingTest {
                             LichVmSessionApiAdapter(
                                 apiForBaseUrl = { LichVmApi(httpClient, it) },
                             )
+                        val lichVmSettings = LichVmSettings(control.baseUrl, controlToken)
                         val lichVm =
                             LichVmConnectUseCase(
                                 api = api,
+                                settingsProvider = { lichVmSettings },
                                 authenticate = { _, _, suppliedPassword ->
                                     assertEquals(password, suppliedPassword)
                                     listOf("GAME=GS3", "KEY=$sgeKey")
@@ -318,7 +321,6 @@ class LichVmSecretLoggingTest {
                                 connection = connection(password),
                                 password = password,
                                 starter = container.gameViewModelFactory.starter(gameState),
-                                lichVmSettings = LichVmSettings(control.baseUrl, controlToken),
                             )
 
                         val failure = assertIs<GameConnectResult.Failure>(result)

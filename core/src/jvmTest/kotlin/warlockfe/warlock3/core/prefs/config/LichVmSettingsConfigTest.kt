@@ -145,6 +145,21 @@ class LichVmSettingsConfigTest {
         }
 
     @Test
+    fun clearingUrlClearsItsBoundTokenOnDisk() =
+        runBlocking {
+            val repo = repository(store())
+            repo.saveLichVmSettings(LichVmSettings("https://lich.example.com", "secret-control-token")).getOrThrow()
+
+            val cleared =
+                repo
+                    .saveLichVmSettings(LichVmSettings(baseUrl = "", controlToken = "secret-control-token"))
+                    .getOrThrow()
+
+            assertEquals(LichVmSettings(), cleared)
+            assertEquals(LichVmSettings(), repository(store()).getLichVmSettings())
+        }
+
+    @Test
     fun invalidUrlIsRejectedWithoutChangingStoredSettings() =
         runBlocking {
             val repo = repository(store())

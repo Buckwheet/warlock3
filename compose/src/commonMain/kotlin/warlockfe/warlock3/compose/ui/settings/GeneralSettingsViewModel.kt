@@ -235,15 +235,16 @@ class GeneralSettingsViewModel(
                     .saveLichVmSettings(requested)
                     .onSuccess { saved ->
                         lichVmBaseUrlState.setTextAndPlaceCursorAtEnd(saved.baseUrl)
-                        if (requestedToken.isNotEmpty() && saved.controlToken.isEmpty()) {
-                            // The previous deployment's token was not carried over to a new origin.
+                        if (saved.controlToken.isEmpty() && lichVmControlTokenState.text.isNotEmpty()) {
                             lichVmControlTokenState.clearText()
+                        } else if (saved.controlToken != lichVmControlTokenState.text.toString()) {
+                            lichVmControlTokenState.setTextAndPlaceCursorAtEnd(saved.controlToken)
+                        }
+                        if (saved.controlToken.isEmpty() && saved.baseUrl.isNotEmpty() && requestedToken.isNotEmpty()) {
+                            // The previous deployment's token was not carried over to a new origin.
                             lichVmError = "Re-enter the API token for the new Lich MicroVM URL."
                             lichVmSaved = false
                         } else {
-                            if (saved.controlToken != lichVmControlTokenState.text.toString()) {
-                                lichVmControlTokenState.setTextAndPlaceCursorAtEnd(saved.controlToken)
-                            }
                             lichVmError = null
                             lichVmSaved = true
                         }

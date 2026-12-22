@@ -180,40 +180,29 @@ class ClientSettingRepository(
     }
 
     /**
-     * Validates and stores the URL and token together in one update, so a connection attempt never
-     * sees a new URL paired with the previous deployment's token. When the URL moves to a different
-     * origin, an unchanged token from the old deployment is not carried over: the returned settings
-     * then have a blank token until the user enters one for the new origin.
+     * Validates and stores the URL and token together in one update. Clearing the URL clears its
+     * bound token, and an unchanged token from another origin (or with no bound origin) is not
+     * carried over: the returned settings then have a blank token until one is entered.
      */
     suspend fun saveLichVmSettings(settings: LichVmSettings): Result<LichVmSettings> {
-        val validated = validateLichVmSettings(settings)
-        val target = validated.getOrElse { return Result.failure(it) }
+        val target = validateLichVmSettings(settings).getOrElse { return Result.failure(it) }
 
         var persisted = target
         clientConfigStore.mutateClient { current ->
             val newUrl = target.baseUrl.ifBlank { null }
             val requestedToken = target.controlToken.ifBlank { null }
-            val previousUrl = current.lichVmBaseUrl
-            val previousToken = current.lichVmControlToken
             val previousOrigin =
-                previousUrl?.let { deploymentOriginOrNull(it) ?: it.trim().lowercase() }
+                current.lichVmBaseUrl?.let { deploymentOriginOrNull(it) ?: it.trim().lowercase() }
             val newOrigin = newUrl?.let { deploymentOriginOrNull(it) ?: it.trim().lowercase() }
-            val reusesStaleToken =
-                requestedToken != null &&
-                    requestedToken == previousToken &&
-                    previousOrigin != null &&
-                    newOrigin != null &&
-                    previousOrigin != newOrigin
-            val effectiveToken = if (reusesStaleToken) null else requestedToken
-            persisted =
-                LichVmSettings(
-                    baseUrl = newUrl.orEmpty(),
-                    controlToken = effectiveToken.orEmpty(),
-                )
-            current.copy(
-                lichVmBaseUrl = newUrl,
-                lichVmControlToken = effectiveToken,
-            )
+            val effectiveToken =
+                when {
+                    newUrl == null || requestedToken == null -> null
+                    requestedToken != current.lichVmControlToken -> requestedToken
+                    previousOrigin != null && previousOrigin == newOrigin -> requestedToken
+                    else -> null
+                }
+            persisted = LichVmSettings(newUrl.orEmpty(), effectiveToken.orEmpty())
+            current.copy(lichVmBaseUrl = newUrl, lichVmControlToken = effectiveToken)
         }
         return Result.success(persisted)
     }

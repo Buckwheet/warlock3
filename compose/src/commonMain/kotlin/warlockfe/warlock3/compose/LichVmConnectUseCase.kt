@@ -265,6 +265,7 @@ internal class LichVmConnectionAttempt<T>(
  */
 class LichVmConnectUseCase internal constructor(
     private val api: LichVmSessionApi,
+    private val settingsProvider: () -> LichVmSettings,
     private val authenticate: suspend (SgeSettings, StoredConnection, String) -> List<String>,
     private val createAgent: () -> LichVmAgent,
     private val createGame: suspend (
@@ -279,14 +280,21 @@ class LichVmConnectUseCase internal constructor(
         connection: StoredConnection,
         password: String,
         starter: GameStarter,
-        lichVmSettings: LichVmSettings,
         onStatus: (String) -> Unit = {},
     ): GameConnectResult {
+        // A fresh snapshot per attempt (including a reconnect) stays fixed for its duration.
+        val settings =
+            validateLichVmSettings(settingsProvider()).getOrElse {
+                return GameConnectResult.Failure(it.message ?: "Could not use the Lich MicroVM settings.")
+            }
+        if (!settings.isConfigured) {
+            return GameConnectResult.Failure("Configure the Lich MicroVM control-plane URL and API token in Settings.")
+        }
         val propagateStatus: (String) -> Unit = { status -> onStatus(status) }
         val attempt =
             LichVmConnectionAttempt<Unit>(
                 api = api,
-                settings = lichVmSettings,
+                settings = settings,
                 login = {
                     authenticate(sgeSettings, connection, password)
                 },
@@ -294,7 +302,7 @@ class LichVmConnectUseCase internal constructor(
                 createClient = { agent ->
                     createGame(
                         agent,
-                        { invoke(sgeSettings, connection, password, starter, lichVmSettings, propagateStatus) },
+                        { invoke(sgeSettings, connection, password, starter, propagateStatus) },
                         starter,
                     )
                 },

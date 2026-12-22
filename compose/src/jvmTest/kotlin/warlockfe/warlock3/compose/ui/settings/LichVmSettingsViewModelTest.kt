@@ -132,4 +132,38 @@ class LichVmSettingsViewModelTest {
                 container.clientSettings.getLichVmSettings(),
             )
         }
+
+    @Test
+    fun clearingUrlThenSavingNewUrlWithoutTokenEditsDoesNotReuseToken() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
+            container.clientSettings.saveLichVmSettings(
+                LichVmSettings("https://one.example.com", "saved-control-token"),
+            )
+            val viewModel = viewModel(container)
+
+            // Clear only the URL; the masked token field still holds the old token untouched.
+            viewModel.lichVmBaseUrlState.setTextAndPlaceCursorAtEnd("")
+            viewModel.saveLichVmSettings()
+            advanceUntilIdle()
+
+            assertNull(viewModel.lichVmError)
+            assertTrue(viewModel.lichVmSaved)
+            assertEquals("", viewModel.lichVmControlTokenState.text.toString())
+            assertEquals(LichVmSettings(), container.clientSettings.getLichVmSettings())
+
+            // Enter a new URL, still without touching the token field.
+            viewModel.lichVmBaseUrlState.setTextAndPlaceCursorAtEnd("https://two.example.com")
+            viewModel.saveLichVmSettings()
+            advanceUntilIdle()
+
+            assertNull(viewModel.lichVmError)
+            assertTrue(viewModel.lichVmSaved)
+            assertEquals("", viewModel.lichVmControlTokenState.text.toString())
+            assertEquals(
+                LichVmSettings("https://two.example.com", ""),
+                container.clientSettings.getLichVmSettings(),
+            )
+        }
 }

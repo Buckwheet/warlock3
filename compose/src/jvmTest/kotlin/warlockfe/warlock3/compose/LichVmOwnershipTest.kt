@@ -151,6 +151,7 @@ class LichVmOwnershipTest {
             val lichVm =
                 LichVmConnectUseCase(
                     api = api,
+                    settingsProvider = { lichVmSettings() },
                     authenticate = { _, _, _ -> listOf("GAME=GS3", "KEY=fake-key") },
                     createAgent = { agent },
                     createGame = { agent, reconnect, starter ->
@@ -164,7 +165,7 @@ class LichVmOwnershipTest {
                     },
                 )
 
-            val attempt = async { lichVm(settings(), connection(), "pw", starter, lichVmSettings()) }
+            val attempt = async { lichVm(settings(), connection(), "pw", starter) }
             advanceUntilIdle()
             attempt.join()
 
@@ -197,6 +198,7 @@ class LichVmOwnershipTest {
             val lichVm =
                 LichVmConnectUseCase(
                     api = api,
+                    settingsProvider = { lichVmSettings() },
                     authenticate = { _, _, _ -> listOf("GAME=GS3", "KEY=fake-key") },
                     createAgent = { agent },
                     createGame = { agent, reconnect, starter ->
@@ -210,7 +212,7 @@ class LichVmOwnershipTest {
                     },
                 )
 
-            val attempt = async { lichVm(settings(), connection(), "pw", wrappedStarter, lichVmSettings()) }
+            val attempt = async { lichVm(settings(), connection(), "pw", wrappedStarter) }
             advanceUntilIdle()
             attempt.join()
 
@@ -233,6 +235,7 @@ class LichVmOwnershipTest {
             val lichVm =
                 LichVmConnectUseCase(
                     api = api,
+                    settingsProvider = { lichVmSettings() },
                     authenticate = { _, _, _ -> listOf("GAME=GS3", "KEY=fake-key") },
                     createAgent = { agent },
                     createGame = { agent, reconnect, starter ->
@@ -247,7 +250,7 @@ class LichVmOwnershipTest {
                 )
 
             val result =
-                lichVm(settings(), connection(), "pw", container.gameViewModelFactory.starter(gameState), lichVmSettings())
+                lichVm(settings(), connection(), "pw", container.gameViewModelFactory.starter(gameState))
 
             assertIs<GameConnectResult.Failure>(result)
             assertEquals(listOf("session-1"), api.deleted)

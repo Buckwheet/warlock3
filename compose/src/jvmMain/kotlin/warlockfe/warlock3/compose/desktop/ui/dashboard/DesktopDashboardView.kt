@@ -648,7 +648,7 @@ private fun DashboardDialogs(
                 note = "Your password stays on this machine; it is never sent to MUD Mobile.",
                 confirmText = "Play",
                 onConnect = { password ->
-                    viewModel.connectMudMobile(connection, password)
+                    viewModel.updatePasswordAndConnect(connection, password)
                     ui.passwordPrompt = null
                 },
                 onDismiss = { ui.passwordPrompt = null },

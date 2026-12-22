@@ -530,6 +530,7 @@ class LichVmConnectUseCaseTest {
                                 }
                             }
                         },
+                    settingsProvider = { lichVmSettings() },
                     authenticate = { _, _, _ ->
                         events += "sge-${logins + 1}"
                         salByAttempt[logins++]
@@ -562,7 +563,7 @@ class LichVmConnectUseCaseTest {
 
             assertEquals(
                 GameConnectResult.Started,
-                useCase(settings, connection, "pw", starter, lichVmSettings()),
+                useCase(settings, connection, "pw", starter),
             )
             assertEquals(
                 GameConnectResult.Started,
@@ -577,6 +578,70 @@ class LichVmConnectUseCaseTest {
             assertEquals(salByAttempt[1], agents[1].character?.sal)
             assertFalse(agents[1].character?.sal?.any { it.contains("fake-sge-key-1") } == true)
             assertTrue("delete-session-1" !in events)
+        }
+
+    @Test
+    fun useCaseReconnectReadsAndValidatesFreshSettings() =
+        runTest {
+            var currentSettings = lichVmSettings()
+            val createdSettings = mutableListOf<LichVmSettings>()
+            var creates = 0
+            var logins = 0
+            val reconnects = mutableListOf<suspend () -> GameConnectResult>()
+            val useCase =
+                LichVmConnectUseCase(
+                    api =
+                        object : LichVmSessionApi {
+                            override suspend fun createSession(settings: LichVmSettings): LichVmSession {
+                                createdSettings += settings
+                                val id = "session-${++creates}"
+                                return LichVmSession(id, "wss://example.invalid/$id", "token-$creates")
+                            }
+                        },
+                    settingsProvider = { currentSettings },
+                    authenticate = { _, _, _ ->
+                        logins++
+                        listOf("GAME=GS3", "KEY=fake-key-$logins")
+                    },
+                    createAgent = { FakeAgent(mutableListOf()) },
+                    createGame = { _, reconnect, _ ->
+                        reconnects += reconnect
+                        LichVmClientHandle(Unit) {}
+                    },
+                )
+            val connection =
+                StoredConnection(
+                    id = "gs3:test",
+                    name = "Test",
+                    username = "acct",
+                    password = "pw",
+                    character = "TestCharacter",
+                    code = "GS3",
+                    proxySettings = ConnectionProxySettings.NONE,
+                    lichVm = true,
+                )
+            val settings = SgeSettings(host = "127.0.0.1", port = 1, certificate = ByteArray(0), secure = false)
+            val starter = GameStarter { true }
+
+            assertEquals(GameConnectResult.Started, useCase(settings, connection, "pw", starter))
+            assertEquals(listOf(lichVmSettings()), createdSettings)
+
+            val changed = LichVmSettings(baseUrl = "https://two.example.com", controlToken = "new-control-token")
+            currentSettings = changed
+            assertEquals(GameConnectResult.Started, reconnects.single().invoke())
+            assertEquals(listOf(lichVmSettings(), changed), createdSettings)
+            assertEquals(2, logins)
+
+            currentSettings = LichVmSettings()
+            val cleared = assertIs<GameConnectResult.Failure>(reconnects.last().invoke())
+            assertTrue(cleared.message.contains("Settings"))
+            assertEquals(2, creates)
+            assertEquals(2, logins)
+
+            currentSettings = LichVmSettings(baseUrl = "not-a-url", controlToken = "new-control-token")
+            assertIs<GameConnectResult.Failure>(reconnects.last().invoke())
+            assertEquals(2, creates)
+            assertEquals(2, logins)
         }
 
     private class Fixture {
