@@ -246,6 +246,13 @@ internal class FakeLichVmAgent(
                                     else -> {
                                         receivedHistory += message
                                         received.send(message)
+                                        if (
+                                            script.exitOnGameQuit &&
+                                            message.channel == FakeAgentWire.GAME_CHANNEL &&
+                                            message.payload.decodeToString().trim() == "quit"
+                                        ) {
+                                            sendText(sendMutex, FakeAgentWire.exit())
+                                        }
                                     }
                                 }
                             }

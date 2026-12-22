@@ -1563,7 +1563,8 @@ class WraythClient(
     override fun disconnect() {
         locallyClosed = true
         retireFeedPublishers?.invoke()
-        if (claimDisconnect()) closeTransport()
+        // A user-requested disconnect is a clean shutdown whose transport may flush remote state.
+        if (claimDisconnect()) closeTransport(cleanShutdown = true)
         scope.launch {
             getMainStream().appendLine(StyledString("Closed connection to server."))
         }
@@ -1572,7 +1573,7 @@ class WraythClient(
     private suspend fun disconnected() {
         if (claimDisconnect()) {
             // Close first: a blocked server-close notice must never hold the transport open.
-            closeTransport()
+            closeTransport(cleanShutdown = false)
             scope.launch {
                 getMainStream().appendLine(
                     StyledString(text = "Connection closed by server.", style = WarlockStyle.Echo),
@@ -1589,9 +1590,13 @@ class WraythClient(
         return closeClaimed.compareAndSet(false, true)
     }
 
-    private fun closeTransport() {
+    private fun closeTransport(cleanShutdown: Boolean) {
         try {
-            socket.close()
+            if (cleanShutdown) {
+                socket.close()
+            } else {
+                socket.closeWithoutSync()
+            }
         } catch (_: IOException) {
             // Ignore exception
         }
@@ -1738,7 +1743,8 @@ class WraythClient(
     override fun getComponent(name: String): StyledString? = components.getIgnoringCase(name)
 
     override suspend fun closeAndAwait() {
-        close()
+        // An awaited close is the explicit exit path: its transport handshake may sync remote state.
+        close(cleanShutdown = true)
         try {
             socket.closeAndAwait()
         } catch (e: CancellationException) {
@@ -1749,6 +1755,10 @@ class WraythClient(
     }
 
     override fun close() {
+        close(cleanShutdown = false)
+    }
+
+    private fun close(cleanShutdown: Boolean) {
         // Retire feed admission before cancelling: a read loop parked in its commit gate is not cancellable there and could otherwise commit a sample and publish a stall after close.
         locallyClosed = true
         retireFeedPublishers?.invoke()
@@ -1767,7 +1777,7 @@ class WraythClient(
             }
         }
         // Only the close claim's owner releases the transport and publishes its completion.
-        if (claimed) closeTransport()
+        if (claimed) closeTransport(cleanShutdown)
         proxy?.close()
         proxy = null
     }

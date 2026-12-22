@@ -77,6 +77,14 @@ internal interface LichVmAgent {
 
     suspend fun close()
 
+    /**
+     * Closes an abandoned or failed attempt without authorizing remote `lich.db3` sync-back.
+     * Defaults to [close] for agents that cannot flush local state.
+     */
+    suspend fun abort() {
+        close()
+    }
+
     /** Configures optional sync-back of the remote `lich.db3` for this attempt. */
     suspend fun configureSyncBack(
         settings: LichVmDb3SyncSettings,
@@ -250,7 +258,7 @@ internal class LichVmConnectionAttempt<T>(
 
             if (agent != null) {
                 bestEffort {
-                    agent.close()
+                    agent.abort()
                 }
             }
 
@@ -540,12 +548,20 @@ internal class LichVmSocketAgent(
     }
 
     override suspend fun close() {
+        teardown { socket -> socket.closeAndAwait() }
+    }
+
+    override suspend fun abort() {
+        teardown { socket -> socket.closeWithoutSyncAndAwait() }
+    }
+
+    private suspend fun teardown(closeSocket: suspend (LichVmSocket) -> Unit) {
         debugJob?.cancel()
         debugJob = null
         bufferedLogs.close()
         val socket = connectedSocket
         connectedSocket = null
-        socket?.closeAndAwait()
+        socket?.let { closeSocket(it) }
     }
 
     private suspend fun handleStopOutcome(outcome: LichVmStopResult) {
@@ -555,6 +571,9 @@ internal class LichVmSocketAgent(
         val activeSettings = settings.copy(databasePath = path)
         when (outcome) {
             is LichVmStopResult.Stopped -> {
+                // Only an explicit clean shutdown may replace local state; an abandoned attempt
+                // still stops the remote session but must leave the local database untouched.
+                if (!outcome.cleanShutdown) return
                 val payload = outcome.lichDb3Base64
                 if (payload == null) {
                     warnSync("The remote Lich session did not return lich.db3; the local database was not changed.")

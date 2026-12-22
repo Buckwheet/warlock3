@@ -66,6 +66,7 @@ class LichVmLastWindowCloseTest {
                 val script =
                     AgentScript(
                         stopResponse = StopResponse.Stopped(encode(remote), gate = gate),
+                        exitOnGameQuit = true,
                     )
                 val httpClient = newLichVmHttpClient(Dispatchers.IO)
                 val container =

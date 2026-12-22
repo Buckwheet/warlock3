@@ -15,6 +15,8 @@ internal data class AgentScript(
     val startupError: String? = null,
     val runningEvents: List<AgentEvent> = emptyList(),
     val stopResponse: StopResponse = StopResponse.Stopped(),
+    // Simulates an agent whose game session ends as soon as the client sends the game `quit`.
+    val exitOnGameQuit: Boolean = false,
 )
 
 internal sealed interface StopResponse {

@@ -861,12 +861,14 @@ class LichVmSocketTest {
     }
 
     @Test
-    fun localCloseDuringInFlightGameWriteFinalizesTheStream() {
+    fun localCloseDuringInFlightGameWriteReceivesStoppedAndFinalizesTheStream() {
         val beforeLog = CompletableDeferred<Unit>()
         val afterLog = CompletableDeferred<String>()
         val stopFrame = CompletableDeferred<Frame>()
+        val stoppedOutcome = CompletableDeferred<LichVmStopResult>()
         val clientClosed = CompletableDeferred<Unit>()
         val payload = ByteArray(2 * 1024 * 1024) { 'A'.code.toByte() }
+        val stoppedPayload = "U1FMaXRlIGZvcm1hdCAzAAByZW1vdGUtZGI="
 
         withAgent(
             handler = {
@@ -877,8 +879,20 @@ class LichVmSocketTest {
                 send(Frame.Binary(fin = true, data = byteArrayOf(0) + payload))
                 send(Frame.Binary(fin = true, data = byteArrayOf(1) + "after".encodeToByteArray()))
 
-                stopFrame.complete(incoming.receive())
-                send(Frame.Text("""{"type":"stopped","request_id":"request-1"}"""))
+                val stop = assertIs<Frame.Text>(incoming.receive())
+                stopFrame.complete(stop)
+                val stopRequestId =
+                    Json
+                        .parseToJsonElement(stop.readText())
+                        .jsonObject
+                        .getValue("request_id")
+                        .jsonPrimitive
+                        .content
+                send(
+                    Frame.Text(
+                        """{"type":"stopped","request_id":"$stopRequestId","lich_db3_b64":"$stoppedPayload"}""",
+                    ),
+                )
                 for (frame in incoming) {
                     // Drain until the peer closes after the stop.
                 }
@@ -895,23 +909,31 @@ class LichVmSocketTest {
                             if (message == "before") beforeLog.complete(Unit)
                             if (message == "after") afterLog.complete(message)
                         },
-                        stopAckTimeoutMillis = 100,
+                        onStopped = { stoppedOutcome.complete(it) },
+                        stopAckTimeoutMillis = AWAIT_TIMEOUT_MILLIS,
                     )
                 }
 
             try {
                 withTimeout(AWAIT_TIMEOUT_MILLIS) { beforeLog.await() }
-                // With no consumer reading the game stream, the 2 MiB frame cannot finish its
-                // write; the later log frame would arrive if the reader were not parked in it.
-                assertNull(
-                    withTimeoutOrNull(200) { afterLog.await() },
-                    "the reader did not block on the in-flight game write",
-                )
+                // With no consumer reading the game stream, the writer is parked on the 2 MiB
+                // frame, but the reader must stay free to receive later control and log frames.
+                assertEquals("after", withTimeout(AWAIT_TIMEOUT_MILLIS) { afterLog.await() })
 
                 socket.close()
 
+                val outcome =
+                    assertIs<LichVmStopResult.Stopped>(
+                        withTimeout(AWAIT_TIMEOUT_MILLIS) { stoppedOutcome.await() },
+                    )
+                assertEquals(stoppedPayload, outcome.lichDb3Base64)
+                assertEquals(true, outcome.cleanShutdown)
+
                 withTimeout(AWAIT_TIMEOUT_MILLIS) {
-                    assertIs<Frame.Text>(stopFrame.await())
+                    val stop = assertIs<Frame.Text>(stopFrame.await())
+                    val stopJson = Json.parseToJsonElement(stop.readText()).jsonObject
+                    assertEquals("stop", stopJson.getValue("type").jsonPrimitive.content)
+                    assertEquals("request-1", stopJson.getValue("request_id").jsonPrimitive.content)
                     clientClosed.await()
                 }
 

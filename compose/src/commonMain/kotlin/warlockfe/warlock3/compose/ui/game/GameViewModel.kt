@@ -128,6 +128,9 @@ class GameViewModel(
     private val onReconnectStoppedScripts: suspend (names: List<String>) -> Unit = {},
     // Read per command, not once: the group joins its tabs after they are built.
     private val commandBroadcast: () -> CommandBroadcast? = { null },
+    // A Lich MicroVM session ends through the transport's protocol `stop`, not a game `quit`,
+    // which could make the agent report `exit` before the stop handshake can run.
+    private val remoteSession: Boolean = false,
 ) : ViewModel(),
     MacroHandler,
     PanelSource {
@@ -975,7 +978,10 @@ class GameViewModel(
         // afterwards - the dashboard, or a window that wants to close. Only cancellation carries on
         // past here, and the teardown has run by then either way.
         try {
-            if (!client.disconnected.value) {
+            // A MicroVM session uses the protocol `stop` handshake as its disconnect/exit action;
+            // sending the game `quit` first can make the agent report `exit` and end the reader
+            // before the stop acknowledgement (and its lich.db3 payload) can arrive.
+            if (!remoteSession && !client.disconnected.value) {
                 client.sendCommandDirect("quit")
             }
         } catch (e: CancellationException) {

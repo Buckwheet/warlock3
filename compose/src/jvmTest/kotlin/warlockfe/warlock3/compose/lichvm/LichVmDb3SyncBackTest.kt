@@ -9,18 +9,28 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import warlockfe.warlock3.compose.GameConnectResult
+import warlockfe.warlock3.compose.GameStarter
+import warlockfe.warlock3.compose.LichVmAttemptResult
 import warlockfe.warlock3.compose.LichVmCharacter
+import warlockfe.warlock3.compose.LichVmConnectionAttempt
 import warlockfe.warlock3.compose.LichVmSession
+import warlockfe.warlock3.compose.LichVmSessionApi
 import warlockfe.warlock3.compose.LichVmSocketAgent
+import warlockfe.warlock3.compose.createLichVmGameHandle
+import warlockfe.warlock3.compose.deleteTestDir
 import warlockfe.warlock3.compose.lichvm.fixtures.AgentEvent
 import warlockfe.warlock3.compose.lichvm.fixtures.AgentScript
 import warlockfe.warlock3.compose.lichvm.fixtures.FakeLichVmAgent
 import warlockfe.warlock3.compose.lichvm.fixtures.StopResponse
 import warlockfe.warlock3.compose.lichvm.fixtures.withFakeLichVmAgent
 import warlockfe.warlock3.compose.newLichVmHttpClient
+import warlockfe.warlock3.compose.testAppContainer
 import warlockfe.warlock3.core.lichvm.LichVmDb3SyncSettings
 import warlockfe.warlock3.core.lichvm.LichVmDb3SyncWriter
+import warlockfe.warlock3.core.lichvm.LichVmUploadPreparer
 import warlockfe.warlock3.core.lichvm.LichVmUploads
+import warlockfe.warlock3.core.prefs.LichVmSettings
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Base64
@@ -30,6 +40,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class LichVmDb3SyncBackTest {
@@ -42,7 +53,7 @@ class LichVmDb3SyncBackTest {
 
     @AfterTest
     fun tearDown() {
-        root.toFile().deleteRecursively()
+        deleteTestDir(root)
     }
 
     @Test
@@ -65,6 +76,70 @@ class LichVmDb3SyncBackTest {
 
                 awaitFileBytes(target, remote)
                 assertContentEquals(original, Files.readAllBytes(target.resolveSibling("lich.db3.bak")))
+                assertTrue(warnings.isEmpty(), "unexpected warnings: $warnings")
+            }
+        }
+
+    @Test
+    fun refusedHandoffLeavesLocalDatabaseAndBackupUntouched() =
+        syncTest { httpClient, scope, _, _ ->
+            val target = root.resolve("lich.db3")
+            val original = sqliteBytes("original")
+            val remote = sqliteBytes("remote")
+            Files.write(target, original)
+            val warnings = CopyOnWriteArrayList<String>()
+            val container =
+                testAppContainer(
+                    dir = Files.createDirectories(root.resolve("app")),
+                    ioDispatcher = Dispatchers.IO,
+                )
+            val script = AgentScript(stopResponse = StopResponse.Stopped(encode(remote)))
+            withFakeLichVmAgent(script) { fake ->
+                val agent = newAgent(fake, httpClient, scope, warnings)
+                val attempt =
+                    LichVmConnectionAttempt<Unit>(
+                        api =
+                            object : LichVmSessionApi {
+                                override suspend fun createSession(settings: LichVmSettings): LichVmSession =
+                                    LichVmSession(
+                                        id = "session-1",
+                                        websocketUrl = fake.url,
+                                        token = FakeLichVmAgent.DEFAULT_TOKEN,
+                                    )
+                            },
+                        settings =
+                            LichVmSettings(
+                                baseUrl = "https://lich.example.test",
+                                controlToken = "test-control-token",
+                            ),
+                        login = { listOf("GAME=STORM", "GAMECODE=GS3", "KEY=test-key") },
+                        createAgent = { agent },
+                        createClient = { connectedAgent ->
+                            createLichVmGameHandle(
+                                agent = connectedAgent,
+                                reconnect = { GameConnectResult.Failure("not tested here") },
+                                starter = GameStarter { false },
+                                warlockClientFactory = container.warlockClientFactory,
+                                windowRegistryFactory = container.windowRegistryFactory,
+                            )
+                        },
+                        uploadPreparer = LichVmUploadPreparer.NONE,
+                        db3SyncHandler = LichVmDb3SyncWriter(Dispatchers.IO),
+                        db3SyncSettings =
+                            LichVmDb3SyncSettings(
+                                enabled = true,
+                                databasePath = target.toString(),
+                            ),
+                    )
+
+                val result = attempt.connect(character = "TestCharacter", gameCode = "GS3", onStatus = {})
+
+                assertIs<LichVmAttemptResult.Failure>(result)
+                withTimeout(5_000) { fake.awaitStop() }
+                withTimeout(5_000) { fake.awaitDisconnected() }
+                assertTrue(fake.stopRequestCount >= 1)
+                assertContentEquals(original, Files.readAllBytes(target))
+                assertFalse(Files.exists(target.resolveSibling("lich.db3.bak")))
                 assertTrue(warnings.isEmpty(), "unexpected warnings: $warnings")
             }
         }
