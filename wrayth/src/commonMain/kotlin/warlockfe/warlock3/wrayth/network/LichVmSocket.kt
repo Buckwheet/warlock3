@@ -50,6 +50,23 @@ class LichVmException(
     message: String,
 ) : Exception(message)
 
+/** Outcome of the `stop` handshake when a [LichVmSocket] closes. */
+sealed interface LichVmStopResult {
+    /** The agent acknowledged `stop`; [lichDb3Base64] is its optional remote database payload. */
+    data class Stopped(
+        val requestId: String?,
+        val lichDb3Base64: String?,
+    ) : LichVmStopResult {
+        override fun toString(): String = "Stopped(requestId=$requestId, hasLichDb3=${lichDb3Base64 != null})"
+    }
+
+    /** The agent did not send `stopped` before the handshake deadline. */
+    data object TimedOut : LichVmStopResult
+
+    /** The connection ended abnormally before a `stopped` acknowledgement arrived. */
+    data object Disconnected : LichVmStopResult
+}
+
 /**
  * A [WarlockSocket] for the Lich MicroVM agent's WebSocket protocol (v1).
  *
@@ -59,10 +76,12 @@ class LichVmException(
  * bytes go only to [onLog], never into the game stream.
  *
  * The socket is returned only after the agent acknowledges startup with `started`. A local
- * [close] marks the socket closed immediately and sends a best-effort `stop` before closing the
- * WebSocket; a peer `exit` or close ends the game stream without reporting the socket as locally
- * closed, so the client notices EOF and disconnects normally. An agent `error` after startup ends
- * the game stream with that sanitized failure instead of a clean EOF.
+ * [close] marks the socket closed immediately, sends `stop` with the request id and waits (bounded)
+ * for the agent's `stopped` acknowledgement before closing the WebSocket, so an optional remote
+ * `lich.db3` payload can be captured; [LichVmStopResult] is delivered to `onStopped` and can also
+ * be awaited with [awaitStopped]. A peer `exit` or close ends the game stream without reporting
+ * the socket as locally closed, so the client notices EOF and disconnects normally. An agent
+ * `error` after startup ends the game stream with that sanitized failure instead of a clean EOF.
  */
 @OptIn(ExperimentalAtomicApi::class)
 class LichVmSocket private constructor(
@@ -72,11 +91,15 @@ class LichVmSocket private constructor(
     private val requestId: String,
     private val secrets: RedactionSecrets,
     private val onLog: (String) -> Unit,
+    private val onStopped: suspend (LichVmStopResult) -> Unit,
+    private val stopAckTimeoutMillis: Long,
 ) : WarlockSocket {
     private val gameStream = ByteChannel(autoFlush = true)
     private val buffer = ByteArray(4096)
     private val started = CompletableDeferred<Unit>()
     private val locallyClosed = CompletableDeferred<Unit>()
+    private val stopOutcome = CompletableDeferred<LichVmStopResult>()
+    private val stopDeliveryClaimed = AtomicBoolean(false)
     private val writeMutex = Mutex()
     private val cleanupClaimed = AtomicBoolean(false)
     private val channelFinalized = AtomicBoolean(false)
@@ -84,6 +107,9 @@ class LichVmSocket private constructor(
 
     @Volatile
     private var reader: Job? = null
+
+    @Volatile
+    private var startupSucceeded = false
 
     override val isClosed: Boolean
         get() = locallyClosed.isCompleted
@@ -128,22 +154,45 @@ class LichVmSocket private constructor(
         closeScope.launch {
             try {
                 withContext(NonCancellable) {
-                    try {
-                        withTimeoutOrNull(CLOSE_TIMEOUT_MS) {
-                            writeMutex.withLock {
-                                session.send(Frame.Text(LichVmProtocol.STOP))
-                                session.flush()
-                            }
+                    val sent =
+                        try {
+                            withTimeoutOrNull(STOP_SEND_TIMEOUT_MS) {
+                                writeMutex.withLock {
+                                    session.send(Frame.Text(LichVmProtocol.encodeStop(requestId)))
+                                    session.flush()
+                                }
+                            } != null
+                        } catch (_: Exception) {
+                            // The agent may already have disconnected.
+                            false
                         }
-                    } catch (_: Exception) {
-                        // The agent may already have disconnected.
-                    } finally {
-                        cleanup(cancelReader = true)
-                    }
+                    val outcome =
+                        if (!sent) {
+                            stopOutcome.complete(LichVmStopResult.Disconnected)
+                            stopOutcome.await()
+                        } else {
+                            withTimeoutOrNull(stopAckTimeoutMillis) {
+                                stopOutcome.await()
+                            } ?: LichVmStopResult.TimedOut.also { stopOutcome.complete(it) }
+                        }
+                    cleanup(cancelReader = true)
+                    deliverStopOutcome(outcome)
                 }
             } finally {
                 closeScope.cancel()
             }
+        }
+    }
+
+    /** Waits for the bounded `stop` handshake outcome. */
+    suspend fun awaitStopped(): LichVmStopResult = stopOutcome.await()
+
+    private suspend fun deliverStopOutcome(outcome: LichVmStopResult) {
+        if (!stopDeliveryClaimed.compareAndSet(false, true)) return
+        try {
+            onStopped(outcome)
+        } catch (_: Exception) {
+            logger.d { "Lich MicroVM stop callback failed" }
         }
     }
 
@@ -253,8 +302,12 @@ class LichVmSocket private constructor(
                     "Lich MicroVM disconnected before startup",
                 ),
             )
+            val abnormal = stopOutcome.complete(LichVmStopResult.Disconnected)
             finalizeGameStream(failure)
             cleanup(cancelReader = false, fromReader = true)
+            if (abnormal && startupSucceeded) {
+                deliverStopOutcome(LichVmStopResult.Disconnected)
+            }
         }
     }
 
@@ -272,6 +325,7 @@ class LichVmSocket private constructor(
                     return true
                 }
 
+                startupSucceeded = true
                 started.complete(Unit)
             }
 
@@ -283,6 +337,15 @@ class LichVmSocket private constructor(
 
             is LichVmControl.Exit -> {
                 return false
+            }
+
+            is LichVmControl.Stopped -> {
+                stopOutcome.complete(
+                    LichVmStopResult.Stopped(
+                        requestId = control.requestId,
+                        lichDb3Base64 = control.lichDb3Base64,
+                    ),
+                )
             }
 
             LichVmControl.Unknown -> {
@@ -328,6 +391,8 @@ class LichVmSocket private constructor(
 
         private const val START_TIMEOUT_MS = 30_000L
         private const val CLOSE_TIMEOUT_MS = 2_000L
+        private const val STOP_SEND_TIMEOUT_MS = 2_000L
+        private const val STOP_ACK_TIMEOUT_MS = 10_000L
 
         suspend fun connect(
             client: HttpClient,
@@ -336,6 +401,8 @@ class LichVmSocket private constructor(
             sessionToken: String,
             request: LichVmStartRequest,
             onLog: (String) -> Unit = {},
+            onStopped: suspend (LichVmStopResult) -> Unit = {},
+            stopAckTimeoutMillis: Long = STOP_ACK_TIMEOUT_MS,
         ): LichVmSocket {
             val validatedUrl = validateWebSocketUrl(wsUrl)
             // Redirects are off for this connection: the bearer token and SAL start frame must
@@ -415,6 +482,8 @@ class LichVmSocket private constructor(
                                         request.lichDb3Base64,
                                     ),
                                 onLog = onLog,
+                                onStopped = onStopped,
+                                stopAckTimeoutMillis = stopAckTimeoutMillis,
                             )
                         socket = created
                         created.reader =

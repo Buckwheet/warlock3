@@ -183,7 +183,26 @@ internal class FakeLichVmAgent(
                                         stops.incrementAndGet()
                                         stopReceived.complete(Unit)
                                         startupJob?.cancel()
-                                        return@coroutineScope
+                                        when (val response = script.stopResponse) {
+                                            is StopResponse.Stopped -> {
+                                                sendText(
+                                                    sendMutex,
+                                                    FakeAgentWire.stopped(
+                                                        requestId = FakeAgentWire.requestId(control),
+                                                        lichDb3Base64 = response.lichDb3Base64,
+                                                    ),
+                                                )
+                                                return@coroutineScope
+                                            }
+
+                                            StopResponse.NoReply -> {
+                                                continue
+                                            }
+
+                                            StopResponse.CloseWithoutReply -> {
+                                                return@coroutineScope
+                                            }
+                                        }
                                     }
 
                                     else -> {

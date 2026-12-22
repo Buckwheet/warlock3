@@ -12,6 +12,7 @@ import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.compose.crash.CrashReporter
 import warlockfe.warlock3.compose.crash.CrashReporting
 import warlockfe.warlock3.core.client.WarlockProxy
+import warlockfe.warlock3.core.lichvm.LichVmDb3SyncHandler
 import warlockfe.warlock3.core.lichvm.LichVmUploadPreparer
 import warlockfe.warlock3.core.prefs.PrefsDatabase
 import warlockfe.warlock3.core.util.SoundPlayer
@@ -48,6 +49,7 @@ suspend fun testAppContainer(
     parentJob: Job? = null,
     lichVmClientFactory: (() -> HttpClient)? = null,
     lichVmUploadPreparer: LichVmUploadPreparer = LichVmUploadPreparer.NONE,
+    lichVmDb3SyncHandler: LichVmDb3SyncHandler = LichVmDb3SyncHandler.NONE,
 ): AppContainer {
     val ownJob = if (parentJob == null) Job() else null
     val job = parentJob ?: ownJob!!
@@ -83,6 +85,7 @@ suspend fun testAppContainer(
                         ),
                     ioDispatcher = ioDispatcher,
                     lichVmUploadPreparer = lichVmUploadPreparer,
+                    lichVmDb3SyncHandler = lichVmDb3SyncHandler,
                     parentJob = job,
                 ),
             databaseDirectory = Path(dir.toString()),

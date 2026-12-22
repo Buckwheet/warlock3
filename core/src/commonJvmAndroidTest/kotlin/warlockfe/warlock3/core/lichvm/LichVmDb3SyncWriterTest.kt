@@ -1,0 +1,146 @@
+package warlockfe.warlock3.core.lichvm
+
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runTest
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.Base64
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
+
+class LichVmDb3SyncWriterTest {
+    private lateinit var root: Path
+
+    @BeforeTest
+    fun setUp() {
+        root = Files.createTempDirectory("lichvm-sync-writer-test")
+    }
+
+    @AfterTest
+    fun tearDown() {
+        root.toFile().deleteRecursively()
+    }
+
+    @Test
+    fun createsMissingTargetAndParentDirectories() =
+        runTest {
+            val writer = LichVmDb3SyncWriter(StandardTestDispatcher(testScheduler))
+            val target = root.resolve("nested/data/lich.db3")
+            val payload = sqliteBytes("remote")
+
+            val result = writer.sync(settings(target), encode(payload))
+
+            assertEquals(LichVmDb3SyncResult.Written, result)
+            assertContentEquals(payload, Files.readAllBytes(target))
+            assertFalse(Files.exists(target.resolveSibling("lich.db3.bak")))
+        }
+
+    @Test
+    fun replacesExistingTargetAtomicallyAndBacksItUp() =
+        runTest {
+            val writer = LichVmDb3SyncWriter(StandardTestDispatcher(testScheduler))
+            val target = root.resolve("lich.db3")
+            val original = sqliteBytes("original")
+            val replacement = sqliteBytes("replacement")
+            Files.write(target, original)
+
+            val result = writer.sync(settings(target), encode(replacement))
+
+            assertEquals(LichVmDb3SyncResult.Written, result)
+            assertContentEquals(replacement, Files.readAllBytes(target))
+            assertContentEquals(original, Files.readAllBytes(target.resolveSibling("lich.db3.bak")))
+            val leftovers =
+                Files
+                    .list(root)
+                    .use { paths ->
+                        paths.map { it.fileName.toString() }.toList()
+                    }.filter { it.endsWith(".tmp") }
+            assertTrue(leftovers.isEmpty(), "temporary files left behind: $leftovers")
+        }
+
+    @Test
+    fun rejectsInvalidBase64WithoutTouchingTarget() =
+        runTest {
+            val writer = LichVmDb3SyncWriter(StandardTestDispatcher(testScheduler))
+            val target = root.resolve("lich.db3")
+            val original = sqliteBytes("original")
+            Files.write(target, original)
+
+            val result = writer.sync(settings(target), "not*valid*base64!")
+
+            assertIs<LichVmDb3SyncResult.Rejected>(result)
+            assertContentEquals(original, Files.readAllBytes(target))
+            assertFalse(Files.exists(target.resolveSibling("lich.db3.bak")))
+        }
+
+    @Test
+    fun rejectsNonSqlitePayloadWithoutTouchingTarget() =
+        runTest {
+            val writer = LichVmDb3SyncWriter(StandardTestDispatcher(testScheduler))
+            val target = root.resolve("lich.db3")
+            val original = sqliteBytes("original")
+            Files.write(target, original)
+
+            val result =
+                writer.sync(
+                    settings(target),
+                    encode("this is not a sqlite database".encodeToByteArray()),
+                )
+
+            val rejected = assertIs<LichVmDb3SyncResult.Rejected>(result)
+            assertTrue(rejected.message.contains("SQLite"))
+            assertContentEquals(original, Files.readAllBytes(target))
+            assertFalse(Files.exists(target.resolveSibling("lich.db3.bak")))
+        }
+
+    @Test
+    fun rejectsPayloadOver32MiBWithoutTouchingTarget() =
+        runTest {
+            val writer = LichVmDb3SyncWriter(StandardTestDispatcher(testScheduler))
+            val target = root.resolve("lich.db3")
+            val original = sqliteBytes("original")
+            Files.write(target, original)
+            val oversized = ByteArray((LichVmUploadLimits.MAX_SYNC_DATABASE_BYTES + 1).toInt())
+            SQLITE_HEADER.copyInto(oversized)
+
+            val result = writer.sync(settings(target), encode(oversized))
+
+            val rejected = assertIs<LichVmDb3SyncResult.Rejected>(result)
+            assertTrue(rejected.message.contains("32 MiB"))
+            assertContentEquals(original, Files.readAllBytes(target))
+            assertFalse(Files.exists(target.resolveSibling("lich.db3.bak")))
+        }
+
+    @Test
+    fun skipsWhenSyncIsDisabledOrPathIsBlank() =
+        runTest {
+            val writer = LichVmDb3SyncWriter(StandardTestDispatcher(testScheduler))
+            val target = root.resolve("lich.db3")
+
+            assertEquals(
+                LichVmDb3SyncResult.Skipped,
+                writer.sync(LichVmDb3SyncSettings(enabled = false, databasePath = target.toString()), encode(sqliteBytes("x"))),
+            )
+            assertEquals(
+                LichVmDb3SyncResult.Skipped,
+                writer.sync(LichVmDb3SyncSettings(enabled = true, databasePath = "   "), encode(sqliteBytes("x"))),
+            )
+            assertFalse(Files.exists(target))
+        }
+
+    private fun settings(path: Path) = LichVmDb3SyncSettings(enabled = true, databasePath = path.toString())
+
+    private fun encode(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
+
+    private fun sqliteBytes(label: String): ByteArray = SQLITE_HEADER + label.encodeToByteArray()
+
+    private companion object {
+        val SQLITE_HEADER = "SQLite format 3\u0000".encodeToByteArray()
+    }
+}

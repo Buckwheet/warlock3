@@ -14,7 +14,21 @@ internal data class AgentScript(
     val startupGate: CompletableDeferred<Unit>? = null,
     val startupError: String? = null,
     val runningEvents: List<AgentEvent> = emptyList(),
+    val stopResponse: StopResponse = StopResponse.Stopped(),
 )
+
+internal sealed interface StopResponse {
+    /** Reply with a `stopped` control frame, optionally carrying a base64 `lich.db3`. */
+    data class Stopped(
+        val lichDb3Base64: String? = null,
+    ) : StopResponse
+
+    /** Keep the connection open without acknowledging `stop`. */
+    data object NoReply : StopResponse
+
+    /** Close the connection without acknowledging `stop`. */
+    data object CloseWithoutReply : StopResponse
+}
 
 internal sealed interface AgentEvent {
     /** A UTF-8 line on the agent's log channel (binary channel 1). */

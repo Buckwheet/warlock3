@@ -48,6 +48,8 @@ internal class LichVmControlMessage(
     val message: String? = null,
     val character: String? = null,
     val code: Int? = null,
+    @SerialName("lich_db3_b64")
+    val lichDb3Base64: String? = null,
 )
 
 sealed interface LichVmControl {
@@ -63,6 +65,14 @@ sealed interface LichVmControl {
         val character: String?,
         val code: Int?,
     ) : LichVmControl
+
+    /** The agent stopped the session; [lichDb3Base64] is optional and must never be logged. */
+    data class Stopped(
+        val requestId: String?,
+        val lichDb3Base64: String?,
+    ) : LichVmControl {
+        override fun toString(): String = "Stopped(requestId=$requestId, hasLichDb3=${lichDb3Base64 != null})"
+    }
 
     data object Unknown : LichVmControl
 }
@@ -88,6 +98,11 @@ object LichVmProtocol {
         }
 
     const val STOP: String = """{"type":"stop"}"""
+
+    fun encodeStop(requestId: String): String {
+        require(requestId.isNotBlank()) { "A request ID is required" }
+        return """{"type":"stop","request_id":${quoted(requestId)}}"""
+    }
 
     fun encodeStart(request: LichVmStartRequest): String = encodeStartBytes(request).decodeToString()
 
@@ -161,6 +176,13 @@ object LichVmProtocol {
                 LichVmControl.Exit(
                     character = message.character,
                     code = message.code,
+                )
+            }
+
+            "stopped" -> {
+                LichVmControl.Stopped(
+                    requestId = message.requestId,
+                    lichDb3Base64 = message.lichDb3Base64,
                 )
             }
 

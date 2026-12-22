@@ -284,6 +284,7 @@ class GeneralSettingsViewModel(
                         uploadDatabase = lichVmUploadDatabase,
                         scriptsDirectoryOverride = lichVmScriptsDirectory,
                         databasePathOverride = lichVmDatabasePath,
+                        syncBackDb3 = lichVmLoadedSettings.syncBackDb3,
                     )
                 val requestedToken = requested.controlToken.trim()
                 clientSettingRepository

@@ -43,6 +43,7 @@ import warlockfe.warlock3.core.lichvm.LichVmCharacter
 import warlockfe.warlock3.core.lichvm.LichVmStartRequest
 import warlockfe.warlock3.wrayth.network.LichVmException
 import warlockfe.warlock3.wrayth.network.LichVmSocket
+import warlockfe.warlock3.wrayth.network.LichVmStopResult
 import warlockfe.warlock3.wrayth.network.RedactionSecrets
 import warlockfe.warlock3.wrayth.network.stripCommandPrefix
 import java.io.InputStream
@@ -492,7 +493,128 @@ class LichVmSocketTest {
                 )
 
                 val stop = assertIs<Frame.Text>(stopFrame.await())
-                assertEquals("""{"type":"stop"}""", stop.readText())
+                val stopJson = Json.parseToJsonElement(stop.readText()).jsonObject
+                assertEquals("stop", stopJson.getValue("type").jsonPrimitive.content)
+                assertEquals("request-1", stopJson.getValue("request_id").jsonPrimitive.content)
+            }
+        }
+    }
+
+    @Test
+    fun closeWaitsForStoppedAndDeliversDatabasePayload() {
+        val stopFrame = CompletableDeferred<Frame>()
+        val stoppedOutcome = CompletableDeferred<LichVmStopResult>()
+        val payload = "U1FMaXRlIGZvcm1hdCAzAAByZW1vdGUtZGI="
+
+        withAgent(
+            handler = {
+                incoming.receive()
+                send(Frame.Text("""{"type":"started","request_id":"request-1"}"""))
+
+                val stop = assertIs<Frame.Text>(incoming.receive())
+                stopFrame.complete(stop)
+                val stopJson = Json.parseToJsonElement(stop.readText()).jsonObject
+                val stopRequestId = stopJson.getValue("request_id").jsonPrimitive.content
+                send(
+                    Frame.Text(
+                        """{"type":"stopped","request_id":"$stopRequestId","lich_db3_b64":"$payload"}""",
+                    ),
+                )
+                for (frame in incoming) {
+                    // Wait for the client to close after capturing the acknowledgement.
+                }
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val socket =
+                    connect(
+                        client = client,
+                        scope = scope,
+                        wsUrl = wsUrl,
+                        onStopped = { stoppedOutcome.complete(it) },
+                    )
+
+                socket.close()
+
+                val outcome = assertIs<LichVmStopResult.Stopped>(withTimeout(AWAIT_TIMEOUT_MILLIS) { stoppedOutcome.await() })
+                assertEquals("request-1", outcome.requestId)
+                assertEquals(payload, outcome.lichDb3Base64)
+                assertFalse(outcome.toString().contains(payload))
+                assertEquals(outcome, socket.awaitStopped())
+
+                val stop = assertIs<Frame.Text>(stopFrame.await())
+                val stopJson = Json.parseToJsonElement(stop.readText()).jsonObject
+                assertEquals("stop", stopJson.getValue("type").jsonPrimitive.content)
+                assertEquals("request-1", stopJson.getValue("request_id").jsonPrimitive.content)
+            }
+        }
+    }
+
+    @Test
+    fun closeReportsTimeoutWhenStoppedIsNotSent() {
+        val clientClosed = CompletableDeferred<Unit>()
+        val stoppedOutcome = CompletableDeferred<LichVmStopResult>()
+
+        withAgent(
+            handler = {
+                incoming.receive()
+                send(Frame.Text("""{"type":"started"}"""))
+                incoming.receive()
+                for (frame in incoming) {
+                    // Keep the socket open without acknowledging stop.
+                }
+                clientClosed.complete(Unit)
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val socket =
+                    connect(
+                        client = client,
+                        scope = scope,
+                        wsUrl = wsUrl,
+                        onStopped = { stoppedOutcome.complete(it) },
+                        stopAckTimeoutMillis = 100,
+                    )
+
+                socket.close()
+
+                assertEquals(
+                    LichVmStopResult.TimedOut,
+                    withTimeout(AWAIT_TIMEOUT_MILLIS) { stoppedOutcome.await() },
+                )
+                assertEquals(LichVmStopResult.TimedOut, socket.awaitStopped())
+                clientClosed.await()
+            }
+        }
+    }
+
+    @Test
+    fun abnormalDisconnectReportsDisconnectedWithoutStoppedPayload() {
+        val stoppedOutcome = CompletableDeferred<LichVmStopResult>()
+
+        withAgent(
+            handler = {
+                incoming.receive()
+                send(Frame.Text("""{"type":"started"}"""))
+                close()
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val socket =
+                    connect(
+                        client = client,
+                        scope = scope,
+                        wsUrl = wsUrl,
+                        onStopped = { stoppedOutcome.complete(it) },
+                    )
+
+                assertEquals(
+                    LichVmStopResult.Disconnected,
+                    withTimeout(AWAIT_TIMEOUT_MILLIS) { stoppedOutcome.await() },
+                )
+                assertEquals(LichVmStopResult.Disconnected, socket.awaitStopped())
+                assertFalse(socket.isClosed)
+                socket.close()
             }
         }
     }
@@ -631,6 +753,7 @@ class LichVmSocketTest {
                 send(Frame.Binary(fin = true, data = byteArrayOf(1) + "after".encodeToByteArray()))
 
                 stopFrame.complete(incoming.receive())
+                send(Frame.Text("""{"type":"stopped","request_id":"request-1"}"""))
                 for (frame in incoming) {
                     // Drain until the peer closes after the stop.
                 }
@@ -647,6 +770,7 @@ class LichVmSocketTest {
                             if (message == "before") beforeLog.complete(Unit)
                             if (message == "after") afterLog.complete(message)
                         },
+                        stopAckTimeoutMillis = 100,
                     )
                 }
 
@@ -933,6 +1057,7 @@ class LichVmSocketTest {
                             logEntered.complete(Unit)
                             release.await()
                         },
+                        stopAckTimeoutMillis = 100,
                     )
                 }
 
@@ -1048,6 +1173,8 @@ class LichVmSocketTest {
         sessionToken: String = "test-session-token",
         request: LichVmStartRequest = startRequest(),
         onLog: (String) -> Unit = {},
+        onStopped: suspend (LichVmStopResult) -> Unit = {},
+        stopAckTimeoutMillis: Long = 10_000L,
     ): LichVmSocket =
         LichVmSocket.connect(
             client = client,
@@ -1056,6 +1183,8 @@ class LichVmSocketTest {
             sessionToken = sessionToken,
             request = request,
             onLog = onLog,
+            onStopped = onStopped,
+            stopAckTimeoutMillis = stopAckTimeoutMillis,
         )
 
     private fun startRequest(

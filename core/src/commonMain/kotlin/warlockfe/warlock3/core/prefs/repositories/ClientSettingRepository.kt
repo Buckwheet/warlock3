@@ -166,6 +166,7 @@ class ClientSettingRepository(
                 uploadDatabase = config.lichVmUploadDatabase,
                 scriptsDirectoryOverride = config.lichVmScriptsDirectory,
                 databasePathOverride = config.lichVmDatabasePath,
+                syncBackDb3 = config.lichVmSyncBackDb3,
             )
         }
 
@@ -221,6 +222,7 @@ class ClientSettingRepository(
                     uploadDatabase = target.uploadDatabase,
                     scriptsDirectoryOverride = target.scriptsDirectoryOverride,
                     databasePathOverride = target.databasePathOverride,
+                    syncBackDb3 = target.syncBackDb3,
                 )
             current.copy(
                 lichVmBaseUrl = newUrl,
@@ -229,6 +231,7 @@ class ClientSettingRepository(
                 lichVmUploadDatabase = target.uploadDatabase,
                 lichVmScriptsDirectory = target.scriptsDirectoryOverride,
                 lichVmDatabasePath = target.databasePathOverride,
+                lichVmSyncBackDb3 = target.syncBackDb3,
             )
         }
         return Result.success(persisted)
