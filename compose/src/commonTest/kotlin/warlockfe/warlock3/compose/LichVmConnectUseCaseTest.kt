@@ -335,7 +335,7 @@ class LichVmConnectUseCaseTest {
         }
 
     @Test
-    fun cancellationBeforeHandoffClosesClient() =
+    fun cancellationAtHandoffKeepsClientAndSession() =
         runTest {
             val fixture = Fixture()
 
@@ -351,13 +351,33 @@ class LichVmConnectUseCaseTest {
             attempt.join()
 
             assertTrue(attempt.isCancelled)
-            assertTrue(fixture.clientClosed)
-            assertTrue(fixture.agent.closed)
+            // The handle was returned: the game was published before cancellation, so it stays ours
+            // (the game's), and nothing is closed or deleted here.
+            assertFalse(fixture.clientClosed)
+            assertFalse(fixture.agent.closed)
+            assertTrue(fixture.api.deleted.isEmpty())
+        }
 
-            assertEquals(
-                listOf("session-1"),
-                fixture.api.deleted,
-            )
+    @Test
+    fun cancellationBeforeClientIsReturnedCleansUpSession() =
+        runTest {
+            val fixture = Fixture()
+
+            fixture.onClient = {
+                throw kotlinx.coroutines.CancellationException("cancelled while initializing")
+            }
+
+            val attempt =
+                async {
+                    fixture.connect()
+                }
+
+            attempt.join()
+
+            assertTrue(attempt.isCancelled)
+            assertFalse(fixture.clientClosed)
+            assertTrue(fixture.agent.closed)
+            assertEquals(listOf("session-1"), fixture.api.deleted)
         }
 
     @Test
@@ -461,11 +481,10 @@ class LichVmConnectUseCaseTest {
                         object : LichVmSessionApi {
                             override suspend fun createSession(): LichVmSession {
                                 events += "create-${creates + 1}"
-                                return sessionByAttempt[creates++]
-                            }
-
-                            override suspend fun deleteSession(sessionId: String) {
-                                events += "delete-$sessionId"
+                                val session = sessionByAttempt[creates++]
+                                return LichVmSession(session.id, session.websocketUrl, session.token) {
+                                    events += "delete-${session.id}"
+                                }
                             }
                         },
                     authenticate = { _, _, _ ->
@@ -496,7 +515,7 @@ class LichVmConnectUseCaseTest {
                     lichVm = true,
                 )
             val settings = SgeSettings(host = "127.0.0.1", port = 1, certificate = ByteArray(0), secure = false)
-            val starter = GameStarter {}
+            val starter = GameStarter { true }
 
             assertEquals(
                 GameConnectResult.Started,
@@ -586,14 +605,13 @@ class LichVmConnectUseCaseTest {
         override suspend fun createSession(): LichVmSession {
             events += "create"
 
-            return onCreate()
-        }
+            val created = onCreate()
 
-        override suspend fun deleteSession(sessionId: String) {
-            events += "delete"
-            deleted += sessionId
-
-            onDelete()
+            return LichVmSession(created.id, created.websocketUrl, created.token) {
+                events += "delete"
+                deleted += created.id
+                onDelete()
+            }
         }
     }
 

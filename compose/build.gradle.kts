@@ -148,6 +148,9 @@ kotlin {
             implementation(libs.compose.ui)
             implementation(libs.compose.foundation)
             implementation(libs.compose.ui.test)
+            // A real loopback WebSocket agent for the Lich VM production-wiring tests.
+            implementation(libs.ktor.server.cio)
+            implementation(libs.ktor.server.websockets)
         }
 
         getByName("jvmBenchmark").dependencies {

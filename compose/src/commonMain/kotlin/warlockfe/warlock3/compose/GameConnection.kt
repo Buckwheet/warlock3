@@ -33,9 +33,11 @@ class GameConnection(
  * leave the socket open with no one to close it.
  *
  * [start] owns the connection from the moment it is called, and closes it if the game doesn't start.
+ * It returns true once the game is on screen; false when it refused the connection (for example,
+ * the tab is closing), having closed it itself.
  */
 fun interface GameStarter {
-    suspend fun start(connection: GameConnection)
+    suspend fun start(connection: GameConnection): Boolean
 }
 
 /**

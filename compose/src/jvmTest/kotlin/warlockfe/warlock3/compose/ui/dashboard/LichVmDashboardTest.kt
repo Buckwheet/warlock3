@@ -74,11 +74,9 @@ class LichVmDashboardTest {
         override suspend fun createSession(): LichVmSession {
             val id = "session-${++counter}"
             created += id
-            return LichVmSession(id, "wss://example.invalid/session", "token-$counter")
-        }
-
-        override suspend fun deleteSession(sessionId: String) {
-            deleted += sessionId
+            return LichVmSession(id, "wss://example.invalid/session", "token-$counter") {
+                deleted += id
+            }
         }
     }
 

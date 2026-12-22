@@ -3,9 +3,16 @@ package warlockfe.warlock3.compose
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.consumeEach
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import warlockfe.warlock3.compose.ui.window.WindowRegistryFactory
@@ -27,7 +34,11 @@ internal class LichVmSession(
     val id: String,
     val websocketUrl: String,
     val token: String,
+    private val deleteAction: suspend () -> Unit = {},
 ) {
+    /** Deletes this session through the API instance and credential that created it. */
+    suspend fun delete() = deleteAction()
+
     override fun toString(): String = "LichVmSession(id=$id, websocketUrl=<redacted>, token=<redacted>)"
 }
 
@@ -41,8 +52,6 @@ internal class LichVmCharacter(
 
 internal interface LichVmSessionApi {
     suspend fun createSession(): LichVmSession
-
-    suspend fun deleteSession(sessionId: String)
 }
 
 internal interface LichVmAgent {
@@ -159,14 +168,10 @@ internal class LichVmConnectionAttempt<T>(
             stage = Stage.CLIENT
 
             client = createClient(agent)
-
-            currentCoroutineContext().ensureActive()
-
-            val result = LichVmAttemptResult.Success(client.value)
-
+            // The handle is returned only once the caller owns the game; publication can cancel
+            // this coroutine, and from here on cleanup must not touch the live connection.
             handedOff = true
-
-            return result
+            return LichVmAttemptResult.Success(client.value)
         } catch (e: CancellationException) {
             throw e
         } catch (e: LichVmLoginException) {
@@ -218,7 +223,7 @@ internal class LichVmConnectionAttempt<T>(
 
             if (session != null) {
                 bestEffort {
-                    api.deleteSession(session.id)
+                    session.delete()
                 }
             }
         }
@@ -328,12 +333,17 @@ internal class LichVmSessionApiAdapter(
             )
         }
 
-        return when (val result = apiForBaseUrl(baseUrl).createSession(token)) {
+        val api = apiForBaseUrl(baseUrl)
+        return when (val result = api.createSession(token)) {
             is LichVmResult.Success -> {
+                val sessionId = result.value.sessionId
                 LichVmSession(
-                    id = result.value.sessionId,
+                    id = sessionId,
                     websocketUrl = result.value.wsUrl,
                     token = result.value.token,
+                    deleteAction = {
+                        api.deleteSession(sessionId, token)
+                    },
                 )
             }
 
@@ -356,17 +366,13 @@ internal class LichVmSessionApiAdapter(
             }
         }
     }
-
-    override suspend fun deleteSession(sessionId: String) {
-        val token = controlTokenProvider()?.trim().orEmpty()
-        val baseUrl = baseUrlProvider()?.trim().orEmpty()
-        if (token.isEmpty() || baseUrl.isEmpty()) return
-        apiForBaseUrl(baseUrl).deleteSession(sessionId, token)
-    }
 }
 
 internal interface LichVmAgentTransport {
     val socket: WarlockSocket
+
+    /** Routes the agent's sanitized log lines, including any buffered before startup, to [client]. */
+    fun attachDebugOutput(client: WarlockClient)
 }
 
 /**
@@ -381,11 +387,39 @@ internal class LichVmSocketAgent(
     private val requestId: () -> String = { Uuid.random().toString() },
 ) : LichVmAgent,
     LichVmAgentTransport {
+    private val bufferedLogs = Channel<String>(Channel.UNLIMITED)
+    private var debugJob: Job? = null
     private var session: LichVmSession? = null
     private var connectedSocket: LichVmSocket? = null
 
     override val socket: WarlockSocket
         get() = connectedSocket ?: throw LichVmAgentException()
+
+    override fun attachDebugOutput(client: WarlockClient) {
+        if (debugJob != null) return
+        debugJob =
+            scope.launch {
+                coroutineScope {
+                    val closed =
+                        launch {
+                            client.disconnected.first { it }
+                            this@coroutineScope.cancel()
+                        }
+                    try {
+                        bufferedLogs.consumeEach { line ->
+                            try {
+                                client.debug(line)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                            }
+                        }
+                    } finally {
+                        closed.cancel()
+                    }
+                }
+            }
+    }
 
     override suspend fun connect(session: LichVmSession) {
         this.session = session
@@ -414,7 +448,10 @@ internal class LichVmSocketAgent(
                     wsUrl = activeSession.websocketUrl,
                     sessionToken = activeSession.token,
                     request = request,
-                    onLog = onLog,
+                    onLog = { line ->
+                        onLog(line)
+                        bufferedLogs.trySend(line)
+                    },
                 )
         } catch (e: CancellationException) {
             currentCoroutineContext().ensureActive()
@@ -429,6 +466,8 @@ internal class LichVmSocketAgent(
     }
 
     override suspend fun close() {
+        debugJob?.cancel()
+        bufferedLogs.close()
         connectedSocket?.close()
         connectedSocket = null
     }
@@ -443,9 +482,8 @@ internal suspend fun <C : Any, T> createOwnedClient(
     try {
         val value = initialize(client)
 
-        currentCoroutineContext().ensureActive()
-
-        // Ownership transfers only after initialize completed and the caller is still active.
+        // Ownership transfers only after initialize completed, which for a game means the starter
+        // published it; publication itself may cancel the caller, so cancellation is not rechecked.
         return LichVmClientHandle(
             value = value,
             close = {
@@ -478,7 +516,8 @@ internal suspend fun createLichVmGameHandle(
     warlockClientFactory: WarlockClientFactory,
     windowRegistryFactory: WindowRegistryFactory,
 ): LichVmClientHandle<Unit> {
-    val socket = (agent as? LichVmAgentTransport)?.socket ?: throw LichVmAgentException()
+    val transport = agent as? LichVmAgentTransport ?: throw LichVmAgentException()
+    val socket = transport.socket
     return createOwnedClient(
         create = {
             val windowRegistry = windowRegistryFactory.create()
@@ -504,15 +543,20 @@ internal suspend fun createLichVmGameHandle(
             game.windowRegistry.close()
         },
         initialize = { game ->
-            starter.start(
-                GameConnection(
-                    client = game.client,
-                    windowRegistry = game.windowRegistry,
-                    key = "",
-                    reconnect = reconnect,
-                    remote = true,
-                ),
-            )
+            val started =
+                starter.start(
+                    GameConnection(
+                        client = game.client,
+                        windowRegistry = game.windowRegistry,
+                        key = "",
+                        reconnect = reconnect,
+                        remote = true,
+                    ),
+                )
+            // The starter publishes the game itself; its refusal means we still own everything and
+            // must let the attempt clean up the agent and session.
+            if (!started) throw LichVmAgentException()
+            transport.attachDebugOutput(game.client)
         },
     )
 }

@@ -46,12 +46,12 @@ class GameViewModelFactory(
         connection: GameConnection,
         gameState: GameState,
         returnTo: GameScreen = GameScreen.Dashboard,
-    ) {
+    ): Boolean {
         // Register before building the view model: a tab closing during construction must wait for this login's cleanup.
         if (!gameState.beginConnect()) {
             connection.client.close()
             connection.windowRegistry.close()
-            return
+            return false
         }
         var shown = false
         try {
@@ -89,6 +89,7 @@ class GameViewModelFactory(
             } finally {
                 if (!shown) viewModel.discard()
             }
+            return shown
         } finally {
             gameState.endConnect()
         }
