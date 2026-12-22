@@ -19,9 +19,13 @@ import warlockfe.warlock3.core.client.WarlockClient
 import warlockfe.warlock3.core.client.WarlockClientFactory
 import warlockfe.warlock3.core.client.WarlockSocket
 import warlockfe.warlock3.core.lichvm.LichVmApi
+import warlockfe.warlock3.core.lichvm.LichVmControl
 import warlockfe.warlock3.core.lichvm.LichVmDb3SyncHandler
 import warlockfe.warlock3.core.lichvm.LichVmDb3SyncResult
 import warlockfe.warlock3.core.lichvm.LichVmDb3SyncSettings
+import warlockfe.warlock3.core.lichvm.LichVmLogFileHandler
+import warlockfe.warlock3.core.lichvm.LichVmLogFileResult
+import warlockfe.warlock3.core.lichvm.LichVmLogFileSettings
 import warlockfe.warlock3.core.lichvm.LichVmResult
 import warlockfe.warlock3.core.lichvm.LichVmStartRequest
 import warlockfe.warlock3.core.lichvm.LichVmUploadException
@@ -29,6 +33,7 @@ import warlockfe.warlock3.core.lichvm.LichVmUploadPreparer
 import warlockfe.warlock3.core.lichvm.LichVmUploadSettings
 import warlockfe.warlock3.core.lichvm.LichVmUploads
 import warlockfe.warlock3.core.lichvm.toLichVmDb3SyncSettings
+import warlockfe.warlock3.core.lichvm.toLichVmLogFileSettings
 import warlockfe.warlock3.core.lichvm.toLichVmUploadSettings
 import warlockfe.warlock3.core.prefs.LichVmSettings
 import warlockfe.warlock3.core.prefs.validateLichVmSettings
@@ -90,6 +95,12 @@ internal interface LichVmAgent {
         settings: LichVmDb3SyncSettings,
         handler: LichVmDb3SyncHandler,
     ) = Unit
+
+    /** Configures optional streaming of remote Lich log files to a local directory. */
+    suspend fun configureLogFiles(
+        settings: LichVmLogFileSettings,
+        handler: LichVmLogFileHandler,
+    ) = Unit
 }
 
 internal class LichVmCreateException(
@@ -139,6 +150,8 @@ internal class LichVmConnectionAttempt<T>(
     private val cleanupTimeoutMillis: Long = 5_000L,
     private val db3SyncHandler: LichVmDb3SyncHandler = LichVmDb3SyncHandler.NONE,
     private val db3SyncSettings: LichVmDb3SyncSettings = LichVmDb3SyncSettings(),
+    private val logFileHandler: LichVmLogFileHandler = LichVmLogFileHandler.NONE,
+    private val logFileSettings: LichVmLogFileSettings = LichVmLogFileSettings(),
 ) {
     suspend fun connect(
         character: String,
@@ -187,6 +200,7 @@ internal class LichVmConnectionAttempt<T>(
 
             agent = createAgent()
             agent.configureSyncBack(db3SyncSettings, db3SyncHandler)
+            agent.configureLogFiles(logFileSettings, logFileHandler)
             agent.connect(session)
 
             currentCoroutineContext().ensureActive()
@@ -320,6 +334,7 @@ class LichVmConnectUseCase internal constructor(
     ) -> LichVmClientHandle<Unit>,
     private val cleanupTimeoutMillis: Long = 5_000L,
     private val db3SyncHandler: LichVmDb3SyncHandler = LichVmDb3SyncHandler.NONE,
+    private val logFileHandler: LichVmLogFileHandler = LichVmLogFileHandler.NONE,
 ) {
     suspend operator fun invoke(
         sgeSettings: SgeSettings,
@@ -349,6 +364,8 @@ class LichVmConnectUseCase internal constructor(
                 createAgent = createAgent,
                 db3SyncHandler = db3SyncHandler,
                 db3SyncSettings = settings.toLichVmDb3SyncSettings(),
+                logFileHandler = logFileHandler,
+                logFileSettings = settings.toLichVmLogFileSettings(),
                 createClient = { agent ->
                     createGame(
                         agent,
@@ -459,6 +476,8 @@ internal class LichVmSocketAgent(
     private var connectedSocket: LichVmSocket? = null
     private var syncSettings = LichVmDb3SyncSettings()
     private var syncHandler: LichVmDb3SyncHandler = LichVmDb3SyncHandler.NONE
+    private var logFileSettings = LichVmLogFileSettings()
+    private var logFileHandler: LichVmLogFileHandler = LichVmLogFileHandler.NONE
 
     override suspend fun configureSyncBack(
         settings: LichVmDb3SyncSettings,
@@ -466,6 +485,14 @@ internal class LichVmSocketAgent(
     ) {
         syncSettings = settings
         syncHandler = handler
+    }
+
+    override suspend fun configureLogFiles(
+        settings: LichVmLogFileSettings,
+        handler: LichVmLogFileHandler,
+    ) {
+        logFileSettings = settings
+        logFileHandler = handler
     }
 
     override val socket: WarlockSocket
@@ -532,6 +559,7 @@ internal class LichVmSocketAgent(
                         onLog(line)
                         bufferedLogs.trySend(line)
                     },
+                    onLogFile = { logFile -> handleLogFile(logFile) },
                     onStopped = { outcome -> handleStopOutcome(outcome) },
                     stopAckTimeoutMillis = stopAckTimeoutMillis,
                 )
@@ -613,6 +641,30 @@ internal class LichVmSocketAgent(
                         "The local lich.db3 was not changed.",
                 )
             }
+        }
+    }
+
+    private suspend fun handleLogFile(logFile: LichVmControl.LogFile) {
+        try {
+            when (val result = logFileHandler.write(logFileSettings, logFile.path, logFile.dataB64)) {
+                LichVmLogFileResult.Written,
+                LichVmLogFileResult.Skipped,
+                -> {
+                    Unit
+                }
+
+                is LichVmLogFileResult.Rejected -> {
+                    logger.w { "Lich MicroVM log chunk was rejected: ${result.message}" }
+                }
+
+                is LichVmLogFileResult.Failed -> {
+                    logger.w { "Lich MicroVM log chunk could not be saved: ${result.message}" }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            logger.w { "Lich MicroVM log file writer failed" }
         }
     }
 

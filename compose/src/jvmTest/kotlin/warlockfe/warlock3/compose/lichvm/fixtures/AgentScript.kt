@@ -68,6 +68,13 @@ internal sealed interface AgentEvent {
         val lichDb3Base64: String? = null,
     ) : AgentEvent
 
+    /** A JSON `log_file` control frame carrying raw appended log bytes. */
+    data class LogFile(
+        val character: Int = 0,
+        val path: String,
+        val dataB64: String,
+    ) : AgentEvent
+
     /** Closes the WebSocket abruptly at this point in the script. */
     data object Close : AgentEvent
 }

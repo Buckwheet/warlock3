@@ -99,6 +99,7 @@ class LichVmSocket private constructor(
     private val requestId: String,
     private val secrets: RedactionSecrets,
     private val onLog: (String) -> Unit,
+    private val onLogFile: suspend (LichVmControl.LogFile) -> Unit,
     private val onStopped: suspend (LichVmStopResult) -> Unit,
     private val stopAckTimeoutMillis: Long,
 ) : WarlockSocket {
@@ -464,7 +465,7 @@ class LichVmSocket private constructor(
         val accepted: CompletableDeferred<Unit>,
     )
 
-    private fun handleControl(text: String): Boolean {
+    private suspend fun handleControl(text: String): Boolean {
         val control =
             try {
                 LichVmProtocol.decodeControl(text)
@@ -512,6 +513,17 @@ class LichVmSocket private constructor(
                         cleanShutdown = cleanShutdown,
                     ),
                 )
+            }
+
+            is LichVmControl.LogFile -> {
+                try {
+                    onLogFile(control)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // A local log-file failure must not take the game connection down with it.
+                    logger.w(e) { "Lich MicroVM log file callback failed" }
+                }
             }
 
             LichVmControl.Unknown -> {
@@ -567,6 +579,7 @@ class LichVmSocket private constructor(
             sessionToken: String,
             request: LichVmStartRequest,
             onLog: (String) -> Unit = {},
+            onLogFile: suspend (LichVmControl.LogFile) -> Unit = {},
             onStopped: suspend (LichVmStopResult) -> Unit = {},
             stopAckTimeoutMillis: Long = STOP_ACK_TIMEOUT_MS,
         ): LichVmSocket {
@@ -648,6 +661,7 @@ class LichVmSocket private constructor(
                                         request.lichDb3Base64,
                                     ),
                                 onLog = onLog,
+                                onLogFile = onLogFile,
                                 onStopped = onStopped,
                                 stopAckTimeoutMillis = stopAckTimeoutMillis,
                             )

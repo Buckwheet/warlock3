@@ -35,6 +35,8 @@ fun LichVmSettingsSection(
     saving: Boolean,
     onSave: () -> Unit,
     modifier: Modifier = Modifier,
+    logsDirectoryState: TextFieldState? = null,
+    onChooseLogsDirectory: (() -> Unit)? = null,
     uploadSection: @Composable () -> Unit = {},
 ) {
     Column(
@@ -59,6 +61,29 @@ fun LichVmSettingsSection(
         WarlockSecondaryText(
             "Keep this token private. It can start billable sessions and is not included in settings sync.",
         )
+        if (logsDirectoryState != null) {
+            WarlockText("Local Lich logs directory")
+            WarlockTextField(
+                state = logsDirectoryState,
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .testTag("lichVmLogsDirectory"),
+                enabled = !saving,
+                placeholder = "Choose a local Lich logs directory",
+            )
+            if (onChooseLogsDirectory != null) {
+                WarlockOutlinedButton(
+                    onClick = onChooseLogsDirectory,
+                    text = "Browse...",
+                    enabled = !saving,
+                    modifier = Modifier.testTag("lichVmLogsDirectoryBrowse"),
+                )
+            }
+            WarlockSecondaryText(
+                "Save .log, .xml, and .gz files created by Lich scripts to this local folder.",
+            )
+        }
         uploadSection()
         error?.let { WarlockErrorText(it) }
         savedMessage?.let { WarlockSecondaryText(it) }

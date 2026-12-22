@@ -325,6 +325,40 @@ class LichVmSettingsConfigTest {
         }
 
     @Test
+    fun logsDirectorySurvivesStoreReopenAndURLChanges() =
+        runBlocking {
+            val repo = repository(store())
+            repo
+                .saveLichVmSettings(
+                    LichVmSettings(
+                        baseUrl = "https://lich.example.com",
+                        controlToken = "secret-control-token",
+                        lichLogsDir = "/local/lich/logs",
+                    ),
+                ).getOrThrow()
+
+            val reopened = repository(store())
+            assertEquals("/local/lich/logs", reopened.getLichVmSettings().lichLogsDir)
+            val raw =
+                SystemFileSystem.source(Path(dir, "client.toml")).buffered().use {
+                    it.readByteArray().decodeToString()
+                }
+            assertTrue(raw.contains("/local/lich/logs"))
+
+            val cleared =
+                repo
+                    .saveLichVmSettings(
+                        LichVmSettings(
+                            baseUrl = "",
+                            controlToken = "secret-control-token",
+                            lichLogsDir = "/local/lich/logs",
+                        ),
+                    ).getOrThrow()
+            assertEquals("/local/lich/logs", cleared.lichLogsDir)
+            assertEquals("/local/lich/logs", repository(store()).getLichVmSettings().lichLogsDir)
+        }
+
+    @Test
     fun clientConfigStringRedactsTokensAndDeploymentUrl() {
         val config =
             ClientConfig(
@@ -332,6 +366,7 @@ class LichVmSettingsConfigTest {
                 lichVmControlToken = "sensitive-control-token",
                 lichVmScriptsDirectory = "/private/scripts",
                 lichVmDatabasePath = "/private/lich.db3",
+                lichVmLogsDirectory = "/private/lich/logs",
                 mudMobileToken = "wlk_sensitive-token",
             )
         val text = config.toString()
@@ -339,6 +374,7 @@ class LichVmSettingsConfigTest {
         assertFalse(text.contains("sensitive-control-token"))
         assertFalse(text.contains("/private/scripts"))
         assertFalse(text.contains("/private/lich.db3"))
+        assertFalse(text.contains("/private/lich/logs"))
         assertFalse(text.contains("wlk_sensitive-token"))
     }
 }

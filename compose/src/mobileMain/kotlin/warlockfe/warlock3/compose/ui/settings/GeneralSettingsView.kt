@@ -424,6 +424,19 @@ fun GeneralSettingsView(
 
             Spacer(Modifier.height(16.dp))
 
+            val lichVmLogsDirectoryLauncher =
+                rememberDirectoryPickerLauncher(
+                    dialogSettings = FileKitDialogSettings.createPlatformDialogSettings("Choose local Lich logs directory"),
+                    directory =
+                        viewModel.lichVmLogsDirectoryState.text
+                            .toString()
+                            .takeIf { it.isNotBlank() }
+                            ?.let { PlatformFile(it) },
+                ) { directory ->
+                    if (directory != null) {
+                        viewModel.updateLichVmLogsDirectory(directory.absolutePath())
+                    }
+                }
             LichVmSettingsSection(
                 baseUrlState = viewModel.lichVmBaseUrlState,
                 controlTokenState = viewModel.lichVmControlTokenState,
@@ -431,6 +444,8 @@ fun GeneralSettingsView(
                 savedMessage = if (viewModel.lichVmSaved) "Lich MicroVM settings saved." else null,
                 saving = viewModel.lichVmSaving,
                 onSave = viewModel::saveLichVmSettings,
+                logsDirectoryState = viewModel.lichVmLogsDirectoryState,
+                onChooseLogsDirectory = { lichVmLogsDirectoryLauncher.launch() },
             )
         }
     }

@@ -65,6 +65,18 @@ internal object FakeAgentWire {
             }
         }.toString()
 
+    fun logFile(
+        character: Int = 0,
+        path: String,
+        dataB64: String,
+    ): String =
+        buildJsonObject {
+            put("type", "log_file")
+            put("character", character)
+            put("path", path)
+            put("data_b64", dataB64)
+        }.toString()
+
     fun binary(
         channel: Int,
         payload: ByteArray,

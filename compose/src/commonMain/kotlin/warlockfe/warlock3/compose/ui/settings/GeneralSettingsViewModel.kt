@@ -77,6 +77,7 @@ class GeneralSettingsViewModel(
     // field renders these states directly.
     val lichVmBaseUrlState = TextFieldState()
     val lichVmControlTokenState = TextFieldState()
+    val lichVmLogsDirectoryState = TextFieldState()
 
     var lichVmError by mutableStateOf<String?>(null)
         private set
@@ -115,6 +116,7 @@ class GeneralSettingsViewModel(
         lichVmLoadedSettings = settings
         lichVmBaseUrlState.setTextAndPlaceCursorAtEnd(settings.baseUrl)
         lichVmControlTokenState.setTextAndPlaceCursorAtEnd(settings.controlToken)
+        lichVmLogsDirectoryState.setTextAndPlaceCursorAtEnd(settings.lichLogsDir)
         applyLichVmUploadSettings(settings)
     }
 
@@ -256,6 +258,10 @@ class GeneralSettingsViewModel(
         lichVmDatabasePath = path?.trim()?.ifBlank { null }
     }
 
+    fun updateLichVmLogsDirectory(path: String?) {
+        lichVmLogsDirectoryState.setTextAndPlaceCursorAtEnd(path?.trim().orEmpty())
+    }
+
     private fun applyLichVmUploadSettings(settings: LichVmSettings) {
         lichVmUploadScripts = settings.uploadScripts
         lichVmUploadDatabase = settings.uploadDatabase
@@ -285,6 +291,7 @@ class GeneralSettingsViewModel(
                         scriptsDirectoryOverride = lichVmScriptsDirectory,
                         databasePathOverride = lichVmDatabasePath,
                         syncBackDb3 = lichVmLoadedSettings.syncBackDb3,
+                        lichLogsDir = lichVmLogsDirectoryState.text.toString(),
                     )
                 val requestedToken = requested.controlToken.trim()
                 clientSettingRepository
@@ -292,6 +299,9 @@ class GeneralSettingsViewModel(
                     .onSuccess { saved ->
                         lichVmLoadedSettings = saved
                         lichVmBaseUrlState.setTextAndPlaceCursorAtEnd(saved.baseUrl)
+                        if (lichVmLogsDirectoryState.text.toString() != saved.lichLogsDir) {
+                            lichVmLogsDirectoryState.setTextAndPlaceCursorAtEnd(saved.lichLogsDir)
+                        }
                         applyLichVmUploadSettings(saved)
                         if (saved.controlToken.isEmpty() && lichVmControlTokenState.text.isNotEmpty()) {
                             lichVmControlTokenState.clearText()

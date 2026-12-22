@@ -7,7 +7,10 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 
 @Serializable
 class LichVmStartRequest(
@@ -46,10 +49,14 @@ internal class LichVmControlMessage(
     @SerialName("request_id")
     val requestId: String? = null,
     val message: String? = null,
-    val character: String? = null,
+    // `exit` carries a character name while `log_file` carries a numeric character index.
+    val character: JsonElement? = null,
     val code: Int? = null,
     @SerialName("lich_db3_b64")
     val lichDb3Base64: String? = null,
+    val path: String? = null,
+    @SerialName("data_b64")
+    val dataB64: String? = null,
 )
 
 sealed interface LichVmControl {
@@ -72,6 +79,19 @@ sealed interface LichVmControl {
         val lichDb3Base64: String?,
     ) : LichVmControl {
         override fun toString(): String = "Stopped(requestId=$requestId, hasLichDb3=${lichDb3Base64 != null})"
+    }
+
+    /** One raw chunk appended to a Lich log file on the remote agent. */
+    data class LogFile(
+        val character: Int,
+        val path: String,
+        val dataB64: String,
+    ) : LichVmControl {
+        /** Alias matching the Kotlin naming used by the other Base64 control payloads. */
+        val dataBase64: String
+            get() = dataB64
+
+        override fun toString(): String = "LogFile(character=$character, path=$path, dataB64Length=${dataB64.length})"
     }
 
     data object Unknown : LichVmControl
@@ -174,7 +194,7 @@ object LichVmProtocol {
 
             "exit" -> {
                 LichVmControl.Exit(
-                    character = message.character,
+                    character = (message.character as? JsonPrimitive)?.contentOrNull,
                     code = message.code,
                 )
             }
@@ -183,6 +203,14 @@ object LichVmProtocol {
                 LichVmControl.Stopped(
                     requestId = message.requestId,
                     lichDb3Base64 = message.lichDb3Base64,
+                )
+            }
+
+            "log_file" -> {
+                LichVmControl.LogFile(
+                    character = (message.character as? JsonPrimitive)?.intOrNull ?: 0,
+                    path = message.path.orEmpty(),
+                    dataB64 = message.dataB64.orEmpty(),
                 )
             }
 

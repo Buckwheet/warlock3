@@ -40,6 +40,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import warlockfe.warlock3.core.lichvm.LichVmCharacter
+import warlockfe.warlock3.core.lichvm.LichVmControl
 import warlockfe.warlock3.core.lichvm.LichVmStartRequest
 import warlockfe.warlock3.wrayth.network.LichVmException
 import warlockfe.warlock3.wrayth.network.LichVmSocket
@@ -128,6 +129,74 @@ class LichVmSocketTest {
                     stopFrame.await()
                     assertTrue(socket.isClosed)
                 }
+            }
+        }
+    }
+
+    @Test
+    fun logFileControlFrameIsForwardedToCallback() {
+        val received = CompletableDeferred<LichVmControl.LogFile>()
+        withAgent(
+            handler = {
+                incoming.receive()
+                send(Frame.Text("""{"type":"started","request_id":"request-1"}"""))
+                send(
+                    Frame.Text(
+                        """{"type":"log_file","character":0,"path":"GS3-Aether/2026/12/a.xml","data_b64":"aGVsbG8="}""",
+                    ),
+                )
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val socket =
+                    connect(
+                        client = client,
+                        scope = scope,
+                        wsUrl = wsUrl,
+                        onLogFile = { received.complete(it) },
+                    )
+                val file = received.await()
+                assertEquals(0, file.character)
+                assertEquals("GS3-Aether/2026/12/a.xml", file.path)
+                assertEquals("aGVsbG8=", file.dataB64)
+                socket.close()
+            }
+        }
+    }
+
+    @Test
+    fun logFileCallbackFailureDoesNotCloseSocket() {
+        val logged = CompletableDeferred<Unit>()
+        val serverDone = CompletableDeferred<Unit>()
+        withAgent(
+            handler = {
+                incoming.receive()
+                send(Frame.Text("""{"type":"started","request_id":"request-1"}"""))
+                send(
+                    Frame.Text(
+                        """{"type":"log_file","character":0,"path":"GS3-Aether/2026/12/a.xml","data_b64":"aGVsbG8="}""",
+                    ),
+                )
+                send(Frame.Binary(fin = true, data = byteArrayOf(0) + "ok\n".encodeToByteArray()))
+                serverDone.complete(Unit)
+                incoming.receive()
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val socket =
+                    connect(
+                        client = client,
+                        scope = scope,
+                        wsUrl = wsUrl,
+                        onLogFile = {
+                            logged.complete(Unit)
+                            error("disk failure")
+                        },
+                    )
+                logged.await()
+                assertEquals("ok", socket.readLine())
+                serverDone.await()
+                socket.close()
             }
         }
     }
@@ -1326,6 +1395,7 @@ class LichVmSocketTest {
         sessionToken: String = "test-session-token",
         request: LichVmStartRequest = startRequest(),
         onLog: (String) -> Unit = {},
+        onLogFile: suspend (LichVmControl.LogFile) -> Unit = {},
         onStopped: suspend (LichVmStopResult) -> Unit = {},
         stopAckTimeoutMillis: Long = 10_000L,
     ): LichVmSocket =
@@ -1336,6 +1406,7 @@ class LichVmSocketTest {
             sessionToken = sessionToken,
             request = request,
             onLog = onLog,
+            onLogFile = onLogFile,
             onStopped = onStopped,
             stopAckTimeoutMillis = stopAckTimeoutMillis,
         )

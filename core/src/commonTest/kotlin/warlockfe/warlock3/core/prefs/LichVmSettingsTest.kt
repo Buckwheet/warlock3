@@ -135,6 +135,26 @@ class LichVmSettingsTest {
     }
 
     @Test
+    fun validateSettingsTrimsAndRedactsLocalLogsDirectory() {
+        val validated =
+            validateLichVmSettings(
+                LichVmSettings(
+                    baseUrl = "https://lich.example.com",
+                    controlToken = "token",
+                    lichLogsDir = "  /local/lich/logs  ",
+                ),
+            ).getOrThrow()
+        assertEquals("/local/lich/logs", validated.lichLogsDir)
+        assertFalse(validated.toString().contains("/local/lich/logs"))
+
+        val cleared =
+            validateLichVmSettings(
+                LichVmSettings(lichLogsDir = "   "),
+            ).getOrThrow()
+        assertEquals("", cleared.lichLogsDir)
+    }
+
+    @Test
     fun validateSettingsAllowsClearingBothValues() {
         val validated = validateLichVmSettings(LichVmSettings()).getOrThrow()
         assertEquals("", validated.baseUrl)

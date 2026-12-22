@@ -240,6 +240,48 @@ class LichVmProtocolTest {
     }
 
     @Test
+    fun logFileDecodesCharacterPathAndPayload() {
+        val result =
+            LichVmProtocol.decodeControl(
+                """{"type":"log_file","character":0,"path":"GS3-Aether/2026/12/2026-12-22_06-15-00.xml","data_b64":"PHJvb3QvPg=="}""",
+            )
+
+        val logFile = assertIs<LichVmControl.LogFile>(result)
+
+        assertEquals(0, logFile.character)
+        assertEquals("GS3-Aether/2026/12/2026-12-22_06-15-00.xml", logFile.path)
+        assertEquals("PHJvb3QvPg==", logFile.dataB64)
+        assertFalse(logFile.toString().contains("PHJvb3QvPg=="))
+    }
+
+    @Test
+    fun logFileToleratesMissingOptionalFields() {
+        val result =
+            LichVmProtocol.decodeControl(
+                """{"type":"log_file","path":"GS3-Aether/2026/12/2026-12-22.log"}""",
+            )
+
+        val logFile = assertIs<LichVmControl.LogFile>(result)
+
+        assertEquals(0, logFile.character)
+        assertEquals("GS3-Aether/2026/12/2026-12-22.log", logFile.path)
+        assertEquals("", logFile.dataB64)
+    }
+
+    @Test
+    fun exitStillDecodesStringCharacterName() {
+        val result =
+            LichVmProtocol.decodeControl(
+                """{"type":"exit","character":"Aether","code":0}""",
+            )
+
+        val exit = assertIs<LichVmControl.Exit>(result)
+
+        assertEquals("Aether", exit.character)
+        assertEquals(0, exit.code)
+    }
+
+    @Test
     fun multipleCharactersAreRejectedForMvp() {
         val character = startRequest().characters.single()
 

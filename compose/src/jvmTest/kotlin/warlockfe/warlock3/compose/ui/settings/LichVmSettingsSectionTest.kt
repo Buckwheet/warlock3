@@ -7,6 +7,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -94,6 +95,34 @@ class LichVmSettingsSectionTest {
             }
 
             onNodeWithTag("uploadSectionProbe").assertIsDisplayed()
+        }
+
+    @Test
+    fun logsDirectoryFieldIsShownWhenConfigured() =
+        runComposeUiTest {
+            var browsed = false
+            setContent {
+                IntUiTheme(
+                    theme = JewelTheme.lightThemeDefinition(),
+                    styling = ComponentStyling.default(),
+                ) {
+                    LichVmSettingsSection(
+                        baseUrlState = TextFieldState("https://lich.example.com"),
+                        controlTokenState = TextFieldState("saved-control-token"),
+                        error = null,
+                        savedMessage = null,
+                        saving = false,
+                        onSave = {},
+                        logsDirectoryState = TextFieldState("/local/lich/logs"),
+                        onChooseLogsDirectory = { browsed = true },
+                    )
+                }
+            }
+
+            onNodeWithText("Local Lich logs directory").assertIsDisplayed()
+            onNodeWithTag("lichVmLogsDirectory").assertTextContains("/local/lich/logs")
+            onNodeWithTag("lichVmLogsDirectoryBrowse").performClick()
+            runOnIdle { assertTrue(browsed) }
         }
 
     @Test

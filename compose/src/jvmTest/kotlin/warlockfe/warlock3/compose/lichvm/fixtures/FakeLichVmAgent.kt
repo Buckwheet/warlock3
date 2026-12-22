@@ -335,6 +335,14 @@ internal class FakeLichVmAgent(
                 true
             }
 
+            is AgentEvent.LogFile -> {
+                sendText(
+                    sendMutex,
+                    FakeAgentWire.logFile(event.character, event.path, event.dataB64),
+                )
+                true
+            }
+
             AgentEvent.Close -> {
                 closeScripted()
                 false
