@@ -459,8 +459,6 @@ class AppContainer private constructor(
     private val lichVmSessionApi: LichVmSessionApi =
         LichVmSessionApiAdapter(
             apiForBaseUrl = ::createLichVmApi,
-            controlTokenProvider = { clientSettings.getLichVmControlToken() },
-            baseUrlProvider = { clientSettings.getLichVmBaseUrl() },
         )
 
     val lichVmConnectUseCase by lazy {

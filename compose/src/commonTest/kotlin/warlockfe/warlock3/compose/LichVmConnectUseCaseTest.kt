@@ -8,6 +8,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
 import kotlinx.coroutines.test.runTest
+import warlockfe.warlock3.core.prefs.LichVmSettings
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
 import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.sge.StoredConnection
@@ -16,6 +17,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+
+private fun lichVmSettings() = LichVmSettings(baseUrl = "https://lich.example.com", controlToken = "test-control-token")
 
 class LichVmConnectUseCaseTest {
     @Test
@@ -519,7 +522,7 @@ class LichVmConnectUseCaseTest {
                 LichVmConnectUseCase(
                     api =
                         object : LichVmSessionApi {
-                            override suspend fun createSession(): LichVmSession {
+                            override suspend fun createSession(settings: LichVmSettings): LichVmSession {
                                 events += "create-${creates + 1}"
                                 val session = sessionByAttempt[creates++]
                                 return LichVmSession(session.id, session.websocketUrl, session.token) {
@@ -559,7 +562,7 @@ class LichVmConnectUseCaseTest {
 
             assertEquals(
                 GameConnectResult.Started,
-                useCase(settings, connection, "pw", starter),
+                useCase(settings, connection, "pw", starter, lichVmSettings()),
             )
             assertEquals(
                 GameConnectResult.Started,
@@ -603,6 +606,7 @@ class LichVmConnectUseCaseTest {
         private val attempt =
             LichVmConnectionAttempt(
                 api = api,
+                settings = lichVmSettings(),
                 login = {
                     events += "sge"
                     onLogin()
@@ -642,7 +646,7 @@ class LichVmConnectUseCaseTest {
 
         var onDelete: suspend () -> Unit = {}
 
-        override suspend fun createSession(): LichVmSession {
+        override suspend fun createSession(settings: LichVmSettings): LichVmSession {
             events += "create"
 
             val created = onCreate()

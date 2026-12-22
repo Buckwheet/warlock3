@@ -495,6 +495,26 @@ class MultiLaunchViewModelTest {
         }
 
     @Test
+    fun `a ticked connection switched to Lich MicroVM is not dialed directly`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val a = conn("a")
+            val gameState = GameState()
+            val fakeTabs = FakeTabs()
+            val viewModel = multiLaunchViewModel(gameState, fakeTabs, StandardTestDispatcher(testScheduler))
+            viewModel.multiLaunch.toggle("a")
+
+            val microVm = a.copy(lichVm = true)
+            assertEquals(0, viewModel.multiLaunch.tickedCount(listOf(microVm)))
+            viewModel.launchSelected(listOf(microVm))
+            advanceUntilIdle()
+
+            assertTrue(fakeTabs.opened.isEmpty())
+            assertNull(gameState.launchedConnectionId)
+            assertEquals("Nothing to launch.", viewModel.connectError)
+        }
+
+    @Test
     fun `a batch whose launches all fail closes every tab and selects none`() =
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))

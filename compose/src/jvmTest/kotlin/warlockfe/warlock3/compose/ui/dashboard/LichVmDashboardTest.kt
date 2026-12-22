@@ -76,9 +76,11 @@ class LichVmDashboardTest {
     ) : LichVmSessionApi {
         val created = mutableListOf<String>()
         val deleted = mutableListOf<String>()
+        val sessionSettings = mutableListOf<LichVmSettings>()
         var counter = 0
 
-        override suspend fun createSession(): LichVmSession {
+        override suspend fun createSession(settings: LichVmSettings): LichVmSession {
+            sessionSettings += settings
             val id = "session-${++counter}"
             created += id
             events += "create-$id"
@@ -260,9 +262,9 @@ class LichVmDashboardTest {
                 useCase(
                     api =
                         object : LichVmSessionApi by api {
-                            override suspend fun createSession(): LichVmSession {
+                            override suspend fun createSession(settings: LichVmSettings): LichVmSession {
                                 observed += viewModel.message
-                                return api.createSession()
+                                return api.createSession(settings)
                             }
                         },
                     authenticate = { _, _, _ ->
@@ -327,44 +329,96 @@ class LichVmDashboardTest {
         }
 
     @Test
-    fun repeatedLichVmConnectCancelsAndCleansUpThePreviousAttempt() =
+    fun repeatedLichVmConnectAfterSessionCreationDoesNotProvisionAgain() =
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))
             val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
             val gameState = GameState(startupConnection = null)
             val api = RecordingApi()
             val firstEntered = CompletableDeferred<Unit>()
-            var attempts = 0
+            val agent =
+                RecordingAgent(
+                    onConnect = {
+                        firstEntered.complete(Unit)
+                        awaitCancellation()
+                    },
+                )
             val lichVm =
                 useCase(
                     api = api,
                     authenticate = { _, _, _ -> listOf("GAME=GS3", "KEY=fake-key") },
-                    createAgent = {
-                        val index = ++attempts
-                        RecordingAgent(
-                            onConnect = {
-                                if (index == 1) {
-                                    firstEntered.complete(Unit)
-                                    awaitCancellation()
-                                }
-                            },
-                        )
+                    createAgent = { agent },
+                    createGame = { _, _, _ -> error("should not create a game") },
+                )
+            val viewModel = dashboard(gameState, container, lichVm)
+
+            viewModel.connect(connection())
+            awaitUntil(advanceTime = false) { firstEntered.isCompleted }
+            assertEquals(listOf("session-1"), api.created)
+
+            viewModel.connect(connection())
+            runCurrent()
+
+            assertTrue(viewModel.busy)
+            assertEquals(listOf("session-1"), api.created)
+            assertTrue(api.deleted.isEmpty())
+            assertFalse(agent.closed)
+
+            viewModel.cancelConnect()
+            awaitUntil { !viewModel.busy }
+
+            assertEquals(listOf("session-1"), api.created)
+            assertEquals(listOf("session-1"), api.deleted)
+            assertTrue(agent.closed)
+            assertNull(viewModel.connectError)
+            assertEquals(GameScreen.Dashboard, gameState.screen)
+        }
+
+    @Test
+    fun settingsChangedWhileSgeLoginIsPausedStillUseTheValidatedSnapshot() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
+            val gameState = GameState(startupConnection = null)
+            val loginStarted = CompletableDeferred<Unit>()
+            val releaseLogin = CompletableDeferred<Unit>()
+            val api = RecordingApi()
+            val lichVm =
+                useCase(
+                    api = api,
+                    authenticate = { _, _, _ ->
+                        loginStarted.complete(Unit)
+                        releaseLogin.await()
+                        listOf("GAME=GS3", "KEY=fake-key")
                     },
+                    createAgent = { RecordingAgent() },
                     createGame = { _, _, _ -> LichVmClientHandle(Unit) {} },
                 )
             val viewModel = dashboard(gameState, container, lichVm)
 
             viewModel.connect(connection())
-            while (!firstEntered.isCompleted) {
-                advanceUntilIdle()
-                Thread.sleep(5)
-            }
-            viewModel.connect(connection())
+            awaitUntil(advanceTime = false) { loginStarted.isCompleted }
+            container.clientSettings
+                .saveLichVmSettings(
+                    LichVmSettings(
+                        baseUrl = "https://other.example.com",
+                        controlToken = "other-control-token",
+                    ),
+                ).getOrThrow()
+            releaseLogin.complete(Unit)
             awaitUntil { !viewModel.busy }
 
-            assertEquals(listOf("session-1"), api.deleted)
+            assertEquals(
+                listOf(
+                    LichVmSettings(
+                        baseUrl = "https://lich.example.com",
+                        controlToken = "test-control-token",
+                    ),
+                ),
+                api.sessionSettings,
+            )
             assertNull(viewModel.connectError)
-            assertFalse(viewModel.busy)
+            assertEquals(GameScreen.Dashboard, gameState.screen)
         }
 
     @Test
@@ -407,87 +461,61 @@ class LichVmDashboardTest {
         }
 
     @Test
-    fun thirdConnectWaitsForFirstAttemptsPendingDelete() =
+    fun connectWhileCleanupIsPendingDoesNotProvisionAnotherSession() =
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))
             val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
             val gameState = GameState(startupConnection = null)
             val events = mutableListOf<String>()
             val firstEntered = CompletableDeferred<Unit>()
-            val firstDeleting = CompletableDeferred<Unit>()
-            val releaseFirstDelete = CompletableDeferred<Unit>()
+            val deleting = CompletableDeferred<Unit>()
+            val releaseDelete = CompletableDeferred<Unit>()
             val api =
                 RecordingApi(
                     events = events,
-                    onDelete = { id ->
-                        if (id == "session-1") {
-                            firstDeleting.complete(Unit)
-                            releaseFirstDelete.await()
-                        }
+                    onDelete = {
+                        deleting.complete(Unit)
+                        releaseDelete.await()
                     },
                 )
-            var attempts = 0
             val lichVm =
                 useCase(
                     api = api,
                     authenticate = { _, _, _ -> listOf("GAME=GS3", "KEY=fake-key") },
                     createAgent = {
-                        val index = ++attempts
                         RecordingAgent(
                             onConnect = {
-                                if (index == 1) {
-                                    firstEntered.complete(Unit)
-                                    awaitCancellation()
-                                }
+                                firstEntered.complete(Unit)
+                                awaitCancellation()
                             },
                         )
                     },
-                    createGame = { _, reconnect, starter ->
-                        val registry = container.windowRegistryFactory.create()
-                        val client =
-                            container.warlockClientFactory.createClient(
-                                windowRegistry = registry,
-                                socket = ReplaySocket(emptyList()),
-                            )
-                        starter.start(
-                            GameConnection(
-                                client = client,
-                                windowRegistry = registry,
-                                key = "",
-                                reconnect = reconnect,
-                                remote = true,
-                            ),
-                        )
-                        LichVmClientHandle(Unit) {}
-                    },
+                    createGame = { _, _, _ -> error("should not create a game") },
                 )
             val viewModel = dashboard(gameState, container, lichVm)
 
-            // Attempt 1 allocates session-1 and parks in connect.
             viewModel.connect(connection())
             awaitUntil(advanceTime = false) { firstEntered.isCompleted }
+            viewModel.cancelConnect()
+            awaitUntil(advanceTime = false) { deleting.isCompleted }
 
-            // Attempt 2 cancels Attempt 1 and waits behind session-1's pending DELETE.
-            viewModel.connect(connection())
-            awaitUntil(advanceTime = false) { firstDeleting.isCompleted }
-
-            // Attempt 3 cancels Attempt 2 while session-1's DELETE is still open; it must still wait.
             viewModel.connect(connection())
             runCurrent()
 
+            assertTrue(viewModel.busy)
             assertEquals(listOf("session-1"), api.created)
 
-            releaseFirstDelete.complete(Unit)
-            awaitUntil { gameState.screen is GameScreen.ConnectedGameState && !viewModel.busy }
+            releaseDelete.complete(Unit)
+            awaitUntil { !viewModel.busy }
 
-            val game = assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel
-            assertNull(viewModel.connectError)
+            assertEquals(listOf("session-1"), api.created)
+            assertEquals(listOf("session-1"), api.deleted)
             assertEquals(
-                listOf("create-session-1", "delete-start-session-1", "delete-end-session-1", "create-session-2"),
+                listOf("create-session-1", "delete-start-session-1", "delete-end-session-1"),
                 events,
             )
-            game.close()
-            advanceUntilIdle()
+            assertNull(viewModel.connectError)
+            assertEquals(GameScreen.Dashboard, gameState.screen)
         }
 
     @Test

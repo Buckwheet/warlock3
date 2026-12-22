@@ -51,7 +51,7 @@ internal class LichVmCharacter(
 )
 
 internal interface LichVmSessionApi {
-    suspend fun createSession(): LichVmSession
+    suspend fun createSession(settings: LichVmSettings): LichVmSession
 }
 
 internal interface LichVmAgent {
@@ -100,6 +100,7 @@ internal class LichVmClientHandle<T>(
  */
 internal class LichVmConnectionAttempt<T>(
     private val api: LichVmSessionApi,
+    private val settings: LichVmSettings,
     private val login: suspend () -> List<String>,
     private val createAgent: () -> LichVmAgent,
     private val createClient: suspend (
@@ -138,7 +139,7 @@ internal class LichVmConnectionAttempt<T>(
 
             onStatus("Starting cloud session... (can take 10–30 s)")
 
-            session = api.createSession()
+            session = api.createSession(settings)
 
             currentCoroutineContext().ensureActive()
 
@@ -278,12 +279,14 @@ class LichVmConnectUseCase internal constructor(
         connection: StoredConnection,
         password: String,
         starter: GameStarter,
+        lichVmSettings: LichVmSettings,
         onStatus: (String) -> Unit = {},
     ): GameConnectResult {
         val propagateStatus: (String) -> Unit = { status -> onStatus(status) }
         val attempt =
             LichVmConnectionAttempt<Unit>(
                 api = api,
+                settings = lichVmSettings,
                 login = {
                     authenticate(sgeSettings, connection, password)
                 },
@@ -291,7 +294,7 @@ class LichVmConnectUseCase internal constructor(
                 createClient = { agent ->
                     createGame(
                         agent,
-                        { invoke(sgeSettings, connection, password, starter, propagateStatus) },
+                        { invoke(sgeSettings, connection, password, starter, lichVmSettings, propagateStatus) },
                         starter,
                     )
                 },
@@ -313,29 +316,26 @@ class LichVmConnectUseCase internal constructor(
 }
 
 /**
- * Adapter from the #153 control-plane client to the orchestration seam. The control token and base
- * URL are resolved at call time so changes to the settings take effect on the next connection.
+ * Adapter from the #153 control-plane client to the orchestration seam. The validated settings
+ * snapshot supplied for one connection attempt is used to build the API and to delete the session
+ * that attempt created, so a later settings change cannot switch deployments mid-attempt.
  */
 internal class LichVmSessionApiAdapter(
     private val apiForBaseUrl: (String) -> LichVmApi,
-    private val controlTokenProvider: () -> String?,
-    private val baseUrlProvider: () -> String?,
 ) : LichVmSessionApi {
-    override suspend fun createSession(): LichVmSession {
-        val rawToken = controlTokenProvider()?.trim().orEmpty()
-        val rawBaseUrl = baseUrlProvider()?.trim().orEmpty()
-        if (rawToken.isEmpty() || rawBaseUrl.isEmpty()) {
-            throw LichVmConfigurationException(
-                "Lich MicroVM is not configured. Set the control-plane URL and API token in Settings.",
-            )
-        }
+    override suspend fun createSession(settings: LichVmSettings): LichVmSession {
         val validated =
-            validateLichVmSettings(LichVmSettings(baseUrl = rawBaseUrl, controlToken = rawToken))
+            validateLichVmSettings(settings)
                 .getOrElse {
                     throw LichVmConfigurationException(
                         "Lich MicroVM is not configured correctly. Check the control-plane URL and API token in Settings.",
                     )
                 }
+        if (!validated.isConfigured) {
+            throw LichVmConfigurationException(
+                "Lich MicroVM is not configured. Set the control-plane URL and API token in Settings.",
+            )
+        }
         val token = validated.controlToken
         val baseUrl = validated.baseUrl
 

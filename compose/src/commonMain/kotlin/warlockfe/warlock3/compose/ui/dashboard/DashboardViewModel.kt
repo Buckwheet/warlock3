@@ -225,13 +225,10 @@ class DashboardViewModel(
      */
     private fun launchConnect(
         status: String,
-        cancelExisting: Boolean = false,
         block: suspend () -> Unit,
     ) {
-        if (busy && !cancelExisting) return
-        val previous = connectJob
+        if (busy) return
         val generation = ++connectGeneration
-        previous?.cancel()
         busy = true
         connectError = null
         val job =
@@ -403,6 +400,9 @@ class DashboardViewModel(
     }
 
     private fun connectLichVm(connection: StoredConnection) {
+        // A billable session attempt owns the connect until its cleanup finishes; a repeated
+        // click must not cancel it and start another.
+        if (busy) return
         val settings =
             validateLichVmSettings(clientSettingRepository.getLichVmSettings())
                 .getOrElse { error ->
@@ -413,7 +413,7 @@ class DashboardViewModel(
             connectError = "Configure the Lich MicroVM control-plane URL and API token in Settings."
             return
         }
-        launchConnect("Connecting...", cancelExisting = true) {
+        launchConnect("Connecting...") {
             // Remember this as the last launched connection (for auto-connect-on-startup).
             clientSettingRepository.putLastConnectionId(connection.id)
             val attemptJob = currentCoroutineContext().job
@@ -424,6 +424,7 @@ class DashboardViewModel(
                         connection = connection,
                         password = connection.password ?: "",
                         starter = gameStarter,
+                        lichVmSettings = settings,
                         onStatus = { status ->
                             if (attemptJob.isActive) message = status
                         },
