@@ -125,6 +125,7 @@ kotlin {
                 implementation(libs.kermit)
                 api(libs.antlr.kotlin.runtime)
                 implementation(libs.ktor.client.core)
+                implementation(libs.ktor.client.logging)
                 implementation(libs.ktor.network)
             }
         }
@@ -140,6 +141,8 @@ kotlin {
             implementation(libs.ktor.server.websockets)
             // The client side of that test (WarlockWebSocketTests)
             implementation(libs.ktor.client.cio)
+            // Decoding the agent's control frames in LichVmSocketTest.
+            implementation(libs.kotlinx.serialization.json)
         }
 
         getByName("jvmBenchmark").dependencies {

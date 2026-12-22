@@ -1,0 +1,242 @@
+package warlockfe.warlock3.core.lichvm
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+
+class LichVmProtocolTest {
+    @Test
+    fun startRequestHasExpectedWireShape() {
+        val request = startRequest()
+
+        val actual =
+            Json.parseToJsonElement(
+                LichVmProtocol.encodeStart(request),
+            )
+
+        val expected =
+            Json.parseToJsonElement(
+                """
+                {
+                  "type": "start",
+                  "request_id": "request-1",
+                  "characters": [
+                    {
+                      "name": "Aether",
+                      "game_code": "GS3",
+                      "frontend": "stormfront",
+                      "sal": [
+                        "GAME=STORM",
+                        "GAMECODE=GS3",
+                        "GAMEHOST=example.invalid",
+                        "GAMEPORT=10024",
+                        "KEY=test-key"
+                      ]
+                    }
+                  ]
+                }
+                """.trimIndent(),
+            )
+
+        assertEquals(expected, actual)
+    }
+
+    @Test
+    fun absentOptionalPayloadsAreOmitted() {
+        val json =
+            Json
+                .parseToJsonElement(
+                    LichVmProtocol.encodeStart(startRequest()),
+                ).jsonObject
+
+        assertFalse("scripts_tar_gz_b64" in json)
+        assertFalse("lich_db3_b64" in json)
+    }
+
+    @Test
+    fun optionalPayloadsUseProtocolFieldNames() {
+        val request =
+            LichVmStartRequest(
+                requestId = "request-1",
+                characters = startRequest().characters,
+                scriptsTarGzBase64 = "YWJj",
+                lichDb3Base64 = "ZGVm",
+            )
+
+        val json =
+            Json
+                .parseToJsonElement(
+                    LichVmProtocol.encodeStart(request),
+                ).jsonObject
+
+        assertEquals(
+            Json.parseToJsonElement(""""YWJj""""),
+            json["scripts_tar_gz_b64"],
+        )
+        assertEquals(
+            Json.parseToJsonElement(""""ZGVm""""),
+            json["lich_db3_b64"],
+        )
+    }
+
+    @Test
+    fun startedAllowsAdditionalProperties() {
+        val result =
+            LichVmProtocol.decodeControl(
+                """
+                {
+                  "type": "started",
+                  "request_id": "request-1",
+                  "additional_property": true
+                }
+                """.trimIndent(),
+            )
+
+        val started = assertIs<LichVmControl.Started>(result)
+
+        assertEquals("request-1", started.requestId)
+    }
+
+    @Test
+    fun errorPreservesAgentMessage() {
+        val result =
+            LichVmProtocol.decodeControl(
+                """{"type":"error","message":"Invalid SAL"}""",
+            )
+
+        val error = assertIs<LichVmControl.Error>(result)
+
+        assertEquals("Invalid SAL", error.message)
+    }
+
+    @Test
+    fun exitDecodesCharacterAndCode() {
+        val result =
+            LichVmProtocol.decodeControl(
+                """{"type":"exit","character":"Aether","code":1}""",
+            )
+
+        val exit = assertIs<LichVmControl.Exit>(result)
+
+        assertEquals("Aether", exit.character)
+        assertEquals(1, exit.code)
+    }
+
+    @Test
+    fun gameFramePreservesNonUtf8Bytes() {
+        val payload =
+            byteArrayOf(
+                0x41,
+                0x92.toByte(),
+                0x42,
+                0x0a,
+            )
+
+        val frame = LichVmProtocol.encodeGame(payload)
+
+        assertContentEquals(
+            byteArrayOf(0) + payload,
+            frame,
+        )
+
+        val decoded =
+            assertNotNull(
+                LichVmProtocol.decodeBinary(frame),
+            )
+
+        assertEquals(LichVmChannel.GAME, decoded.channel)
+        assertContentEquals(payload, decoded.payload)
+    }
+
+    @Test
+    fun logFrameIsNotGameData() {
+        val decoded =
+            assertNotNull(
+                LichVmProtocol.decodeBinary(
+                    byteArrayOf(1) + "Starting".encodeToByteArray(),
+                ),
+            )
+
+        assertEquals(LichVmChannel.LOG, decoded.channel)
+        assertEquals("Starting", decoded.payload.decodeToString())
+    }
+
+    @Test
+    fun unsupportedChannelsAreNotGameData() {
+        assertNull(
+            LichVmProtocol.decodeBinary(
+                byteArrayOf(2, 65, 66),
+            ),
+        )
+
+        assertNull(
+            LichVmProtocol.decodeBinary(
+                byteArrayOf(3, 65, 66),
+            ),
+        )
+
+        assertNull(
+            LichVmProtocol.decodeBinary(byteArrayOf()),
+        )
+    }
+
+    @Test
+    fun stopHasExactWireShape() {
+        assertEquals(
+            """{"type":"stop"}""",
+            LichVmProtocol.STOP,
+        )
+    }
+
+    @Test
+    fun multipleCharactersAreRejectedForMvp() {
+        val character = startRequest().characters.single()
+
+        assertFailsWith<IllegalArgumentException> {
+            LichVmStartRequest(
+                requestId = "request-1",
+                characters = listOf(character, character),
+            )
+        }
+    }
+
+    @Test
+    fun requestToStringDoesNotExposeSalKey() {
+        val request = startRequest()
+
+        assertFalse(request.toString().contains("test-key"))
+        assertFalse(
+            request.characters
+                .single()
+                .toString()
+                .contains("test-key"),
+        )
+    }
+
+    private fun startRequest() =
+        LichVmStartRequest(
+            requestId = "request-1",
+            characters =
+                listOf(
+                    LichVmCharacter(
+                        name = "Aether",
+                        gameCode = "GS3",
+                        sal =
+                            listOf(
+                                "GAME=STORM",
+                                "GAMECODE=GS3",
+                                "GAMEHOST=example.invalid",
+                                "GAMEPORT=10024",
+                                "KEY=test-key",
+                            ),
+                    ),
+                ),
+        )
+}
