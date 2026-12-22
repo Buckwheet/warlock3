@@ -26,6 +26,7 @@ import kotlin.test.assertTrue
 class LichVmSettingsViewModelTest {
     private lateinit var dir: java.nio.file.Path
     private var activeContainer: AppContainer? = null
+    private var containerJob: kotlinx.coroutines.CompletableJob? = null
 
     @BeforeTest
     fun setUp() {
@@ -36,14 +37,19 @@ class LichVmSettingsViewModelTest {
     fun tearDown() {
         kotlinx.coroutines.runBlocking {
             activeContainer?.close()
+            containerJob?.cancel()
         }
         activeContainer = null
+        containerJob = null
         Dispatchers.resetMain()
         deleteTestDir(dir)
     }
 
-    private suspend fun createContainer(dispatcher: kotlinx.coroutines.CoroutineDispatcher): AppContainer =
-        testAppContainer(dir, dispatcher).also { activeContainer = it }
+    private suspend fun createContainer(dispatcher: kotlinx.coroutines.CoroutineDispatcher): AppContainer {
+        val job = kotlinx.coroutines.SupervisorJob()
+        containerJob = job
+        return testAppContainer(dir, dispatcher, parentJob = job).also { activeContainer = it }
+    }
 
     private fun viewModel(container: AppContainer): GeneralSettingsViewModel =
         container.settingsViewModelFactory.general(initialCharacter = null)
