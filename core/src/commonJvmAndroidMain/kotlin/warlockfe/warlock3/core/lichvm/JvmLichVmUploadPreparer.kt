@@ -86,8 +86,8 @@ class JvmLichVmUploadPreparer(
             )
         }
 
-        val ignoreRules = readIgnoreRules(root.resolve(IGNORE_FILE_NAME))
-        val hasNegatedRules = ignoreRules.any { it.negated }
+        var ignoreEntry: Path? = null
+        var ignoreRules: List<IgnoreRule> = emptyList()
         val pendingEntries = mutableListOf<PendingEntry>()
         var candidateCount = 0
         var expandedBytes = 0L
@@ -112,6 +112,23 @@ class JvmLichVmUploadPreparer(
                         stream.toList().sortedBy { it.fileName.toString() }
                     }
 
+                val rules =
+                    if (relativePrefix.isEmpty()) {
+                        val entry =
+                            children.firstOrNull { it.fileName.toString() == IGNORE_FILE_NAME }
+                                ?: children.firstOrNull {
+                                    it.fileName.toString().equals(IGNORE_FILE_NAME, ignoreCase = true)
+                                }
+                        if (entry != null) {
+                            ignoreEntry = entry
+                            readIgnoreRules(entry).also { ignoreRules = it }
+                        } else {
+                            emptyList()
+                        }
+                    } else {
+                        ignoreRules
+                    }
+
                 for (path in children) {
                     currentCoroutineContext().ensureActive()
 
@@ -129,19 +146,19 @@ class JvmLichVmUploadPreparer(
                     val name = path.fileName.toString()
                     val relative = if (relativePrefix.isEmpty()) name else "$relativePrefix/$name"
 
-                    if (relative == IGNORE_FILE_NAME) {
+                    if (path == ignoreEntry) {
                         continue
                     }
 
                     val isDirectory = attributes.isDirectory
-                    val excluded = isExcluded(relative, isDirectory, ignoreRules)
+                    val excluded = isExcluded(relative, isDirectory, rules)
 
                     if (isDirectory) {
                         if (excluded) {
                             // Only descend into excluded directories when a negation rule could
                             // re-include one of their descendants. Pruning avoids opening (and
                             // walking) VCS, log and otherwise skippable trees.
-                            if (hasNegatedRules) {
+                            if (negationMayMatchDescendant(relative, rules)) {
                                 visitDirectory(path, relative)
                             }
                             continue
@@ -322,46 +339,78 @@ class JvmLichVmUploadPreparer(
         return false
     }
 
-    private fun readIgnoreRules(file: Path): List<IgnoreRule> {
+    private fun negationMayMatchDescendant(
+        relative: String,
+        rules: List<IgnoreRule>,
+    ): Boolean {
+        val directorySegments = relative.split('/')
+        return rules.any { it.negated && it.mayMatchDescendant(directorySegments) }
+    }
+
+    private suspend fun readIgnoreRules(file: Path): List<IgnoreRule> {
         val attributes = attributesOrNull(file) ?: return emptyList()
         if (!attributes.isRegularFile) {
             return emptyList()
         }
-
-        return Files.newInputStream(file, NOFOLLOW_LINKS).bufferedReader(Charsets.UTF_8).use { reader ->
-            reader
-                .lineSequence()
-                .mapNotNull { line ->
-                    val trimmed = line.trim()
-                    if (trimmed.isEmpty() || trimmed.startsWith("#")) {
-                        return@mapNotNull null
-                    }
-
-                    val negated = trimmed.startsWith("!")
-                    var raw = (if (negated) trimmed.substring(1) else trimmed).trim()
-                    if (raw.isEmpty()) {
-                        return@mapNotNull null
-                    }
-
-                    raw = raw.replace('\\', '/')
-                    val directoryOnly = raw.endsWith("/")
-                    raw = raw.trimEnd('/')
-                    while (raw.startsWith("./")) {
-                        raw = raw.removePrefix("./")
-                    }
-                    raw = raw.trimStart('/')
-                    if (raw.isEmpty()) {
-                        return@mapNotNull null
-                    }
-
-                    IgnoreRule(
-                        segments = raw.split('/'),
-                        negated = negated,
-                        directoryOnly = directoryOnly,
-                    )
-                }.toList()
+        if (attributes.size() > MAX_IGNORE_FILE_BYTES) {
+            throw ignoreFileTooLarge()
         }
+
+        val bytes = ByteArrayOutputStream()
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        Files.newInputStream(file, NOFOLLOW_LINKS).use { input ->
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val count = input.read(buffer)
+                if (count < 0) {
+                    break
+                }
+                if (bytes.size().toLong() + count > MAX_IGNORE_FILE_BYTES) {
+                    throw ignoreFileTooLarge()
+                }
+                bytes.write(buffer, 0, count)
+            }
+        }
+
+        val rules = mutableListOf<IgnoreRule>()
+        for (line in bytes.toString(Charsets.UTF_8).lineSequence()) {
+            currentCoroutineContext().ensureActive()
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                continue
+            }
+
+            val negated = trimmed.startsWith("!")
+            var raw = (if (negated) trimmed.substring(1) else trimmed).trim()
+            if (raw.isEmpty()) {
+                continue
+            }
+
+            raw = raw.replace('\\', '/')
+            val directoryOnly = raw.endsWith("/")
+            raw = raw.trimEnd('/')
+            while (raw.startsWith("./")) {
+                raw = raw.removePrefix("./")
+            }
+            raw = raw.trimStart('/')
+            if (raw.isEmpty()) {
+                continue
+            }
+
+            rules +=
+                IgnoreRule(
+                    segments = raw.split('/'),
+                    negated = negated,
+                    directoryOnly = directoryOnly,
+                )
+        }
+        return rules
     }
+
+    private fun ignoreFileTooLarge(): LichVmUploadException =
+        LichVmUploadException(
+            "The .lichvmignore file exceeds the 64 KiB upload limit.",
+        )
 
     private fun archiveName(
         root: Path,
@@ -511,6 +560,19 @@ class JvmLichVmUploadPreparer(
         val negated: Boolean,
         val directoryOnly: Boolean,
     ) {
+        fun mayMatchDescendant(directorySegments: List<String>): Boolean {
+            if (segments.size == 1) {
+                return true
+            }
+            val overlap = minOf(segments.size, directorySegments.size)
+            for (index in 0 until overlap) {
+                if (!globMatches(segments[index], directorySegments[index])) {
+                    return false
+                }
+            }
+            return true
+        }
+
         fun matches(
             relative: String,
             directory: Boolean,
@@ -543,6 +605,7 @@ class JvmLichVmUploadPreparer(
     private companion object {
         val SQLITE_HEADER = "SQLite format 3\u0000".encodeToByteArray()
         const val IGNORE_FILE_NAME = ".lichvmignore"
+        const val MAX_IGNORE_FILE_BYTES = 64L * 1024
         val DEFAULT_EXCLUDED_DIRECTORIES = setOf(".git", ".hg", ".svn", "logs")
         val DEFAULT_EXCLUDED_EXTENSIONS =
             listOf(".zip", ".png", ".jpg", ".jpeg", ".gif", ".old", ".pack", ".idx", ".rev")

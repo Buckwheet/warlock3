@@ -661,6 +661,8 @@ class JvmLichVmUploadPreparerTest {
             Files.writeString(git.resolve("pack.pack"), "pack")
             val logs = Files.createDirectories(scripts.resolve("custom/logs"))
             Files.writeString(logs.resolve("run.log"), "log")
+            Files.writeString(scripts.resolve(".lichvmignore"), "!custom/important.png\n")
+            Files.writeString(scripts.resolve("custom/important.png"), "png")
 
             val gitPermissions = scripts.resolve(".git")
             val logsPermissions = scripts.resolve("custom/logs")
@@ -674,11 +676,45 @@ class JvmLichVmUploadPreparerTest {
                 val uploads = preparer.prepare(scriptsSettings(scripts))
                 val entries = extract(assertNotNull(uploads.scriptsTarGzB64))
 
-                assertEquals(setOf("./main.lic", "./custom/"), entries.keys)
+                assertEquals(
+                    setOf("./main.lic", "./custom/", "./custom/important.png"),
+                    entries.keys,
+                )
             } finally {
                 Files.setPosixFilePermissions(gitPermissions, PosixFilePermissions.fromString("rwxr-xr-x"))
                 Files.setPosixFilePermissions(logsPermissions, PosixFilePermissions.fromString("rwxr-xr-x"))
             }
+        }
+
+    @Test
+    fun ignoreFileIsMatchedByItsDirectoryEntryRegardlessOfCase() =
+        runTest {
+            val preparer = JvmLichVmUploadPreparer(StandardTestDispatcher(testScheduler))
+            val scripts = Files.createDirectory(root.resolve("scripts"))
+            Files.writeString(scripts.resolve(".LICHVMIGNORE"), "*.bak\n")
+            Files.writeString(scripts.resolve("main.lic"), "main")
+            Files.writeString(scripts.resolve("notes.bak"), "bak")
+
+            val uploads = preparer.prepare(scriptsSettings(scripts))
+            val entries = extract(assertNotNull(uploads.scriptsTarGzB64))
+
+            assertEquals(setOf("./main.lic"), entries.keys)
+        }
+
+    @Test
+    fun oversizedIgnoreFileIsRejected() =
+        runTest {
+            val preparer = JvmLichVmUploadPreparer(StandardTestDispatcher(testScheduler))
+            val scripts = Files.createDirectory(root.resolve("scripts"))
+            Files.writeString(scripts.resolve("main.lic"), "main")
+            Files.writeString(scripts.resolve(".lichvmignore"), "#".repeat(65 * 1024))
+
+            val error =
+                assertFailsWith<LichVmUploadException> {
+                    preparer.prepare(scriptsSettings(scripts))
+                }
+
+            assertTrue(error.message.orEmpty().contains("64 KiB"))
         }
 
     @Test
