@@ -344,6 +344,7 @@ class LichVmSocket private constructor(
                 // Report the stop outcome before waiting on queued log writes, so a slow disk
                 // cannot delay the stop callback. Accepted chunks still drain before completion.
                 beforeLogDrain()
+                logFiles.close()
                 if (logWriterJob != null) {
                     // A stalled disk write must not hold the connection open indefinitely; the
                     // stop acknowledgement and game stream teardown never wait on log file I/O.

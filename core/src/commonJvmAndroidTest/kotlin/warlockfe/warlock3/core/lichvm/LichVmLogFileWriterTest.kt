@@ -242,7 +242,7 @@ class LichVmLogFileWriterTest {
     fun pinnedRootKeepsWritesInsideTheVerifiedRootAfterPathReplacement() =
         runTest {
             for (forcePathBased in listOf(false, true)) {
-                val base = Files.createDirectories(root.resolve("pinned-$forcePathBased"))
+                val base = Files.createDirectories(root.resolve("pinned-existing-$forcePathBased"))
                 val currentLogsDir = Files.createDirectories(base.resolve("logs"))
                 val outside = Files.createDirectories(base.resolve("outside"))
                 val movedRoot = base.resolve("pinned-logs")
@@ -251,12 +251,14 @@ class LichVmLogFileWriterTest {
                     return@runTest
                 }
                 Files.delete(probe)
+
+                val relative = "GS3-Arlend/2026/12/2026-12-22_06-15-00.xml"
+                Files.createDirectories(currentLogsDir.resolve("GS3-Arlend/2026/12"))
                 val writer =
                     writer(forcePathBased) { pinnedRoot ->
                         Files.move(pinnedRoot, movedRoot)
                         Files.createSymbolicLink(pinnedRoot, outside)
                     }
-                val relative = "GS3-Arlend/2026/12/2026-12-22_06-15-00.xml"
                 val payload = "contained".encodeToByteArray()
 
                 val result = writer.write(currentLogsDir.toString(), relative, encode(payload))
@@ -270,6 +272,35 @@ class LichVmLogFileWriterTest {
                 }
                 assertFalse(Files.exists(outside.resolve(relative)))
                 assertFalse(Files.exists(outside.resolve("GS3-Arlend")))
+            }
+        }
+
+    @Test
+    fun rejectsMissingSubdirCreationWhenRootIsReplacedBySymlink() =
+        runTest {
+            for (forcePathBased in listOf(false, true)) {
+                val base = Files.createDirectories(root.resolve("pinned-missing-$forcePathBased"))
+                val currentLogsDir = Files.createDirectories(base.resolve("logs"))
+                val outside = Files.createDirectories(base.resolve("outside"))
+                val movedRoot = base.resolve("pinned-logs")
+                val probe = base.resolve("probe-link")
+                if (runCatching { Files.createSymbolicLink(probe, outside) }.isFailure) {
+                    return@runTest
+                }
+                Files.delete(probe)
+
+                val writer =
+                    writer(forcePathBased) { pinnedRoot ->
+                        Files.move(pinnedRoot, movedRoot)
+                        Files.createSymbolicLink(pinnedRoot, outside)
+                    }
+                val relative = "GS3-Arlend/2026/12/2026-12-22_06-15-00.xml"
+
+                val result = writer.write(currentLogsDir.toString(), relative, encode("contained".encodeToByteArray()))
+
+                assertIs<LichVmLogFileResult.Rejected>(result)
+                assertFalse(Files.exists(outside.resolve("GS3-Arlend")))
+                assertFalse(Files.exists(movedRoot.resolve("GS3-Arlend")))
             }
         }
 

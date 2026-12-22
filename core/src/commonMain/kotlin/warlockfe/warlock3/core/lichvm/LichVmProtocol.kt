@@ -87,10 +87,6 @@ sealed interface LichVmControl {
         val path: String,
         val dataB64: String,
     ) : LichVmControl {
-        /** Alias matching the Kotlin naming used by the other Base64 control payloads. */
-        val dataBase64: String
-            get() = dataB64
-
         override fun toString(): String = "LogFile(character=$character, path=$path, dataB64Length=${dataB64.length})"
     }
 
