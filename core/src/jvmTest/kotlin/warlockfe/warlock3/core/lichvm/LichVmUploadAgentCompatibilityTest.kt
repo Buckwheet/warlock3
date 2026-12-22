@@ -82,6 +82,27 @@ class LichVmUploadAgentCompatibilityTest {
         verifyLongPath5000Entries(fixtures.resolve("long-paths-5000-entries"))
     }
 
+    @Test
+    fun restoredEmptyDirectoryUnderIgnoredParentValidatesForTheAgent() =
+        runBlocking {
+            val temp = Files.createTempDirectory("lichvm-restored-empty-dir")
+            try {
+                val scripts = Files.createDirectory(temp.resolve("scripts"))
+                Files.writeString(scripts.resolve(".lichvmignore"), "Visualizer/\n!Visualizer/Keep/\n")
+                Files.createDirectories(scripts.resolve("Visualizer/Keep"))
+                Files.writeString(scripts.resolve("Visualizer/ignored.lic"), "ignored")
+
+                val request = startRequestFor("fixture-restored-empty-dir", scripts, null)
+                val archive = ReferenceAgent.extractScripts(assertNotNull(request.scriptsTarGzBase64))
+                assertWorkspaceShape(archive)
+                assertEquals(2, archive.entryCount)
+                assertEquals(setOf("scripts/Visualizer", "scripts/Visualizer/Keep"), workspaceDirectories(archive))
+                assertTrue(archive.files.isEmpty())
+            } finally {
+                temp.toFile().deleteRecursively()
+            }
+        }
+
     private fun verifyStandard(dir: Path) {
         val start = Json.parseToJsonElement(Files.readString(dir.resolve("start.json"))).jsonObject
         assertEquals("start", start.getValue("type").jsonPrimitive.content)

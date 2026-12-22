@@ -107,107 +107,81 @@ class JvmLichVmUploadPreparer(
             ) {
                 currentCoroutineContext().ensureActive()
 
-                val children =
-                    Files.newDirectoryStream(directory).use { stream ->
-                        stream.toList().sortedBy { it.fileName.toString() }
-                    }
-
                 val rules =
                     if (relativePrefix.isEmpty()) {
-                        val entry =
-                            children.firstOrNull { it.fileName.toString() == IGNORE_FILE_NAME }
-                                ?: children.firstOrNull {
-                                    it.fileName.toString().equals(IGNORE_FILE_NAME, ignoreCase = true)
-                                }
-                        if (entry != null) {
+                        findIgnoreEntry(directory)?.let { entry ->
                             ignoreEntry = entry
                             readIgnoreRules(entry).also { ignoreRules = it }
-                        } else {
-                            emptyList()
-                        }
+                        } ?: emptyList()
                     } else {
                         ignoreRules
                     }
 
-                for (path in children) {
-                    currentCoroutineContext().ensureActive()
+                Files.newDirectoryStream(directory).use { stream ->
+                    for (path in stream) {
+                        currentCoroutineContext().ensureActive()
 
-                    val attributes =
-                        Files.readAttributes(
-                            path,
-                            BasicFileAttributes::class.java,
-                            NOFOLLOW_LINKS,
-                        )
+                        val attributes =
+                            Files.readAttributes(
+                                path,
+                                BasicFileAttributes::class.java,
+                                NOFOLLOW_LINKS,
+                            )
 
-                    if (!attributes.isDirectory && !attributes.isRegularFile) {
-                        continue
-                    }
-
-                    val name = path.fileName.toString()
-                    val relative = if (relativePrefix.isEmpty()) name else "$relativePrefix/$name"
-
-                    if (path == ignoreEntry) {
-                        continue
-                    }
-
-                    val isDirectory = attributes.isDirectory
-                    val excluded = isExcluded(relative, isDirectory, rules)
-
-                    if (isDirectory) {
-                        if (excluded) {
-                            // Only descend into excluded directories when a negation rule could
-                            // re-include one of their descendants. Pruning avoids opening (and
-                            // walking) VCS, log and otherwise skippable trees.
-                            if (negationMayMatchDescendant(relative, rules)) {
-                                visitDirectory(path, relative)
-                            }
+                        if (!attributes.isDirectory && !attributes.isRegularFile) {
                             continue
                         }
+
+                        val name = path.fileName.toString()
+                        val relative = if (relativePrefix.isEmpty()) name else "$relativePrefix/$name"
+
+                        if (path == ignoreEntry) {
+                            continue
+                        }
+
+                        val isDirectory = attributes.isDirectory
+                        val excluded = isExcluded(relative, isDirectory, rules)
+
+                        if (isDirectory) {
+                            if (excluded) {
+                                // Only descend into excluded directories when a later negation
+                                // rule could re-include one of their descendants.
+                                if (negationMayMatchDescendant(relative, rules)) {
+                                    visitDirectory(path, relative)
+                                }
+                                continue
+                            }
+                            if (++candidateCount > LichVmUploadLimits.MAX_SCRIPT_ENTRIES) {
+                                throw entryLimitExceeded()
+                            }
+                            pendingEntries += PendingEntry(path, relative, directory = true, size = 0L)
+                            visitDirectory(path, relative)
+                            continue
+                        }
+
+                        if (excluded) {
+                            continue
+                        }
+
                         if (++candidateCount > LichVmUploadLimits.MAX_SCRIPT_ENTRIES) {
+                            throw entryLimitExceeded()
+                        }
+
+                        val size = attributes.size()
+                        if (size > LichVmUploadLimits.MAX_SCRIPT_BYTES - expandedBytes) {
                             throw LichVmUploadException(
-                                "Lich scripts exceed the 5,000-entry upload limit.",
+                                "Lich scripts exceed the 16 MiB upload limit.",
                             )
                         }
-                        pendingEntries +=
-                            PendingEntry(
-                                path = path,
-                                relative = relative,
-                                directory = true,
-                                size = 0L,
-                            )
-                        visitDirectory(path, relative)
-                        continue
-                    }
 
-                    if (excluded) {
-                        continue
+                        expandedBytes += size
+                        pendingEntries += PendingEntry(path, relative, directory = false, size = size)
                     }
-
-                    if (++candidateCount > LichVmUploadLimits.MAX_SCRIPT_ENTRIES) {
-                        throw LichVmUploadException(
-                            "Lich scripts exceed the 5,000-entry upload limit.",
-                        )
-                    }
-
-                    val size = attributes.size()
-                    if (size > LichVmUploadLimits.MAX_SCRIPT_BYTES - expandedBytes) {
-                        throw LichVmUploadException(
-                            "Lich scripts exceed the 16 MiB upload limit.",
-                        )
-                    }
-
-                    expandedBytes += size
-                    pendingEntries +=
-                        PendingEntry(
-                            path = path,
-                            relative = relative,
-                            directory = false,
-                            size = size,
-                        )
                 }
             }
 
             visitDirectory(root, "")
+            pendingEntries.sortBy { it.relative }
 
             var entryCount = 0
             val emittedDirectories = mutableSetOf<String>()
@@ -215,41 +189,23 @@ class JvmLichVmUploadPreparer(
             for (pending in pendingEntries) {
                 currentCoroutineContext().ensureActive()
 
-                if (!pending.directory) {
-                    for (ancestor in missingAncestors(pending.relative, emittedDirectories)) {
-                        if (++entryCount > LichVmUploadLimits.MAX_SCRIPT_ENTRIES) {
-                            throw LichVmUploadException(
-                                "Lich scripts exceed the 5,000-entry upload limit.",
-                            )
-                        }
-                        writeEntry(
-                            tar = tar,
-                            root = root,
-                            path = root.resolve(ancestor),
-                            directory = true,
-                            size = 0L,
-                        )
-                        emittedDirectories += ancestor
+                for (ancestor in missingAncestors(pending.relative, emittedDirectories)) {
+                    if (++entryCount > LichVmUploadLimits.MAX_SCRIPT_ENTRIES) {
+                        throw entryLimitExceeded()
                     }
+                    writeEntry(tar, root, root.resolve(ancestor), directory = true, size = 0L)
+                    emittedDirectories += ancestor
                 }
 
                 if (++entryCount > LichVmUploadLimits.MAX_SCRIPT_ENTRIES) {
-                    throw LichVmUploadException(
-                        "Lich scripts exceed the 5,000-entry upload limit.",
-                    )
+                    throw entryLimitExceeded()
                 }
 
                 if (pending.directory) {
                     emittedDirectories += pending.relative
                 }
 
-                writeEntry(
-                    tar = tar,
-                    root = root,
-                    path = pending.path,
-                    directory = pending.directory,
-                    size = pending.size,
-                )
+                writeEntry(tar, root, pending.path, pending.directory, pending.size)
             }
 
             if (entryCount == 0) {
@@ -293,19 +249,15 @@ class JvmLichVmUploadPreparer(
     private fun missingAncestors(
         relative: String,
         emittedDirectories: Set<String>,
-    ): List<String> {
-        val ancestors = mutableListOf<String>()
-        var slash = relative.lastIndexOf('/')
-        while (slash > 0) {
-            val ancestor = relative.substring(0, slash)
-            if (ancestor !in emittedDirectories) {
-                ancestors += ancestor
+    ): List<String> =
+        buildList {
+            var slash = relative.lastIndexOf('/')
+            while (slash > 0) {
+                val ancestor = relative.substring(0, slash)
+                if (ancestor !in emittedDirectories) add(ancestor)
+                slash = relative.lastIndexOf('/', slash - 1)
             }
-            slash = relative.lastIndexOf('/', slash - 1)
-        }
-        ancestors.reverse()
-        return ancestors
-    }
+        }.asReversed()
 
     private fun isExcluded(
         relative: String,
@@ -314,9 +266,7 @@ class JvmLichVmUploadPreparer(
     ): Boolean {
         var excluded = excludedByDefault(relative, directory)
         for (rule in rules) {
-            if (rule.matches(relative, directory)) {
-                excluded = !rule.negated
-            }
+            if (rule.matches(relative, directory)) excluded = !rule.negated
         }
         return excluded
     }
@@ -327,34 +277,40 @@ class JvmLichVmUploadPreparer(
     ): Boolean {
         val segments = relative.split('/')
         val directorySegments = if (directory) segments else segments.dropLast(1)
-        if (directorySegments.any { it in DEFAULT_EXCLUDED_DIRECTORIES }) {
-            return true
-        }
-        if (!directory) {
-            val name = segments.last().lowercase()
-            if (DEFAULT_EXCLUDED_EXTENSIONS.any { name.endsWith(it) }) {
-                return true
+        if (directorySegments.any { it in DEFAULT_EXCLUDED_DIRECTORIES }) return true
+        val fileName = if (!directory) segments.last().lowercase() else return false
+        return DEFAULT_EXCLUDED_EXTENSIONS.any { fileName.endsWith(it) }
+    }
+
+    private suspend fun findIgnoreEntry(directory: Path): Path? {
+        var fallback: Path? = null
+        Files.newDirectoryStream(directory).use { stream ->
+            for (path in stream) {
+                currentCoroutineContext().ensureActive()
+                val name = path.fileName.toString()
+                if (name == IGNORE_FILE_NAME) return path
+                if (fallback == null && name.equals(IGNORE_FILE_NAME, ignoreCase = true)) fallback = path
             }
         }
-        return false
+        return fallback
     }
 
     private fun negationMayMatchDescendant(
         relative: String,
         rules: List<IgnoreRule>,
     ): Boolean {
+        val lastSubtreeExclusion =
+            rules.indexOfLast { !it.negated && it.matches(relative, directory = true) }
         val directorySegments = relative.split('/')
-        return rules.any { it.negated && it.mayMatchDescendant(directorySegments) }
+        return (lastSubtreeExclusion + 1 until rules.size).any { index ->
+            rules[index].let { it.negated && it.mayMatchDescendant(directorySegments) }
+        }
     }
 
     private suspend fun readIgnoreRules(file: Path): List<IgnoreRule> {
-        val attributes = attributesOrNull(file) ?: return emptyList()
-        if (!attributes.isRegularFile) {
-            return emptyList()
-        }
-        if (attributes.size() > MAX_IGNORE_FILE_BYTES) {
-            throw ignoreFileTooLarge()
-        }
+        val attributes = attributesOrNull(file)
+        if (attributes == null || !attributes.isRegularFile) return emptyList()
+        if (attributes.size() > MAX_IGNORE_FILE_BYTES) throw ignoreFileTooLarge()
 
         val bytes = ByteArrayOutputStream()
         val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
@@ -362,12 +318,8 @@ class JvmLichVmUploadPreparer(
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val count = input.read(buffer)
-                if (count < 0) {
-                    break
-                }
-                if (bytes.size().toLong() + count > MAX_IGNORE_FILE_BYTES) {
-                    throw ignoreFileTooLarge()
-                }
+                if (count < 0) break
+                if (bytes.size().toLong() + count > MAX_IGNORE_FILE_BYTES) throw ignoreFileTooLarge()
                 bytes.write(buffer, 0, count)
             }
         }
@@ -376,41 +328,26 @@ class JvmLichVmUploadPreparer(
         for (line in bytes.toString(Charsets.UTF_8).lineSequence()) {
             currentCoroutineContext().ensureActive()
             val trimmed = line.trim()
-            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
-                continue
-            }
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
 
             val negated = trimmed.startsWith("!")
-            var raw = (if (negated) trimmed.substring(1) else trimmed).trim()
-            if (raw.isEmpty()) {
-                continue
-            }
+            var raw = (if (negated) trimmed.substring(1) else trimmed).trim().replace('\\', '/')
+            if (raw.isEmpty()) continue
 
-            raw = raw.replace('\\', '/')
             val directoryOnly = raw.endsWith("/")
             raw = raw.trimEnd('/')
-            while (raw.startsWith("./")) {
-                raw = raw.removePrefix("./")
-            }
+            while (raw.startsWith("./")) raw = raw.removePrefix("./")
             raw = raw.trimStart('/')
-            if (raw.isEmpty()) {
-                continue
-            }
+            if (raw.isEmpty()) continue
 
-            rules +=
-                IgnoreRule(
-                    segments = raw.split('/'),
-                    negated = negated,
-                    directoryOnly = directoryOnly,
-                )
+            rules += IgnoreRule(raw.split('/'), negated, directoryOnly)
         }
         return rules
     }
 
-    private fun ignoreFileTooLarge(): LichVmUploadException =
-        LichVmUploadException(
-            "The .lichvmignore file exceeds the 64 KiB upload limit.",
-        )
+    private fun entryLimitExceeded() = LichVmUploadException("Lich scripts exceed the 5,000-entry upload limit.")
+
+    private fun ignoreFileTooLarge() = LichVmUploadException("The .lichvmignore file exceeds the 64 KiB upload limit.")
 
     private fun archiveName(
         root: Path,
@@ -578,27 +515,18 @@ class JvmLichVmUploadPreparer(
             directory: Boolean,
         ): Boolean {
             val pathSegments = relative.split('/')
-            if (directoryOnly) {
-                if (segments.size == 1) {
-                    val directorySegments = if (directory) pathSegments else pathSegments.dropLast(1)
-                    return directorySegments.any { globMatches(segments[0], it) }
-                }
-                if (pathSegments.size < segments.size) {
-                    return false
-                }
-                if (!segments.indices.all { globMatches(segments[it], pathSegments[it]) }) {
-                    return false
-                }
-                return pathSegments.size > segments.size || directory
-            }
-
             if (segments.size == 1) {
-                return pathSegments.any { globMatches(segments[0], it) }
+                val targetSegments =
+                    if (directoryOnly && !directory) pathSegments.dropLast(1) else pathSegments
+                return targetSegments.any { globMatches(segments[0], it) }
             }
             if (pathSegments.size < segments.size) {
                 return false
             }
-            return segments.indices.all { globMatches(segments[it], pathSegments[it]) }
+            if (!segments.indices.all { globMatches(segments[it], pathSegments[it]) }) {
+                return false
+            }
+            return !directoryOnly || directory || pathSegments.size > segments.size
         }
     }
 

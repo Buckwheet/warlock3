@@ -659,17 +659,27 @@ class JvmLichVmUploadPreparerTest {
             Files.writeString(scripts.resolve("main.lic"), "main")
             val git = Files.createDirectories(scripts.resolve(".git/objects"))
             Files.writeString(git.resolve("pack.pack"), "pack")
-            val logs = Files.createDirectories(scripts.resolve("custom/logs"))
-            Files.writeString(logs.resolve("run.log"), "log")
-            Files.writeString(scripts.resolve(".lichvmignore"), "!custom/important.png\n")
+            val customLogs = Files.createDirectories(scripts.resolve("custom/logs"))
+            Files.writeString(customLogs.resolve("run.log"), "log")
+            val rootLogs = Files.createDirectories(scripts.resolve("logs"))
+            Files.writeString(rootLogs.resolve("keep.lic"), "keep")
+            Files.writeString(
+                scripts.resolve(".lichvmignore"),
+                "!custom/important.png\n!logs/keep.lic\nlogs/\n",
+            )
             Files.writeString(scripts.resolve("custom/important.png"), "png")
 
             val gitPermissions = scripts.resolve(".git")
-            val logsPermissions = scripts.resolve("custom/logs")
+            val customLogsPermissions = scripts.resolve("custom/logs")
             Files.setPosixFilePermissions(gitPermissions, PosixFilePermissions.fromString("---------"))
-            Files.setPosixFilePermissions(logsPermissions, PosixFilePermissions.fromString("---------"))
+            Files.setPosixFilePermissions(customLogsPermissions, PosixFilePermissions.fromString("---------"))
+            Files.setPosixFilePermissions(rootLogs, PosixFilePermissions.fromString("---------"))
             try {
-                if (Files.isReadable(gitPermissions) || Files.isReadable(logsPermissions)) {
+                if (
+                    Files.isReadable(gitPermissions) ||
+                    Files.isReadable(customLogsPermissions) ||
+                    Files.isReadable(rootLogs)
+                ) {
                     return@runTest
                 }
 
@@ -682,8 +692,72 @@ class JvmLichVmUploadPreparerTest {
                 )
             } finally {
                 Files.setPosixFilePermissions(gitPermissions, PosixFilePermissions.fromString("rwxr-xr-x"))
-                Files.setPosixFilePermissions(logsPermissions, PosixFilePermissions.fromString("rwxr-xr-x"))
+                Files.setPosixFilePermissions(customLogsPermissions, PosixFilePermissions.fromString("rwxr-xr-x"))
+                Files.setPosixFilePermissions(rootLogs, PosixFilePermissions.fromString("rwxr-xr-x"))
             }
+        }
+
+    @Test
+    fun restoredEmptyDirectoryIncludesParentAndCountsTowardEntryLimit() =
+        runTest {
+            val preparer = JvmLichVmUploadPreparer(StandardTestDispatcher(testScheduler))
+            val scripts = Files.createDirectory(root.resolve("scripts"))
+            Files.writeString(scripts.resolve(".lichvmignore"), "Visualizer/\n!Visualizer/Keep/\n")
+            Files.createDirectories(scripts.resolve("Visualizer/Keep"))
+            Files.writeString(scripts.resolve("Visualizer/drop.lic"), "drop")
+
+            val uploads = preparer.prepare(scriptsSettings(scripts))
+            val entries = extract(assertNotNull(uploads.scriptsTarGzB64))
+
+            assertEquals(setOf("./Visualizer/", "./Visualizer/Keep/"), entries.keys)
+
+            repeat(LichVmUploadLimits.MAX_SCRIPT_ENTRIES - 1) { index ->
+                Files.createFile(scripts.resolve("$index.lic"))
+            }
+
+            val error =
+                assertFailsWith<LichVmUploadException> {
+                    preparer.prepare(scriptsSettings(scripts))
+                }
+            assertTrue(error.message.orEmpty().contains("5,000"))
+        }
+
+    @Test
+    fun laterSubtreeRuleOverridesEarlierDescendantNegation() =
+        runTest {
+            val preparer = JvmLichVmUploadPreparer(StandardTestDispatcher(testScheduler))
+            val scripts = Files.createDirectory(root.resolve("scripts"))
+            Files.writeString(scripts.resolve("main.lic"), "main")
+            Files.createDirectories(scripts.resolve("logs"))
+            Files.writeString(scripts.resolve("logs/keep.lic"), "keep")
+            Files.writeString(scripts.resolve(".lichvmignore"), "!logs/keep.lic\nlogs/\n")
+
+            val uploads = preparer.prepare(scriptsSettings(scripts))
+            val entries = extract(assertNotNull(uploads.scriptsTarGzB64))
+
+            assertEquals(setOf("./main.lic"), entries.keys)
+        }
+
+    @Test
+    fun largeNumberOfExcludedEntriesDoesNotExhaustEntryLimitAndOutputIsDeterministic() =
+        runTest {
+            val preparer = JvmLichVmUploadPreparer(StandardTestDispatcher(testScheduler))
+            val scripts = Files.createDirectory(root.resolve("scripts"))
+            repeat(LichVmUploadLimits.MAX_SCRIPT_ENTRIES + 10) { index ->
+                Files.createFile(scripts.resolve("asset-$index.png"))
+            }
+            val nested = Files.createDirectories(scripts.resolve("alpha/beta"))
+            Files.writeString(nested.resolve("one.lic"), "1")
+            Files.writeString(scripts.resolve("zeta.lic"), "2")
+
+            val first = preparer.prepare(scriptsSettings(scripts))
+            val second = preparer.prepare(scriptsSettings(scripts))
+
+            assertEquals(first.scriptsTarGzB64, second.scriptsTarGzB64)
+            assertEquals(
+                setOf("./alpha/", "./alpha/beta/", "./alpha/beta/one.lic", "./zeta.lic"),
+                extract(assertNotNull(first.scriptsTarGzB64)).keys,
+            )
         }
 
     @Test
