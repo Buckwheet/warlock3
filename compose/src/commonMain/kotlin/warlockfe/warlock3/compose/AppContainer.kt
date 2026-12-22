@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -26,6 +27,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.job
@@ -48,6 +50,7 @@ import warlockfe.warlock3.core.client.WarlockClient
 import warlockfe.warlock3.core.client.WarlockClientFactory
 import warlockfe.warlock3.core.client.WarlockProxy
 import warlockfe.warlock3.core.client.WarlockSocket
+import warlockfe.warlock3.core.lichvm.LichVmApi
 import warlockfe.warlock3.core.mudmobile.MudMobileApi
 import warlockfe.warlock3.core.mudmobile.WarlockSettingsSync
 import warlockfe.warlock3.core.prefs.MIGRATION_10_11
@@ -103,6 +106,8 @@ import warlockfe.warlock3.wrayth.network.SgeClientImpl
 import warlockfe.warlock3.wrayth.network.WraythClient
 import warlockfe.warlock3.wrayth.settings.WraythImporter
 import warlockfe.warlock3.wrayth.util.CommandListStore
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration.Companion.seconds
 
@@ -135,6 +140,7 @@ class AppPlatform(
 class AppContainer private constructor(
     private val database: PrefsDatabase,
     platform: AppPlatform,
+    private val lichVmClientFactory: (() -> HttpClient)? = null,
 ) {
     private val warlockDirs = platform.warlockDirs
     private val fileSystem = platform.fileSystem
@@ -392,6 +398,18 @@ class AppContainer private constructor(
 
     val mudMobileApi by lazy { MudMobileApi(mudMobileHttpClient) }
 
+    private val lazyLichVmHttpClientSlot =
+        LazyCloseableSlot(
+            create = { lichVmClientFactory?.invoke() ?: newLichVmHttpClient(cioDispatcher) },
+            dispose = HttpClient::close,
+        )
+
+    fun createLichVmApi(baseUrl: String): LichVmApi =
+        LichVmApi(
+            httpClient = lazyLichVmHttpClientSlot.get(),
+            baseUrl = baseUrl,
+        )
+
     /**
      * Keeps the scripts MUDs send. They are fetched by a client of their own, which does not
      * follow redirects: the store checks where a script is fetched from (never this machine or
@@ -493,20 +511,37 @@ class AppContainer private constructor(
 
     @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun close() {
-        val selector = lazySelectorManager.takeIf { it.isInitialized() }?.value
-        val client = lazyMudMobileHttpClient.takeIf { it.isInitialized() }?.value
-        val engineJob = client?.engine?.coroutineContext?.get(Job)
-        selector?.close()
-        selectorJob.complete()
-        // HttpClient.close() only completes its job, so in-flight requests keep running until they
-        // finish on their own. Cancel them, so the engine retires its connections and selector
-        // before the joins below time out on work that is still in flight.
-        client?.coroutineContext?.get(Job)?.cancel(CancellationException("App shutting down"))
-        client?.close()
-        withTimeoutOrNull(2.seconds) {
-            (listOfNotNull(selectorJob, engineJob) + engineJob?.parent?.children.orEmpty() + cioDispatcher.activeJobs)
-                .filterNot { it.isCompleted }
-                .forEach { it.join() }
+        // Shutdown is non-cancellable from the moment the slot closes: a caller that is cancelled
+        // while waiting for first use must not leave the slot closed with its client stranded.
+        withContext(NonCancellable) {
+            val lichVmHttpClients = lazyLichVmHttpClientSlot.close()
+            val selector = lazySelectorManager.takeIf { it.isInitialized() }?.value
+            val clients =
+                listOfNotNull(
+                    lazyMudMobileHttpClient.takeIf { it.isInitialized() }?.value,
+                ) + lichVmHttpClients
+            val engineJobs = clients.mapNotNull { it.engine.coroutineContext.get(Job) }
+            selector?.close()
+            selectorJob.complete()
+            // HttpClient.close() only completes its job, so in-flight requests keep running until they
+            // finish on their own. Cancel them, so the engine retires its connections and selector
+            // before the joins below time out on work that is still in flight.
+            clients.forEach { it.coroutineContext.get(Job)?.cancel(CancellationException("App shutting down")) }
+            clients.forEach { it.close() }
+            withTimeoutOrNull(2.seconds) {
+                (
+                    listOfNotNull(selectorJob) +
+                        engineJobs +
+                        engineJobs.flatMap {
+                            it.parent
+                                ?.children
+                                .orEmpty()
+                                .toList()
+                        } +
+                        cioDispatcher.activeJobs
+                ).filterNot { it.isCompleted }
+                    .forEach { it.join() }
+            }
         }
     }
 
@@ -524,10 +559,17 @@ class AppContainer private constructor(
             platform: AppPlatform,
             databaseDirectory: Path,
             databaseBuilder: (databaseFilePath: String) -> RoomDatabase.Builder<PrefsDatabase>,
+        ): AppContainer = open(platform, databaseDirectory, databaseBuilder, lichVmClientFactory = null)
+
+        internal suspend fun open(
+            platform: AppPlatform,
+            databaseDirectory: Path,
+            databaseBuilder: (databaseFilePath: String) -> RoomDatabase.Builder<PrefsDatabase>,
+            lichVmClientFactory: (() -> HttpClient)?,
         ): AppContainer =
             withContext(platform.ioDispatcher) {
                 val database = openPrefsDatabase(databaseDirectory, platform.fileSystem, databaseBuilder)
-                val container = AppContainer(database, platform)
+                val container = AppContainer(database, platform, lichVmClientFactory)
                 try {
                     container.load()
                 } catch (e: Throwable) {
@@ -539,6 +581,145 @@ class AppContainer private constructor(
                 }
                 container
             }
+    }
+}
+
+/**
+ * Dedicated client for the Lich VM control plane: authenticated requests must not follow
+ * redirects, and creation can legitimately take longer than the MUD Mobile request timeout.
+ * No logging plugin is installed, since responses carry session credentials.
+ */
+internal fun newLichVmHttpClient(dispatcher: CoroutineDispatcher): HttpClient =
+    HttpClient(CIO) {
+        engine { this.dispatcher = dispatcher }
+        followRedirects = false
+        expectSuccess = false
+        install(HttpTimeout) {
+            requestTimeoutMillis = 30_000L
+            connectTimeoutMillis = 15_000L
+            socketTimeoutMillis = 30_000L
+        }
+    }
+
+/**
+ * Lazily creates the single value a part of the container owns and hands it out, refusing calls
+ * once [close] has run. Construction and shutdown are serialized: a [get] call racing [close]
+ * either publishes its value for [close] to return, or hands the value it built to [close]
+ * instead of disposing it itself, so teardown sees every resource the slot created.
+ */
+@OptIn(ExperimentalAtomicApi::class)
+internal class LazyCloseableSlot<T : Any>(
+    private val create: () -> T,
+    private val dispose: (T) -> Unit,
+) {
+    private sealed interface State<out V> {
+        data object Uninitialized : State<Nothing>
+
+        class Initialized<V>(
+            val value: V,
+        ) : State<V>
+
+        data object Closed : State<Nothing>
+    }
+
+    private val state = AtomicReference<State<T>>(State.Uninitialized)
+
+    // Calls between reading the state and finishing with a value. close() waits for this to
+    // drain, so a value still being constructed reaches the closer.
+    private val inFlight = MutableStateFlow(0)
+
+    // Values built by calls that lost to close(): the closer owns them and hands them back.
+    private val adopted = AtomicReference<List<T>>(emptyList())
+
+    fun get(): T {
+        inFlight.update { it + 1 }
+        try {
+            while (true) {
+                when (val current = state.load()) {
+                    is State.Initialized -> {
+                        return current.value
+                    }
+
+                    State.Closed -> {
+                        error("The container is closed")
+                    }
+
+                    State.Uninitialized -> {
+                        val value = create()
+                        if (state.compareAndSet(current, State.Initialized(value))) {
+                            return value
+                        }
+                        when (state.load()) {
+                            is State.Initialized -> {
+                                // Another caller initialized it: this value is not the slot's.
+                                dispose(value)
+                            }
+
+                            State.Closed -> {
+                                // Shutdown claimed the slot while we built: hand the value to the
+                                // closer, which returns it for the container to dispose and await.
+                                adopt(value)
+                                error("The container is closed")
+                            }
+
+                            State.Uninitialized -> {
+                                // Another CAS lost while still uninitialized: loop and retry.
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            inFlight.update { it - 1 }
+        }
+    }
+
+    /**
+     * Marks the slot closed, waits for calls still holding it, and returns every value the slot
+     * created, including one a racing [get] built after close was requested. The wait is
+     * non-cancellable so a cancelled caller cannot leave a value it never returned stranded.
+     */
+    suspend fun close(): List<T> =
+        withContext(NonCancellable) {
+            var existing: T? = null
+            while (true) {
+                when (val current = state.load()) {
+                    State.Closed -> {
+                        break
+                    }
+
+                    State.Uninitialized -> {
+                        if (state.compareAndSet(current, State.Closed)) {
+                            break
+                        }
+                    }
+
+                    is State.Initialized -> {
+                        if (state.compareAndSet(current, State.Closed)) {
+                            existing = current.value
+                            break
+                        }
+                    }
+                }
+            }
+            inFlight.first { it == 0 }
+            val values = takeAdopted()
+            if (existing == null) values else listOf(existing) + values
+        }
+
+    private fun adopt(value: T) {
+        while (true) {
+            val current = adopted.load()
+            if (adopted.compareAndSet(current, current + value)) return
+        }
+    }
+
+    private fun takeAdopted(): List<T> {
+        while (true) {
+            val current = adopted.load()
+            if (current.isEmpty()) return emptyList()
+            if (adopted.compareAndSet(current, emptyList())) return current
+        }
     }
 }
 

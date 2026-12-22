@@ -1,6 +1,7 @@
 package warlockfe.warlock3.compose
 
 import androidx.room3.Room
+import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -44,6 +45,7 @@ suspend fun testAppContainer(
     ioDispatcher: CoroutineDispatcher,
     warlockProxyFactory: WarlockProxy.Factory = WarlockProxy.Factory { throw UnsupportedOperationException() },
     parentJob: Job? = null,
+    lichVmClientFactory: (() -> HttpClient)? = null,
 ): AppContainer {
     val ownJob = if (parentJob == null) Job() else null
     val job = parentJob ?: ownJob!!
@@ -82,6 +84,7 @@ suspend fun testAppContainer(
                 ),
             databaseDirectory = Path(dir.toString()),
             databaseBuilder = { filename -> Room.databaseBuilder<PrefsDatabase>(name = filename) },
+            lichVmClientFactory = lichVmClientFactory,
         ).also { container ->
             openContainers.computeIfAbsent(dir.toAbsolutePath()) { CopyOnWriteArrayList() } += OpenContainer(container, ownJob)
         }
