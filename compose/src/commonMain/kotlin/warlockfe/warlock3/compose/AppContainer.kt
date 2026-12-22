@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -510,33 +511,37 @@ class AppContainer private constructor(
 
     @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun close() {
-        val lichVmHttpClients = lazyLichVmHttpClientSlot.close()
-        val selector = lazySelectorManager.takeIf { it.isInitialized() }?.value
-        val clients =
-            listOfNotNull(
-                lazyMudMobileHttpClient.takeIf { it.isInitialized() }?.value,
-            ) + lichVmHttpClients
-        val engineJobs = clients.mapNotNull { it.engine.coroutineContext.get(Job) }
-        selector?.close()
-        selectorJob.complete()
-        // HttpClient.close() only completes its job, so in-flight requests keep running until they
-        // finish on their own. Cancel them, so the engine retires its connections and selector
-        // before the joins below time out on work that is still in flight.
-        clients.forEach { it.coroutineContext.get(Job)?.cancel(CancellationException("App shutting down")) }
-        clients.forEach { it.close() }
-        withTimeoutOrNull(2.seconds) {
-            (
-                listOfNotNull(selectorJob) +
-                    engineJobs +
-                    engineJobs.flatMap {
-                        it.parent
-                            ?.children
-                            .orEmpty()
-                            .toList()
-                    } +
-                    cioDispatcher.activeJobs
-            ).filterNot { it.isCompleted }
-                .forEach { it.join() }
+        // Shutdown is non-cancellable from the moment the slot closes: a caller that is cancelled
+        // while waiting for first use must not leave the slot closed with its client stranded.
+        withContext(NonCancellable) {
+            val lichVmHttpClients = lazyLichVmHttpClientSlot.close()
+            val selector = lazySelectorManager.takeIf { it.isInitialized() }?.value
+            val clients =
+                listOfNotNull(
+                    lazyMudMobileHttpClient.takeIf { it.isInitialized() }?.value,
+                ) + lichVmHttpClients
+            val engineJobs = clients.mapNotNull { it.engine.coroutineContext.get(Job) }
+            selector?.close()
+            selectorJob.complete()
+            // HttpClient.close() only completes its job, so in-flight requests keep running until they
+            // finish on their own. Cancel them, so the engine retires its connections and selector
+            // before the joins below time out on work that is still in flight.
+            clients.forEach { it.coroutineContext.get(Job)?.cancel(CancellationException("App shutting down")) }
+            clients.forEach { it.close() }
+            withTimeoutOrNull(2.seconds) {
+                (
+                    listOfNotNull(selectorJob) +
+                        engineJobs +
+                        engineJobs.flatMap {
+                            it.parent
+                                ?.children
+                                .orEmpty()
+                                .toList()
+                        } +
+                        cioDispatcher.activeJobs
+                ).filterNot { it.isCompleted }
+                    .forEach { it.join() }
+            }
         }
     }
 
@@ -671,34 +676,36 @@ internal class LazyCloseableSlot<T : Any>(
 
     /**
      * Marks the slot closed, waits for calls still holding it, and returns every value the slot
-     * created, including one a racing [get] built after close was requested.
+     * created, including one a racing [get] built after close was requested. The wait is
+     * non-cancellable so a cancelled caller cannot leave a value it never returned stranded.
      */
-    suspend fun close(): List<T> {
-        var existing: T? = null
-        while (true) {
-            when (val current = state.load()) {
-                State.Closed -> {
-                    break
-                }
-
-                State.Uninitialized -> {
-                    if (state.compareAndSet(current, State.Closed)) {
+    suspend fun close(): List<T> =
+        withContext(NonCancellable) {
+            var existing: T? = null
+            while (true) {
+                when (val current = state.load()) {
+                    State.Closed -> {
                         break
                     }
-                }
 
-                is State.Initialized -> {
-                    if (state.compareAndSet(current, State.Closed)) {
-                        existing = current.value
-                        break
+                    State.Uninitialized -> {
+                        if (state.compareAndSet(current, State.Closed)) {
+                            break
+                        }
+                    }
+
+                    is State.Initialized -> {
+                        if (state.compareAndSet(current, State.Closed)) {
+                            existing = current.value
+                            break
+                        }
                     }
                 }
             }
+            inFlight.first { it == 0 }
+            val values = takeAdopted()
+            if (existing == null) values else listOf(existing) + values
         }
-        inFlight.first { it == 0 }
-        val values = takeAdopted()
-        return if (existing == null) values else listOf(existing) + values
-    }
 
     private fun adopt(value: T) {
         while (true) {

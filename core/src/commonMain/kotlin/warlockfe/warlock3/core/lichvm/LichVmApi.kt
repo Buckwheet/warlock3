@@ -5,6 +5,7 @@ import io.ktor.client.plugins.HttpRedirect
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.expectSuccess
 import io.ktor.client.plugins.pluginOrNull
+import io.ktor.client.plugins.retry
 import io.ktor.client.plugins.timeout
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.request
@@ -145,6 +146,11 @@ class LichVmApi(
                     bearerAuth(token)
 
                     if (method == HttpMethod.Post) {
+                        // Creating a Machine is not idempotent: an inherited retry policy must not
+                        // resend this request after a 502 or a transport failure.
+                        retry {
+                            noRetry()
+                        }
                         timeout {
                             requestTimeoutMillis = CREATE_TIMEOUT_MS
                             socketTimeoutMillis = CREATE_TIMEOUT_MS

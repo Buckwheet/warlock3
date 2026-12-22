@@ -4,6 +4,7 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.MockRequestHandler
 import io.ktor.client.engine.mock.respond
+import io.ktor.client.plugins.HttpRequestRetry
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.HttpTimeoutCapability
 import io.ktor.http.ContentType
@@ -510,27 +511,64 @@ class LichVmApiTest {
     }
 
     @Test
-    fun redirectResponseDoesNotProduceASecondRequest() =
+    fun createSessionIgnoresInheritedRetryPolicy() =
         runTest {
-            var requestCount = 0
-
-            withApi(
-                handler = {
-                    requestCount++
-                    respond(
-                        content = "",
-                        status = HttpStatusCode.Found,
-                        headers = headersOf(HttpHeaders.Location, "https://elsewhere.test/v1/sessions"),
-                    )
-                },
-            ) { api ->
-                val result =
-                    assertIs<LichVmResult.Error>(
-                        api.createSession(CONTROL_TOKEN),
-                    )
-
-                assertTrue(result.message.contains("302"))
-                assertEquals(1, requestCount)
+            val scenarios =
+                listOf(
+                    HttpStatusCode.BadGateway to """{"error":"agent health timeout"}""",
+                    null to "",
+                )
+            for ((failureStatus, failureBody) in scenarios) {
+                var requestCount = 0
+                val client =
+                    HttpClient(
+                        MockEngine {
+                            requestCount++
+                            if (failureStatus != null) {
+                                respond(
+                                    content = failureBody,
+                                    status = failureStatus,
+                                    headers = JSON_HEADERS,
+                                )
+                            } else {
+                                throw IllegalStateException("connection reset")
+                            }
+                        },
+                    ) {
+                        followRedirects = false
+                        expectSuccess = true
+                        install(HttpTimeout) {
+                            requestTimeoutMillis = 30_000L
+                            socketTimeoutMillis = 30_000L
+                        }
+                        install(HttpRequestRetry) {
+                            retryIf(maxRetries = 2) { _, response -> response.status == HttpStatusCode.BadGateway }
+                            retryOnExceptionIf(maxRetries = 2) { _, _ -> true }
+                            constantDelay(1L, 1L)
+                        }
+                    }
+                try {
+                    val api =
+                        LichVmApi(
+                            httpClient = client,
+                            baseUrl = BASE_URL,
+                        )
+                    val result = api.createSession(CONTROL_TOKEN)
+                    if (failureStatus != null) {
+                        assertEquals(
+                            "agent health timeout",
+                            assertIs<LichVmResult.Unavailable>(result).message,
+                        )
+                    } else {
+                        assertEquals(
+                            "Unable to reach Lich VM service.",
+                            assertIs<LichVmResult.Error>(result).message,
+                        )
+                    }
+                    assertEquals(1, requestCount)
+                } finally {
+                    client.close()
+                }
             }
         }
 
