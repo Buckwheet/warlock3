@@ -42,12 +42,16 @@ class LichVmUploads(
 }
 
 interface LichVmUploadPreparer {
+    val isSupported: Boolean get() = true
+
     suspend fun prepare(settings: LichVmUploadSettings): LichVmUploads
 
     companion object {
         /** The no-op preparer for platforms without local-file upload support. */
         val NONE: LichVmUploadPreparer =
             object : LichVmUploadPreparer {
+                override val isSupported: Boolean get() = false
+
                 override suspend fun prepare(settings: LichVmUploadSettings): LichVmUploads = LichVmUploads()
             }
     }

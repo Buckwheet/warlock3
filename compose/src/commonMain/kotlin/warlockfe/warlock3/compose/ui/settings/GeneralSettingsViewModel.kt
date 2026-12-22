@@ -39,6 +39,7 @@ class GeneralSettingsViewModel(
     private val scriptDirRepository: ScriptDirRepository,
     private val clientSettingRepository: ClientSettingRepository,
     private val wraythImporter: WraythImporter,
+    val lichVmUploadSupported: Boolean,
 ) : ViewModel() {
     private val _currentCharacter = MutableStateFlow(initialCharacter)
     val currentCharacter: StateFlow<GameCharacter?> = _currentCharacter.asStateFlow()

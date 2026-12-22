@@ -12,6 +12,7 @@ import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.compose.crash.CrashReporter
 import warlockfe.warlock3.compose.crash.CrashReporting
 import warlockfe.warlock3.core.client.WarlockProxy
+import warlockfe.warlock3.core.lichvm.LichVmUploadPreparer
 import warlockfe.warlock3.core.prefs.PrefsDatabase
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.util.WarlockDirs
@@ -46,6 +47,7 @@ suspend fun testAppContainer(
     warlockProxyFactory: WarlockProxy.Factory = WarlockProxy.Factory { throw UnsupportedOperationException() },
     parentJob: Job? = null,
     lichVmClientFactory: (() -> HttpClient)? = null,
+    lichVmUploadPreparer: LichVmUploadPreparer = LichVmUploadPreparer.NONE,
 ): AppContainer {
     val ownJob = if (parentJob == null) Job() else null
     val job = parentJob ?: ownJob!!
@@ -80,6 +82,7 @@ suspend fun testAppContainer(
                             background = Dispatchers.Unconfined,
                         ),
                     ioDispatcher = ioDispatcher,
+                    lichVmUploadPreparer = lichVmUploadPreparer,
                     parentJob = job,
                 ),
             databaseDirectory = Path(dir.toString()),

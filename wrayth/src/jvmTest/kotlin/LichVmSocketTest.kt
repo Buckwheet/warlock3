@@ -43,6 +43,7 @@ import warlockfe.warlock3.core.lichvm.LichVmCharacter
 import warlockfe.warlock3.core.lichvm.LichVmStartRequest
 import warlockfe.warlock3.wrayth.network.LichVmException
 import warlockfe.warlock3.wrayth.network.LichVmSocket
+import warlockfe.warlock3.wrayth.network.RedactionSecrets
 import warlockfe.warlock3.wrayth.network.stripCommandPrefix
 import java.io.InputStream
 import java.net.InetAddress
@@ -267,6 +268,87 @@ class LichVmSocketTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun postStartupDiagnosticsStillRedactReleasedUploadPayloads() {
+        val scriptsPayload = "c2NyaXB0cy1yZWxlYXNlZC1wYXlsb2FkLXNlbnRpbmVsLTAxMjM0NTY3ODk="
+        val databasePayload = "ZGF0YWJhc2UtcmVsZWFzZWQtcGF5bG9hZC1zZW50aW5lbC0wMTIzNDU2Nzg5"
+        val request = startRequest(scripts = scriptsPayload, database = databasePayload)
+        val logReceived = CompletableDeferred<String>()
+        val release = CompletableDeferred<Unit>()
+
+        withAgent(
+            handler = {
+                incoming.receive()
+                send(Frame.Text("""{"type":"started"}"""))
+                send(
+                    Frame.Binary(
+                        fin = true,
+                        data =
+                            byteArrayOf(1) +
+                                "post-startup log scripts=$scriptsPayload database=$databasePayload".encodeToByteArray(),
+                    ),
+                )
+                send(
+                    Frame.Text(
+                        """{"type":"error","message":"post-startup error scripts=$scriptsPayload database=$databasePayload"}""",
+                    ),
+                )
+                release.await()
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val socket =
+                    connect(
+                        client = client,
+                        scope = scope,
+                        wsUrl = wsUrl,
+                        request = request,
+                        onLog = { logReceived.complete(it) },
+                    )
+                try {
+                    val log = logReceived.await()
+                    assertFalse(log.contains(scriptsPayload), "scripts payload leaked: $log")
+                    assertFalse(log.contains(databasePayload), "database payload leaked: $log")
+                    assertTrue(log.contains("[REDACTED]"), "no redaction marker in: $log")
+
+                    val failure = assertFailsWith<IOException> { socket.readLine() }
+                    val message = failure.message.orEmpty()
+                    assertFalse(message.contains(scriptsPayload), "scripts payload leaked: $message")
+                    assertFalse(message.contains(databasePayload), "database payload leaked: $message")
+                    assertTrue(message.contains("[REDACTED]"), "no redaction marker in: $message")
+                } finally {
+                    release.complete(Unit)
+                    socket.close()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun redactionSecretsReleaseUploadPayloadsAndKeepShapeRedaction() {
+        val scriptsPayload = "c2NyaXB0cy1yZWxlYXNlZC1wYXlsb2FkLXNlbnRpbmVsLTAxMjM0NTY3ODk="
+        val databasePayload = "ZGF0YWJhc2UtcmVsZWFzZWQtcGF5bG9hZC1zZW50aW5lbC0wMTIzNDU2Nzg5"
+        val redactor =
+            RedactionSecrets(
+                listOf("session-secret", scriptsPayload, databasePayload),
+                scriptsPayload,
+                databasePayload,
+            )
+
+        val uploadsField = RedactionSecrets::class.java.getDeclaredField("uploads").apply { isAccessible = true }
+        assertTrue((uploadsField.get(redactor) as List<*>).isNotEmpty())
+        assertFalse(redactor.redact("before $scriptsPayload").contains(scriptsPayload))
+
+        redactor.releaseUploads()
+
+        assertTrue((uploadsField.get(redactor) as List<*>).isEmpty())
+        val after = redactor.redact("scripts=$scriptsPayload database=$databasePayload session=session-secret")
+        assertFalse(after.contains(scriptsPayload), "released scripts payload leaked: $after")
+        assertFalse(after.contains(databasePayload), "released database payload leaked: $after")
+        assertFalse(after.contains("session-secret"), "fixed secret leaked: $after")
+        assertTrue(after.contains("[REDACTED]"), "no redaction marker in: $after")
     }
 
     @Test

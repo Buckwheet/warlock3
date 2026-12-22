@@ -70,7 +70,7 @@ class LichVmSocket private constructor(
     private val ownedClient: HttpClient,
     private val attemptJob: Job,
     private val requestId: String,
-    private val secrets: List<String>,
+    private val secrets: RedactionSecrets,
     private val onLog: (String) -> Unit,
 ) : WarlockSocket {
     private val gameStream = ByteChannel(autoFlush = true)
@@ -272,12 +272,13 @@ class LichVmSocket private constructor(
                     return true
                 }
 
+                secrets.releaseUploads()
                 started.complete(Unit)
             }
 
             is LichVmControl.Error -> {
                 throw LichVmException(
-                    redactSecrets(control.message, secrets),
+                    secrets.redact(control.message),
                 )
             }
 
@@ -312,7 +313,7 @@ class LichVmSocket private constructor(
             }
 
             LichVmChannel.LOG -> {
-                val text = redactSecrets(message.payload.decodeToString(), secrets)
+                val text = secrets.redact(message.payload.decodeToString())
                 try {
                     onLog(text)
                 } catch (e: Exception) {
@@ -408,7 +409,12 @@ class LichVmSocket private constructor(
                                 ownedClient = ownedClient,
                                 attemptJob = job,
                                 requestId = request.requestId,
-                                secrets = buildSecrets(sessionToken, request),
+                                secrets =
+                                    RedactionSecrets(
+                                        buildSecrets(sessionToken, request),
+                                        request.scriptsTarGzBase64,
+                                        request.lichDb3Base64,
+                                    ),
                                 onLog = onLog,
                             )
                         socket = created
@@ -512,6 +518,34 @@ internal fun stripCommandPrefix(bytes: ByteArray): ByteArray {
     }
 
     return bytes
+}
+
+internal class RedactionSecrets(
+    secrets: List<String>,
+    scripts: String?,
+    database: String?,
+) {
+    @Volatile
+    private var secrets: List<String> = secrets
+
+    @Volatile
+    private var uploads: List<String> = listOfNotNull(scripts, database).filter { it.isNotBlank() }
+
+    @Volatile
+    private var pattern: Regex? = null
+
+    fun releaseUploads() {
+        val current = uploads
+        if (current.isEmpty()) return
+        pattern = Regex("[A-Za-z0-9+/=_-]{${current.minOf { it.length }.coerceAtLeast(4)},}")
+        secrets = secrets.filterNot { it in current }
+        uploads = emptyList()
+    }
+
+    fun redact(value: String): String {
+        val result = uploads.fold(redactSecrets(value, secrets)) { text, secret -> text.replace(secret, "[REDACTED]") }
+        return pattern?.let { result.replace(it, "[REDACTED]") } ?: result
+    }
 }
 
 private fun buildSecrets(

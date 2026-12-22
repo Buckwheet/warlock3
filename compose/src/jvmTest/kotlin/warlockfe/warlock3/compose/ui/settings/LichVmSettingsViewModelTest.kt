@@ -12,6 +12,8 @@ import kotlinx.coroutines.test.setMain
 import warlockfe.warlock3.compose.AppContainer
 import warlockfe.warlock3.compose.deleteTestDir
 import warlockfe.warlock3.compose.testAppContainer
+import warlockfe.warlock3.core.lichvm.JvmLichVmUploadPreparer
+import warlockfe.warlock3.core.lichvm.LichVmUploadPreparer
 import warlockfe.warlock3.core.prefs.LichVmSettings
 import java.nio.file.Files
 import kotlin.test.AfterTest
@@ -48,14 +50,48 @@ class LichVmSettingsViewModelTest {
         deleteTestDir(dir)
     }
 
-    private suspend fun createContainer(dispatcher: kotlinx.coroutines.CoroutineDispatcher): AppContainer {
+    private suspend fun createContainer(
+        dispatcher: kotlinx.coroutines.CoroutineDispatcher,
+        uploadPreparer: LichVmUploadPreparer = LichVmUploadPreparer.NONE,
+    ): AppContainer {
         val job = kotlinx.coroutines.SupervisorJob()
         containerJob = job
-        return testAppContainer(dir, dispatcher, parentJob = job).also { activeContainer = it }
+        return testAppContainer(
+            dir,
+            dispatcher,
+            parentJob = job,
+            lichVmUploadPreparer = uploadPreparer,
+        ).also { activeContainer = it }
     }
 
     private fun viewModel(container: AppContainer): GeneralSettingsViewModel =
         container.settingsViewModelFactory.general(initialCharacter = null)
+
+    @Test
+    fun uploadsAreUnsupportedWhenPlatformPreparerIsNoOp() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = createContainer(StandardTestDispatcher(testScheduler))
+
+            val viewModel = viewModel(container)
+
+            assertFalse(viewModel.lichVmUploadSupported)
+        }
+
+    @Test
+    fun uploadsAreSupportedWhenPlatformProvidesPreparer() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container =
+                createContainer(
+                    StandardTestDispatcher(testScheduler),
+                    uploadPreparer = JvmLichVmUploadPreparer(),
+                )
+
+            val viewModel = viewModel(container)
+
+            assertTrue(viewModel.lichVmUploadSupported)
+        }
 
     @Test
     fun loadsSavedSettingsIntoTheDraftFields() =

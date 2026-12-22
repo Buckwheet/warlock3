@@ -150,6 +150,7 @@ class JvmLichVmUploadPreparer(
                             this.size = size
                             // Decimal 493 and 420 are Unix 0755 and 0644; Kotlin has no octal literals.
                             mode = if (directory) 493 else 420
+                            setModTime(0L)
                         }
 
                     tar.putArchiveEntry(entry)
