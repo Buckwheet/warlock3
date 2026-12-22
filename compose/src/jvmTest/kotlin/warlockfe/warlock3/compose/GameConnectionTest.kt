@@ -63,10 +63,11 @@ class GameConnectionTest {
     private class RecordingStarter : GameStarter {
         val started = mutableListOf<GameConnection>()
 
-        override suspend fun start(connection: GameConnection) {
+        override suspend fun start(connection: GameConnection): Boolean {
             started += connection
             connection.client.close()
             connection.windowRegistry.close()
+            return true
         }
     }
 
@@ -160,7 +161,11 @@ class GameConnectionTest {
             val port = ServerSocket(0).use { it.localPort }
             val started = CopyOnWriteArrayList<GameConnection>()
             // Keeps what it is handed open, as a game on screen would.
-            val starter = GameStarter { started += it }
+            val starter =
+                GameStarter {
+                    started += it
+                    true
+                }
             // The proxy starts listening a while after it is launched.
             val server =
                 async(Dispatchers.IO) {

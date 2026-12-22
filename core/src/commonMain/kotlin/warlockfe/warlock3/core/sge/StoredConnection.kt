@@ -13,6 +13,9 @@ data class StoredConnection(
     // When true, this connection is played through MUD Mobile's hosted Lich rather than directly
     // to play.net. [characterCode] is the EAccess character code (known for MUD Mobile profiles).
     val mudMobile: Boolean = false,
+    // When true, this connection is played through a Lich VM cloud agent rather than directly to
+    // play.net. The play.net login still happens locally to obtain the SAL.
+    val lichVm: Boolean = false,
     val characterCode: String? = null,
     val protocol: ConnectionProtocol = ConnectionProtocol.SGE,
     // Telnet connections only: where to dial. Null on SGE connections, whose game host comes from

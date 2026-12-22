@@ -91,8 +91,12 @@ import warlockfe.warlock3.core.script.HttpMudScriptFetcher
 import warlockfe.warlock3.core.script.MudScriptStore
 import warlockfe.warlock3.core.script.ScriptManagerFactory
 import warlockfe.warlock3.core.script.newMudScriptHttpClient
+import warlockfe.warlock3.core.sge.AutoConnectResult
+import warlockfe.warlock3.core.sge.ConnectionProxySettings
 import warlockfe.warlock3.core.sge.SgeClient
 import warlockfe.warlock3.core.sge.SgeClientFactory
+import warlockfe.warlock3.core.sge.SgeSettings
+import warlockfe.warlock3.core.sge.StoredConnection
 import warlockfe.warlock3.core.text.StyleDefinition
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.util.WarlockDirs
@@ -452,6 +456,61 @@ class AppContainer private constructor(
         )
     }
 
+    private val lichVmSessionApi: LichVmSessionApi =
+        LichVmSessionApiAdapter(
+            apiForBaseUrl = ::createLichVmApi,
+            controlTokenProvider = { clientSettings.getLichVmControlToken() },
+            baseUrlProvider = { clientSettings.getLichVmBaseUrl() },
+        )
+
+    val lichVmConnectUseCase by lazy {
+        LichVmConnectUseCase(
+            api = lichVmSessionApi,
+            authenticate = ::authenticateLichVmConnection,
+            createAgent = {
+                LichVmSocketAgent(
+                    httpClient = { lazyLichVmHttpClientSlot.get() },
+                    scope = externalScope,
+                    onLog = { line -> lichVmLogger.d { line } },
+                )
+            },
+            createGame = { agent, reconnect, starter ->
+                createLichVmGameHandle(
+                    agent = agent,
+                    reconnect = reconnect,
+                    starter = starter,
+                    warlockClientFactory = warlockClientFactory,
+                    windowRegistryFactory = windowRegistryFactory,
+                )
+            },
+        )
+    }
+
+    private suspend fun authenticateLichVmConnection(
+        sgeSettings: SgeSettings,
+        connection: StoredConnection,
+        password: String,
+    ): List<String> {
+        val sgeClient = sgeClientFactory.create()
+        return try {
+            val result =
+                sgeClient.autoConnect(
+                    settings = sgeSettings,
+                    connection =
+                        connection.copy(
+                            password = password,
+                            proxySettings = ConnectionProxySettings.NONE,
+                        ),
+                )
+            when (result) {
+                is AutoConnectResult.Failure -> throw LichVmLoginException(result.reason)
+                is AutoConnectResult.Success -> result.credentials.salLines
+            }
+        } finally {
+            sgeClient.close()
+        }
+    }
+
     val settingsViewModelFactory by lazy {
         SettingsViewModelFactory(
             characterRepository = characterRepository,
@@ -584,6 +643,8 @@ class AppContainer private constructor(
     }
 }
 
+private val lichVmLogger = Logger.withTag("LichVm")
+
 /**
  * Dedicated client for the Lich VM control plane: authenticated requests must not follow
  * redirects, and creation can legitimately take longer than the MUD Mobile request timeout.
@@ -594,6 +655,8 @@ internal fun newLichVmHttpClient(dispatcher: CoroutineDispatcher): HttpClient =
         engine { this.dispatcher = dispatcher }
         followRedirects = false
         expectSuccess = false
+        // The game stream rides a WebSocket upgraded from this client (see LichVmSocket).
+        install(WebSockets)
         install(HttpTimeout) {
             requestTimeoutMillis = 30_000L
             connectTimeoutMillis = 15_000L

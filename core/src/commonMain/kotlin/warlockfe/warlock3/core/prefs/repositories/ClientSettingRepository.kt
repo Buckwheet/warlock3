@@ -152,6 +152,22 @@ class ClientSettingRepository(
         clientConfigStore.mutateClient { it.copy(mudMobileToken = value?.ifBlank { null }) }
     }
 
+    // --- Lich VM control plane ---
+
+    fun getLichVmBaseUrl(): String? = clientConfigStore.currentClient().lichVmBaseUrl
+
+    suspend fun putLichVmBaseUrl(value: String?) {
+        clientConfigStore.mutateClient { it.copy(lichVmBaseUrl = value?.trim()?.ifBlank { null }) }
+    }
+
+    fun observeLichVmControlToken(): Flow<String?> = clientConfigStore.observeClient().map { it.lichVmControlToken }
+
+    fun getLichVmControlToken(): String? = clientConfigStore.currentClient().lichVmControlToken
+
+    suspend fun putLichVmControlToken(value: String?) {
+        clientConfigStore.mutateClient { it.copy(lichVmControlToken = value?.trim()?.ifBlank { null }) }
+    }
+
     fun observeShowImages(): Flow<Boolean> = clientConfigStore.observeClient().map { it.showImages }
 
     fun observeSuppressPrompts(): Flow<Boolean> = clientConfigStore.observeClient().map { it.suppressPrompts }

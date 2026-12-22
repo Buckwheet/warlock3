@@ -136,6 +136,7 @@ class MultiLaunchViewModelTest {
                 mudMobileDiscover = container.mudMobileDiscoverUseCase,
                 warlockSettingsSync = container.warlockSettingsSync,
                 connectToTelnet = container.connectToTelnetUseCase,
+                lichVmConnectUseCase = container.lichVmConnectUseCase,
             )
         return appContainer to viewModel
     }

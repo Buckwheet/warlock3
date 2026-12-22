@@ -373,6 +373,10 @@ data class ClientConfig(
     val historySize: Int? = null,
     @TomlComment("MUD Mobile device token (wlk_...). Treat like a password; it can start billable sessions.")
     val mudMobileToken: String? = null,
+    @TomlComment("Lich VM control-plane base URL (https://...).")
+    val lichVmBaseUrl: String? = null,
+    @TomlComment("Lich VM control token. Treat like a password; it can start billable cloud sessions.")
+    val lichVmControlToken: String? = null,
     @TomlComment("When true, the last launched connection is reconnected automatically on startup.")
     val autoConnectLastConnection: Boolean = false,
     @TomlComment("How far the global default-macro set has been merged in. Managed automatically; do not edit.")
@@ -413,6 +417,8 @@ data class ConnectionConfig(
     val proxyDisableGtk: Boolean = false,
     @TomlComment("Played through MUD Mobile's hosted Lich rather than directly to play.net.")
     val mudMobile: Boolean = false,
+    @TomlComment("Played through a Lich VM cloud agent; the play.net login still happens locally.")
+    val lichVm: Boolean = false,
     val characterCode: String? = null,
     @TomlComment("\"sge\" (a Simutronics game, the default) or \"telnet\" (any MUD reachable by host and port).")
     val protocol: String? = null,

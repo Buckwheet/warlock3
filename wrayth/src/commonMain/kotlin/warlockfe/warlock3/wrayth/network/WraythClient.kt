@@ -1640,6 +1640,10 @@ class WraythClient(
         }
     }
 
+    override suspend fun appendDebug(message: String) {
+        appendClientLine(StyledString(message), getStream("debug"))
+    }
+
     override suspend fun scriptDebug(message: String) {
         appendClientLine(StyledString(message), getStream("scriptoutput"))
     }

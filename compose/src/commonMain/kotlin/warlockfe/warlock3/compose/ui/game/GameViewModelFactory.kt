@@ -1,6 +1,8 @@
 package warlockfe.warlock3.compose.ui.game
 
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import warlockfe.warlock3.compose.AppContainer
 import warlockfe.warlock3.compose.GameConnectResult
@@ -11,6 +13,7 @@ import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.core.client.WarlockClient
 import warlockfe.warlock3.core.window.WindowRegistry
+import warlockfe.warlock3.wrayth.network.WraythClient
 
 /**
  * Builds a game's view model from [container]'s services and puts the game on a window's screen.
@@ -45,14 +48,15 @@ class GameViewModelFactory(
         connection: GameConnection,
         gameState: GameState,
         returnTo: GameScreen = GameScreen.Dashboard,
-    ) {
+    ): Boolean {
         // Register before building the view model: a tab closing during construction must wait for this login's cleanup.
         if (!gameState.beginConnect()) {
             connection.client.close()
             connection.windowRegistry.close()
-            return
+            return false
         }
         var shown = false
+        var discarded = false
         try {
             val reconnect: (suspend () -> Unit)? =
                 connection.reconnect?.let { redial ->
@@ -69,18 +73,29 @@ class GameViewModelFactory(
                         ?.reportScriptsStoppedByReconnect(stoppedScripts)
                 }
             try {
-                connection.client.connect(connection.key)
+                if (connection.remote) {
+                    val remoteClient =
+                        connection.client as? WraythClient
+                            ?: error("Remote connections require a WraythClient")
+                    remoteClient.connectRemote()
+                } else {
+                    connection.client.connect(connection.key)
+                }
                 // Once the client is reading, the game goes on screen even if we are cancelled now:
                 // showing it clears the dashboard's view model, which is what cancels most callers.
+                // But a caller cancelled before this commit must not publish the game: the attempt
+                // must see the cancellation so it can clean up what it still owns. Ownership goes
+                // only when the screen accepted the game; a closing tab discarded it itself.
+                val caller = currentCoroutineContext()
                 withContext(NonCancellable) {
-                    if (!gameState.closing) {
-                        gameState.setScreen(GameScreen.ConnectedGameState(viewModel))
-                        shown = true
-                    }
+                    caller.ensureActive()
+                    shown = gameState.setScreen(GameScreen.ConnectedGameState(viewModel))
+                    discarded = !shown
                 }
             } finally {
-                if (!shown) viewModel.discard()
+                if (!shown && !discarded) viewModel.discard()
             }
+            return shown
         } finally {
             gameState.endConnect()
         }

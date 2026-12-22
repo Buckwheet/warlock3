@@ -24,6 +24,7 @@ internal fun connectionSubline(connection: StoredConnection): String? {
     }
     val context =
         when {
+            connection.lichVm -> "Lich VM"
             connection.mudMobile -> "MUD Mobile"
             connection.proxySettings.enabled -> "Lich proxy"
             else -> null
@@ -42,8 +43,9 @@ internal fun StoredConnection.needsPasswordPrompt(): Boolean = protocol != Conne
 internal val StoredConnection.isTelnet: Boolean
     get() = protocol == ConnectionProtocol.TELNET
 
-/** Whether a saved row offers the multi-launch checkbox: a play.net connection, not MUD Mobile and not telnet. */
-internal fun showsMultiLaunchCheckbox(connection: StoredConnection): Boolean = !connection.mudMobile && !connection.isTelnet
+/** Whether a saved row offers the multi-launch checkbox: a play.net connection, not MUD Mobile, Lich VM or telnet. */
+internal fun showsMultiLaunchCheckbox(connection: StoredConnection): Boolean =
+    !connection.mudMobile && !connection.lichVm && !connection.isTelnet
 
 /** What the telnet connection dialog collects, on desktop and mobile alike. */
 data class TelnetConnectionForm(
