@@ -104,6 +104,8 @@ import warlockfe.warlock3.wrayth.network.SgeClientImpl
 import warlockfe.warlock3.wrayth.network.WraythClient
 import warlockfe.warlock3.wrayth.settings.WraythImporter
 import warlockfe.warlock3.wrayth.util.CommandListStore
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration.Companion.seconds
 
@@ -393,7 +395,11 @@ class AppContainer private constructor(
 
     val mudMobileApi by lazy { MudMobileApi(mudMobileHttpClient) }
 
-    private val lazyLichVmHttpClient = lazy(::newLichVmHttpClient)
+    private val lazyLichVmHttpClientSlot =
+        LazyCloseableSlot(
+            create = ::newLichVmHttpClient,
+            dispose = HttpClient::close,
+        )
 
     /**
      * Dedicated client for the Lich VM control plane: authenticated requests must not follow
@@ -414,7 +420,7 @@ class AppContainer private constructor(
 
     fun createLichVmApi(baseUrl: String): LichVmApi =
         LichVmApi(
-            httpClient = lazyLichVmHttpClient.value,
+            httpClient = lazyLichVmHttpClientSlot.get(),
             baseUrl = baseUrl,
         )
 
@@ -519,11 +525,12 @@ class AppContainer private constructor(
 
     @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun close() {
+        val lichVmHttpClient = lazyLichVmHttpClientSlot.close()
         val selector = lazySelectorManager.takeIf { it.isInitialized() }?.value
         val clients =
             listOfNotNull(
                 lazyMudMobileHttpClient.takeIf { it.isInitialized() }?.value,
-                lazyLichVmHttpClient.takeIf { it.isInitialized() }?.value,
+                lichVmHttpClient,
             )
         val engineJobs = clients.mapNotNull { it.engine.coroutineContext.get(Job) }
         selector?.close()
@@ -578,6 +585,76 @@ class AppContainer private constructor(
                 }
                 container
             }
+    }
+}
+
+/**
+ * Lazily creates the single value a part of the container owns and hands it out, refusing calls
+ * once [close] has run. Creation and shutdown move one atomic state, so a first call racing
+ * [close] either gets a value that [close] still hands back for disposal, or fails after disposing
+ * the value it built: nothing created here can outlive the container's teardown.
+ */
+@OptIn(ExperimentalAtomicApi::class)
+internal class LazyCloseableSlot<T : Any>(
+    private val create: () -> T,
+    private val dispose: (T) -> Unit,
+) {
+    private sealed interface State<out V> {
+        data object Uninitialized : State<Nothing>
+
+        class Initialized<V>(
+            val value: V,
+        ) : State<V>
+
+        data object Closed : State<Nothing>
+    }
+
+    private val state = AtomicReference<State<T>>(State.Uninitialized)
+
+    fun get(): T {
+        while (true) {
+            when (val current = state.load()) {
+                is State.Initialized -> {
+                    return current.value
+                }
+
+                State.Closed -> {
+                    error("The container is closed")
+                }
+
+                State.Uninitialized -> {
+                    val value = create()
+                    if (state.compareAndSet(current, State.Initialized(value))) {
+                        return value
+                    }
+                    // Another caller initialized it, or close() did: this value is not the slot's.
+                    dispose(value)
+                }
+            }
+        }
+    }
+
+    /** Marks the slot closed and returns the value created before, if any, for the caller to dispose. */
+    fun close(): T? {
+        while (true) {
+            when (val current = state.load()) {
+                State.Closed -> {
+                    return null
+                }
+
+                State.Uninitialized -> {
+                    if (state.compareAndSet(current, State.Closed)) {
+                        return null
+                    }
+                }
+
+                is State.Initialized -> {
+                    if (state.compareAndSet(current, State.Closed)) {
+                        return current.value
+                    }
+                }
+            }
+        }
     }
 }
 

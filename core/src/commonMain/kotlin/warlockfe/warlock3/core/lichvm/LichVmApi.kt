@@ -1,7 +1,9 @@
 package warlockfe.warlock3.core.lichvm
 
 import io.ktor.client.HttpClient
+import io.ktor.client.plugins.HttpRedirect
 import io.ktor.client.plugins.expectSuccess
+import io.ktor.client.plugins.pluginOrNull
 import io.ktor.client.plugins.timeout
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.request
@@ -27,6 +29,12 @@ class LichVmApi(
     baseUrl: String,
 ) {
     private val sessionsUrl = "${baseUrl.trimEnd('/')}/v1/sessions"
+
+    init {
+        require(httpClient.pluginOrNull(HttpRedirect) == null) {
+            "LichVmApi requires an HttpClient with followRedirects disabled."
+        }
+    }
 
     private val json =
         Json {
@@ -200,14 +208,52 @@ class LichVmApi(
                 return fallback
             }
 
-        return message
-            .replace(token, REDACTED)
-            .replace(BEARER_TOKEN, REDACTED)
-            .replace(HEX_TOKEN, REDACTED)
+        return redact(message, token)
             .replace(LINE_BREAKS, " ")
             .trim()
             .take(MAX_ERROR_LENGTH)
             .ifBlank { fallback }
+    }
+
+    /**
+     * Replaces every span of the original message that can carry a credential, merging spans that
+     * overlap so replacing one cannot break the match for another and leave the remainder visible.
+     */
+    private fun redact(
+        message: String,
+        token: String,
+    ): String {
+        val spans = mutableListOf<IntRange>()
+        if (token.isNotEmpty()) {
+            var index = message.indexOf(token)
+            while (index >= 0) {
+                spans += index until index + token.length
+                index = message.indexOf(token, index + token.length)
+            }
+        }
+        BEARER_TOKEN.findAll(message).forEach { spans += it.range }
+        HEX_TOKEN.findAll(message).forEach { spans += it.range }
+        if (spans.isEmpty()) return message
+
+        val merged = mutableListOf<IntRange>()
+        for (span in spans.sortedBy { it.first }) {
+            val previous = merged.lastOrNull()
+            if (previous != null && span.first <= previous.last + 1) {
+                merged[merged.lastIndex] = previous.first..maxOf(previous.last, span.last)
+            } else {
+                merged += span
+            }
+        }
+
+        return buildString(message.length) {
+            var cursor = 0
+            for (span in merged) {
+                append(message, cursor, span.first)
+                append(REDACTED)
+                cursor = span.last + 1
+            }
+            append(message, cursor, message.length)
+        }
     }
 
     private companion object {

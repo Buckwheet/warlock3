@@ -407,6 +407,88 @@ class LichVmApiTest {
         }
 
     @Test
+    fun serverDiagnosticsMergeOverlappingSecretSpans() =
+        runTest {
+            // The supplied token is a prefix of the 64-character hex token: replacing it first
+            // would split the hex match and leave the token's tail in the diagnostic.
+            val shortToken = SESSION_TOKEN.take(8)
+            withResponse(
+                status = HttpStatusCode.BadGateway,
+                body = """{"error":"failed $SESSION_TOKEN"}""",
+            ) { api ->
+                val result =
+                    assertIs<LichVmResult.Unavailable>(
+                        api.createSession(shortToken),
+                    )
+
+                assertTrue(result.message.contains("failed"))
+                assertFalse(result.message.contains(shortToken))
+                assertFalse(result.message.contains(SESSION_TOKEN.drop(shortToken.length)))
+                assertNoSecrets(result)
+            }
+
+            // The supplied token overlaps the bearer credential it appears in: replacing it first
+            // would break the bearer match and leave the rest of the credential visible.
+            withResponse(
+                status = HttpStatusCode.BadGateway,
+                body = """{"error":"failed Bearer secret-value"}""",
+            ) { api ->
+                val result =
+                    assertIs<LichVmResult.Unavailable>(
+                        api.createSession("Bearer"),
+                    )
+
+                assertTrue(result.message.contains("failed"))
+                assertFalse(result.message.contains("secret-value"))
+                assertFalse(result.message.contains("Bearer", ignoreCase = true))
+            }
+        }
+
+    @Test
+    fun redirectEnabledClientIsRejected() {
+        val client =
+            HttpClient(MockEngine { respond("", HttpStatusCode.OK) }) {
+                followRedirects = true
+            }
+
+        try {
+            assertFailsWith<IllegalArgumentException> {
+                LichVmApi(
+                    httpClient = client,
+                    baseUrl = BASE_URL,
+                )
+            }
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun redirectResponseDoesNotProduceASecondRequest() =
+        runTest {
+            var requestCount = 0
+
+            withApi(
+                handler = {
+                    requestCount++
+                    respond(
+                        content = "",
+                        status = HttpStatusCode.Found,
+                        headers = headersOf(HttpHeaders.Location, "https://elsewhere.test/v1/sessions"),
+                    )
+                },
+            ) { api ->
+                val result =
+                    assertIs<LichVmResult.Error>(
+                        api.createSession(CONTROL_TOKEN),
+                    )
+
+                assertTrue(result.message.contains("302"))
+                assertEquals(1, requestCount)
+            }
+        }
+
+    @Test
     fun blankTokenDoesNotSendRequest() =
         runTest {
             var requestCount = 0
