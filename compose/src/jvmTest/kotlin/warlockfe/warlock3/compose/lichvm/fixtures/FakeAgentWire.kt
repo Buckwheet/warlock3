@@ -51,6 +51,20 @@ internal object FakeAgentWire {
             }
         }.toString()
 
+    fun stopped(
+        requestId: String? = null,
+        lichDb3Base64: String? = null,
+    ): String =
+        buildJsonObject {
+            put("type", "stopped")
+            if (requestId != null) {
+                put("request_id", requestId)
+            }
+            if (lichDb3Base64 != null) {
+                put("lich_db3_b64", lichDb3Base64)
+            }
+        }.toString()
+
     fun binary(
         channel: Int,
         payload: ByteArray,

@@ -19,4 +19,27 @@ interface WarlockSocket {
     suspend fun write(text: String)
 
     fun close()
+
+    /**
+     * Closes the socket for an abandoned or failed session, which must not synchronize remote
+     * state back to local storage. Transports that do not sync ignore this; defaults to [close].
+     */
+    fun closeWithoutSync() {
+        close()
+    }
+
+    /**
+     * Closes the socket and waits for any protocol-level close handshake to finish. Most transports
+     * close synchronously, so the default only delegates to [close].
+     */
+    suspend fun closeAndAwait() {
+        close()
+    }
+
+    /**
+     * Closes without authorizing any state sync and waits for the protocol-level close handshake.
+     */
+    suspend fun closeWithoutSyncAndAwait() {
+        closeWithoutSync()
+    }
 }

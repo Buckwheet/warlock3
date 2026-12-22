@@ -18,6 +18,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.BufferOverflow
@@ -41,6 +42,7 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
 import warlockfe.warlock3.compose.components.DEFAULT_PANEL_SCALE
 import warlockfe.warlock3.compose.model.CommandBroadcast
@@ -126,6 +128,9 @@ class GameViewModel(
     private val onReconnectStoppedScripts: suspend (names: List<String>) -> Unit = {},
     // Read per command, not once: the group joins its tabs after they are built.
     private val commandBroadcast: () -> CommandBroadcast? = { null },
+    // A Lich MicroVM session ends through the transport's protocol `stop`, not a game `quit`,
+    // which could make the agent report `exit` before the stop handshake can run.
+    private val remoteSession: Boolean = false,
 ) : ViewModel(),
     MacroHandler,
     PanelSource {
@@ -973,7 +978,10 @@ class GameViewModel(
         // afterwards - the dashboard, or a window that wants to close. Only cancellation carries on
         // past here, and the teardown has run by then either way.
         try {
-            if (!client.disconnected.value) {
+            // A MicroVM session uses the protocol `stop` handshake as its disconnect/exit action;
+            // sending the game `quit` first can make the agent report `exit` and end the reader
+            // before the stop acknowledgement (and its lich.db3 payload) can arrive.
+            if (!remoteSession && !client.disconnected.value) {
                 client.sendCommandDirect("quit")
             }
         } catch (e: CancellationException) {
@@ -981,8 +989,13 @@ class GameViewModel(
         } catch (e: Exception) {
             logger.d(e) { "Couldn't send the parting quit" }
         } finally {
-            client.close()
-            windowRegistry.close()
+            // Await completion before the caller can exit and release the shared HTTP client, so
+            // a bounded stop handshake (and any database sync it triggers) is not cut off.
+            // Completion must not depend on the caller's cancellation either.
+            withContext(NonCancellable) {
+                client.closeAndAwait()
+                windowRegistry.close()
+            }
         }
     }
 

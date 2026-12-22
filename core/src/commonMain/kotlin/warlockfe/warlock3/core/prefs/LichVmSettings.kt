@@ -14,15 +14,21 @@ data class LichVmSettings(
     val uploadDatabase: Boolean = false,
     val scriptsDirectoryOverride: String? = null,
     val databasePathOverride: String? = null,
+    val syncBackDb3: Boolean = true,
 ) {
     /** Whether both a control-plane URL and a token are present. Presence only, not URL validation. */
     val isConfigured: Boolean
         get() = baseUrl.isNotBlank() && controlToken.isNotBlank()
 
+    /** The configured local `lich.db3` path, or null when none is set. */
+    val lichDb3Path: String?
+        get() = databasePathOverride?.trim()?.takeIf { it.isNotEmpty() }
+
     override fun toString(): String =
         "LichVmSettings(baseUrl=<redacted>, controlToken=<redacted>, " +
             "uploadScripts=$uploadScripts, uploadDatabase=$uploadDatabase, " +
-            "scriptsDirectoryOverride=<redacted>, databasePathOverride=<redacted>)"
+            "scriptsDirectoryOverride=<redacted>, databasePathOverride=<redacted>, " +
+            "syncBackDb3=$syncBackDb3)"
 }
 
 private val URL_SCHEME = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://")
@@ -113,6 +119,7 @@ fun validateLichVmSettings(settings: LichVmSettings): Result<LichVmSettings> {
             uploadDatabase = settings.uploadDatabase,
             scriptsDirectoryOverride = settings.scriptsDirectoryOverride?.trim()?.ifBlank { null },
             databasePathOverride = settings.databasePathOverride?.trim()?.ifBlank { null },
+            syncBackDb3 = settings.syncBackDb3,
         ),
     )
 }

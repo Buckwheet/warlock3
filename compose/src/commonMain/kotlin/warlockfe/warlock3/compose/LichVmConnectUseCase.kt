@@ -1,5 +1,6 @@
 package warlockfe.warlock3.compose
 
+import co.touchlab.kermit.Logger
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -18,12 +19,16 @@ import warlockfe.warlock3.core.client.WarlockClient
 import warlockfe.warlock3.core.client.WarlockClientFactory
 import warlockfe.warlock3.core.client.WarlockSocket
 import warlockfe.warlock3.core.lichvm.LichVmApi
+import warlockfe.warlock3.core.lichvm.LichVmDb3SyncHandler
+import warlockfe.warlock3.core.lichvm.LichVmDb3SyncResult
+import warlockfe.warlock3.core.lichvm.LichVmDb3SyncSettings
 import warlockfe.warlock3.core.lichvm.LichVmResult
 import warlockfe.warlock3.core.lichvm.LichVmStartRequest
 import warlockfe.warlock3.core.lichvm.LichVmUploadException
 import warlockfe.warlock3.core.lichvm.LichVmUploadPreparer
 import warlockfe.warlock3.core.lichvm.LichVmUploadSettings
 import warlockfe.warlock3.core.lichvm.LichVmUploads
+import warlockfe.warlock3.core.lichvm.toLichVmDb3SyncSettings
 import warlockfe.warlock3.core.lichvm.toLichVmUploadSettings
 import warlockfe.warlock3.core.prefs.LichVmSettings
 import warlockfe.warlock3.core.prefs.validateLichVmSettings
@@ -32,6 +37,7 @@ import warlockfe.warlock3.core.sge.StoredConnection
 import warlockfe.warlock3.core.window.WindowRegistry
 import warlockfe.warlock3.wrayth.network.LichVmException
 import warlockfe.warlock3.wrayth.network.LichVmSocket
+import warlockfe.warlock3.wrayth.network.LichVmStopResult
 import kotlin.uuid.Uuid
 import warlockfe.warlock3.core.lichvm.LichVmCharacter as CoreLichVmCharacter
 
@@ -70,6 +76,20 @@ internal interface LichVmAgent {
     suspend fun awaitStarted()
 
     suspend fun close()
+
+    /**
+     * Closes an abandoned or failed attempt without authorizing remote `lich.db3` sync-back.
+     * Defaults to [close] for agents that cannot flush local state.
+     */
+    suspend fun abort() {
+        close()
+    }
+
+    /** Configures optional sync-back of the remote `lich.db3` for this attempt. */
+    suspend fun configureSyncBack(
+        settings: LichVmDb3SyncSettings,
+        handler: LichVmDb3SyncHandler,
+    ) = Unit
 }
 
 internal class LichVmCreateException(
@@ -117,6 +137,8 @@ internal class LichVmConnectionAttempt<T>(
     private val uploadPreparer: LichVmUploadPreparer = LichVmUploadPreparer.NONE,
     private val uploadSettings: LichVmUploadSettings = LichVmUploadSettings(),
     private val cleanupTimeoutMillis: Long = 5_000L,
+    private val db3SyncHandler: LichVmDb3SyncHandler = LichVmDb3SyncHandler.NONE,
+    private val db3SyncSettings: LichVmDb3SyncSettings = LichVmDb3SyncSettings(),
 ) {
     suspend fun connect(
         character: String,
@@ -164,6 +186,7 @@ internal class LichVmConnectionAttempt<T>(
             onStatus("Connecting to the game...")
 
             agent = createAgent()
+            agent.configureSyncBack(db3SyncSettings, db3SyncHandler)
             agent.connect(session)
 
             currentCoroutineContext().ensureActive()
@@ -235,7 +258,7 @@ internal class LichVmConnectionAttempt<T>(
 
             if (agent != null) {
                 bestEffort {
-                    agent.close()
+                    agent.abort()
                 }
             }
 
@@ -296,6 +319,7 @@ class LichVmConnectUseCase internal constructor(
         starter: GameStarter,
     ) -> LichVmClientHandle<Unit>,
     private val cleanupTimeoutMillis: Long = 5_000L,
+    private val db3SyncHandler: LichVmDb3SyncHandler = LichVmDb3SyncHandler.NONE,
 ) {
     suspend operator fun invoke(
         sgeSettings: SgeSettings,
@@ -323,6 +347,8 @@ class LichVmConnectUseCase internal constructor(
                     authenticate(sgeSettings, connection, password)
                 },
                 createAgent = createAgent,
+                db3SyncHandler = db3SyncHandler,
+                db3SyncSettings = settings.toLichVmDb3SyncSettings(),
                 createClient = { agent ->
                     createGame(
                         agent,
@@ -423,12 +449,24 @@ internal class LichVmSocketAgent(
     private val scope: CoroutineScope,
     private val onLog: (String) -> Unit = {},
     private val requestId: () -> String = { Uuid.random().toString() },
+    private val onSyncWarning: (String) -> Unit = {},
+    private val stopAckTimeoutMillis: Long = DEFAULT_STOP_ACK_TIMEOUT_MS,
 ) : LichVmAgent,
     LichVmAgentTransport {
     private val bufferedLogs = Channel<String>(Channel.UNLIMITED)
     private var debugJob: Job? = null
     private var session: LichVmSession? = null
     private var connectedSocket: LichVmSocket? = null
+    private var syncSettings = LichVmDb3SyncSettings()
+    private var syncHandler: LichVmDb3SyncHandler = LichVmDb3SyncHandler.NONE
+
+    override suspend fun configureSyncBack(
+        settings: LichVmDb3SyncSettings,
+        handler: LichVmDb3SyncHandler,
+    ) {
+        syncSettings = settings
+        syncHandler = handler
+    }
 
     override val socket: WarlockSocket
         get() = connectedSocket ?: throw LichVmAgentException()
@@ -494,6 +532,8 @@ internal class LichVmSocketAgent(
                         onLog(line)
                         bufferedLogs.trySend(line)
                     },
+                    onStopped = { outcome -> handleStopOutcome(outcome) },
+                    stopAckTimeoutMillis = stopAckTimeoutMillis,
                 )
         } catch (e: CancellationException) {
             currentCoroutineContext().ensureActive()
@@ -508,10 +548,85 @@ internal class LichVmSocketAgent(
     }
 
     override suspend fun close() {
+        teardown { socket -> socket.closeAndAwait() }
+    }
+
+    override suspend fun abort() {
+        teardown { socket -> socket.closeWithoutSyncAndAwait() }
+    }
+
+    private suspend fun teardown(closeSocket: suspend (LichVmSocket) -> Unit) {
         debugJob?.cancel()
+        debugJob = null
         bufferedLogs.close()
-        connectedSocket?.close()
+        val socket = connectedSocket
         connectedSocket = null
+        socket?.let { closeSocket(it) }
+    }
+
+    private suspend fun handleStopOutcome(outcome: LichVmStopResult) {
+        val settings = syncSettings
+        val path = settings.databasePath?.trim()?.takeIf { it.isNotEmpty() }
+        if (!settings.enabled || path == null) return
+        val activeSettings = settings.copy(databasePath = path)
+        when (outcome) {
+            is LichVmStopResult.Stopped -> {
+                // Only an explicit clean shutdown may replace local state; an abandoned attempt
+                // still stops the remote session but must leave the local database untouched.
+                if (!outcome.cleanShutdown) return
+                val payload = outcome.lichDb3Base64
+                if (payload == null) {
+                    warnSync("The remote Lich session did not return lich.db3; the local database was not changed.")
+                    return
+                }
+                when (val result = syncHandler.sync(activeSettings, payload)) {
+                    LichVmDb3SyncResult.Written,
+                    LichVmDb3SyncResult.Skipped,
+                    -> {
+                        Unit
+                    }
+
+                    is LichVmDb3SyncResult.Rejected -> {
+                        warnSync(
+                            "The remote lich.db3 was rejected: ${result.message}. The local lich.db3 was not changed.",
+                        )
+                    }
+
+                    is LichVmDb3SyncResult.Failed -> {
+                        warnSync(
+                            "The remote lich.db3 could not be saved: ${result.message}. The local lich.db3 was not changed.",
+                        )
+                    }
+                }
+            }
+
+            LichVmStopResult.TimedOut -> {
+                warnSync(
+                    "The remote Lich session did not acknowledge stop; changes to lich.db3 were not synchronized. " +
+                        "The local lich.db3 was not changed.",
+                )
+            }
+
+            LichVmStopResult.Disconnected -> {
+                warnSync(
+                    "The remote Lich session disconnected before lich.db3 could be synchronized. " +
+                        "The local lich.db3 was not changed.",
+                )
+            }
+        }
+    }
+
+    private fun warnSync(message: String) {
+        logger.w { message }
+        try {
+            onSyncWarning(message)
+        } catch (_: Exception) {
+        }
+    }
+
+    private companion object {
+        const val DEFAULT_STOP_ACK_TIMEOUT_MS = 10_000L
+        val logger = Logger.withTag("LichVmSocketAgent")
     }
 }
 

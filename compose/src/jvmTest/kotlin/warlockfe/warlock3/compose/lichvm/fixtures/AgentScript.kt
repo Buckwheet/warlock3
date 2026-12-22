@@ -14,7 +14,30 @@ internal data class AgentScript(
     val startupGate: CompletableDeferred<Unit>? = null,
     val startupError: String? = null,
     val runningEvents: List<AgentEvent> = emptyList(),
+    val stopResponse: StopResponse = StopResponse.Stopped(),
+    // Simulates an agent whose game session ends as soon as the client sends the game `quit`.
+    val exitOnGameQuit: Boolean = false,
 )
+
+internal sealed interface StopResponse {
+    /**
+     * Reply with a `stopped` control frame, optionally carrying a base64 `lich.db3`. Unless
+     * [echoRequestId] is false the reply echoes the client's stop request id; [requestId] is then
+     * sent verbatim. [gate] holds the reply until completed.
+     */
+    data class Stopped(
+        val lichDb3Base64: String? = null,
+        val requestId: String? = null,
+        val echoRequestId: Boolean = true,
+        val gate: CompletableDeferred<Unit>? = null,
+    ) : StopResponse
+
+    /** Keep the connection open without acknowledging `stop`. */
+    data object NoReply : StopResponse
+
+    /** Close the connection without acknowledging `stop`. */
+    data object CloseWithoutReply : StopResponse
+}
 
 internal sealed interface AgentEvent {
     /** A UTF-8 line on the agent's log channel (binary channel 1). */
@@ -37,6 +60,12 @@ internal sealed interface AgentEvent {
     data class Exit(
         val character: String? = null,
         val code: Int? = null,
+    ) : AgentEvent
+
+    /** A JSON `stopped` control frame, for testing unsolicited acknowledgements. */
+    data class Stopped(
+        val requestId: String? = null,
+        val lichDb3Base64: String? = null,
     ) : AgentEvent
 
     /** Closes the WebSocket abruptly at this point in the script. */

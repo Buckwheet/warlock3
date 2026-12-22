@@ -183,7 +183,32 @@ internal class FakeLichVmAgent(
                                         stops.incrementAndGet()
                                         stopReceived.complete(Unit)
                                         startupJob?.cancel()
-                                        return@coroutineScope
+                                        when (val response = script.stopResponse) {
+                                            is StopResponse.Stopped -> {
+                                                response.gate?.await()
+                                                sendText(
+                                                    sendMutex,
+                                                    FakeAgentWire.stopped(
+                                                        requestId =
+                                                            if (response.echoRequestId) {
+                                                                FakeAgentWire.requestId(control)
+                                                            } else {
+                                                                response.requestId
+                                                            },
+                                                        lichDb3Base64 = response.lichDb3Base64,
+                                                    ),
+                                                )
+                                                return@coroutineScope
+                                            }
+
+                                            StopResponse.NoReply -> {
+                                                continue
+                                            }
+
+                                            StopResponse.CloseWithoutReply -> {
+                                                return@coroutineScope
+                                            }
+                                        }
                                     }
 
                                     else -> {
@@ -221,6 +246,13 @@ internal class FakeLichVmAgent(
                                     else -> {
                                         receivedHistory += message
                                         received.send(message)
+                                        if (
+                                            script.exitOnGameQuit &&
+                                            message.channel == FakeAgentWire.GAME_CHANNEL &&
+                                            message.payload.decodeToString().trim() == "quit"
+                                        ) {
+                                            sendText(sendMutex, FakeAgentWire.exit())
+                                        }
                                     }
                                 }
                             }
@@ -292,6 +324,14 @@ internal class FakeLichVmAgent(
 
             is AgentEvent.Exit -> {
                 sendText(sendMutex, FakeAgentWire.exit(event.character, event.code))
+                true
+            }
+
+            is AgentEvent.Stopped -> {
+                sendText(
+                    sendMutex,
+                    FakeAgentWire.stopped(event.requestId, event.lichDb3Base64),
+                )
                 true
             }
 

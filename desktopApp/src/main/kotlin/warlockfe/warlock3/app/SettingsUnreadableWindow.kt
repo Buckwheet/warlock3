@@ -8,13 +8,16 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.rememberWindowState
 import co.touchlab.kermit.Logger
 import dev.nucleusframework.application.DecoratedWindow
+import dev.nucleusframework.application.LocalNucleusApplicationScope
 import dev.nucleusframework.application.nucleusApplication
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.jewel.foundation.theme.JewelTheme
@@ -45,34 +48,52 @@ internal fun reportUnreadableSettingsAndExit(
         WarlockDesktopTheme(isDark = isSystemInDarkTheme()) {
             // A top-level window rather than the WarlockAlertDialog used everywhere else: that one is
             // a dialog, owned by an application window, and here there is no such window.
-            DecoratedWindow(
-                onCloseRequest = ::exitApplication,
+            NoticeWindow(
                 title = "Warlock cannot start",
-                state = rememberWindowState(size = DpSize(520.dp, 280.dp)),
-                resizable = false,
-                icon = painterResource(Res.drawable.app_icon),
-            ) {
-                WarlockTitleBar { Text("Warlock cannot start") }
-                Column(
-                    modifier =
-                        Modifier
-                            .fillMaxSize()
-                            .background(JewelTheme.globalColors.panelBackground)
-                            .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    Text(
-                        text = problem.message,
-                        modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
-                    )
-                    WarlockButton(
-                        onClick = ::exitApplication,
-                        text = "Quit",
-                        modifier = Modifier.align(Alignment.End),
-                    )
-                }
-            }
+                text = problem.message,
+                buttonText = "Quit",
+                onDismiss = ::exitApplication,
+            )
         }
     }
     exitProcess(1)
+}
+
+@Suppress("ktlint:compose:modifier-missing-check")
+@Composable
+internal fun NoticeWindow(
+    title: String,
+    text: String,
+    buttonText: String,
+    onDismiss: () -> Unit,
+    size: DpSize = DpSize(520.dp, 280.dp),
+    icon: Painter = painterResource(Res.drawable.app_icon),
+) {
+    LocalNucleusApplicationScope.current.DecoratedWindow(
+        onCloseRequest = onDismiss,
+        title = title,
+        state = rememberWindowState(size = size),
+        resizable = false,
+        icon = icon,
+    ) {
+        WarlockTitleBar { Text(title) }
+        Column(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .background(JewelTheme.globalColors.panelBackground)
+                    .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Text(
+                text = text,
+                modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
+            )
+            WarlockButton(
+                onClick = onDismiss,
+                text = buttonText,
+                modifier = Modifier.align(Alignment.End),
+            )
+        }
+    }
 }

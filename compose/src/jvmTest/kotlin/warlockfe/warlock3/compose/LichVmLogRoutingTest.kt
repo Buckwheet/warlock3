@@ -193,6 +193,16 @@ class LichVmLogRoutingTest {
         while (isActive) {
             val frame = incoming.receiveCatching().getOrNull() ?: break
             clientFrames += frame.toString()
+            val stop =
+                frame is Frame.Text &&
+                    runCatching {
+                        Json
+                            .parseToJsonElement(frame.readText())
+                            .jsonObject["type"]
+                            ?.jsonPrimitive
+                            ?.content
+                    }.getOrNull() == "stop"
+            if (stop) send(Frame.Text("""{"type":"stopped"}"""))
         }
     }
 

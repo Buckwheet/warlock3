@@ -26,6 +26,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
@@ -51,6 +52,7 @@ import warlockfe.warlock3.core.client.WarlockClientFactory
 import warlockfe.warlock3.core.client.WarlockProxy
 import warlockfe.warlock3.core.client.WarlockSocket
 import warlockfe.warlock3.core.lichvm.LichVmApi
+import warlockfe.warlock3.core.lichvm.LichVmDb3SyncHandler
 import warlockfe.warlock3.core.lichvm.LichVmUploadPreparer
 import warlockfe.warlock3.core.mudmobile.MudMobileApi
 import warlockfe.warlock3.core.mudmobile.WarlockSettingsSync
@@ -134,6 +136,7 @@ class AppPlatform(
     val crashReporting: CrashReporting,
     val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     val lichVmUploadPreparer: LichVmUploadPreparer = LichVmUploadPreparer.NONE,
+    val lichVmDb3SyncHandler: LichVmDb3SyncHandler = LichVmDb3SyncHandler.NONE,
     val parentJob: Job? = null,
 )
 
@@ -153,6 +156,7 @@ class AppContainer private constructor(
     private val soundPlayer = platform.soundPlayer
     private val warlockProxyFactory = platform.warlockProxyFactory
     private val lichVmUploadPreparer = platform.lichVmUploadPreparer
+    private val lichVmDb3SyncHandler = platform.lichVmDb3SyncHandler
 
     /** Held here so the UI can reach it; see [AppPlatform.crashReporting]. */
     val crashReporting = platform.crashReporting
@@ -195,6 +199,17 @@ class AppContainer private constructor(
      * matter and never gets here: it stops the launch (see [SettingsUnreadableException]).
      */
     val settingsProblems = SettingsProblems(warlockDirs.configDir)
+
+    private val _lichVmSyncWarnings = MutableStateFlow<List<String>>(emptyList())
+    val lichVmSyncWarnings: StateFlow<List<String>> = _lichVmSyncWarnings.asStateFlow()
+
+    fun reportLichVmSyncWarning(message: String) {
+        _lichVmSyncWarnings.update { it + message }
+    }
+
+    fun dismissLichVmSyncWarning() {
+        _lichVmSyncWarnings.update { it.drop(1) }
+    }
 
     val variableRepository = VariableRepository(characterConfigStore)
     val characterRepository = CharacterRepository(clientConfigStore)
@@ -464,19 +479,22 @@ class AppContainer private constructor(
             apiForBaseUrl = ::createLichVmApi,
         )
 
+    internal fun createLichVmSocketAgent(): LichVmSocketAgent =
+        LichVmSocketAgent(
+            httpClient = { lazyLichVmHttpClientSlot.get() },
+            scope = externalScope,
+            onLog = { line -> lichVmLogger.d { line } },
+            onSyncWarning = ::reportLichVmSyncWarning,
+        )
+
     val lichVmConnectUseCase by lazy {
         LichVmConnectUseCase(
             api = lichVmSessionApi,
             settingsProvider = clientSettings::getLichVmSettings,
             uploadPreparer = lichVmUploadPreparer,
+            db3SyncHandler = lichVmDb3SyncHandler,
             authenticate = ::authenticateLichVmConnection,
-            createAgent = {
-                LichVmSocketAgent(
-                    httpClient = { lazyLichVmHttpClientSlot.get() },
-                    scope = externalScope,
-                    onLog = { line -> lichVmLogger.d { line } },
-                )
-            },
+            createAgent = ::createLichVmSocketAgent,
             createGame = { agent, reconnect, starter ->
                 createLichVmGameHandle(
                     agent = agent,

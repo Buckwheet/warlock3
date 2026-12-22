@@ -193,6 +193,50 @@ class LichVmProtocolTest {
             """{"type":"stop"}""",
             LichVmProtocol.STOP,
         )
+        assertEquals(
+            """{"type":"stop","request_id":"request-1"}""",
+            LichVmProtocol.encodeStop("request-1"),
+        )
+    }
+
+    @Test
+    fun stoppedDecodesOptionalDatabasePayload() {
+        val result =
+            LichVmProtocol.decodeControl(
+                """{"type":"stopped","request_id":"request-1","lich_db3_b64":"U1FMaXRlIGZvcm1hdCAzAA=="}""",
+            )
+
+        val stopped = assertIs<LichVmControl.Stopped>(result)
+
+        assertEquals("request-1", stopped.requestId)
+        assertEquals("U1FMaXRlIGZvcm1hdCAzAA==", stopped.lichDb3Base64)
+        assertFalse(stopped.toString().contains("U1FMaXRlIGZvcm1hdCAzAA=="))
+    }
+
+    @Test
+    fun stoppedWithoutOptionalFieldsDecodes() {
+        val result =
+            LichVmProtocol.decodeControl(
+                """{"type":"stopped"}""",
+            )
+
+        val stopped = assertIs<LichVmControl.Stopped>(result)
+
+        assertNull(stopped.requestId)
+        assertNull(stopped.lichDb3Base64)
+    }
+
+    @Test
+    fun stoppedWithOmittedDatabasePayloadDecodesNull() {
+        val result =
+            LichVmProtocol.decodeControl(
+                """{"type":"stopped","request_id":"request-2"}""",
+            )
+
+        val stopped = assertIs<LichVmControl.Stopped>(result)
+
+        assertEquals("request-2", stopped.requestId)
+        assertNull(stopped.lichDb3Base64)
     }
 
     @Test

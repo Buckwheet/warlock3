@@ -161,7 +161,17 @@ class LichVmSecretLoggingTest {
                             send(Frame.Binary(true, byteArrayOf(1) + rawStart.encodeToByteArray()))
                             send(Frame.Text("""{"type":"started","request_id":"${requestIdOf(rawStart)}"}"""))
                             while (isActive) {
-                                if (incoming.receiveCatching().getOrNull() == null) break
+                                val frame = incoming.receiveCatching().getOrNull() ?: break
+                                val stop =
+                                    frame is Frame.Text &&
+                                        runCatching {
+                                            Json
+                                                .parseToJsonElement(frame.readText())
+                                                .jsonObject["type"]
+                                                ?.jsonPrimitive
+                                                ?.content
+                                        }.getOrNull() == "stop"
+                                if (stop) send(Frame.Text("""{"type":"stopped"}"""))
                             }
                         }
                     }
@@ -277,7 +287,17 @@ class LichVmSecretLoggingTest {
                                 ),
                             )
                             while (isActive) {
-                                if (incoming.receiveCatching().getOrNull() == null) break
+                                val frame = incoming.receiveCatching().getOrNull() ?: break
+                                val stop =
+                                    frame is Frame.Text &&
+                                        runCatching {
+                                            Json
+                                                .parseToJsonElement(frame.readText())
+                                                .jsonObject["type"]
+                                                ?.jsonPrimitive
+                                                ?.content
+                                        }.getOrNull() == "stop"
+                                if (stop) send(Frame.Text("""{"type":"stopped"}"""))
                             }
                         }
                     }

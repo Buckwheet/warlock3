@@ -66,7 +66,13 @@ class GameViewModelFactory(
                     }
                 }
             val viewModel =
-                create(connection.client, connection.windowRegistry, reconnect, { gameState.commandBroadcast }) { stoppedScripts ->
+                create(
+                    client = connection.client,
+                    windowRegistry = connection.windowRegistry,
+                    reconnect = reconnect,
+                    remoteSession = connection.remote,
+                    commandBroadcast = { gameState.commandBroadcast },
+                ) { stoppedScripts ->
                     // By now the reconnect has put its game on screen, unless it failed to an error.
                     (gameState.screen as? GameScreen.ConnectedGameState)
                         ?.viewModel
@@ -105,6 +111,7 @@ class GameViewModelFactory(
         client: WarlockClient,
         windowRegistry: WindowRegistry,
         reconnect: (suspend () -> Unit)?,
+        remoteSession: Boolean,
         commandBroadcast: () -> CommandBroadcast?,
         onReconnectStoppedScripts: suspend (names: List<String>) -> Unit,
     ): GameViewModel =
@@ -129,6 +136,7 @@ class GameViewModelFactory(
                 reconnectAction = reconnect,
                 commandBroadcast = commandBroadcast,
                 onReconnectStoppedScripts = onReconnectStoppedScripts,
+                remoteSession = remoteSession,
             )
         }
 }

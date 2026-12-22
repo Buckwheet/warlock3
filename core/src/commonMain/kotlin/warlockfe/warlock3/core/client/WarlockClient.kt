@@ -108,4 +108,12 @@ interface WarlockClient {
     fun setMaxTypeAhead(value: Int)
 
     fun close()
+
+    /**
+     * Closes the client and waits for any transport-level shutdown handshake, such as a bounded stop
+     * exchange that flushes remote state. Defaults to [close].
+     */
+    suspend fun closeAndAwait() {
+        close()
+    }
 }
