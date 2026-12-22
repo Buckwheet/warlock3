@@ -31,4 +31,15 @@ class LichVmSessionApiAdapterTest {
             val settings = LichVmSettings(baseUrl = "http://lich.example.com", controlToken = "control-token")
             assertFailsWith<LichVmConfigurationException> { adapter().createSession(settings) }
         }
+
+    @Test
+    fun hostlessUrlWithPortFailsBeforeCreatingAnApi() =
+        runTest {
+            assertFailsWith<LichVmConfigurationException> {
+                adapter().createSession(LichVmSettings(baseUrl = "http://:8080", controlToken = "control-token"))
+            }
+            assertFailsWith<LichVmConfigurationException> {
+                adapter().createSession(LichVmSettings(baseUrl = "https://:8443", controlToken = "control-token"))
+            }
+        }
 }

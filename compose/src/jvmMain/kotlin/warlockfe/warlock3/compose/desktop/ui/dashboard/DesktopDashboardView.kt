@@ -355,7 +355,7 @@ private fun ConnectionListPane(
         Text("Saved connections", fontWeight = FontWeight.SemiBold)
         MultiLaunchRow(
             ticked = viewModel.multiLaunch.tickedCount(connections),
-            busy = viewModel.busy,
+            busy = viewModel.busy || viewModel.mudMobileConnecting,
             hasTabs = hasTabGroup(viewModel.multiLaunchTabs),
             onLaunch = { viewModel.launchSelected(connections) },
             onClear = { viewModel.multiLaunch.clear() },
@@ -450,7 +450,7 @@ private fun ConnectionRow(
     val stripeColor = if (connection.mudMobile) MudMobileAccent else JewelTheme.globalColors.borders.normal
 
     fun login() {
-        if (viewModel.busy) return
+        if (viewModel.busy || viewModel.mudMobileConnecting) return
         // A play.net connection logs in with its account's saved password; prompt to set one when
         // it's missing (both MUD Mobile and play.net logins need it) instead of attempting a doomed
         // login. A telnet MUD asks for its own.
@@ -488,7 +488,11 @@ private fun ConnectionRow(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                WarlockButton(onClick = { login() }, text = "Login", enabled = !viewModel.busy)
+                WarlockButton(
+                    onClick = { login() },
+                    text = "Login",
+                    enabled = !viewModel.busy && !viewModel.mudMobileConnecting,
+                )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(connection.name, fontSize = 16.sp)
                     connectionSubline(connection)?.let {

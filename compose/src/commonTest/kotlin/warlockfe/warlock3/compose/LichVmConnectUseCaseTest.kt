@@ -642,6 +642,16 @@ class LichVmConnectUseCaseTest {
             assertIs<GameConnectResult.Failure>(reconnects.last().invoke())
             assertEquals(2, creates)
             assertEquals(2, logins)
+
+            currentSettings = LichVmSettings(baseUrl = "http://:8080", controlToken = "new-control-token")
+            assertIs<GameConnectResult.Failure>(reconnects.last().invoke())
+            assertEquals(2, creates)
+            assertEquals(2, logins)
+
+            currentSettings = LichVmSettings(baseUrl = "https://:8443", controlToken = "new-control-token")
+            assertIs<GameConnectResult.Failure>(reconnects.last().invoke())
+            assertEquals(2, creates)
+            assertEquals(2, logins)
         }
 
     private class Fixture {

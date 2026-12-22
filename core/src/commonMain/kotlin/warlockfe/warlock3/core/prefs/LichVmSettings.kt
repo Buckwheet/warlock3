@@ -38,7 +38,8 @@ fun normalizeLichVmBaseUrl(raw: String): Result<String> {
         return Result.failure(IllegalArgumentException("Enter a valid https:// control-plane URL."))
     }
     val remainder = trimmed.substringAfter("://")
-    if (remainder.isEmpty() || remainder.startsWith("/")) {
+    val authority = remainder.substringBefore('/').substringBefore('?').substringBefore('#')
+    if (!authorityHasHost(authority)) {
         return Result.failure(IllegalArgumentException("The control-plane URL must include a host name."))
     }
     val parsed =
@@ -58,7 +59,6 @@ fun normalizeLichVmBaseUrl(raw: String): Result<String> {
     if (host.isBlank()) {
         return Result.failure(IllegalArgumentException("The control-plane URL must include a host name."))
     }
-    val authority = remainder.substringBefore('/').substringBefore('?').substringBefore('#')
     if (
         parsed.user?.isNotEmpty() == true ||
         parsed.password?.isNotEmpty() == true ||
@@ -113,10 +113,27 @@ fun validateLichVmSettings(settings: LichVmSettings): Result<LichVmSettings> {
 internal fun deploymentOriginOrNull(raw: String): String? {
     val trimmed = raw.trim()
     if (!URL_SCHEME.containsMatchIn(trimmed)) return null
+    val authority =
+        trimmed
+            .substringAfter("://")
+            .substringBefore('/')
+            .substringBefore('?')
+            .substringBefore('#')
+    if (!authorityHasHost(authority)) return null
     val parsed = runCatching { Url(trimmed) }.getOrNull() ?: return null
     val host = parsed.host.lowercase()
     if (host.isBlank()) return null
     return "${parsed.protocol.name.lowercase()}://$host:${parsed.port}"
+}
+
+private fun authorityHasHost(authority: String): Boolean {
+    val hostSegment = authority.substringAfterLast('@')
+    if (hostSegment.isEmpty()) return false
+    if (hostSegment.startsWith("[")) {
+        val closeBracket = hostSegment.indexOf(']')
+        return closeBracket > 1
+    }
+    return hostSegment.substringBefore(':').isNotEmpty()
 }
 
 private fun isLoopbackHost(host: String): Boolean {

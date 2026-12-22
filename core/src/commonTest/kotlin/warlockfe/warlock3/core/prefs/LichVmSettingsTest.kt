@@ -97,6 +97,11 @@ class LichVmSettingsTest {
     fun rejectsUrlWithoutHost() {
         assertTrue(normalizeLichVmBaseUrl("https://").isFailure)
         assertTrue(normalizeLichVmBaseUrl("https:///path").isFailure)
+        assertTrue(normalizeLichVmBaseUrl("https://:8443").isFailure)
+        assertTrue(normalizeLichVmBaseUrl("http://:8080").isFailure)
+        assertTrue(normalizeLichVmBaseUrl("https://:8443/api").isFailure)
+        assertTrue(normalizeLichVmBaseUrl("https://[]:8443").isFailure)
+        assertTrue(normalizeLichVmBaseUrl("https://user@:8443").isFailure)
     }
 
     @Test
@@ -134,5 +139,7 @@ class LichVmSettingsTest {
             deploymentOriginOrNull("https://one.example.com") !=
                 deploymentOriginOrNull("https://two.example.com"),
         )
+        assertEquals(null, deploymentOriginOrNull("https://:8443"))
+        assertEquals(null, deploymentOriginOrNull("http://:8080"))
     }
 }

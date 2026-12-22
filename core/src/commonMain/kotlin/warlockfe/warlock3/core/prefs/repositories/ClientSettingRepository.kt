@@ -183,22 +183,30 @@ class ClientSettingRepository(
      * Validates and stores the URL and token together in one update. Clearing the URL clears its
      * bound token, and an unchanged token from another origin (or with no bound origin) is not
      * carried over: the returned settings then have a blank token until one is entered.
+     *
+     * When [previousSettings] is provided (the settings loaded into a UI draft), origin changes
+     * and token edits are evaluated against that draft's baseline rather than whatever another
+     * window may have saved in the meantime.
      */
-    suspend fun saveLichVmSettings(settings: LichVmSettings): Result<LichVmSettings> {
+    suspend fun saveLichVmSettings(
+        settings: LichVmSettings,
+        previousSettings: LichVmSettings? = null,
+    ): Result<LichVmSettings> {
         val target = validateLichVmSettings(settings).getOrElse { return Result.failure(it) }
 
         var persisted = target
         clientConfigStore.mutateClient { current ->
             val newUrl = target.baseUrl.ifBlank { null }
             val requestedToken = target.controlToken.ifBlank { null }
-            val previousOrigin =
-                current.lichVmBaseUrl?.let { deploymentOriginOrNull(it) ?: it.trim().lowercase() }
-            val newOrigin = newUrl?.let { deploymentOriginOrNull(it) ?: it.trim().lowercase() }
+            val baselineUrl = (previousSettings?.baseUrl ?: current.lichVmBaseUrl)?.trim()?.ifBlank { null }
+            val baselineToken = (previousSettings?.controlToken ?: current.lichVmControlToken)?.trim()?.ifBlank { null }
+            val baselineOrigin = baselineUrl?.let { deploymentOriginOrNull(it) ?: it.lowercase() }
+            val newOrigin = newUrl?.let { deploymentOriginOrNull(it) ?: it.lowercase() }
             val effectiveToken =
                 when {
                     newUrl == null || requestedToken == null -> null
-                    requestedToken != current.lichVmControlToken -> requestedToken
-                    previousOrigin != null && previousOrigin == newOrigin -> requestedToken
+                    requestedToken != baselineToken -> requestedToken
+                    baselineOrigin != null && baselineOrigin == newOrigin -> requestedToken
                     else -> null
                 }
             persisted = LichVmSettings(newUrl.orEmpty(), effectiveToken.orEmpty())

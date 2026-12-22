@@ -1,9 +1,13 @@
 package warlockfe.warlock3.compose.ui.dashboard
 
+import io.ktor.client.HttpClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -23,13 +27,19 @@ import warlockfe.warlock3.compose.LichVmConnectUseCase
 import warlockfe.warlock3.compose.LichVmLoginException
 import warlockfe.warlock3.compose.LichVmSession
 import warlockfe.warlock3.compose.LichVmSessionApi
+import warlockfe.warlock3.compose.MudMobileConnectUseCase
 import warlockfe.warlock3.compose.ReplaySocket
 import warlockfe.warlock3.compose.deleteTestDir
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.testAppContainer
+import warlockfe.warlock3.core.mudmobile.MudMobileApi
 import warlockfe.warlock3.core.prefs.LichVmSettings
+import warlockfe.warlock3.core.sge.AutoConnectResult
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
+import warlockfe.warlock3.core.sge.SgeClient
+import warlockfe.warlock3.core.sge.SgeClientFactory
+import warlockfe.warlock3.core.sge.SgeEvent
 import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.sge.StoredConnection
 import java.nio.file.Files
@@ -121,6 +131,8 @@ class LichVmDashboardTest {
         container: AppContainer,
         lichVm: LichVmConnectUseCase,
         configureLichVm: Boolean = true,
+        mudMobileApi: MudMobileApi = container.mudMobileApi,
+        mudMobileConnect: MudMobileConnectUseCase = container.mudMobileConnectUseCase,
     ): DashboardViewModel {
         val sgeSettings = SgeSettings(host = "127.0.0.1", port = 1, certificate = ByteArray(0), secure = false)
         if (configureLichVm) {
@@ -139,8 +151,8 @@ class LichVmDashboardTest {
             tabStarter = { tab -> container.gameViewModelFactory.starter(tab) },
             clientSettingRepository = container.clientSettings,
             accountRepository = container.accountRepository,
-            mudMobileApi = container.mudMobileApi,
-            mudMobileConnect = container.mudMobileConnectUseCase,
+            mudMobileApi = mudMobileApi,
+            mudMobileConnect = mudMobileConnect,
             mudMobileDiscover = container.mudMobileDiscoverUseCase,
             warlockSettingsSync = container.warlockSettingsSync,
             connectToTelnet = container.connectToTelnetUseCase,
@@ -750,5 +762,244 @@ class LichVmDashboardTest {
             assertNull(viewModel.connectError)
             assertTrue(api.created.isEmpty())
             assertEquals(GameScreen.Dashboard, gameState.screen)
+        }
+
+    @Test
+    fun hostlessControlPlaneUrlWithPortDoesNotProvision() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
+            val gameState = GameState(startupConnection = null)
+            val api = RecordingApi()
+            var logins = 0
+            val lichVm =
+                useCase(
+                    api = api,
+                    authenticate = { _, _, _ ->
+                        logins++
+                        listOf("GAME=GS3", "KEY=fake-key")
+                    },
+                    createAgent = { RecordingAgent() },
+                    createGame = { _, _, _ -> error("should not create a game") },
+                )
+            val viewModel = dashboard(gameState, container, lichVm)
+            container.clientSettings.putLichVmBaseUrl("http://:8080")
+
+            viewModel.connect(connection())
+            awaitUntil { viewModel.connectError != null }
+
+            assertNotNull(viewModel.connectError)
+            assertEquals(0, logins)
+            assertTrue(api.created.isEmpty())
+            assertFalse(viewModel.busy)
+        }
+
+    private fun mudMobileHarness(
+        container: AppContainer,
+        dispatcher: kotlinx.coroutines.CoroutineDispatcher,
+        onAutoConnect: suspend () -> AutoConnectResult,
+    ): Triple<HttpClient, MudMobileApi, MudMobileConnectUseCase> {
+        val httpClient = HttpClient()
+        val mudMobileApi = MudMobileApi(httpClient, baseUrl = "http://127.0.0.1:1")
+        val mudMobileConnect =
+            MudMobileConnectUseCase(
+                api = mudMobileApi,
+                httpClient = httpClient,
+                sgeClientFactory =
+                    object : SgeClientFactory {
+                        override fun create(): SgeClient =
+                            object : SgeClient {
+                                override val eventFlow: SharedFlow<SgeEvent> = MutableSharedFlow()
+
+                                override suspend fun connect(settings: SgeSettings): Boolean = true
+
+                                override suspend fun login(
+                                    username: String,
+                                    password: String,
+                                ) = Unit
+
+                                override suspend fun requestGameList() = Unit
+
+                                override suspend fun requestCharacterList() = Unit
+
+                                override suspend fun selectGame(gameCode: String) = Unit
+
+                                override suspend fun selectCharacter(characterCode: String) = Unit
+
+                                override suspend fun autoConnect(
+                                    settings: SgeSettings,
+                                    connection: StoredConnection,
+                                ): AutoConnectResult = onAutoConnect()
+
+                                override fun close() = Unit
+                            }
+                    },
+                warlockClientFactory = container.warlockClientFactory,
+                windowRegistryFactory = container.windowRegistryFactory,
+                ioDispatcher = dispatcher,
+            )
+        return Triple(httpClient, mudMobileApi, mudMobileConnect)
+    }
+
+    @Test
+    fun microVmDoesNotStartWhileMudMobileIsConnectingAndCancelStillReachesMudMobile() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val container = testAppContainer(dir, dispatcher)
+            val gameState = GameState(startupConnection = null)
+            val api = RecordingApi()
+            var lichVmLogins = 0
+            val lichVm =
+                useCase(
+                    api = api,
+                    authenticate = { _, _, _ ->
+                        lichVmLogins++
+                        listOf("GAME=GS3", "KEY=fake-key")
+                    },
+                    createAgent = { RecordingAgent() },
+                    createGame = { _, _, _ -> error("should not create a game") },
+                )
+            val mudMobileEntered = CompletableDeferred<Unit>()
+            var mudMobileCancelled = false
+            val (mockHttpClient, mudMobileApi, mudMobileConnect) =
+                mudMobileHarness(container, dispatcher) {
+                    mudMobileEntered.complete(Unit)
+                    try {
+                        awaitCancellation()
+                    } catch (e: CancellationException) {
+                        mudMobileCancelled = true
+                        throw e
+                    }
+                }
+            try {
+                val viewModel =
+                    dashboard(
+                        gameState = gameState,
+                        container = container,
+                        lichVm = lichVm,
+                        mudMobileApi = mudMobileApi,
+                        mudMobileConnect = mudMobileConnect,
+                    )
+                runCurrent()
+                container.clientSettings.putMudMobileToken("mud-mobile-token")
+
+                val mudMobileConnection =
+                    StoredConnection(
+                        id = "mm:test",
+                        name = "MUD Mobile Test",
+                        username = "acct",
+                        password = "pw",
+                        character = "TestCharacter",
+                        code = "GS3",
+                        proxySettings = ConnectionProxySettings.NONE,
+                        mudMobile = true,
+                    )
+
+                viewModel.connect(mudMobileConnection)
+                awaitUntil(advanceTime = false) { mudMobileEntered.isCompleted }
+                assertTrue(viewModel.mudMobileConnecting)
+
+                // Attempting MicroVM while MUD Mobile is connecting must be ignored without
+                // starting MicroVM or breaking MUD Mobile cancellation.
+                viewModel.connect(connection())
+                runCurrent()
+
+                assertFalse(viewModel.busy)
+                assertTrue(viewModel.mudMobileConnecting)
+                assertEquals(0, lichVmLogins)
+                assertTrue(api.created.isEmpty())
+                assertNull(viewModel.connectError)
+
+                viewModel.cancelMudMobileConnect()
+                awaitUntil { !viewModel.mudMobileConnecting }
+
+                assertTrue(mudMobileCancelled)
+                assertFalse(viewModel.busy)
+                assertNull(viewModel.connectError)
+            } finally {
+                mockHttpClient.close()
+            }
+        }
+
+    @Test
+    fun mudMobileDoesNotStartWhileMicroVmIsConnectingAndCancelStillReachesMicroVm() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val container = testAppContainer(dir, dispatcher)
+            val gameState = GameState(startupConnection = null)
+            val api = RecordingApi()
+            val agentEntered = CompletableDeferred<Unit>()
+            val agent =
+                RecordingAgent(
+                    onConnect = {
+                        agentEntered.complete(Unit)
+                        awaitCancellation()
+                    },
+                )
+            val lichVm =
+                useCase(
+                    api = api,
+                    authenticate = { _, _, _ -> listOf("GAME=GS3", "KEY=fake-key") },
+                    createAgent = { agent },
+                    createGame = { _, _, _ -> error("should not create a game") },
+                )
+            var mudMobileSgeCalls = 0
+            val (mockHttpClient, mudMobileApi, mudMobileConnect) =
+                mudMobileHarness(container, dispatcher) {
+                    mudMobileSgeCalls++
+                    AutoConnectResult.Failure("should not run")
+                }
+            try {
+                val viewModel =
+                    dashboard(
+                        gameState = gameState,
+                        container = container,
+                        lichVm = lichVm,
+                        mudMobileApi = mudMobileApi,
+                        mudMobileConnect = mudMobileConnect,
+                    )
+                runCurrent()
+                container.clientSettings.putMudMobileToken("mud-mobile-token")
+
+                viewModel.connect(connection())
+                awaitUntil(advanceTime = false) { agentEntered.isCompleted }
+                assertTrue(viewModel.busy)
+                assertEquals(listOf("session-1"), api.created)
+
+                val mudMobileConnection =
+                    StoredConnection(
+                        id = "mm:test",
+                        name = "MUD Mobile Test",
+                        username = "acct",
+                        password = "pw",
+                        character = "TestCharacter",
+                        code = "GS3",
+                        proxySettings = ConnectionProxySettings.NONE,
+                        mudMobile = true,
+                    )
+
+                // Neither connect() nor direct connectMudMobile() may start or cancel MicroVM.
+                viewModel.connect(mudMobileConnection)
+                viewModel.connectMudMobile(mudMobileConnection, "pw")
+                runCurrent()
+
+                assertFalse(viewModel.mudMobileConnecting)
+                assertEquals(0, mudMobileSgeCalls)
+                assertTrue(viewModel.busy)
+                assertTrue(api.deleted.isEmpty())
+                assertFalse(agent.closed)
+
+                viewModel.cancelConnect()
+                awaitUntil { !viewModel.busy }
+
+                assertEquals(listOf("session-1"), api.deleted)
+                assertTrue(agent.closed)
+                assertNull(viewModel.connectError)
+                assertEquals(GameScreen.Dashboard, gameState.screen)
+            } finally {
+                mockHttpClient.close()
+            }
         }
 }

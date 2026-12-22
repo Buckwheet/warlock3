@@ -166,4 +166,72 @@ class LichVmSettingsViewModelTest {
                 container.clientSettings.getLichVmSettings(),
             )
         }
+
+    @Test
+    fun hostlessUrlWithPortShowsErrorAndDoesNotPersist() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
+            container.clientSettings.saveLichVmSettings(
+                LichVmSettings("https://lich.example.com", "saved-control-token"),
+            )
+            val viewModel = viewModel(container)
+            viewModel.lichVmBaseUrlState.setTextAndPlaceCursorAtEnd("http://:8080")
+            viewModel.lichVmControlTokenState.setTextAndPlaceCursorAtEnd("other-token")
+
+            viewModel.saveLichVmSettings()
+            advanceUntilIdle()
+
+            assertNotNull(viewModel.lichVmError)
+            assertFalse(viewModel.lichVmSaved)
+            assertEquals(
+                LichVmSettings("https://lich.example.com", "saved-control-token"),
+                container.clientSettings.getLichVmSettings(),
+            )
+        }
+
+    @Test
+    fun twoSettingsDraftsDoNotSendOldTokenToNewOriginAfterRotation() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
+            container.clientSettings.saveLichVmSettings(
+                LichVmSettings("https://one.example.com", "old-control-token"),
+            )
+
+            val firstWindow = viewModel(container)
+            val secondWindow = viewModel(container)
+
+            firstWindow.lichVmControlTokenState.setTextAndPlaceCursorAtEnd("rotated-control-token")
+            firstWindow.saveLichVmSettings()
+            advanceUntilIdle()
+
+            assertNull(firstWindow.lichVmError)
+            assertTrue(firstWindow.lichVmSaved)
+            assertEquals("rotated-control-token", container.clientSettings.getLichVmSettings().controlToken)
+
+            // Second window still holds the old masked token; changing only the URL must clear it.
+            secondWindow.lichVmBaseUrlState.setTextAndPlaceCursorAtEnd("https://two.example.com")
+            secondWindow.saveLichVmSettings()
+            advanceUntilIdle()
+
+            assertNotNull(secondWindow.lichVmError)
+            assertFalse(secondWindow.lichVmSaved)
+            assertEquals("", secondWindow.lichVmControlTokenState.text.toString())
+            assertEquals(
+                LichVmSettings("https://two.example.com", ""),
+                container.clientSettings.getLichVmSettings(),
+            )
+
+            secondWindow.lichVmControlTokenState.setTextAndPlaceCursorAtEnd("two-control-token")
+            secondWindow.saveLichVmSettings()
+            advanceUntilIdle()
+
+            assertNull(secondWindow.lichVmError)
+            assertTrue(secondWindow.lichVmSaved)
+            assertEquals(
+                LichVmSettings("https://two.example.com", "two-control-token"),
+                container.clientSettings.getLichVmSettings(),
+            )
+        }
 }

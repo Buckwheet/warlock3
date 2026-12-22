@@ -140,9 +140,9 @@ fun DashboardView(
                     modifier = Modifier.weight(1f),
                     connections = connections,
                     mudMobileConnected = mudMobileConnected,
-                    loginEnabled = !viewModel.busy,
+                    loginEnabled = !viewModel.busy && !viewModel.mudMobileConnecting,
                     onLogin = { connection ->
-                        if (!viewModel.busy) {
+                        if (!viewModel.busy && !viewModel.mudMobileConnecting) {
                             // Prompt to set the account password when none is saved, rather than attempting
                             // a doomed empty-password login. A telnet MUD asks for its own.
                             if (connection.needsPasswordPrompt()) {

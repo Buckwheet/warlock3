@@ -86,8 +86,11 @@ class GeneralSettingsViewModel(
     var lichVmSaving by mutableStateOf(false)
         private set
 
+    private var lichVmLoadedSettings: LichVmSettings = LichVmSettings()
+
     init {
         val settings = clientSettingRepository.getLichVmSettings()
+        lichVmLoadedSettings = settings
         lichVmBaseUrlState.setTextAndPlaceCursorAtEnd(settings.baseUrl)
         lichVmControlTokenState.setTextAndPlaceCursorAtEnd(settings.controlToken)
     }
@@ -225,6 +228,7 @@ class GeneralSettingsViewModel(
         lichVmSaved = false
         viewModelScope.launch {
             try {
+                val initial = lichVmLoadedSettings
                 val requested =
                     LichVmSettings(
                         baseUrl = lichVmBaseUrlState.text.toString(),
@@ -232,8 +236,9 @@ class GeneralSettingsViewModel(
                     )
                 val requestedToken = requested.controlToken.trim()
                 clientSettingRepository
-                    .saveLichVmSettings(requested)
+                    .saveLichVmSettings(requested, previousSettings = initial)
                     .onSuccess { saved ->
+                        lichVmLoadedSettings = saved
                         lichVmBaseUrlState.setTextAndPlaceCursorAtEnd(saved.baseUrl)
                         if (saved.controlToken.isEmpty() && lichVmControlTokenState.text.isNotEmpty()) {
                             lichVmControlTokenState.clearText()

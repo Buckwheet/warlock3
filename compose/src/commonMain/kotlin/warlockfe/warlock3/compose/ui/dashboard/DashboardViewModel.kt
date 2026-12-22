@@ -125,6 +125,8 @@ class DashboardViewModel(
 
     private var mudMobileSessionId: String? = null
 
+    private var mudMobileConnectJob: Job? = null
+
     // Saved play.net accounts, used to pre-fill passwords and offer an account dropdown in the
     // MUD Mobile dialogs.
     var savedAccounts: List<AccountEntity> by mutableStateOf(emptyList())
@@ -227,7 +229,7 @@ class DashboardViewModel(
         status: String,
         block: suspend () -> Unit,
     ) {
-        if (busy) return
+        if (busy || mudMobileConnecting) return
         val generation = ++connectGeneration
         busy = true
         connectError = null
@@ -303,6 +305,7 @@ class DashboardViewModel(
     }
 
     fun connect(connection: StoredConnection) {
+        if (busy || mudMobileConnecting) return
         connectionModeConflict(connection)?.let {
             connectError = it
             return
@@ -347,6 +350,7 @@ class DashboardViewModel(
     }
 
     fun cancelConnect() {
+        if (!busy) return
         connectJob?.cancel()
         connectJob = null
         message = null
@@ -388,7 +392,7 @@ class DashboardViewModel(
      * and keeps the ticks in that case. A connection that connects drops its tick when the batch ends; the rest keep theirs.
      */
     internal fun launchSelected(ordered: List<StoredConnection>) {
-        if (busy) return
+        if (busy || mudMobileConnecting) return
         val tabs = gameState.multiLaunchTabs ?: return
         val plan = planMultiLaunch(ordered, multiLaunch.selectedIds, tabs.alreadyConnected())
         val dial =
@@ -402,7 +406,7 @@ class DashboardViewModel(
     private fun connectLichVm(connection: StoredConnection) {
         // A billable session attempt owns the connect until its cleanup finishes; a repeated
         // click must not cancel it and start another.
-        if (busy) return
+        if (busy || mudMobileConnecting) return
         val settings =
             validateLichVmSettings(clientSettingRepository.getLichVmSettings())
                 .getOrElse { error ->
@@ -642,15 +646,14 @@ class DashboardViewModel(
         connection: StoredConnection,
         password: String,
     ) {
-        if (mudMobileConnecting) return
+        if (busy || mudMobileConnecting) return
         mudMobileConnecting = true
         mudMobileConnectStatus = "Starting..."
         mudMobileMessage = null
         connectError = null
         mudMobileSessionId = null
-        connectJob?.cancel()
-        connectJob =
-            viewModelScope.launch {
+        val job =
+            viewModelScope.launch(start = CoroutineStart.LAZY) {
                 try {
                     // Remember this as the last launched connection (for auto-connect-on-startup).
                     clientSettingRepository.putLastConnectionId(connection.id)
@@ -683,12 +686,17 @@ class DashboardViewModel(
                     ensureActive()
                     logger.e(e) { "Error connecting to MUD Mobile" }
                     connectError = "Error: ${e.message}"
-                } finally {
-                    connectJob = null
-                    mudMobileConnecting = false
-                    mudMobileConnectStatus = null
                 }
             }
+        mudMobileConnectJob = job
+        job.invokeOnCompletion {
+            if (mudMobileConnectJob === job) {
+                mudMobileConnectJob = null
+                mudMobileConnecting = false
+                mudMobileConnectStatus = null
+            }
+        }
+        job.start()
     }
 
     /** Acknowledge a failed connect attempt, closing its dialog. */
@@ -698,8 +706,9 @@ class DashboardViewModel(
 
     /** Cancel an in-progress MUD Mobile connect and tear down the half-created session. */
     fun cancelMudMobileConnect() {
-        connectJob?.cancel()
-        connectJob = null
+        if (!mudMobileConnecting) return
+        mudMobileConnectJob?.cancel()
+        mudMobileConnectJob = null
         mudMobileConnecting = false
         mudMobileConnectStatus = null
         val sessionId = mudMobileSessionId

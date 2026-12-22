@@ -176,6 +176,46 @@ class LichVmSettingsConfigTest {
         }
 
     @Test
+    fun hostlessUrlWithPortIsRejectedWithoutChangingStoredSettings() =
+        runBlocking {
+            val repo = repository(store())
+            repo.saveLichVmSettings(LichVmSettings("https://lich.example.com", "secret-control-token")).getOrThrow()
+
+            assertTrue(repo.saveLichVmSettings(LichVmSettings("https://:8443", "other-token")).isFailure)
+            assertTrue(repo.saveLichVmSettings(LichVmSettings("http://:8080", "other-token")).isFailure)
+            assertEquals(
+                LichVmSettings("https://lich.example.com", "secret-control-token"),
+                repository(store()).getLichVmSettings(),
+            )
+        }
+
+    @Test
+    fun staleDraftChangingOnlyUrlAfterTokenRotationClearsToken() =
+        runBlocking {
+            val repo = repository(store())
+            repo.saveLichVmSettings(LichVmSettings("https://one.example.com", "old-token")).getOrThrow()
+
+            val firstDraft = repo.getLichVmSettings()
+            val secondDraft = repo.getLichVmSettings()
+
+            repo
+                .saveLichVmSettings(
+                    settings = LichVmSettings("https://one.example.com", "rotated-token"),
+                    previousSettings = firstDraft,
+                ).getOrThrow()
+
+            val saved =
+                repo
+                    .saveLichVmSettings(
+                        settings = LichVmSettings("https://two.example.com", secondDraft.controlToken),
+                        previousSettings = secondDraft,
+                    ).getOrThrow()
+
+            assertEquals(LichVmSettings("https://two.example.com", ""), saved)
+            assertEquals(LichVmSettings("https://two.example.com", ""), repository(store()).getLichVmSettings())
+        }
+
+    @Test
     fun clientConfigStringRedactsTokensAndDeploymentUrl() {
         val config =
             ClientConfig(
