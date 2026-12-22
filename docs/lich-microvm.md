@@ -18,7 +18,7 @@ core files, and a map database; a local Lich installation is not required.
 - A Warlock 3 build with Lich MicroVM mode (see [Platform availability](#platform-availability)).
 - An internet connection.
 - A control-plane URL and API token from your service operator.
-- A saved Simutronics (play.net) connection and an eligible character.
+- A Simutronics (play.net) account and an eligible character (saved as a connection in Step 3 if you do not already have one).
 
 ## Setup
 
@@ -70,24 +70,61 @@ The scripts path must be a directory; the database path is the
 of the same unsaved draft as the URL and token: they take effect only
 after you select **Save Lich MicroVM settings**.
 
-Only selected files are read, and only when a connection starts. Symlinks
-and special files are skipped when building the scripts archive. Missing, blank, or empty paths are skipped without
-an error; other problems (not a directory, unreadable files, invalid or
-oversized database, unsafe archive paths) stop the connection before
-login or session creation.
+Before choosing a scripts directory, note that selecting a directory
+authorizes uploading **every regular file and subdirectory beneath it**
+(including files in nested subdirectories, not just top-level `.lic`
+files). Symlinks (including a symlinked root directory) and special
+files are skipped without following them. Selecting a database path
+reads only that single `lich.db3` file. Files are read only when a
+connection starts, not when browsing or saving settings.
+
+Only choose files and directories you intend to send to the service;
+scripts, unrelated files inside the chosen scripts directory, and
+`lich.db3` may contain personal settings or credentials.
+
+What happens for absent or invalid inputs when connecting:
+
+- **Skipped without error:** blank paths, missing (nonexistent) paths
+  for either scripts or `lich.db3`, a symlinked scripts root directory,
+  or an empty scripts directory (including one with only symlinks or
+  special files).
+- **Stops the connection before SGE login or session creation:**
+  - **Scripts:** a path that points to a file instead of a directory,
+    unreadable files, unsafe archive paths, or exceeding the
+    5,000-entry or 16 MiB expanded-size limits.
+  - **`lich.db3`:** an existing file that is empty (0 bytes) or lacks
+    the `SQLite format 3` header (rejected with
+    `The configured lich.db3 is not a valid SQLite database.`), a
+    directory or symlink instead of a regular file, an unreadable file,
+    or a file larger than 8 MiB.
 
 Upload limits: 5,000 entries and 16 MiB expanded for scripts, and 8 MiB
 for a valid SQLite `lich.db3`.
 
-Only choose files you intend to send to the service. Scripts and
-`lich.db3` may contain personal settings or credentials.
-
 ### 3. Enable it on a connection
 
-In the dashboard, choose **Edit** from the saved connection's **⋯**
-overflow menu to open its settings dialog. Check **Connect via Lich
-MicroVM**, press **OK** to save, then use that connection's **Login**
-action to start it. The dashboard row then shows `code · Lich MicroVM`.
+If you are on a fresh install (no saved connections yet):
+
+1. Choose **Create a connection** on the welcome screen (if you already
+   have other saved connections, choose **Create a new connection**).
+2. Sign in with your Simutronics account, select a game, and select a
+   character.
+3. Selecting a character saves the connection row and immediately
+   attempts a direct game connection (the wizard does not expose the
+   Lich MicroVM option).
+4. Return to the dashboard so you can edit the saved row:
+   - If the direct game connection succeeds, select **Dashboard** in
+     the title bar on Desktop, or open the top-bar menu on Mobile and
+     select **Go to dashboard**.
+   - If the direct connection attempt fails, select **OK** on the error
+     screen. Warlock returns to the new-connection wizard instead of
+     the dashboard; select **Cancel** there to go back to the dashboard.
+
+Once you have a saved Simutronics connection in the dashboard, open its
+overflow menu (**⋯** on Desktop, **⋮** on Mobile) and choose **Edit**
+to open its settings dialog. Check **Connect via Lich MicroVM**, press
+**OK** to save, then use that connection's **Login** action to start it.
+The dashboard row then shows `code · Lich MicroVM`.
 
 Lich MicroVM is for saved Simutronics connections only. It is refused for
 telnet connections, and it is mutually exclusive with MUD Mobile and the
@@ -168,7 +205,7 @@ messages additionally redact the API token and bearer/hex token runs.
 - Your Simutronics account password.
 - Your original scripts and `lich.db3`; nothing is downloaded back into
   them.
-- Local files that were not selected for upload.
+- Local files outside the selected scripts directory tree and `lich.db3` file.
 
 There is no database sync-back: changes to remote `lich.db3` or scripts do
 not reach your device.
