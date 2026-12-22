@@ -306,7 +306,7 @@ class JvmLichVmUploadPreparerTest {
                     preparer.prepare(scriptsSettings(root))
                 }
 
-            assertTrue(error.message.orEmpty().contains("64 MiB"))
+            assertTrue(error.message.orEmpty().contains("16 MiB"))
         }
 
     @Test
@@ -327,7 +327,7 @@ class JvmLichVmUploadPreparerTest {
                     preparer.prepare(scriptsSettings(scripts))
                 }
 
-            assertTrue(error.message.orEmpty().contains("64 MiB"))
+            assertTrue(error.message.orEmpty().contains("16 MiB"))
         }
 
     @Test
@@ -479,7 +479,7 @@ class JvmLichVmUploadPreparerTest {
                     preparer.prepare(databaseSettings(database))
                 }
 
-            assertTrue(error.message.orEmpty().contains("32 MiB"))
+            assertTrue(error.message.orEmpty().contains("8 MiB"))
         }
 
     @Test

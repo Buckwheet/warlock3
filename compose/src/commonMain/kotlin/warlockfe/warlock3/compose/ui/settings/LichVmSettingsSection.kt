@@ -36,7 +36,6 @@ fun LichVmSettingsSection(
     saving: Boolean,
     onSave: () -> Unit,
     modifier: Modifier = Modifier,
-    showUploadSection: Boolean = true,
     uploadSection: @Composable () -> Unit = {},
 ) {
     Column(
@@ -61,7 +60,7 @@ fun LichVmSettingsSection(
         WarlockSecondaryText(
             "Keep this token private. It can start billable sessions and is not included in settings sync.",
         )
-        if (showUploadSection) uploadSection()
+        uploadSection()
         error?.let { WarlockErrorText(it) }
         savedMessage?.let { WarlockSecondaryText(it) }
         WarlockButton(

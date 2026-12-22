@@ -327,28 +327,28 @@ class LichVmSocketTest {
     }
 
     @Test
-    fun redactionSecretsReleaseUploadPayloadsAndKeepShapeRedaction() {
+    fun redactionSecretsRedactUploadPayloadsWithoutRetainingThem() {
         val scriptsPayload = "c2NyaXB0cy1yZWxlYXNlZC1wYXlsb2FkLXNlbnRpbmVsLTAxMjM0NTY3ODk="
         val databasePayload = "ZGF0YWJhc2UtcmVsZWFzZWQtcGF5bG9hZC1zZW50aW5lbC0wMTIzNDU2Nzg5"
         val redactor =
             RedactionSecrets(
-                listOf("session-secret", scriptsPayload, databasePayload),
+                listOf("session-secret"),
                 scriptsPayload,
                 databasePayload,
             )
 
-        val uploadsField = RedactionSecrets::class.java.getDeclaredField("uploads").apply { isAccessible = true }
-        assertTrue((uploadsField.get(redactor) as List<*>).isNotEmpty())
-        assertFalse(redactor.redact("before $scriptsPayload").contains(scriptsPayload))
+        for (field in RedactionSecrets::class.java.declaredFields) {
+            field.isAccessible = true
+            val value = field.get(redactor).toString()
+            assertFalse(value.contains(scriptsPayload), "scripts payload retained by ${field.name}")
+            assertFalse(value.contains(databasePayload), "database payload retained by ${field.name}")
+        }
 
-        redactor.releaseUploads()
-
-        assertTrue((uploadsField.get(redactor) as List<*>).isEmpty())
-        val after = redactor.redact("scripts=$scriptsPayload database=$databasePayload session=session-secret")
-        assertFalse(after.contains(scriptsPayload), "released scripts payload leaked: $after")
-        assertFalse(after.contains(databasePayload), "released database payload leaked: $after")
-        assertFalse(after.contains("session-secret"), "fixed secret leaked: $after")
-        assertTrue(after.contains("[REDACTED]"), "no redaction marker in: $after")
+        val result = redactor.redact("scripts=$scriptsPayload database=$databasePayload session=session-secret")
+        assertFalse(result.contains(scriptsPayload), "scripts payload leaked: $result")
+        assertFalse(result.contains(databasePayload), "database payload leaked: $result")
+        assertFalse(result.contains("session-secret"), "fixed secret leaked: $result")
+        assertTrue(result.contains("[REDACTED]"), "no redaction marker in: $result")
     }
 
     @Test

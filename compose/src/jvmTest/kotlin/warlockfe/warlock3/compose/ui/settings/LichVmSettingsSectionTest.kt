@@ -74,7 +74,7 @@ class LichVmSettingsSectionTest {
         }
 
     @Test
-    fun uploadSectionIsHiddenWhenPlatformDoesNotSupportUploads() =
+    fun uploadSectionIsShown() =
         runComposeUiTest {
             setContent {
                 IntUiTheme(
@@ -88,31 +88,6 @@ class LichVmSettingsSectionTest {
                         savedMessage = null,
                         saving = false,
                         onSave = {},
-                        showUploadSection = false,
-                        uploadSection = { UploadSectionProbe() },
-                    )
-                }
-            }
-
-            onNodeWithTag("uploadSectionProbe").assertDoesNotExist()
-        }
-
-    @Test
-    fun uploadSectionIsShownWhenPlatformSupportsUploads() =
-        runComposeUiTest {
-            setContent {
-                IntUiTheme(
-                    theme = JewelTheme.lightThemeDefinition(),
-                    styling = ComponentStyling.default(),
-                ) {
-                    LichVmSettingsSection(
-                        baseUrlState = TextFieldState("https://lich.example.com"),
-                        controlTokenState = TextFieldState("saved-control-token"),
-                        error = null,
-                        savedMessage = null,
-                        saving = false,
-                        onSave = {},
-                        showUploadSection = true,
                         uploadSection = { UploadSectionProbe() },
                     )
                 }

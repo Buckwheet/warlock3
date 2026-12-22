@@ -179,6 +179,7 @@ internal class LichVmConnectionAttempt<T>(
                 ),
                 uploads,
             )
+            uploads = LichVmUploads()
 
             agent.awaitStarted()
 

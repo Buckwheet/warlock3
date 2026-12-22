@@ -39,7 +39,6 @@ class SettingsViewModelFactory(
     private val accountRepository: AccountRepository,
     private val windowSettingRepository: WindowSettingsRepository,
     private val wraythImporter: WraythImporter,
-    private val lichVmUploadSupported: Boolean,
 ) {
     fun settings(): SettingsViewModel = SettingsViewModel(characterRepository)
 
@@ -72,7 +71,6 @@ class SettingsViewModelFactory(
             scriptDirRepository = scriptDirRepository,
             clientSettingRepository = clientSettingRepository,
             wraythImporter = wraythImporter,
-            lichVmUploadSupported = lichVmUploadSupported,
         )
 
     fun windows(initialCharacter: GameCharacter?): WindowsViewModel =

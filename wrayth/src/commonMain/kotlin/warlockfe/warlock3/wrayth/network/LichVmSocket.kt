@@ -272,7 +272,6 @@ class LichVmSocket private constructor(
                     return true
                 }
 
-                secrets.releaseUploads()
                 started.complete(Unit)
             }
 
@@ -443,7 +442,8 @@ class LichVmSocket private constructor(
                         }
                         session.send(
                             Frame.Text(
-                                LichVmProtocol.encodeStart(request),
+                                true,
+                                LichVmProtocol.encodeStartBytes(request),
                             ),
                         )
 
@@ -525,26 +525,18 @@ internal class RedactionSecrets(
     scripts: String?,
     database: String?,
 ) {
-    @Volatile
-    private var secrets: List<String> = secrets
+    private val secrets: List<String> = secrets
 
-    @Volatile
-    private var uploads: List<String> = listOfNotNull(scripts, database).filter { it.isNotBlank() }
-
-    @Volatile
-    private var pattern: Regex? = null
-
-    fun releaseUploads() {
-        val current = uploads
-        if (current.isEmpty()) return
-        pattern = Regex("[A-Za-z0-9+/=_-]{${current.minOf { it.length }.coerceAtLeast(4)},}")
-        secrets = secrets.filterNot { it in current }
-        uploads = emptyList()
-    }
+    // Match long Base64 runs instead of retaining upload payloads on the live socket.
+    private val uploadPattern: Regex? =
+        listOfNotNull(scripts, database)
+            .filter { it.isNotBlank() }
+            .minOfOrNull { it.length }
+            ?.let { Regex("[A-Za-z0-9+/=_-]{${it.coerceAtLeast(4)},}") }
 
     fun redact(value: String): String {
-        val result = uploads.fold(redactSecrets(value, secrets)) { text, secret -> text.replace(secret, "[REDACTED]") }
-        return pattern?.let { result.replace(it, "[REDACTED]") } ?: result
+        val result = redactSecrets(value, secrets)
+        return uploadPattern?.let { result.replace(it, "[REDACTED]") } ?: result
     }
 }
 
@@ -554,8 +546,6 @@ private fun buildSecrets(
 ): List<String> =
     buildList {
         add(sessionToken)
-        request.scriptsTarGzBase64?.takeIf { it.isNotBlank() }?.let(::add)
-        request.lichDb3Base64?.takeIf { it.isNotBlank() }?.let(::add)
         request.characters.forEach { character ->
             character.sal.forEach { entry ->
                 if (entry.substringBefore('=').trim().equals("KEY", ignoreCase = true)) {

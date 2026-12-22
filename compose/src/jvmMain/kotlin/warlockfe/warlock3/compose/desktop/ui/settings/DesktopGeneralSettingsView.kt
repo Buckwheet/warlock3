@@ -368,7 +368,6 @@ fun DesktopGeneralSettingsView(
                 savedMessage = if (viewModel.lichVmSaved) "Lich MicroVM settings saved." else null,
                 saving = viewModel.lichVmSaving,
                 onSave = viewModel::saveLichVmSettings,
-                showUploadSection = viewModel.lichVmUploadSupported,
                 uploadSection = {
                     LichVmUploadSettingsSection(
                         settings = viewModel.lichVmUploadSettings,

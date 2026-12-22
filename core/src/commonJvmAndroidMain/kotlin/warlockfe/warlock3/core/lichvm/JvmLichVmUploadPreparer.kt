@@ -55,27 +55,21 @@ class JvmLichVmUploadPreparer(
                     lichDb3B64 = database,
                 )
             } catch (exception: IOException) {
-                throw LichVmUploadException(
-                    "Unable to read local Lich files. Check the configured paths and permissions.",
-                    exception,
-                )
+                throw unreadableFiles(exception)
             } catch (exception: UncheckedIOException) {
-                throw LichVmUploadException(
-                    "Unable to read local Lich files. Check the configured paths and permissions.",
-                    exception.cause ?: exception,
-                )
+                throw unreadableFiles(exception.cause ?: exception)
             } catch (exception: IllegalArgumentException) {
-                throw LichVmUploadException(
-                    "The configured Lich upload path or archive entry is invalid.",
-                    exception,
-                )
+                throw LichVmUploadException("The configured Lich upload path or archive entry is invalid.", exception)
             } catch (exception: SecurityException) {
-                throw LichVmUploadException(
-                    "Permission denied while reading local Lich files.",
-                    exception,
-                )
+                throw LichVmUploadException("Permission denied while reading local Lich files.", exception)
             }
         }
+
+    private fun unreadableFiles(cause: Throwable): LichVmUploadException =
+        LichVmUploadException(
+            "Unable to read local Lich files. Check the configured paths and permissions.",
+            cause,
+        )
 
     private suspend fun buildScriptsArchive(root: Path): String? {
         val rootAttributes = attributesOrNull(root) ?: return null
@@ -96,7 +90,7 @@ class JvmLichVmUploadPreparer(
         val output = ByteArrayOutputStream()
 
         TarArchiveOutputStream(
-            GZIPOutputStream(output),
+            GZIPOutputStream(Base64.getEncoder().wrap(output)),
             Charsets.UTF_8.name(),
         ).use { tar ->
             tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX)
@@ -137,7 +131,7 @@ class JvmLichVmUploadPreparer(
 
                     if (size > LichVmUploadLimits.MAX_SCRIPT_BYTES - expandedBytes) {
                         throw LichVmUploadException(
-                            "Lich scripts exceed the 64 MiB upload limit.",
+                            "Lich scripts exceed the 16 MiB upload limit.",
                         )
                     }
 
@@ -170,7 +164,7 @@ class JvmLichVmUploadPreparer(
             return null
         }
 
-        return Base64.getEncoder().encodeToString(output.toByteArray())
+        return output.toString("ISO-8859-1")
     }
 
     private fun archiveName(
@@ -178,26 +172,19 @@ class JvmLichVmUploadPreparer(
         path: Path,
     ): String {
         val relative = root.relativize(path)
-
         val segments = relative.map { it.toString() }
-
-        if (
+        val unsafe =
             relative.isAbsolute ||
-            segments.isEmpty() ||
-            segments.any {
-                it.isEmpty() ||
-                    it == "." ||
-                    it == ".." ||
-                    '\\' in it ||
-                    '/' in it ||
-                    '\u0000' in it
-            }
-        ) {
+                segments.isEmpty() ||
+                segments.any { segment ->
+                    segment.isEmpty() || segment == "." || segment == ".." ||
+                        '\\' in segment || '/' in segment || '\u0000' in segment
+                }
+        if (unsafe) {
             throw LichVmUploadException(
                 "A Lich script has an unsafe archive path.",
             )
         }
-
         return "./${segments.joinToString("/")}"
     }
 
@@ -253,38 +240,46 @@ class JvmLichVmUploadPreparer(
         val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
 
         Files.newInputStream(path, NOFOLLOW_LINKS).use { input ->
-            while (true) {
+            val header = ByteArray(SQLITE_HEADER.size)
+            var headerRead = 0
+            while (headerRead < header.size) {
                 currentCoroutineContext().ensureActive()
 
-                val count = input.read(buffer)
+                val count = input.read(header, headerRead, header.size - headerRead)
 
                 if (count < 0) {
-                    break
+                    throw invalidDatabase()
                 }
 
-                if (
-                    count >
-                    LichVmUploadLimits.MAX_DATABASE_BYTES - output.size()
-                ) {
-                    throw databaseTooLarge()
-                }
+                headerRead += count
+            }
+            if (!header.contentEquals(SQLITE_HEADER)) {
+                throw invalidDatabase()
+            }
 
-                output.write(buffer, 0, count)
+            Base64.getEncoder().wrap(output).use { base64 ->
+                base64.write(header)
+                var total = headerRead.toLong()
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+
+                    val count = input.read(buffer)
+
+                    if (count < 0) {
+                        break
+                    }
+
+                    total += count
+                    if (total > LichVmUploadLimits.MAX_DATABASE_BYTES) {
+                        throw databaseTooLarge()
+                    }
+
+                    base64.write(buffer, 0, count)
+                }
             }
         }
 
-        val bytes = output.toByteArray()
-
-        if (
-            bytes.size < SQLITE_HEADER.size ||
-            SQLITE_HEADER.indices.any { bytes[it] != SQLITE_HEADER[it] }
-        ) {
-            throw LichVmUploadException(
-                "The configured lich.db3 is not a valid SQLite database.",
-            )
-        }
-
-        return Base64.getEncoder().encodeToString(bytes)
+        return output.toString("ISO-8859-1")
     }
 
     private fun attributesOrNull(path: Path): BasicFileAttributes? =
@@ -300,7 +295,12 @@ class JvmLichVmUploadPreparer(
 
     private fun databaseTooLarge(): LichVmUploadException =
         LichVmUploadException(
-            "The local lich.db3 exceeds the 32 MiB upload limit.",
+            "The local lich.db3 exceeds the 8 MiB upload limit.",
+        )
+
+    private fun invalidDatabase(): LichVmUploadException =
+        LichVmUploadException(
+            "The configured lich.db3 is not a valid SQLite database.",
         )
 
     private companion object {

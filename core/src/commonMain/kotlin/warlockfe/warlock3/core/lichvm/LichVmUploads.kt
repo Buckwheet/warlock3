@@ -5,9 +5,9 @@ import warlockfe.warlock3.core.prefs.LichVmSettings
 
 /** Inclusive bounds for what one session-start upload may copy into the MicroVM agent. */
 internal object LichVmUploadLimits {
-    const val MAX_SCRIPT_BYTES = 64L * 1024 * 1024
+    const val MAX_SCRIPT_BYTES = 16L * 1024 * 1024
     const val MAX_SCRIPT_ENTRIES = 5_000
-    const val MAX_DATABASE_BYTES = 32L * 1024 * 1024
+    const val MAX_DATABASE_BYTES = 8L * 1024 * 1024
 }
 
 /**
@@ -42,16 +42,12 @@ class LichVmUploads(
 }
 
 interface LichVmUploadPreparer {
-    val isSupported: Boolean get() = true
-
     suspend fun prepare(settings: LichVmUploadSettings): LichVmUploads
 
     companion object {
         /** The no-op preparer for platforms without local-file upload support. */
         val NONE: LichVmUploadPreparer =
             object : LichVmUploadPreparer {
-                override val isSupported: Boolean get() = false
-
                 override suspend fun prepare(settings: LichVmUploadSettings): LichVmUploads = LichVmUploads()
             }
     }

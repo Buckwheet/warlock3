@@ -532,7 +532,6 @@ class AppContainer private constructor(
             accountRepository = accountRepository,
             windowSettingRepository = windowSettingRepository,
             wraythImporter = wraythImporter,
-            lichVmUploadSupported = lichVmUploadPreparer.isSupported,
         )
     }
 

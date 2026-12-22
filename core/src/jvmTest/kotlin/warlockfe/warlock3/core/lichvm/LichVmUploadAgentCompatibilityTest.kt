@@ -42,7 +42,18 @@ class LichVmUploadAgentCompatibilityTest {
                             fixtures.resolve("standard/lich.db3"),
                         ),
                         FixtureCase("long-paths", "fixture-long-paths", fixtures.resolve("long-paths/scripts"), null),
-                        FixtureCase("5000-entries", "fixture-5000-entries", create5000Scripts(temp), null),
+                        FixtureCase(
+                            "5000-entries",
+                            "fixture-5000-entries",
+                            create5000Scripts(Files.createDirectory(temp.resolve("5000"))),
+                            null,
+                        ),
+                        FixtureCase(
+                            "long-paths-5000-entries",
+                            "fixture-long-paths-5000-entries",
+                            createLongPath5000Scripts(Files.createDirectory(temp.resolve("long-5000"))),
+                            null,
+                        ),
                     )
                 for (case in cases) {
                     val encoded =
@@ -68,6 +79,7 @@ class LichVmUploadAgentCompatibilityTest {
         verifyStandard(fixtures.resolve("standard"))
         verifyLongPaths(fixtures.resolve("long-paths"))
         verify5000Entries(fixtures.resolve("5000-entries"))
+        verifyLongPath5000Entries(fixtures.resolve("long-paths-5000-entries"))
     }
 
     private fun verifyStandard(dir: Path) {
@@ -117,6 +129,30 @@ class LichVmUploadAgentCompatibilityTest {
             }
         assertSameFiles(expectedFiles, workspaceFiles(archive))
         assertEquals(setOf("scripts/nested"), workspaceDirectories(archive))
+    }
+
+    private fun verifyLongPath5000Entries(dir: Path) {
+        val start = Json.parseToJsonElement(Files.readString(dir.resolve("start.json"))).jsonObject
+        assertEquals("start", start.getValue("type").jsonPrimitive.content)
+        assertFalse("lich_db3_b64" in start)
+        val scripts = requireString(start, "scripts_tar_gz_b64")
+        val archive = ReferenceAgent.extractScripts(scripts)
+        assertWorkspaceShape(archive)
+        assertEquals(LichVmUploadLimits.MAX_SCRIPT_ENTRIES, archive.entryCount)
+        assertTrue(archive.paxHeaders > 0, "combined fixture must exercise PAX headers at the entry limit")
+        val expectedFiles =
+            buildMap {
+                repeat(ROOT_FILE_COUNT) { index ->
+                    put("scripts/${rootScriptName(index)}", ByteArray(0))
+                }
+                put("scripts/$LONG_DIRECTORY/$LONG_SCRIPT_NAME", NESTED_SCRIPT_CONTENT.encodeToByteArray())
+            }
+        assertSameFiles(expectedFiles, workspaceFiles(archive))
+        assertEquals(setOf("scripts/$LONG_DIRECTORY"), workspaceDirectories(archive))
+        assertTrue(
+            workspaceFiles(archive).keys.any { it.length > 100 && it.contains("/$LONG_DIRECTORY/") },
+            "combined fixture must contain a path that needs PAX metadata",
+        )
     }
 
     private fun assertWorkspaceShape(archive: ExtractedArchive) {
@@ -228,6 +264,16 @@ class LichVmUploadAgentCompatibilityTest {
         return scripts
     }
 
+    private fun createLongPath5000Scripts(parent: Path): Path {
+        val scripts = Files.createDirectory(parent.resolve("scripts"))
+        repeat(ROOT_FILE_COUNT) { index ->
+            Files.createFile(scripts.resolve(rootScriptName(index)))
+        }
+        val nested = Files.createDirectory(scripts.resolve(LONG_DIRECTORY))
+        Files.writeString(nested.resolve(LONG_SCRIPT_NAME), NESTED_SCRIPT_CONTENT)
+        return scripts
+    }
+
     private fun rootScriptName(index: Int): String = "${index.toString().padStart(4, '0')}.lic"
 
     private fun sourceFiles(root: Path): Map<String, ByteArray> {
@@ -277,6 +323,8 @@ class LichVmUploadAgentCompatibilityTest {
     private companion object {
         const val ROOT_FILE_COUNT = 4998
         const val NESTED_SCRIPT_CONTENT = "echo 'inside'\n"
+        val LONG_DIRECTORY = "d".repeat(60)
+        val LONG_SCRIPT_NAME = "f".repeat(80) + ".lic"
     }
 }
 
