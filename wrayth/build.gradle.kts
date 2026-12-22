@@ -140,6 +140,8 @@ kotlin {
             implementation(libs.ktor.server.websockets)
             // The client side of that test (WarlockWebSocketTests)
             implementation(libs.ktor.client.cio)
+            // Decoding the agent's control frames in LichVmSocketTest.
+            implementation(libs.kotlinx.serialization.json)
         }
 
         getByName("jvmBenchmark").dependencies {

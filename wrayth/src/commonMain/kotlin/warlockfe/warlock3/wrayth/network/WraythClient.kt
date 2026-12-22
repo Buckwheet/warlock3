@@ -162,6 +162,15 @@ import kotlin.time.TimeSource
 
 private val baseUri = Uri.parse("https://www.play.net/")
 
+private sealed interface ConnectionMode {
+    // Not a data class: it holds the game key.
+    class Direct(
+        val key: String,
+    ) : ConnectionMode
+
+    data object LichVm : ConnectionMode
+}
+
 class WraythClient(
     private val characterRepository: CharacterRepository,
     private val windowRegistry: WindowRegistry,
@@ -438,6 +447,21 @@ class WraythClient(
     }
 
     override suspend fun connect(key: String) {
+        connectInternal(ConnectionMode.Direct(key))
+    }
+
+    /**
+     * Starts reading a connection whose transport has already connected and authenticated, such
+     * as [LichVmSocket]. The game key and frontend handshake are skipped because the transport
+     * owns them, and the parser starts in Wrayth mode: the agent may already have consumed the
+     * login transition that would otherwise carry `<mode>`.
+     */
+    suspend fun connectRemote() {
+        connectInternal(ConnectionMode.LichVm)
+    }
+
+    private suspend fun connectInternal(mode: ConnectionMode) {
+        parseText = mode is ConnectionMode.LichVm
         // The client's own windows are announced here rather than on construction, so the game
         // screen, which subscribes to eventFlow before it connects us, hears about them.
         listOf(
@@ -801,10 +825,12 @@ class WraythClient(
         }
 
         scope.launch {
-            socket.write(key + "\n")
-            logger.d { "Sent key" }
-            socket.write("/FE:WRAYTH /VERSION:1.0.1.28 /P:SAGA /XML\n")
-            logger.d { "Sent FE info" }
+            if (mode is ConnectionMode.Direct) {
+                socket.write(mode.key + "\n")
+                logger.d { "Sent key" }
+                socket.write("/FE:WRAYTH /VERSION:1.0.1.28 /P:SAGA /XML\n")
+                logger.d { "Sent FE info" }
+            }
             try {
                 feedLoop()
                 // A peer EOF can land after a window's deadline but before its timer runs; take the

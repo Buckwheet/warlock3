@@ -1,0 +1,527 @@
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
+import io.ktor.client.plugins.websocket.WebSockets
+import io.ktor.http.HttpHeaders
+import io.ktor.server.application.install
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.routing.routing
+import io.ktor.server.websocket.DefaultWebSocketServerSession
+import io.ktor.server.websocket.webSocket
+import io.ktor.websocket.Frame
+import io.ktor.websocket.close
+import io.ktor.websocket.readText
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import warlockfe.warlock3.core.lichvm.LichVmCharacter
+import warlockfe.warlock3.core.lichvm.LichVmStartRequest
+import warlockfe.warlock3.wrayth.network.LichVmException
+import warlockfe.warlock3.wrayth.network.LichVmSocket
+import warlockfe.warlock3.wrayth.network.stripCommandPrefix
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import io.ktor.server.cio.CIO as ServerCIO
+import io.ktor.server.websocket.WebSockets as ServerWebSockets
+
+// The Lich MicroVM transport, against a real WebSocket server that stands in for the agent. The
+// wire protocol is text control frames plus channel-tagged binary frames; game bytes are one
+// continuous windows-1252 stream and log bytes never reach it.
+class LichVmSocketTest {
+    @Test
+    fun authenticatesAndWaitsForStarted() {
+        val authorization = CompletableDeferred<String?>()
+        val startFrame = CompletableDeferred<Frame>()
+        val logReceived = CompletableDeferred<String>()
+        val allowStarted = CompletableDeferred<Unit>()
+        val stopFrame = CompletableDeferred<Frame>()
+
+        withAgent(
+            handler = {
+                authorization.complete(call.request.headers[HttpHeaders.Authorization])
+
+                startFrame.complete(incoming.receive())
+
+                send(
+                    Frame.Binary(
+                        fin = true,
+                        data = byteArrayOf(1) + "Starting Lich".encodeToByteArray(),
+                    ),
+                )
+
+                allowStarted.await()
+
+                send(Frame.Text("""{"type":"started","request_id":"request-1"}"""))
+
+                stopFrame.complete(incoming.receive())
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                coroutineScope {
+                    val connecting =
+                        async {
+                            connect(
+                                client = client,
+                                scope = scope,
+                                wsUrl = wsUrl,
+                                onLog = { logReceived.complete(it) },
+                            )
+                        }
+
+                    assertEquals("Bearer test-session-token", authorization.await())
+
+                    val start = assertIs<Frame.Text>(startFrame.await())
+                    val json = Json.parseToJsonElement(start.readText()).jsonObject
+                    assertEquals("start", json.getValue("type").jsonPrimitive.content)
+                    assertEquals("request-1", json.getValue("request_id").jsonPrimitive.content)
+
+                    assertEquals("Starting Lich", logReceived.await())
+
+                    // Negative control: a log frame is not a startup ACK.
+                    assertFalse(connecting.isCompleted)
+
+                    allowStarted.complete(Unit)
+
+                    val socket = connecting.await()
+                    socket.close()
+                    stopFrame.await()
+                    assertTrue(socket.isClosed)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun startupErrorSurfacesAgentMessage() {
+        withAgent(
+            handler = {
+                incoming.receive()
+                send(Frame.Text("""{"type":"error","message":"Invalid SAL"}"""))
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val failure =
+                    assertFailsWith<LichVmException> {
+                        connect(client, scope, wsUrl)
+                    }
+                assertEquals("Invalid SAL", failure.message)
+            }
+        }
+    }
+
+    @Test
+    fun startupErrorRedactsKnownCredentials() {
+        val request =
+            startRequest(key = "sal-secret-value")
+        val sessionToken = "session-secret-token"
+
+        withAgent(
+            handler = {
+                incoming.receive()
+                send(
+                    Frame.Text(
+                        """{"type":"error","message":"bad KEY=other-secret Bearer other-token raw session-secret-token sal-secret-value"}""",
+                    ),
+                )
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val failure =
+                    assertFailsWith<LichVmException> {
+                        connect(
+                            client = client,
+                            scope = scope,
+                            wsUrl = wsUrl,
+                            sessionToken = sessionToken,
+                            request = request,
+                        )
+                    }
+                val message = failure.message.orEmpty()
+                assertFalse(message.contains(sessionToken), "session token leaked: $message")
+                assertFalse(message.contains("sal-secret-value"), "SAL key leaked: $message")
+                assertFalse(message.contains("other-secret"), "KEY value leaked: $message")
+                assertFalse(message.contains("other-token"), "Bearer value leaked: $message")
+                assertTrue(message.contains("[REDACTED]"), "no redaction marker in: $message")
+            }
+        }
+    }
+
+    @Test
+    fun malformedControlMessageDoesNotExposeRawText() {
+        withAgent(
+            handler = {
+                incoming.receive()
+                send(Frame.Text("""not-json {"type":"error","message":"secret-value"}"""))
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val failure =
+                    assertFailsWith<LichVmException> {
+                        connect(client, scope, wsUrl)
+                    }
+                assertEquals("Lich MicroVM sent an invalid control message", failure.message)
+                assertFalse(failure.message.orEmpty().contains("secret-value"))
+            }
+        }
+    }
+
+    @Test
+    fun reassemblesGameBytesAndSeparatesLogs() {
+        val logReceived = CompletableDeferred<String>()
+
+        withAgent(
+            handler = {
+                incoming.receive()
+
+                send(Frame.Text("""{"type":"started"}"""))
+
+                send(
+                    Frame.Binary(
+                        fin = true,
+                        data = byteArrayOf(0, 0x41, 0x92.toByte()),
+                    ),
+                )
+
+                send(
+                    Frame.Binary(
+                        fin = true,
+                        data = byteArrayOf(1) + "diagnostic".encodeToByteArray(),
+                    ),
+                )
+
+                send(
+                    Frame.Binary(
+                        fin = true,
+                        data = byteArrayOf(0, 0x42, 0x0d),
+                    ),
+                )
+
+                send(
+                    Frame.Binary(
+                        fin = true,
+                        data = byteArrayOf(0, 0x0a, 0x43, 0x0a),
+                    ),
+                )
+
+                send(Frame.Text("""{"type":"exit","character":"Aether","code":0}"""))
+            },
+        ) { client, scope, wsUrl ->
+            val socket =
+                withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                    connect(
+                        client = client,
+                        scope = scope,
+                        wsUrl = wsUrl,
+                        onLog = { logReceived.complete(it) },
+                    )
+                }
+
+            try {
+                withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                    // 0x92 is a right single quote in windows-1252, not UTF-8.
+                    assertEquals("A’B", socket.readLine())
+                    assertEquals("C", socket.readLine())
+                    assertEquals("diagnostic", logReceived.await())
+
+                    // Peer exit is EOF, not a locally initiated close.
+                    assertNull(socket.readLine())
+                    assertFalse(socket.isClosed)
+                }
+            } finally {
+                socket.close()
+            }
+        }
+    }
+
+    @Test
+    fun outboundCommandStripsExactlyOnePrefixAndCloseSendsStop() {
+        val firstCommand = CompletableDeferred<Frame>()
+        val secondCommand = CompletableDeferred<Frame>()
+        val thirdCommand = CompletableDeferred<Frame>()
+        val stopFrame = CompletableDeferred<Frame>()
+
+        withAgent(
+            handler = {
+                incoming.receive()
+
+                send(Frame.Text("""{"type":"started"}"""))
+
+                firstCommand.complete(incoming.receive())
+                secondCommand.complete(incoming.receive())
+                thirdCommand.complete(incoming.receive())
+                stopFrame.complete(incoming.receive())
+            },
+        ) { client, scope, wsUrl ->
+            val socket =
+                withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                    connect(client, scope, wsUrl)
+                }
+
+            socket.write("<c>look\n")
+            socket.write("<tag>value\n")
+            socket.write("say —\n")
+
+            socket.close()
+            assertTrue(socket.isClosed)
+            socket.close()
+
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                assertContentEquals(
+                    byteArrayOf(0) + "look\n".encodeToByteArray(),
+                    assertIs<Frame.Binary>(firstCommand.await()).data,
+                )
+
+                assertContentEquals(
+                    byteArrayOf(0) + "<tag>value\n".encodeToByteArray(),
+                    assertIs<Frame.Binary>(secondCommand.await()).data,
+                )
+
+                assertContentEquals(
+                    byteArrayOf(0) + "say ".encodeToByteArray() + byteArrayOf(0x97.toByte(), '\n'.code.toByte()),
+                    assertIs<Frame.Binary>(thirdCommand.await()).data,
+                )
+
+                val stop = assertIs<Frame.Text>(stopFrame.await())
+                assertEquals("""{"type":"stop"}""", stop.readText())
+            }
+        }
+    }
+
+    @Test
+    fun serverCloseBeforeStartedFailsConnection() {
+        withAgent(
+            handler = {
+                incoming.receive()
+                close()
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                assertFailsWith<LichVmException> {
+                    connect(client, scope, wsUrl)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun gameDataBeforeStartedFailsConnection() {
+        withAgent(
+            handler = {
+                incoming.receive()
+                send(
+                    Frame.Binary(
+                        fin = true,
+                        data = byteArrayOf(0) + "too early".encodeToByteArray(),
+                    ),
+                )
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val failure =
+                    assertFailsWith<LichVmException> {
+                        connect(client, scope, wsUrl)
+                    }
+                assertEquals("Game data received before agent startup", failure.message)
+            }
+        }
+    }
+
+    @Test
+    fun logCallbackFailureDoesNotEndTheGameStream() {
+        withAgent(
+            handler = {
+                incoming.receive()
+
+                send(Frame.Text("""{"type":"started"}"""))
+                send(
+                    Frame.Binary(
+                        fin = true,
+                        data = byteArrayOf(1) + "boom".encodeToByteArray(),
+                    ),
+                )
+                send(
+                    Frame.Binary(
+                        fin = true,
+                        data = byteArrayOf(0) + "ok\n".encodeToByteArray(),
+                    ),
+                )
+                send(Frame.Text("""{"type":"exit"}"""))
+            },
+        ) { client, scope, wsUrl ->
+            val socket =
+                withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                    connect(
+                        client = client,
+                        scope = scope,
+                        wsUrl = wsUrl,
+                        onLog = { error("log sink failed") },
+                    )
+                }
+
+            try {
+                withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                    assertEquals("ok", socket.readLine())
+                    assertNull(socket.readLine())
+                }
+            } finally {
+                socket.close()
+            }
+        }
+    }
+
+    @Test
+    fun errorAfterStartedEndsTheStreamAsEof() {
+        withAgent(
+            handler = {
+                incoming.receive()
+
+                send(Frame.Text("""{"type":"started"}"""))
+                send(Frame.Text("""{"type":"error","message":"agent died"}"""))
+            },
+        ) { client, scope, wsUrl ->
+            val socket =
+                withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                    connect(client, scope, wsUrl)
+                }
+
+            try {
+                withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                    assertNull(socket.readLine())
+                    assertFalse(socket.isClosed)
+                }
+            } finally {
+                socket.close()
+            }
+        }
+    }
+
+    @Test
+    fun stripsOnlyOneLeadingCommandPrefix() {
+        val cases =
+            listOf(
+                "<c>look\n" to "look\n",
+                "<c><c>look\n" to "<c>look\n",
+                "<c>say <hello>\n" to "say <hello>\n",
+                "<tag>value\n" to "<tag>value\n",
+                "<C>look\n" to "<C>look\n",
+                " <c>look\n" to " <c>look\n",
+                "look\n" to "look\n",
+                "<c>look\r\n" to "look\r\n",
+                "<c>\n" to "\n",
+                "<" to "<",
+                "<c" to "<c",
+                "" to "",
+            )
+
+        for ((input, expected) in cases) {
+            assertContentEquals(
+                expected.encodeToByteArray(),
+                stripCommandPrefix(input.encodeToByteArray()),
+                "Unexpected transformation for: $input",
+            )
+        }
+    }
+
+    @Test
+    fun commandNormalizationPreservesWindows1252Bytes() {
+        val payload =
+            byteArrayOf(
+                0x41,
+                0x92.toByte(),
+                0x42,
+                0x0a,
+            )
+
+        val command = "<c>".encodeToByteArray() + payload
+
+        assertContentEquals(
+            payload,
+            stripCommandPrefix(command),
+        )
+    }
+
+    private suspend fun connect(
+        client: HttpClient,
+        scope: CoroutineScope,
+        wsUrl: String,
+        sessionToken: String = "test-session-token",
+        request: LichVmStartRequest = startRequest(),
+        onLog: (String) -> Unit = {},
+    ): LichVmSocket =
+        LichVmSocket.connect(
+            client = client,
+            scope = scope,
+            wsUrl = wsUrl,
+            sessionToken = sessionToken,
+            request = request,
+            onLog = onLog,
+        )
+
+    private fun startRequest(key: String = "test-key") =
+        LichVmStartRequest(
+            requestId = "request-1",
+            characters =
+                listOf(
+                    LichVmCharacter(
+                        name = "Aether",
+                        gameCode = "GS3",
+                        sal =
+                            listOf(
+                                "GAME=STORM",
+                                "GAMECODE=GS3",
+                                "KEY=$key",
+                            ),
+                    ),
+                ),
+        )
+
+    private fun withAgent(
+        handler: suspend DefaultWebSocketServerSession.() -> Unit,
+        test: suspend (HttpClient, CoroutineScope, String) -> Unit,
+    ) = runBlocking {
+        val server =
+            embeddedServer(ServerCIO, port = 0) {
+                install(ServerWebSockets)
+                routing {
+                    webSocket("/v1/ws") {
+                        handler()
+                    }
+                }
+            }.start(wait = false)
+        val client =
+            HttpClient(CIO) {
+                install(WebSockets)
+            }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val port =
+                server.engine
+                    .resolvedConnectors()
+                    .first()
+                    .port
+            test(client, scope, "ws://127.0.0.1:$port/v1/ws")
+        } finally {
+            scope.cancel()
+            client.close()
+            server.stop(gracePeriodMillis = 0, timeoutMillis = 1000)
+        }
+    }
+
+    private companion object {
+        const val AWAIT_TIMEOUT_MILLIS = 5_000L
+    }
+}

@@ -282,14 +282,29 @@ class WraythStreamRoutingTests {
         }
 }
 
-/** Serves [lines] in order and then reports the connection closed. */
+/** Serves [lines] in order and then, unless [closeAfterLines] is false, reports the connection closed. */
 internal class ScriptedSocket(
     lines: List<String>,
+    closeAfterLines: Boolean = true,
 ) : WarlockSocket {
     private val incoming = Channel<String>(Channel.UNLIMITED)
 
+    /** Every write the client sends, in order. */
+    val writes: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
+
+    /** Completes the first time the client asks the socket for input. */
+    val readStarted = CompletableDeferred<Unit>()
+
     init {
         lines.forEach { incoming.trySend(it) }
+        if (closeAfterLines) incoming.close()
+    }
+
+    fun receiveLine(line: String) {
+        incoming.trySend(line)
+    }
+
+    fun endInput() {
         incoming.close()
     }
 
@@ -301,13 +316,18 @@ internal class ScriptedSocket(
         port: Int,
     ) = Unit
 
-    override suspend fun readLine(): String? = incoming.receiveCatching().getOrNull()
+    override suspend fun readLine(): String? {
+        readStarted.complete(Unit)
+        return incoming.receiveCatching().getOrNull()
+    }
 
     override suspend fun readAvailable(min: Int): String? = readLine()?.let { it + "\n" }
 
     override fun ready(): Boolean = !incoming.isEmpty
 
-    override suspend fun write(text: String) = Unit
+    override suspend fun write(text: String) {
+        writes += text
+    }
 
     override fun close() {
         isClosed = true
