@@ -38,7 +38,9 @@ class LichVmSettingsViewModelTest {
     fun tearDown() {
         kotlinx.coroutines.runBlocking {
             activeContainer?.close()
-            containerJob?.cancelAndJoin()
+            kotlinx.coroutines.withTimeoutOrNull(1_000) {
+                containerJob?.cancelAndJoin()
+            }
         }
         activeContainer = null
         containerJob = null
