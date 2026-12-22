@@ -32,7 +32,8 @@ section.
 | **Control-plane URL** | The URL of the MicroVM service, for example `https://lich.example.com`. |
 | **API token** | The service credential issued by your operator. This is not your Simutronics password. |
 
-Select **Save Lich MicroVM settings**. URL and token are saved together.
+Select **Save Lich MicroVM settings**. URL, API token, and any local-file
+upload settings are saved together.
 
 The control-plane URL must use `https://`. Plain `http://` is accepted
 only for loopback development hosts (`localhost`, `127.x.x.x`, `::1`).
@@ -47,9 +48,12 @@ also not part of MUD Mobile settings sync, which syncs only the
 `characters/` tree. Keep the token private: it can start billable sessions.
 
 The URL and API token are application-wide settings. Changing the URL to
-a different deployment origin clears the saved token — Warlock asks you
-to re-enter the API token for the new URL. A path change on the same
-origin keeps it. Clearing the URL also clears its token.
+a different deployment origin clears an unchanged saved token and, after
+saving, shows "Re-enter the API token for the new Lich MicroVM URL." If
+you enter a different token for the new deployment in the same save, the
+new URL and new token are saved together without that prompt. A path
+change on the same origin keeps the token. Clearing the URL also clears
+its token.
 
 ### 2. Optionally upload local Lich files (desktop)
 
@@ -62,9 +66,12 @@ off by default:
 | **Upload local Lich settings (lich.db3)** | A single SQLite database file chosen with **Browse...**. |
 
 The scripts path must be a directory; the database path is the
-`lich.db3` file itself. Only selected files are read, and only when a
-connection starts. Symlinks and special files are skipped when building
-the scripts archive. Missing, blank, or empty paths are skipped without
+`lich.db3` file itself. The upload checkboxes and chosen paths are part
+of the same unsaved draft as the URL and token: they take effect only
+after you select **Save Lich MicroVM settings**.
+
+Only selected files are read, and only when a connection starts. Symlinks
+and special files are skipped when building the scripts archive. Missing, blank, or empty paths are skipped without
 an error; other problems (not a directory, unreadable files, invalid or
 oversized database, unsafe archive paths) stop the connection before
 login or session creation.
@@ -77,9 +84,9 @@ Only choose files you intend to send to the service. Scripts and
 
 ### 3. Enable it on a connection
 
-Open a saved connection's settings dialog on the dashboard and check
-**Connect via Lich MicroVM**. The dashboard row then shows
-`code · Lich MicroVM`.
+Open a saved connection's settings dialog on the dashboard, check
+**Connect via Lich MicroVM**, and press **OK** to save the connection
+settings. The dashboard row then shows `code · Lich MicroVM`.
 
 Lich MicroVM is for saved Simutronics connections only. It is refused for
 telnet connections, and it is mutually exclusive with MUD Mobile and the
@@ -192,7 +199,7 @@ session.
 | Upload error such as `The configured Lich scripts path is not a directory.`, `The configured lich.db3 is not a valid SQLite database.`, size/entry limit messages, or `Unable to read local Lich files. Check the configured paths and permissions.` | Local upload preparation failed. | Fix the path/permissions/contents; upload errors stop the attempt before login. |
 | Scripts or database missing in the remote session | Checkbox is off, path is blank/missing, scripts directory is empty or a symlink, or the client is mobile. | Check **Local files** on Desktop and re-save. Missing paths are skipped silently. |
 | Connection takes longer than a few seconds | New session is provisioning. | The dialog notes 10–30 seconds typical; uploads add time. A >30 s start is not automatically a failure; session creation may run up to 120 s. |
-| Game disconnects cleanly or shows an agent error | Agent sent `exit`, closed the socket, or sent an `error` frame after startup (sanitized). | Reconnect provisions a new session; remote changes are lost. |
+| Game window shows `Connection closed by server.` | The agent sent `exit`, closed the socket, or sent an `error` frame after startup, or the connection dropped. The game client logs the sanitized agent error from an `error` frame in its diagnostic log rather than showing it in the game window. | Reconnect provisions a new session; remote changes are lost. To read a post-startup agent error, check Warlock's application diagnostic log (on Desktop, start with `-d` to include debug-level entries). |
 | `Lich MicroVM is not available for telnet connections...` or conflicting-mode errors | Connection is telnet or has MUD Mobile/proxy also enabled. | Edit connection settings so only one mode is selected. |
 | Database changes disappear after reconnecting | No database sync-back and temporary workspace. | Keep your authoritative `lich.db3` locally and upload it again. |
 
