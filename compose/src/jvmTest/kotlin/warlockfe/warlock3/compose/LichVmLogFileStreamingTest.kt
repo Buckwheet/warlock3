@@ -17,7 +17,6 @@ import warlockfe.warlock3.core.lichvm.toLichVmLogFileSettings
 import warlockfe.warlock3.core.prefs.LichVmSettings
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.SecureDirectoryStream
 import java.util.Base64
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -42,12 +41,9 @@ class LichVmLogFileStreamingTest {
         deleteTestDir(root)
     }
 
-    private fun supportsSecureDirectoryStreams(): Boolean = Files.newDirectoryStream(root).use { it is SecureDirectoryStream<*> }
-
     @Test
     fun logFileFramesAreWrittenToConfiguredLocalLogsDirectory() =
         runBlocking {
-            if (!supportsSecureDirectoryStreams()) return@runBlocking
             withTimeout(20.seconds) {
                 val logsDir = root.resolve("local-logs")
                 val httpClient = newLichVmHttpClient(Dispatchers.IO)
@@ -118,7 +114,6 @@ class LichVmLogFileStreamingTest {
     @Test
     fun savedPickerSelectionReceivesChunkAfterAppReopens() =
         runBlocking {
-            if (!supportsSecureDirectoryStreams()) return@runBlocking
             withTimeout(30.seconds) {
                 val appDir = Files.createDirectories(root.resolve("reopen-app"))
                 val logsDir = Files.createDirectories(root.resolve("picked-logs"))

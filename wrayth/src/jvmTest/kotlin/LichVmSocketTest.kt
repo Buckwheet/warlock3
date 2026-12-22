@@ -41,6 +41,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import warlockfe.warlock3.core.lichvm.LichVmCharacter
 import warlockfe.warlock3.core.lichvm.LichVmControl
+import warlockfe.warlock3.core.lichvm.LichVmLogFileWriter
 import warlockfe.warlock3.core.lichvm.LichVmStartRequest
 import warlockfe.warlock3.wrayth.network.LichVmException
 import warlockfe.warlock3.wrayth.network.LichVmSocket
@@ -50,6 +51,8 @@ import warlockfe.warlock3.wrayth.network.stripCommandPrefix
 import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.nio.file.Files
+import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
@@ -253,6 +256,89 @@ class LichVmSocketTest {
                     socket.close()
                 }
             }
+        }
+    }
+
+    @Test
+    fun queuedLogChunksDrainAfterStoppedAcknowledgement() {
+        val directory = Files.createTempDirectory("lichvm-log-drain-test")
+        val relative = "GS3-Aether/2026/12/2026-12-22_06-15-00.xml"
+        val firstBytes = "<log>first</log>".encodeToByteArray()
+        val secondBytes = "<log>final</log>".encodeToByteArray()
+        val firstEncoding = Base64.getEncoder().encodeToString(firstBytes)
+        val secondEncoding = Base64.getEncoder().encodeToString(secondBytes)
+        val firstWriteStarted = CompletableDeferred<Unit>()
+        val releaseFirstWrite = CompletableDeferred<Unit>()
+        val stoppedOutcome = CompletableDeferred<LichVmStopResult>()
+
+        try {
+            val writer = LichVmLogFileWriter(Dispatchers.IO)
+            withAgent(
+                handler = {
+                    incoming.receive()
+                    send(Frame.Text("""{"type":"started","request_id":"request-1"}"""))
+                    send(
+                        Frame.Text(
+                            """{"type":"log_file","character":0,"path":"$relative","data_b64":"$firstEncoding"}""",
+                        ),
+                    )
+                    val stop = assertIs<Frame.Text>(incoming.receive())
+                    val stopRequestId =
+                        Json
+                            .parseToJsonElement(stop.readText())
+                            .jsonObject
+                            .getValue("request_id")
+                            .jsonPrimitive
+                            .content
+                    // A final chunk sent after the client began closing, just before `stopped`,
+                    // must still be accepted and written.
+                    send(
+                        Frame.Text(
+                            """{"type":"log_file","character":0,"path":"$relative","data_b64":"$secondEncoding"}""",
+                        ),
+                    )
+                    send(Frame.Text("""{"type":"stopped","request_id":"$stopRequestId"}"""))
+                    for (frame in incoming) {
+                        // Wait for the client to close after draining the queued chunks.
+                    }
+                },
+            ) { client, scope, wsUrl ->
+                withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                    val socket =
+                        connect(
+                            client = client,
+                            scope = scope,
+                            wsUrl = wsUrl,
+                            onLogFile = { logFile ->
+                                if (logFile.dataB64 == firstEncoding) {
+                                    firstWriteStarted.complete(Unit)
+                                    releaseFirstWrite.await()
+                                }
+                                writer.write(directory.toString(), logFile.path, logFile.dataB64)
+                            },
+                            onStopped = { stoppedOutcome.complete(it) },
+                            stopAckTimeoutMillis = AWAIT_TIMEOUT_MILLIS,
+                        )
+                    try {
+                        withTimeout(AWAIT_TIMEOUT_MILLIS) { firstWriteStarted.await() }
+                        val closing = async { socket.closeAndAwait() }
+                        assertIs<LichVmStopResult.Stopped>(
+                            withTimeout(AWAIT_TIMEOUT_MILLIS) { stoppedOutcome.await() },
+                        )
+                        releaseFirstWrite.complete(Unit)
+                        withTimeout(AWAIT_TIMEOUT_MILLIS) { closing.await() }
+                        assertContentEquals(
+                            firstBytes + secondBytes,
+                            Files.readAllBytes(directory.resolve(relative)),
+                        )
+                    } finally {
+                        releaseFirstWrite.complete(Unit)
+                        socket.close()
+                    }
+                }
+            }
+        } finally {
+            directory.toFile().deleteRecursively()
         }
     }
 
