@@ -1,5 +1,6 @@
 package warlockfe.warlock3.compose
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
@@ -376,6 +377,45 @@ class LichVmConnectUseCaseTest {
 
             assertTrue(attempt.isCancelled)
             assertFalse(fixture.clientClosed)
+            assertTrue(fixture.agent.closed)
+            assertEquals(listOf("session-1"), fixture.api.deleted)
+        }
+
+    @Test
+    fun cancellationWhileCleanupDeleteIsPendingThrowsCancellationInsteadOfReturningFailure() =
+        runTest {
+            val fixture = Fixture()
+            val deleting = CompletableDeferred<Unit>()
+            val releaseDelete = CompletableDeferred<Unit>()
+
+            fixture.agent.onStarted = {
+                throw LichVmAgentException()
+            }
+            fixture.api.onDelete = {
+                deleting.complete(Unit)
+                releaseDelete.await()
+            }
+
+            var returned: LichVmAttemptResult<String>? = null
+            var caughtCancellation = false
+            val attempt =
+                async {
+                    try {
+                        returned = fixture.connect()
+                    } catch (e: CancellationException) {
+                        caughtCancellation = true
+                        throw e
+                    }
+                }
+
+            deleting.await()
+            attempt.cancel()
+            releaseDelete.complete(Unit)
+            attempt.join()
+
+            assertTrue(attempt.isCancelled)
+            assertTrue(caughtCancellation)
+            assertEquals(null, returned)
             assertTrue(fixture.agent.closed)
             assertEquals(listOf("session-1"), fixture.api.deleted)
         }

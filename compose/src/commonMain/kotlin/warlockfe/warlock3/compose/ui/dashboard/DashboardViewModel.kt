@@ -8,10 +8,13 @@ import androidx.lifecycle.viewModelScope
 import co.touchlab.kermit.Logger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import warlockfe.warlock3.compose.ConnectToGameUseCase
 import warlockfe.warlock3.compose.ConnectToTelnetUseCase
 import warlockfe.warlock3.compose.GameConnectResult
@@ -88,6 +91,10 @@ class DashboardViewModel(
         private set
 
     private var connectJob: Job? = null
+
+    // Held across the full connect lifecycle (including non-cancellable cleanup) so a third
+    // connect cannot jump ahead while a superseded attempt is still deleting its session.
+    private val connectMutex = Mutex()
 
     // Identifies the connect that owns the busy/message/connectError state, so a superseded
     // connect finishing later cannot clear the state of the one that replaced it.
@@ -228,10 +235,11 @@ class DashboardViewModel(
             viewModelScope.launch {
                 try {
                     // A superseded attempt's cancellation cleanup runs before the replacement starts.
-                    previous?.join()
-                    if (generation != connectGeneration) return@launch
-                    message = status
-                    block()
+                    connectMutex.withLock {
+                        if (generation != connectGeneration) return@launch
+                        message = status
+                        block()
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -395,6 +403,7 @@ class DashboardViewModel(
                     starter = gameStarter,
                     onStatus = { status -> message = status },
                 )
+            currentCoroutineContext().ensureActive()
             if (result is GameConnectResult.Failure) {
                 connectError = result.message
             }

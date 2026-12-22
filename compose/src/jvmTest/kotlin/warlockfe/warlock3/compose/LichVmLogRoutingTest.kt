@@ -6,7 +6,9 @@ import io.ktor.server.engine.embeddedServer
 import io.ktor.server.routing.routing
 import io.ktor.server.websocket.DefaultWebSocketServerSession
 import io.ktor.server.websocket.webSocket
+import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
+import io.ktor.websocket.close
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -59,7 +61,12 @@ class LichVmLogRoutingTest {
     }
 
     @Test
-    fun productionWiringDeliversLogsToDebugHistoryForAWindowOpenedLater() =
+    fun productionWiringDeliversLogsToDebugHistoryForAWindowOpenedLater() = verifyLogRouting(closePeerBeforeAttach = false)
+
+    @Test
+    fun fastPeerDisconnectStillDrainsStartupLogsIntoDebugHistory() = verifyLogRouting(closePeerBeforeAttach = true)
+
+    private fun verifyLogRouting(closePeerBeforeAttach: Boolean) =
         runBlocking {
             Dispatchers.setMain(Dispatchers.Unconfined)
             val clientFrames = CopyOnWriteArrayList<String>()
@@ -68,7 +75,7 @@ class LichVmLogRoutingTest {
                     install(ServerWebSockets)
                     routing {
                         webSocket("/v1/ws") {
-                            serveAgent(clientFrames)
+                            serveAgent(clientFrames, closeAfterStartup = closePeerBeforeAttach)
                         }
                     }
                 }.start(wait = false)
@@ -111,7 +118,13 @@ class LichVmLogRoutingTest {
                     GameStarter { connection ->
                         gameClient = connection.client
                         collectPromptOutput(container, connection.client, promptEvents)
-                        realStarter.start(connection)
+                        realStarter.start(connection).also { started ->
+                            if (started && closePeerBeforeAttach) {
+                                withTimeout(10.seconds) {
+                                    connection.client.disconnected.first { it }
+                                }
+                            }
+                        }
                     }
                 val handle =
                     createLichVmGameHandle(
@@ -155,7 +168,10 @@ class LichVmLogRoutingTest {
             }
         }
 
-    private suspend fun DefaultWebSocketServerSession.serveAgent(clientFrames: MutableList<String>) {
+    private suspend fun DefaultWebSocketServerSession.serveAgent(
+        clientFrames: MutableList<String>,
+        closeAfterStartup: Boolean,
+    ) {
         val start = incoming.receive() as Frame.Text
         val requestId =
             Json
@@ -168,6 +184,10 @@ class LichVmLogRoutingTest {
         send(Frame.Binary(true, byteArrayOf(1) + """<prompt time="99999">&gt;</prompt>""".encodeToByteArray()))
         val gamePrompt = """<prompt time="12345">&gt;</prompt>""" + "\n"
         send(Frame.Binary(fin = true, data = byteArrayOf(0) + gamePrompt.encodeToByteArray()))
+        if (closeAfterStartup) {
+            close(CloseReason(CloseReason.Codes.NORMAL, "done"))
+            return
+        }
         while (isActive) {
             val frame = incoming.receiveCatching().getOrNull() ?: break
             clientFrames += frame.toString()

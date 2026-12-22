@@ -5,10 +5,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.consumeEach
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
@@ -117,6 +115,7 @@ internal class LichVmConnectionAttempt<T>(
         var client: LichVmClientHandle<T>? = null
         var handedOff = false
         var stage = Stage.LOGIN
+        var failureMessage: String? = null
 
         try {
             currentCoroutineContext().ensureActive()
@@ -126,7 +125,7 @@ internal class LichVmConnectionAttempt<T>(
             val sal = login()
 
             if (sal.isEmpty()) {
-                return LichVmAttemptResult.Failure(
+                throw LichVmLoginException(
                     "SGE did not return game credentials.",
                 )
             }
@@ -175,23 +174,16 @@ internal class LichVmConnectionAttempt<T>(
         } catch (e: CancellationException) {
             throw e
         } catch (e: LichVmLoginException) {
-            return LichVmAttemptResult.Failure(e.message ?: "Could not log in to SGE.")
+            failureMessage = e.message ?: "Could not log in to SGE."
         } catch (e: LichVmConfigurationException) {
-            return LichVmAttemptResult.Failure(e.message ?: "Lich VM is not configured.")
+            failureMessage = e.message ?: "Lich VM is not configured."
         } catch (e: LichVmCreateException) {
-            return LichVmAttemptResult.Failure(
-                createFailureMessage(e.statusCode),
-            )
+            failureMessage = createFailureMessage(e.statusCode)
         } catch (_: LichVmAgentException) {
-            return LichVmAttemptResult.Failure(
-                "The Lich agent could not start the game.",
-            )
+            failureMessage = "The Lich agent could not start the game."
         } catch (_: Exception) {
             currentCoroutineContext().ensureActive()
-
-            return LichVmAttemptResult.Failure(
-                stage.failureMessage,
-            )
+            failureMessage = stage.failureMessage
         } finally {
             if (!handedOff) {
                 cleanup(
@@ -201,6 +193,9 @@ internal class LichVmConnectionAttempt<T>(
                 )
             }
         }
+        // A cancel arriving during non-cancellable cleanup must not surface as a failure dialog.
+        currentCoroutineContext().ensureActive()
+        return LichVmAttemptResult.Failure(failureMessage ?: stage.failureMessage)
     }
 
     private suspend fun cleanup(
@@ -399,24 +394,23 @@ internal class LichVmSocketAgent(
         if (debugJob != null) return
         debugJob =
             scope.launch {
-                coroutineScope {
-                    val closed =
-                        launch {
-                            client.disconnected.first { it }
-                            this@coroutineScope.cancel()
-                        }
-                    try {
-                        bufferedLogs.consumeEach { line ->
-                            try {
-                                client.appendDebug(line)
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Exception) {
-                            }
-                        }
-                    } finally {
-                        closed.cancel()
+                val closed =
+                    launch {
+                        client.disconnected.first { it }
+                        // Close for sending so already-queued startup logs still drain to Debug history.
+                        bufferedLogs.close()
                     }
+                try {
+                    bufferedLogs.consumeEach { line ->
+                        try {
+                            client.appendDebug(line)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                        }
+                    }
+                } finally {
+                    closed.cancel()
                 }
             }
     }
