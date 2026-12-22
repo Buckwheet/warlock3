@@ -87,7 +87,7 @@ class JvmLichVmUploadPreparer(
         }
 
         val ignoreRules = readIgnoreRules(root.resolve(IGNORE_FILE_NAME))
-        val requiredDirectories = mutableSetOf<String>()
+        val hasNegatedRules = ignoreRules.any { it.negated }
         val pendingEntries = mutableListOf<PendingEntry>()
         var candidateCount = 0
         var expandedBytes = 0L
@@ -101,17 +101,19 @@ class JvmLichVmUploadPreparer(
             tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX)
             tar.setBigNumberMode(TarArchiveOutputStream.BIGNUMBER_POSIX)
 
-            Files.walk(root).use { paths ->
-                val iterator = paths.iterator()
+            suspend fun visitDirectory(
+                directory: Path,
+                relativePrefix: String,
+            ) {
+                currentCoroutineContext().ensureActive()
 
-                while (iterator.hasNext()) {
-                    currentCoroutineContext().ensureActive()
-
-                    val path = iterator.next()
-
-                    if (path == root) {
-                        continue
+                val children =
+                    Files.newDirectoryStream(directory).use { stream ->
+                        stream.toList().sortedBy { it.fileName.toString() }
                     }
+
+                for (path in children) {
+                    currentCoroutineContext().ensureActive()
 
                     val attributes =
                         Files.readAttributes(
@@ -124,17 +126,27 @@ class JvmLichVmUploadPreparer(
                         continue
                     }
 
-                    val relative = root.relativize(path).joinToString("/") { it.toString() }
+                    val name = path.fileName.toString()
+                    val relative = if (relativePrefix.isEmpty()) name else "$relativePrefix/$name"
 
                     if (relative == IGNORE_FILE_NAME) {
                         continue
                     }
 
-                    val directory = attributes.isDirectory
-                    val excluded = isExcluded(relative, directory, ignoreRules)
+                    val isDirectory = attributes.isDirectory
+                    val excluded = isExcluded(relative, isDirectory, ignoreRules)
 
-                    if (directory) {
-                        if (!excluded && ++candidateCount > LichVmUploadLimits.MAX_SCRIPT_ENTRIES) {
+                    if (isDirectory) {
+                        if (excluded) {
+                            // Only descend into excluded directories when a negation rule could
+                            // re-include one of their descendants. Pruning avoids opening (and
+                            // walking) VCS, log and otherwise skippable trees.
+                            if (hasNegatedRules) {
+                                visitDirectory(path, relative)
+                            }
+                            continue
+                        }
+                        if (++candidateCount > LichVmUploadLimits.MAX_SCRIPT_ENTRIES) {
                             throw LichVmUploadException(
                                 "Lich scripts exceed the 5,000-entry upload limit.",
                             )
@@ -145,8 +157,8 @@ class JvmLichVmUploadPreparer(
                                 relative = relative,
                                 directory = true,
                                 size = 0L,
-                                included = !excluded,
                             )
+                        visitDirectory(path, relative)
                         continue
                     }
 
@@ -168,25 +180,40 @@ class JvmLichVmUploadPreparer(
                     }
 
                     expandedBytes += size
-                    addAncestors(relative, requiredDirectories)
                     pendingEntries +=
                         PendingEntry(
                             path = path,
                             relative = relative,
                             directory = false,
                             size = size,
-                            included = true,
                         )
                 }
             }
 
+            visitDirectory(root, "")
+
             var entryCount = 0
+            val emittedDirectories = mutableSetOf<String>()
 
             for (pending in pendingEntries) {
                 currentCoroutineContext().ensureActive()
 
-                if (pending.directory && !pending.included && pending.relative !in requiredDirectories) {
-                    continue
+                if (!pending.directory) {
+                    for (ancestor in missingAncestors(pending.relative, emittedDirectories)) {
+                        if (++entryCount > LichVmUploadLimits.MAX_SCRIPT_ENTRIES) {
+                            throw LichVmUploadException(
+                                "Lich scripts exceed the 5,000-entry upload limit.",
+                            )
+                        }
+                        writeEntry(
+                            tar = tar,
+                            root = root,
+                            path = root.resolve(ancestor),
+                            directory = true,
+                            size = 0L,
+                        )
+                        emittedDirectories += ancestor
+                    }
                 }
 
                 if (++entryCount > LichVmUploadLimits.MAX_SCRIPT_ENTRIES) {
@@ -195,28 +222,17 @@ class JvmLichVmUploadPreparer(
                     )
                 }
 
-                val name = archiveName(root, pending.path)
-                val size = if (pending.directory) 0L else pending.size
-
-                val entry =
-                    TarArchiveEntry(
-                        if (pending.directory) "$name/" else name,
-                    ).apply {
-                        this.size = size
-                        // Decimal 493 and 420 are Unix 0755 and 0644; Kotlin has no octal literals.
-                        mode = if (pending.directory) 493 else 420
-                        setModTime(0L)
-                    }
-
-                tar.putArchiveEntry(entry)
-
-                if (!pending.directory) {
-                    Files.newInputStream(pending.path, NOFOLLOW_LINKS).use { input ->
-                        copyFile(input, tar, size)
-                    }
+                if (pending.directory) {
+                    emittedDirectories += pending.relative
                 }
 
-                tar.closeArchiveEntry()
+                writeEntry(
+                    tar = tar,
+                    root = root,
+                    path = pending.path,
+                    directory = pending.directory,
+                    size = pending.size,
+                )
             }
 
             if (entryCount == 0) {
@@ -227,15 +243,51 @@ class JvmLichVmUploadPreparer(
         return output.toString("ISO-8859-1")
     }
 
-    private fun addAncestors(
-        relative: String,
-        requiredDirectories: MutableSet<String>,
+    private suspend fun writeEntry(
+        tar: TarArchiveOutputStream,
+        root: Path,
+        path: Path,
+        directory: Boolean,
+        size: Long,
     ) {
+        val name = archiveName(root, path)
+
+        val entry =
+            TarArchiveEntry(
+                if (directory) "$name/" else name,
+            ).apply {
+                this.size = size
+                // Decimal 493 and 420 are Unix 0755 and 0644; Kotlin has no octal literals.
+                mode = if (directory) 493 else 420
+                setModTime(0L)
+            }
+
+        tar.putArchiveEntry(entry)
+
+        if (!directory) {
+            Files.newInputStream(path, NOFOLLOW_LINKS).use { input ->
+                copyFile(input, tar, size)
+            }
+        }
+
+        tar.closeArchiveEntry()
+    }
+
+    private fun missingAncestors(
+        relative: String,
+        emittedDirectories: Set<String>,
+    ): List<String> {
+        val ancestors = mutableListOf<String>()
         var slash = relative.lastIndexOf('/')
         while (slash > 0) {
-            requiredDirectories += relative.substring(0, slash)
+            val ancestor = relative.substring(0, slash)
+            if (ancestor !in emittedDirectories) {
+                ancestors += ancestor
+            }
             slash = relative.lastIndexOf('/', slash - 1)
         }
+        ancestors.reverse()
+        return ancestors
     }
 
     private fun isExcluded(
@@ -276,34 +328,38 @@ class JvmLichVmUploadPreparer(
             return emptyList()
         }
 
-        return Files.readAllLines(file, Charsets.UTF_8).mapNotNull { line ->
-            val trimmed = line.trim()
-            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
-                return@mapNotNull null
-            }
+        return Files.newInputStream(file, NOFOLLOW_LINKS).bufferedReader(Charsets.UTF_8).use { reader ->
+            reader
+                .lineSequence()
+                .mapNotNull { line ->
+                    val trimmed = line.trim()
+                    if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                        return@mapNotNull null
+                    }
 
-            val negated = trimmed.startsWith("!")
-            var raw = (if (negated) trimmed.substring(1) else trimmed).trim()
-            if (raw.isEmpty()) {
-                return@mapNotNull null
-            }
+                    val negated = trimmed.startsWith("!")
+                    var raw = (if (negated) trimmed.substring(1) else trimmed).trim()
+                    if (raw.isEmpty()) {
+                        return@mapNotNull null
+                    }
 
-            raw = raw.replace('\\', '/')
-            val directoryOnly = raw.endsWith("/")
-            raw = raw.trimEnd('/')
-            while (raw.startsWith("./")) {
-                raw = raw.removePrefix("./")
-            }
-            raw = raw.trimStart('/')
-            if (raw.isEmpty()) {
-                return@mapNotNull null
-            }
+                    raw = raw.replace('\\', '/')
+                    val directoryOnly = raw.endsWith("/")
+                    raw = raw.trimEnd('/')
+                    while (raw.startsWith("./")) {
+                        raw = raw.removePrefix("./")
+                    }
+                    raw = raw.trimStart('/')
+                    if (raw.isEmpty()) {
+                        return@mapNotNull null
+                    }
 
-            IgnoreRule(
-                segments = raw.split('/'),
-                negated = negated,
-                directoryOnly = directoryOnly,
-            )
+                    IgnoreRule(
+                        segments = raw.split('/'),
+                        negated = negated,
+                        directoryOnly = directoryOnly,
+                    )
+                }.toList()
         }
     }
 
@@ -448,7 +504,6 @@ class JvmLichVmUploadPreparer(
         val relative: String,
         val directory: Boolean,
         val size: Long,
-        val included: Boolean,
     )
 
     private class IgnoreRule(

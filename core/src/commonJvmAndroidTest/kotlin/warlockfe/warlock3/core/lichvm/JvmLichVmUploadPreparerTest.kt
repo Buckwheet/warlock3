@@ -8,6 +8,7 @@ import java.io.ByteArrayOutputStream
 import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.Base64
 import java.util.zip.GZIPInputStream
 import kotlin.test.AfterTest
@@ -589,6 +590,7 @@ class JvmLichVmUploadPreparerTest {
             )
 
             Files.writeString(scripts.resolve("main.lic"), "main")
+            Files.writeString(scripts.resolve("# skip generated visualizer output"), "comment")
             Files.writeString(scripts.resolve("important.png"), "important")
             Files.writeString(scripts.resolve("other.png"), "other")
             Files.writeString(scripts.resolve("notes.bak"), "bak")
@@ -621,6 +623,7 @@ class JvmLichVmUploadPreparerTest {
             assertEquals(
                 setOf(
                     "./main.lic",
+                    "./# skip generated visualizer output",
                     "./important.png",
                     "./keep.bak",
                     "./Visualizer/",
@@ -645,6 +648,56 @@ class JvmLichVmUploadPreparerTest {
             assertFalse("./Visualizer/remove.lic" in entries)
             assertFalse("./nested/Visualizer/" in entries)
             assertFalse("./logs/drop.lic" in entries)
+        }
+
+    @Test
+    fun excludedDirectoriesArePrunedBeforeBeingOpened() =
+        runTest {
+            if (!root.fileSystem.supportedFileAttributeViews().contains("posix")) return@runTest
+            val preparer = JvmLichVmUploadPreparer(StandardTestDispatcher(testScheduler))
+            val scripts = Files.createDirectory(root.resolve("scripts"))
+            Files.writeString(scripts.resolve("main.lic"), "main")
+            val git = Files.createDirectories(scripts.resolve(".git/objects"))
+            Files.writeString(git.resolve("pack.pack"), "pack")
+            val logs = Files.createDirectories(scripts.resolve("custom/logs"))
+            Files.writeString(logs.resolve("run.log"), "log")
+
+            val gitPermissions = scripts.resolve(".git")
+            val logsPermissions = scripts.resolve("custom/logs")
+            Files.setPosixFilePermissions(gitPermissions, PosixFilePermissions.fromString("---------"))
+            Files.setPosixFilePermissions(logsPermissions, PosixFilePermissions.fromString("---------"))
+            try {
+                if (Files.isReadable(gitPermissions) || Files.isReadable(logsPermissions)) {
+                    return@runTest
+                }
+
+                val uploads = preparer.prepare(scriptsSettings(scripts))
+                val entries = extract(assertNotNull(uploads.scriptsTarGzB64))
+
+                assertEquals(setOf("./main.lic", "./custom/"), entries.keys)
+            } finally {
+                Files.setPosixFilePermissions(gitPermissions, PosixFilePermissions.fromString("rwxr-xr-x"))
+                Files.setPosixFilePermissions(logsPermissions, PosixFilePermissions.fromString("rwxr-xr-x"))
+            }
+        }
+
+    @Test
+    fun symlinkedIgnoreFileIsNotFollowed() =
+        runTest {
+            val preparer = JvmLichVmUploadPreparer(StandardTestDispatcher(testScheduler))
+            val scripts = Files.createDirectory(root.resolve("scripts"))
+            Files.writeString(scripts.resolve("main.lic"), "main")
+            Files.writeString(scripts.resolve("keep.bak"), "keep")
+            val outsideRules = root.resolve("outside-ignore")
+            Files.writeString(outsideRules, "*.bak\n")
+            if (!runCatching { Files.createSymbolicLink(scripts.resolve(".lichvmignore"), outsideRules) }.isSuccess) {
+                return@runTest
+            }
+
+            val uploads = preparer.prepare(scriptsSettings(scripts))
+            val entries = extract(assertNotNull(uploads.scriptsTarGzB64))
+
+            assertEquals(setOf("./main.lic", "./keep.bak"), entries.keys)
         }
 
     private fun scriptsSettings(path: Path) =
