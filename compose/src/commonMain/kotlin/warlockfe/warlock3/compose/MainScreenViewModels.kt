@@ -31,6 +31,7 @@ open class MainScreenViewModels(
                 mudMobileApi = mudMobileApi,
                 mudMobileConnect = mudMobileConnectUseCase,
                 mudMobileDiscover = mudMobileDiscoverUseCase,
+                lichVmConnectUseCase = lichVmConnectUseCase,
                 warlockSettingsSync = warlockSettingsSync,
                 connectToTelnet = connectToTelnetUseCase,
             )

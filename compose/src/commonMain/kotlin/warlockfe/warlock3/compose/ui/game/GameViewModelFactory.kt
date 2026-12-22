@@ -11,6 +11,7 @@ import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.core.client.WarlockClient
 import warlockfe.warlock3.core.window.WindowRegistry
+import warlockfe.warlock3.wrayth.network.WraythClient
 
 /**
  * Builds a game's view model from [container]'s services and puts the game on a window's screen.
@@ -69,7 +70,14 @@ class GameViewModelFactory(
                         ?.reportScriptsStoppedByReconnect(stoppedScripts)
                 }
             try {
-                connection.client.connect(connection.key)
+                if (connection.remote) {
+                    val remoteClient =
+                        connection.client as? WraythClient
+                            ?: error("Remote connections require a WraythClient")
+                    remoteClient.connectRemote()
+                } else {
+                    connection.client.connect(connection.key)
+                }
                 // Once the client is reading, the game goes on screen even if we are cancelled now:
                 // showing it clears the dashboard's view model, which is what cancels most callers.
                 withContext(NonCancellable) {

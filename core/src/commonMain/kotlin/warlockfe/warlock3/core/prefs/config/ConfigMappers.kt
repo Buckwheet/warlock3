@@ -299,6 +299,7 @@ internal fun ConnectionConfig.toStoredConnection(password: String?): StoredConne
                 disableGtk = proxyDisableGtk,
             ),
         mudMobile = mudMobile,
+        lichVm = lichVm,
         characterCode = characterCode,
         protocol = ConnectionProtocol.fromConfig(protocol),
         host = host,

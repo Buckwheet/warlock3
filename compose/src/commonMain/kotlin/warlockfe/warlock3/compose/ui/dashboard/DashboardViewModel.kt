@@ -16,6 +16,7 @@ import warlockfe.warlock3.compose.ConnectToGameUseCase
 import warlockfe.warlock3.compose.ConnectToTelnetUseCase
 import warlockfe.warlock3.compose.GameConnectResult
 import warlockfe.warlock3.compose.GameStarter
+import warlockfe.warlock3.compose.LichVmConnectUseCase
 import warlockfe.warlock3.compose.MudMobileConnectUseCase
 import warlockfe.warlock3.compose.MudMobileDiscoverResult
 import warlockfe.warlock3.compose.MudMobileDiscoverUseCase
@@ -64,6 +65,7 @@ class DashboardViewModel(
     private val mudMobileDiscover: MudMobileDiscoverUseCase,
     private val warlockSettingsSync: WarlockSettingsSync,
     private val connectToTelnet: ConnectToTelnetUseCase,
+    private val lichVmConnectUseCase: LichVmConnectUseCase,
 ) : ViewModel() {
     val connections = connectionRepository.observeAllConnections()
 
@@ -86,6 +88,10 @@ class DashboardViewModel(
         private set
 
     private var connectJob: Job? = null
+
+    // Identifies the connect that owns the busy/message/connectError state, so a superseded
+    // connect finishing later cannot clear the state of the one that replaced it.
+    private var connectGeneration = 0
 
     // --- MUD Mobile state ---
 
@@ -209,26 +215,34 @@ class DashboardViewModel(
      */
     private fun launchConnect(
         status: String,
+        cancelExisting: Boolean = false,
         block: suspend () -> Unit,
     ) {
-        if (busy) return
+        if (busy && !cancelExisting) return
+        val previous = connectJob
+        val generation = ++connectGeneration
+        previous?.cancel()
         busy = true
         connectError = null
-        connectJob?.cancel()
         connectJob =
             viewModelScope.launch {
                 try {
+                    // A superseded attempt's cancellation cleanup runs before the replacement starts.
+                    previous?.join()
+                    if (generation != connectGeneration) return@launch
                     message = status
                     block()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     logger.e(e) { "Error connecting" }
-                    connectError = "Error: ${e.message}"
+                    if (generation == connectGeneration) connectError = "Error: ${e.message}"
                 } finally {
-                    message = null
-                    connectJob = null
-                    busy = false
+                    if (generation == connectGeneration) {
+                        message = null
+                        connectJob = null
+                        busy = false
+                    }
                 }
             }
     }
@@ -280,6 +294,11 @@ class DashboardViewModel(
         // A telnet MUD is dialed directly: no login server, no password of ours.
         if (connection.protocol == ConnectionProtocol.TELNET) {
             connectTelnet(connection)
+            return
+        }
+        // Lich VM connections use a local SGE login to obtain the SAL, then provision a cloud agent.
+        if (connection.lichVm) {
+            connectLichVm(connection)
             return
         }
         // MUD Mobile connections route through the hosted-Lich flow instead of a direct play.net login.
@@ -362,6 +381,24 @@ class DashboardViewModel(
                 loginOn = { connection, tab -> loginOnto(connection, tab).toLaunchOutcome() },
             )
         launchPlan(plan, afterBatch = { dial.finish() }, dial = { dial.launch(it) })
+    }
+
+    private fun connectLichVm(connection: StoredConnection) {
+        launchConnect("Connecting...", cancelExisting = true) {
+            // Remember this as the last launched connection (for auto-connect-on-startup).
+            clientSettingRepository.putLastConnectionId(connection.id)
+            val result =
+                lichVmConnectUseCase(
+                    sgeSettings = sgeSettings,
+                    connection = connection,
+                    password = connection.password ?: "",
+                    starter = gameStarter,
+                    onStatus = { status -> message = status },
+                )
+            if (result is GameConnectResult.Failure) {
+                connectError = result.message
+            }
+        }
     }
 
     private fun connectTelnet(connection: StoredConnection) {

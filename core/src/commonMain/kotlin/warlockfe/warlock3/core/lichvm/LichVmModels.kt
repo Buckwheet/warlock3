@@ -59,6 +59,7 @@ sealed interface LichVmResult<out T> {
 
     data class Unavailable(
         val message: String,
+        val statusCode: Int? = null,
     ) : LichVmResult<Nothing>
 
     data class Error(

@@ -158,6 +158,7 @@ class MultiLaunchWiringTest {
                 mudMobileDiscover = container.mudMobileDiscoverUseCase,
                 warlockSettingsSync = container.warlockSettingsSync,
                 connectToTelnet = container.connectToTelnetUseCase,
+                lichVmConnectUseCase = container.lichVmConnectUseCase,
             )
         gameState.multiLaunchTabs = fakeTabs
         return appContainer to viewModel

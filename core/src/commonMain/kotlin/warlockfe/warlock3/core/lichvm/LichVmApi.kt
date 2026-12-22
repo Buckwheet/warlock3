@@ -179,14 +179,20 @@ class LichVmApi(
                     if (method == HttpMethod.Post) {
                         LichVmResult.Disabled
                     } else {
-                        LichVmResult.Unavailable(errorMessage(response, token))
+                        LichVmResult.Unavailable(
+                            errorMessage(response, token),
+                            HttpStatusCode.ServiceUnavailable.value,
+                        )
                     }
                 }
 
                 HttpStatusCode.BadGateway,
                 HttpStatusCode.GatewayTimeout,
                 -> {
-                    LichVmResult.Unavailable(errorMessage(response, token))
+                    LichVmResult.Unavailable(
+                        errorMessage(response, token),
+                        response.status.value,
+                    )
                 }
 
                 else -> {

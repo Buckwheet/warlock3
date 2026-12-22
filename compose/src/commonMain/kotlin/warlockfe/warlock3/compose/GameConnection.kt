@@ -19,6 +19,9 @@ class GameConnection(
     val windowRegistry: WindowRegistry,
     val key: String,
     val reconnect: (suspend () -> GameConnectResult)?,
+    // A transport that already authenticated and consumed the login transition (Lich VM): the
+    // client starts reading without sending an SGE key or frontend handshake.
+    val remote: Boolean = false,
 )
 
 /**

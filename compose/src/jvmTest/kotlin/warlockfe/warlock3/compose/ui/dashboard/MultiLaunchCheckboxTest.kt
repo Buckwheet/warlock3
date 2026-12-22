@@ -31,6 +31,12 @@ class MultiLaunchCheckboxTest {
     }
 
     @Test
+    fun `a Lich VM connection shows no checkbox`() {
+        val connection = sge("a").copy(lichVm = true)
+        assertFalse(showsMultiLaunchCheckbox(connection))
+    }
+
+    @Test
     fun `a telnet connection with a host and port shows no checkbox`() {
         val connection = sge("a").copy(protocol = ConnectionProtocol.TELNET, host = "h", port = 4000)
         assertFalse(showsMultiLaunchCheckbox(connection))
