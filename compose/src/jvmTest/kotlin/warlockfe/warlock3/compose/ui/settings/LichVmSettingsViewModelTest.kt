@@ -25,6 +25,7 @@ import kotlin.test.assertTrue
 @OptIn(ExperimentalCoroutinesApi::class)
 class LichVmSettingsViewModelTest {
     private lateinit var dir: java.nio.file.Path
+    private var activeContainer: AppContainer? = null
 
     @BeforeTest
     fun setUp() {
@@ -33,9 +34,14 @@ class LichVmSettingsViewModelTest {
 
     @AfterTest
     fun tearDown() {
+        activeContainer?.close()
+        activeContainer = null
         Dispatchers.resetMain()
         deleteTestDir(dir)
     }
+
+    private fun createContainer(dispatcher: kotlinx.coroutines.CoroutineDispatcher): AppContainer =
+        testAppContainer(dir, dispatcher).also { activeContainer = it }
 
     private fun viewModel(container: AppContainer): GeneralSettingsViewModel =
         container.settingsViewModelFactory.general(initialCharacter = null)
@@ -44,7 +50,7 @@ class LichVmSettingsViewModelTest {
     fun loadsSavedSettingsIntoTheDraftFields() =
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-            val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
+            val container = createContainer(StandardTestDispatcher(testScheduler))
             container.clientSettings.saveLichVmSettings(
                 LichVmSettings("https://lich.example.com/api", "saved-control-token"),
             )
@@ -61,7 +67,7 @@ class LichVmSettingsViewModelTest {
     fun savingNormalizesTheUrlAndPersistsBothValues() =
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-            val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
+            val container = createContainer(StandardTestDispatcher(testScheduler))
             val viewModel = viewModel(container)
             viewModel.lichVmBaseUrlState.setTextAndPlaceCursorAtEnd("https://lich.example.com/api/")
             viewModel.lichVmControlTokenState.setTextAndPlaceCursorAtEnd("  new-control-token  ")
@@ -82,7 +88,7 @@ class LichVmSettingsViewModelTest {
     fun malformedUrlShowsErrorAndDoesNotPersist() =
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-            val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
+            val container = createContainer(StandardTestDispatcher(testScheduler))
             container.clientSettings.saveLichVmSettings(
                 LichVmSettings("https://lich.example.com", "saved-control-token"),
             )
@@ -105,7 +111,7 @@ class LichVmSettingsViewModelTest {
     fun changingOriginClearsTokenUntilTheUserReentersIt() =
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-            val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
+            val container = createContainer(StandardTestDispatcher(testScheduler))
             container.clientSettings.saveLichVmSettings(
                 LichVmSettings("https://one.example.com", "saved-control-token"),
             )
@@ -137,7 +143,7 @@ class LichVmSettingsViewModelTest {
     fun clearingUrlThenSavingNewUrlWithoutTokenEditsDoesNotReuseToken() =
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-            val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
+            val container = createContainer(StandardTestDispatcher(testScheduler))
             container.clientSettings.saveLichVmSettings(
                 LichVmSettings("https://one.example.com", "saved-control-token"),
             )
@@ -171,7 +177,7 @@ class LichVmSettingsViewModelTest {
     fun hostlessUrlWithPortShowsErrorAndDoesNotPersist() =
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-            val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
+            val container = createContainer(StandardTestDispatcher(testScheduler))
             container.clientSettings.saveLichVmSettings(
                 LichVmSettings("https://lich.example.com", "saved-control-token"),
             )
@@ -194,7 +200,7 @@ class LichVmSettingsViewModelTest {
     fun twoSettingsDraftsDoNotSendOldTokenToNewOriginAfterRotation() =
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-            val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
+            val container = createContainer(StandardTestDispatcher(testScheduler))
             container.clientSettings.saveLichVmSettings(
                 LichVmSettings("https://one.example.com", "old-control-token"),
             )
