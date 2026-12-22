@@ -51,6 +51,7 @@ import warlockfe.warlock3.core.client.WarlockClientFactory
 import warlockfe.warlock3.core.client.WarlockProxy
 import warlockfe.warlock3.core.client.WarlockSocket
 import warlockfe.warlock3.core.lichvm.LichVmApi
+import warlockfe.warlock3.core.lichvm.LichVmUploadPreparer
 import warlockfe.warlock3.core.mudmobile.MudMobileApi
 import warlockfe.warlock3.core.mudmobile.WarlockSettingsSync
 import warlockfe.warlock3.core.prefs.MIGRATION_10_11
@@ -132,6 +133,7 @@ class AppPlatform(
     val warlockProxyFactory: WarlockProxy.Factory,
     val crashReporting: CrashReporting,
     val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    val lichVmUploadPreparer: LichVmUploadPreparer = LichVmUploadPreparer.NONE,
     val parentJob: Job? = null,
 )
 
@@ -150,6 +152,7 @@ class AppContainer private constructor(
     private val fileSystem = platform.fileSystem
     private val soundPlayer = platform.soundPlayer
     private val warlockProxyFactory = platform.warlockProxyFactory
+    private val lichVmUploadPreparer = platform.lichVmUploadPreparer
 
     /** Held here so the UI can reach it; see [AppPlatform.crashReporting]. */
     val crashReporting = platform.crashReporting
@@ -465,6 +468,7 @@ class AppContainer private constructor(
         LichVmConnectUseCase(
             api = lichVmSessionApi,
             settingsProvider = clientSettings::getLichVmSettings,
+            uploadPreparer = lichVmUploadPreparer,
             authenticate = ::authenticateLichVmConnection,
             createAgent = {
                 LichVmSocketAgent(

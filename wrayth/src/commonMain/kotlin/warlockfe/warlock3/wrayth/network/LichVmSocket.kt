@@ -430,6 +430,11 @@ class LichVmSocket private constructor(
                                     }
                                 }
 
+                        logger.d {
+                            "Sending Lich MicroVM start: " +
+                                "scripts=${request.scriptsTarGzBase64 != null}, " +
+                                "database=${request.lichDb3Base64 != null}"
+                        }
                         session.send(
                             Frame.Text(
                                 LichVmProtocol.encodeStart(request),
@@ -515,6 +520,8 @@ private fun buildSecrets(
 ): List<String> =
     buildList {
         add(sessionToken)
+        request.scriptsTarGzBase64?.takeIf { it.isNotBlank() }?.let(::add)
+        request.lichDb3Base64?.takeIf { it.isNotBlank() }?.let(::add)
         request.characters.forEach { character ->
             character.sal.forEach { entry ->
                 if (entry.substringBefore('=').trim().equals("KEY", ignoreCase = true)) {

@@ -1,0 +1,308 @@
+package warlockfe.warlock3.core.lichvm
+
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.UncheckedIOException
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.Base64
+import java.util.zip.GZIPOutputStream
+
+/**
+ * JVM/Android upload preparation: builds a gzip-compressed POSIX tar of the local scripts tree and
+ * reads `lich.db3`, encoding each as standard Base64 on [ioDispatcher]. Symlinks and special files
+ * are skipped without following them; unsafe archive paths, invalid databases and anything over
+ * the upload limits fail with a message the user can act on.
+ */
+class JvmLichVmUploadPreparer(
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) : LichVmUploadPreparer {
+    override suspend fun prepare(settings: LichVmUploadSettings): LichVmUploads =
+        withContext(ioDispatcher) {
+            try {
+                val scripts =
+                    if (settings.uploadScripts) {
+                        settings.scriptsDirectory
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { buildScriptsArchive(Paths.get(it)) }
+                    } else {
+                        null
+                    }
+
+                val database =
+                    if (settings.uploadDatabase) {
+                        settings.databasePath
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { readDatabase(Paths.get(it)) }
+                    } else {
+                        null
+                    }
+
+                LichVmUploads(
+                    scriptsTarGzB64 = scripts,
+                    lichDb3B64 = database,
+                )
+            } catch (exception: IOException) {
+                throw LichVmUploadException(
+                    "Unable to read local Lich files. Check the configured paths and permissions.",
+                    exception,
+                )
+            } catch (exception: UncheckedIOException) {
+                throw LichVmUploadException(
+                    "Unable to read local Lich files. Check the configured paths and permissions.",
+                    exception.cause ?: exception,
+                )
+            } catch (exception: IllegalArgumentException) {
+                throw LichVmUploadException(
+                    "The configured Lich upload path or archive entry is invalid.",
+                    exception,
+                )
+            } catch (exception: SecurityException) {
+                throw LichVmUploadException(
+                    "Permission denied while reading local Lich files.",
+                    exception,
+                )
+            }
+        }
+
+    private suspend fun buildScriptsArchive(root: Path): String? {
+        val rootAttributes = attributesOrNull(root) ?: return null
+
+        if (rootAttributes.isSymbolicLink) {
+            return null
+        }
+
+        if (!rootAttributes.isDirectory) {
+            throw LichVmUploadException(
+                "The configured Lich scripts path is not a directory.",
+            )
+        }
+
+        var entryCount = 0
+        var expandedBytes = 0L
+
+        val output = ByteArrayOutputStream()
+
+        TarArchiveOutputStream(
+            GZIPOutputStream(output),
+            Charsets.UTF_8.name(),
+        ).use { tar ->
+            tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX)
+            tar.setBigNumberMode(TarArchiveOutputStream.BIGNUMBER_POSIX)
+
+            Files.walk(root).use { paths ->
+                val iterator = paths.iterator()
+
+                while (iterator.hasNext()) {
+                    currentCoroutineContext().ensureActive()
+
+                    val path = iterator.next()
+
+                    if (path == root) {
+                        continue
+                    }
+
+                    val attributes =
+                        Files.readAttributes(
+                            path,
+                            BasicFileAttributes::class.java,
+                            NOFOLLOW_LINKS,
+                        )
+
+                    if (!attributes.isDirectory && !attributes.isRegularFile) {
+                        continue
+                    }
+
+                    if (++entryCount > LichVmUploadLimits.MAX_SCRIPT_ENTRIES) {
+                        throw LichVmUploadException(
+                            "Lich scripts exceed the 5,000-entry upload limit.",
+                        )
+                    }
+
+                    val name = archiveName(root, path)
+                    val directory = attributes.isDirectory
+                    val size = if (directory) 0L else attributes.size()
+
+                    if (size > LichVmUploadLimits.MAX_SCRIPT_BYTES - expandedBytes) {
+                        throw LichVmUploadException(
+                            "Lich scripts exceed the 64 MiB upload limit.",
+                        )
+                    }
+
+                    expandedBytes += size
+
+                    val entry =
+                        TarArchiveEntry(
+                            if (directory) "$name/" else name,
+                        ).apply {
+                            this.size = size
+                            // Decimal 493 and 420 are Unix 0755 and 0644; Kotlin has no octal literals.
+                            mode = if (directory) 493 else 420
+                        }
+
+                    tar.putArchiveEntry(entry)
+
+                    if (!directory) {
+                        Files.newInputStream(path, NOFOLLOW_LINKS).use { input ->
+                            copyFile(input, tar, size)
+                        }
+                    }
+
+                    tar.closeArchiveEntry()
+                }
+            }
+        }
+
+        if (entryCount == 0) {
+            return null
+        }
+
+        return Base64.getEncoder().encodeToString(output.toByteArray())
+    }
+
+    private fun archiveName(
+        root: Path,
+        path: Path,
+    ): String {
+        val relative = root.relativize(path)
+
+        val segments = relative.map { it.toString() }
+
+        if (
+            relative.isAbsolute ||
+            segments.isEmpty() ||
+            segments.any {
+                it.isEmpty() ||
+                    it == "." ||
+                    it == ".." ||
+                    '\\' in it ||
+                    '/' in it ||
+                    '\u0000' in it
+            }
+        ) {
+            throw LichVmUploadException(
+                "A Lich script has an unsafe archive path.",
+            )
+        }
+
+        return "./${segments.joinToString("/")}"
+    }
+
+    private suspend fun copyFile(
+        input: InputStream,
+        output: TarArchiveOutputStream,
+        expectedSize: Long,
+    ) {
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        var remaining = expectedSize
+
+        while (remaining > 0) {
+            currentCoroutineContext().ensureActive()
+
+            val count =
+                input.read(
+                    buffer,
+                    0,
+                    minOf(buffer.size.toLong(), remaining).toInt(),
+                )
+
+            if (count < 0) {
+                throw LichVmUploadException(
+                    "A Lich script changed while preparing the upload. Please retry.",
+                )
+            }
+
+            output.write(buffer, 0, count)
+            remaining -= count
+        }
+
+        if (input.read() != -1) {
+            throw LichVmUploadException(
+                "A Lich script changed while preparing the upload. Please retry.",
+            )
+        }
+    }
+
+    private suspend fun readDatabase(path: Path): String? {
+        val attributes = attributesOrNull(path) ?: return null
+
+        if (!attributes.isRegularFile) {
+            throw LichVmUploadException(
+                "The configured lich.db3 must be a regular file.",
+            )
+        }
+
+        if (attributes.size() > LichVmUploadLimits.MAX_DATABASE_BYTES) {
+            throw databaseTooLarge()
+        }
+
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+
+        Files.newInputStream(path, NOFOLLOW_LINKS).use { input ->
+            while (true) {
+                currentCoroutineContext().ensureActive()
+
+                val count = input.read(buffer)
+
+                if (count < 0) {
+                    break
+                }
+
+                if (
+                    count >
+                    LichVmUploadLimits.MAX_DATABASE_BYTES - output.size()
+                ) {
+                    throw databaseTooLarge()
+                }
+
+                output.write(buffer, 0, count)
+            }
+        }
+
+        val bytes = output.toByteArray()
+
+        if (
+            bytes.size < SQLITE_HEADER.size ||
+            SQLITE_HEADER.indices.any { bytes[it] != SQLITE_HEADER[it] }
+        ) {
+            throw LichVmUploadException(
+                "The configured lich.db3 is not a valid SQLite database.",
+            )
+        }
+
+        return Base64.getEncoder().encodeToString(bytes)
+    }
+
+    private fun attributesOrNull(path: Path): BasicFileAttributes? =
+        try {
+            Files.readAttributes(
+                path,
+                BasicFileAttributes::class.java,
+                NOFOLLOW_LINKS,
+            )
+        } catch (_: NoSuchFileException) {
+            null
+        }
+
+    private fun databaseTooLarge(): LichVmUploadException =
+        LichVmUploadException(
+            "The local lich.db3 exceeds the 32 MiB upload limit.",
+        )
+
+    private companion object {
+        val SQLITE_HEADER = "SQLite format 3\u0000".encodeToByteArray()
+    }
+}

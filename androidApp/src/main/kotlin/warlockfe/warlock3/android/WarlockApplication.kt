@@ -15,6 +15,7 @@ import warlockfe.warlock3.compose.util.SentryCrashReporter
 import warlockfe.warlock3.compose.util.configureWarlockImageLoader
 import warlockfe.warlock3.core.client.JavaProxy
 import warlockfe.warlock3.core.client.WarlockProxy
+import warlockfe.warlock3.core.lichvm.JvmLichVmUploadPreparer
 import warlockfe.warlock3.core.prefs.PrefsDatabase
 import warlockfe.warlock3.core.prefs.SettingsProblem
 import warlockfe.warlock3.core.prefs.SettingsUnreadableException
@@ -86,6 +87,7 @@ class WarlockApplication : Application() {
                                 warlockDirs = warlockDirs,
                                 fileSystem = SystemFileSystem,
                                 soundPlayer = AndroidSoundPlayer(),
+                                lichVmUploadPreparer = JvmLichVmUploadPreparer(),
                                 warlockProxyFactory = WarlockProxy.Factory { JavaProxy(it) },
                                 crashReporting = crashReporting,
                             ),

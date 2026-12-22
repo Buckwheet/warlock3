@@ -24,6 +24,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.core.lichvm.LichVmApi
+import warlockfe.warlock3.core.lichvm.LichVmUploadPreparer
 import warlockfe.warlock3.core.prefs.LichVmSettings
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
 import warlockfe.warlock3.core.sge.SgeSettings
@@ -187,6 +188,7 @@ class LichVmSecretLoggingTest {
                             LichVmConnectUseCase(
                                 api = api,
                                 settingsProvider = { lichVmSettings },
+                                uploadPreparer = LichVmUploadPreparer.NONE,
                                 authenticate = { _, _, suppliedPassword ->
                                     assertEquals(password, suppliedPassword)
                                     listOf("GAME=GS3", "KEY=$sgeKey")
@@ -301,6 +303,7 @@ class LichVmSecretLoggingTest {
                             LichVmConnectUseCase(
                                 api = api,
                                 settingsProvider = { lichVmSettings },
+                                uploadPreparer = LichVmUploadPreparer.NONE,
                                 authenticate = { _, _, suppliedPassword ->
                                     assertEquals(password, suppliedPassword)
                                     listOf("GAME=GS3", "KEY=$sgeKey")

@@ -115,6 +115,26 @@ class LichVmSettingsTest {
     }
 
     @Test
+    fun validateSettingsPreservesUploadSettingsAndNormalizesBlankPaths() {
+        val validated =
+            validateLichVmSettings(
+                LichVmSettings(
+                    baseUrl = "https://lich.example.com",
+                    controlToken = "token",
+                    uploadScripts = true,
+                    uploadDatabase = true,
+                    scriptsDirectoryOverride = "  /local/scripts  ",
+                    databasePathOverride = "   ",
+                ),
+            ).getOrThrow()
+
+        assertTrue(validated.uploadScripts)
+        assertTrue(validated.uploadDatabase)
+        assertEquals("/local/scripts", validated.scriptsDirectoryOverride)
+        assertEquals(null, validated.databasePathOverride)
+    }
+
+    @Test
     fun validateSettingsAllowsClearingBothValues() {
         val validated = validateLichVmSettings(LichVmSettings()).getOrThrow()
         assertEquals("", validated.baseUrl)

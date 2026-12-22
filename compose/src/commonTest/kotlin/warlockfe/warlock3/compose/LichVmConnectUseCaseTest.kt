@@ -8,6 +8,10 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
 import kotlinx.coroutines.test.runTest
+import warlockfe.warlock3.core.lichvm.LichVmUploadException
+import warlockfe.warlock3.core.lichvm.LichVmUploadPreparer
+import warlockfe.warlock3.core.lichvm.LichVmUploadSettings
+import warlockfe.warlock3.core.lichvm.LichVmUploads
 import warlockfe.warlock3.core.prefs.LichVmSettings
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
 import warlockfe.warlock3.core.sge.SgeSettings
@@ -16,6 +20,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 private fun lichVmSettings() = LichVmSettings(baseUrl = "https://lich.example.com", controlToken = "test-control-token")
@@ -531,6 +536,7 @@ class LichVmConnectUseCaseTest {
                             }
                         },
                     settingsProvider = { lichVmSettings() },
+                    uploadPreparer = LichVmUploadPreparer.NONE,
                     authenticate = { _, _, _ ->
                         events += "sge-${logins + 1}"
                         salByAttempt[logins++]
@@ -599,6 +605,7 @@ class LichVmConnectUseCaseTest {
                             }
                         },
                     settingsProvider = { currentSettings },
+                    uploadPreparer = LichVmUploadPreparer.NONE,
                     authenticate = { _, _, _ ->
                         logins++
                         listOf("GAME=GS3", "KEY=fake-key-$logins")
@@ -654,7 +661,223 @@ class LichVmConnectUseCaseTest {
             assertEquals(2, logins)
         }
 
-    private class Fixture {
+    @Test
+    fun enabledUploadsArePreparedBeforeLoginAndPassedToAgent() =
+        runTest {
+            val preparer =
+                FakeLichVmUploadPreparer(
+                    result =
+                        LichVmUploads(
+                            scriptsTarGzB64 = "scripts-payload",
+                            lichDb3B64 = "database-payload",
+                        ),
+                )
+            val fixture =
+                Fixture(
+                    uploadPreparer = preparer,
+                    uploadSettings =
+                        LichVmUploadSettings(
+                            uploadScripts = true,
+                            uploadDatabase = true,
+                            scriptsDirectory = "/local/scripts",
+                            databasePath = "/local/data/lich.db3",
+                        ),
+                )
+
+            assertIs<LichVmAttemptResult.Success<String>>(fixture.connect())
+
+            assertEquals(
+                listOf("sge", "create", "connect", "start", "started", "client"),
+                fixture.events,
+            )
+            assertEquals(1, preparer.calls)
+            assertEquals(
+                LichVmUploadSettings(
+                    uploadScripts = true,
+                    uploadDatabase = true,
+                    scriptsDirectory = "/local/scripts",
+                    databasePath = "/local/data/lich.db3",
+                ),
+                preparer.receivedSettings,
+            )
+            assertEquals("scripts-payload", fixture.agent.uploads?.scriptsTarGzB64)
+            assertEquals("database-payload", fixture.agent.uploads?.lichDb3B64)
+        }
+
+    @Test
+    fun disabledUploadsSendNeitherPayload() =
+        runTest {
+            val preparer = FakeLichVmUploadPreparer(result = LichVmUploads())
+            val fixture = Fixture(uploadPreparer = preparer)
+
+            assertIs<LichVmAttemptResult.Success<String>>(fixture.connect())
+
+            assertEquals(1, preparer.calls)
+            assertEquals(LichVmUploadSettings(), preparer.receivedSettings)
+            assertNull(fixture.agent.uploads?.scriptsTarGzB64)
+            assertNull(fixture.agent.uploads?.lichDb3B64)
+        }
+
+    @Test
+    fun preparationFailurePreventsLoginAndSessionCreation() =
+        runTest {
+            val preparer =
+                FakeLichVmUploadPreparer(
+                    failure = LichVmUploadException("The configured lich.db3 is not a valid SQLite database."),
+                )
+            val fixture = Fixture(uploadPreparer = preparer)
+
+            val failure = assertIs<LichVmAttemptResult.Failure>(fixture.connect())
+
+            assertEquals("The configured lich.db3 is not a valid SQLite database.", failure.message)
+            assertEquals(1, preparer.calls)
+            assertTrue(fixture.events.isEmpty())
+            assertTrue(fixture.api.deleted.isEmpty())
+            assertFalse(fixture.agent.closed)
+        }
+
+    @Test
+    fun preparationCancellationStopsBeforeLoginAndSessionCreation() =
+        runTest {
+            val preparing = CompletableDeferred<Unit>()
+            val preparer =
+                FakeLichVmUploadPreparer(
+                    onPrepare = {
+                        preparing.complete(Unit)
+                        awaitCancellation()
+                    },
+                )
+            val fixture = Fixture(uploadPreparer = preparer)
+            val attempt = async { fixture.connect() }
+
+            preparing.await()
+            attempt.cancelAndJoin()
+
+            assertTrue(attempt.isCancelled)
+            assertTrue(fixture.events.isEmpty())
+            assertTrue(fixture.api.deleted.isEmpty())
+            assertFalse(fixture.agent.closed)
+        }
+
+    @Test
+    fun useCaseResolvesUploadSettingsFromConnectionSettings() =
+        runTest {
+            val preparer = FakeLichVmUploadPreparer()
+            val useCase =
+                LichVmConnectUseCase(
+                    api =
+                        object : LichVmSessionApi {
+                            override suspend fun createSession(settings: LichVmSettings): LichVmSession =
+                                LichVmSession("session-1", "wss://example.invalid/session", "token-1")
+                        },
+                    settingsProvider = {
+                        LichVmSettings(
+                            baseUrl = "https://lich.example.com",
+                            controlToken = "test-control-token",
+                            uploadScripts = true,
+                            uploadDatabase = false,
+                            scriptsDirectoryOverride = "  /local/scripts  ",
+                            databasePathOverride = "  ",
+                        )
+                    },
+                    uploadPreparer = preparer,
+                    authenticate = { _, _, _ -> listOf("GAME=GS3", "KEY=fake-key") },
+                    createAgent = { FakeAgent(mutableListOf()) },
+                    createGame = { _, _, _ -> LichVmClientHandle(Unit) {} },
+                )
+            val connection =
+                StoredConnection(
+                    id = "gs3:test",
+                    name = "Test",
+                    username = "acct",
+                    password = "pw",
+                    character = "TestCharacter",
+                    code = "GS3",
+                    proxySettings = ConnectionProxySettings.NONE,
+                    lichVm = true,
+                )
+            val sgeSettings = SgeSettings(host = "127.0.0.1", port = 1, certificate = ByteArray(0), secure = false)
+
+            assertEquals(
+                GameConnectResult.Started,
+                useCase(sgeSettings, connection, "pw", GameStarter { true }),
+            )
+            assertEquals(
+                LichVmUploadSettings(
+                    uploadScripts = true,
+                    uploadDatabase = false,
+                    scriptsDirectory = "/local/scripts",
+                    databasePath = null,
+                ),
+                preparer.receivedSettings,
+            )
+        }
+
+    @Test
+    fun reconnectPreparesUploadsAgainFromCurrentSettings() =
+        runTest {
+            var currentSettings =
+                LichVmSettings(
+                    baseUrl = "https://lich.example.com",
+                    controlToken = "test-control-token",
+                    uploadScripts = true,
+                    scriptsDirectoryOverride = "/local/scripts-one",
+                )
+            val preparer = FakeLichVmUploadPreparer()
+            val agents = mutableListOf<FakeAgent>()
+            val reconnects = mutableListOf<suspend () -> GameConnectResult>()
+            val useCase =
+                LichVmConnectUseCase(
+                    api =
+                        object : LichVmSessionApi {
+                            private var counter = 0
+
+                            override suspend fun createSession(settings: LichVmSettings): LichVmSession {
+                                val id = "session-${++counter}"
+                                return LichVmSession(id, "wss://example.invalid/$id", "token-$counter")
+                            }
+                        },
+                    settingsProvider = { currentSettings },
+                    uploadPreparer = preparer,
+                    authenticate = { _, _, _ -> listOf("GAME=GS3", "KEY=fake-key") },
+                    createAgent = {
+                        FakeAgent(mutableListOf()).also { agents += it }
+                    },
+                    createGame = { _, reconnect, _ ->
+                        reconnects += reconnect
+                        LichVmClientHandle(Unit) {}
+                    },
+                )
+            val connection =
+                StoredConnection(
+                    id = "gs3:test",
+                    name = "Test",
+                    username = "acct",
+                    password = "pw",
+                    character = "TestCharacter",
+                    code = "GS3",
+                    proxySettings = ConnectionProxySettings.NONE,
+                    lichVm = true,
+                )
+            val sgeSettings = SgeSettings(host = "127.0.0.1", port = 1, certificate = ByteArray(0), secure = false)
+            val starter = GameStarter { true }
+
+            assertEquals(GameConnectResult.Started, useCase(sgeSettings, connection, "pw", starter))
+            assertEquals(1, preparer.calls)
+            assertEquals("/local/scripts-one", preparer.receivedSettings?.scriptsDirectory)
+
+            currentSettings = currentSettings.copy(scriptsDirectoryOverride = "/local/scripts-two")
+            assertEquals(GameConnectResult.Started, reconnects.single().invoke())
+
+            assertEquals(2, preparer.calls)
+            assertEquals("/local/scripts-two", preparer.receivedSettings?.scriptsDirectory)
+            assertEquals(2, agents.size)
+        }
+
+    private class Fixture(
+        uploadPreparer: LichVmUploadPreparer = LichVmUploadPreparer.NONE,
+        uploadSettings: LichVmUploadSettings = LichVmUploadSettings(),
+    ) {
         val events = mutableListOf<String>()
         val statuses = mutableListOf<String>()
 
@@ -699,6 +922,8 @@ class LichVmConnectUseCaseTest {
                         },
                     )
                 },
+                uploadPreparer = uploadPreparer,
+                uploadSettings = uploadSettings,
             )
 
         suspend fun connect(): LichVmAttemptResult<String> =
@@ -707,6 +932,26 @@ class LichVmConnectUseCaseTest {
                 gameCode = "GS3",
                 onStatus = { statuses += it },
             )
+    }
+
+    private class FakeLichVmUploadPreparer(
+        private val result: LichVmUploads = LichVmUploads(),
+        private val failure: LichVmUploadException? = null,
+        private val onPrepare: suspend () -> Unit = {},
+    ) : LichVmUploadPreparer {
+        var calls = 0
+            private set
+
+        var receivedSettings: LichVmUploadSettings? = null
+            private set
+
+        override suspend fun prepare(settings: LichVmUploadSettings): LichVmUploads {
+            calls++
+            receivedSettings = settings
+            onPrepare()
+            failure?.let { throw it }
+            return result
+        }
     }
 
     private class FakeApi(
@@ -738,6 +983,7 @@ class LichVmConnectUseCaseTest {
         private val events: MutableList<String>,
     ) : LichVmAgent {
         var character: LichVmCharacter? = null
+        var uploads: LichVmUploads? = null
         var closed = false
 
         var onConnect: suspend () -> Unit = {}
@@ -750,10 +996,14 @@ class LichVmConnectUseCaseTest {
             onConnect()
         }
 
-        override suspend fun start(character: LichVmCharacter) {
+        override suspend fun start(
+            character: LichVmCharacter,
+            uploads: LichVmUploads,
+        ) {
             events += "start"
 
             this.character = character
+            this.uploads = uploads
         }
 
         override suspend fun awaitStarted() {

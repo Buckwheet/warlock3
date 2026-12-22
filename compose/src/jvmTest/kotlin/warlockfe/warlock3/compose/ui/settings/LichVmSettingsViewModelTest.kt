@@ -75,6 +75,95 @@ class LichVmSettingsViewModelTest {
         }
 
     @Test
+    fun loadsSavedUploadSettingsIntoTheDraft() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = createContainer(StandardTestDispatcher(testScheduler))
+            container.clientSettings.saveLichVmSettings(
+                LichVmSettings(
+                    baseUrl = "https://lich.example.com",
+                    controlToken = "saved-control-token",
+                    uploadScripts = true,
+                    uploadDatabase = false,
+                    scriptsDirectoryOverride = "/local/scripts",
+                    databasePathOverride = "/local/lich.db3",
+                ),
+            )
+
+            val viewModel = viewModel(container)
+
+            assertTrue(viewModel.lichVmUploadScripts)
+            assertFalse(viewModel.lichVmUploadDatabase)
+            assertEquals("/local/scripts", viewModel.lichVmScriptsDirectory)
+            assertEquals("/local/lich.db3", viewModel.lichVmDatabasePath)
+        }
+
+    @Test
+    fun savingPersistsUploadTogglesAndPaths() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = createContainer(StandardTestDispatcher(testScheduler))
+            val viewModel = viewModel(container)
+            viewModel.updateLichVmUploadScripts(true)
+            viewModel.updateLichVmUploadDatabase(true)
+            viewModel.updateLichVmScriptsDirectory("  /local/scripts  ")
+            viewModel.updateLichVmDatabasePath(" /local/lich.db3 ")
+
+            viewModel.saveLichVmSettings()
+            advanceUntilIdle()
+
+            assertNull(viewModel.lichVmError)
+            assertTrue(viewModel.lichVmSaved)
+            assertEquals("/local/scripts", viewModel.lichVmScriptsDirectory)
+            assertEquals("/local/lich.db3", viewModel.lichVmDatabasePath)
+            assertEquals(
+                LichVmSettings(
+                    uploadScripts = true,
+                    uploadDatabase = true,
+                    scriptsDirectoryOverride = "/local/scripts",
+                    databasePathOverride = "/local/lich.db3",
+                ),
+                container.clientSettings.getLichVmSettings(),
+            )
+        }
+
+    @Test
+    fun disablingUploadRetainsPathAndClearingRestoresDefault() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = createContainer(StandardTestDispatcher(testScheduler))
+            val viewModel = viewModel(container)
+            viewModel.updateLichVmUploadScripts(true)
+            viewModel.updateLichVmScriptsDirectory("/local/scripts")
+            viewModel.saveLichVmSettings()
+            advanceUntilIdle()
+
+            viewModel.updateLichVmUploadScripts(false)
+            viewModel.saveLichVmSettings()
+            advanceUntilIdle()
+
+            assertFalse(viewModel.lichVmUploadScripts)
+            assertEquals("/local/scripts", viewModel.lichVmScriptsDirectory)
+            assertEquals(
+                LichVmSettings(
+                    uploadScripts = false,
+                    scriptsDirectoryOverride = "/local/scripts",
+                ),
+                container.clientSettings.getLichVmSettings(),
+            )
+
+            viewModel.updateLichVmScriptsDirectory(null)
+            viewModel.saveLichVmSettings()
+            advanceUntilIdle()
+
+            assertEquals(null, viewModel.lichVmScriptsDirectory)
+            assertEquals(
+                LichVmSettings(uploadScripts = false, scriptsDirectoryOverride = null),
+                container.clientSettings.getLichVmSettings(),
+            )
+        }
+
+    @Test
     fun savingNormalizesTheUrlAndPersistsBothValues() =
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))

@@ -186,6 +186,90 @@ class LichVmSocketTest {
     }
 
     @Test
+    fun startupErrorRedactsUploadPayloads() {
+        val scriptsPayload = "scripts-upload-payload-sentinel"
+        val databasePayload = "database-upload-payload-sentinel"
+        val request =
+            startRequest(
+                scripts = scriptsPayload,
+                database = databasePayload,
+            )
+
+        withAgent(
+            handler = {
+                incoming.receive()
+                send(
+                    Frame.Text(
+                        """{"type":"error","message":"bad upload scripts=$scriptsPayload database=$databasePayload"}""",
+                    ),
+                )
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val failure =
+                    assertFailsWith<LichVmException> {
+                        connect(
+                            client = client,
+                            scope = scope,
+                            wsUrl = wsUrl,
+                            request = request,
+                        )
+                    }
+                val message = failure.message.orEmpty()
+                assertFalse(message.contains(scriptsPayload), "scripts payload leaked: $message")
+                assertFalse(message.contains(databasePayload), "database payload leaked: $message")
+                assertTrue(message.contains("[REDACTED]"), "no redaction marker in: $message")
+            }
+        }
+    }
+
+    @Test
+    fun logFramesRedactUploadPayloads() {
+        val scriptsPayload = "scripts-log-payload-sentinel"
+        val databasePayload = "database-log-payload-sentinel"
+        val request =
+            startRequest(
+                scripts = scriptsPayload,
+                database = databasePayload,
+            )
+        val logReceived = CompletableDeferred<String>()
+
+        withAgent(
+            handler = {
+                incoming.receive()
+                send(
+                    Frame.Binary(
+                        fin = true,
+                        data =
+                            byteArrayOf(1) +
+                                "agent log scripts=$scriptsPayload database=$databasePayload".encodeToByteArray(),
+                    ),
+                )
+                send(Frame.Text("""{"type":"started"}"""))
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val socket =
+                    connect(
+                        client = client,
+                        scope = scope,
+                        wsUrl = wsUrl,
+                        request = request,
+                        onLog = { logReceived.complete(it) },
+                    )
+                try {
+                    val log = logReceived.await()
+                    assertFalse(log.contains(scriptsPayload), "scripts payload leaked: $log")
+                    assertFalse(log.contains(databasePayload), "database payload leaked: $log")
+                    assertTrue(log.contains("[REDACTED]"), "no redaction marker in: $log")
+                } finally {
+                    socket.close()
+                }
+            }
+        }
+    }
+
+    @Test
     fun malformedControlMessageDoesNotExposeRawText() {
         withAgent(
             handler = {
@@ -892,23 +976,28 @@ class LichVmSocketTest {
             onLog = onLog,
         )
 
-    private fun startRequest(key: String = "test-key") =
-        LichVmStartRequest(
-            requestId = "request-1",
-            characters =
-                listOf(
-                    LichVmCharacter(
-                        name = "Aether",
-                        gameCode = "GS3",
-                        sal =
-                            listOf(
-                                "GAME=STORM",
-                                "GAMECODE=GS3",
-                                "KEY=$key",
-                            ),
-                    ),
+    private fun startRequest(
+        key: String = "test-key",
+        scripts: String? = null,
+        database: String? = null,
+    ) = LichVmStartRequest(
+        requestId = "request-1",
+        characters =
+            listOf(
+                LichVmCharacter(
+                    name = "Aether",
+                    gameCode = "GS3",
+                    sal =
+                        listOf(
+                            "GAME=STORM",
+                            "GAMECODE=GS3",
+                            "KEY=$key",
+                        ),
                 ),
-        )
+            ),
+        scriptsTarGzBase64 = scripts,
+        lichDb3Base64 = database,
+    )
 
     private suspend fun readHttpHead(input: InputStream) {
         var state = 0
