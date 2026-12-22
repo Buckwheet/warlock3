@@ -3,6 +3,7 @@ package warlockfe.warlock3.compose.ui.settings
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
@@ -37,7 +38,7 @@ class LichVmSettingsViewModelTest {
     fun tearDown() {
         kotlinx.coroutines.runBlocking {
             activeContainer?.close()
-            containerJob?.cancel()
+            containerJob?.cancelAndJoin()
         }
         activeContainer = null
         containerJob = null
