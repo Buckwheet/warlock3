@@ -21,9 +21,12 @@ import java.util.Base64
  * Writes go to a temporary file beside the target and replace it atomically; an existing target is
  * first copied to `<target>.bak`. Any failure leaves the existing local file unchanged.
  */
-class LichVmDb3SyncWriter(
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+class LichVmDb3SyncWriter internal constructor(
+    private val ioDispatcher: CoroutineDispatcher,
+    private val moveAtomic: (source: Path, destination: Path) -> Unit,
 ) : LichVmDb3SyncHandler {
+    constructor(ioDispatcher: CoroutineDispatcher = Dispatchers.IO) : this(ioDispatcher, ::moveAtomicFile)
+
     override suspend fun sync(
         settings: LichVmDb3SyncSettings,
         lichDb3Base64: String,
@@ -111,15 +114,17 @@ class LichVmDb3SyncWriter(
                 val backupTemp = Files.createTempFile(parent, ".lich.db3-bak-", ".tmp")
                 try {
                     Files.copy(target, backupTemp, StandardCopyOption.REPLACE_EXISTING)
-                    moveReplacing(backupTemp, backup)
+                    moveAtomic(backupTemp, backup)
                 } finally {
                     Files.deleteIfExists(backupTemp)
                 }
             }
 
-            moveReplacing(created, target)
+            moveAtomic(created, target)
             temp = null
             return LichVmDb3SyncResult.Written
+        } catch (_: AtomicMoveNotSupportedException) {
+            return LichVmDb3SyncResult.Failed("the filesystem does not support atomic replacement of lich.db3")
         } catch (_: IOException) {
             return LichVmDb3SyncResult.Failed("could not write the local lich.db3 file")
         } catch (_: SecurityException) {
@@ -131,26 +136,6 @@ class LichVmDb3SyncWriter(
                 } catch (_: IOException) {
                 }
             }
-        }
-    }
-
-    private fun moveReplacing(
-        source: Path,
-        destination: Path,
-    ) {
-        try {
-            Files.move(
-                source,
-                destination,
-                StandardCopyOption.ATOMIC_MOVE,
-                StandardCopyOption.REPLACE_EXISTING,
-            )
-        } catch (_: AtomicMoveNotSupportedException) {
-            Files.move(
-                source,
-                destination,
-                StandardCopyOption.REPLACE_EXISTING,
-            )
         }
     }
 
@@ -181,4 +166,17 @@ class LichVmDb3SyncWriter(
             (((LichVmUploadLimits.MAX_SYNC_DATABASE_BYTES + 2) / 3) * 4).toInt()
         const val TOO_LARGE_MESSAGE = "the remote lich.db3 exceeds the 32 MiB sync limit"
     }
+}
+
+/** Replaces [destination] atomically, or fails; a non-atomic fallback would break the guarantee. */
+private fun moveAtomicFile(
+    source: Path,
+    destination: Path,
+) {
+    Files.move(
+        source,
+        destination,
+        StandardCopyOption.ATOMIC_MOVE,
+        StandardCopyOption.REPLACE_EXISTING,
+    )
 }

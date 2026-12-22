@@ -541,9 +541,11 @@ internal class LichVmSocketAgent(
 
     override suspend fun close() {
         debugJob?.cancel()
+        debugJob = null
         bufferedLogs.close()
-        connectedSocket?.close()
+        val socket = connectedSocket
         connectedSocket = null
+        socket?.closeAndAwait()
     }
 
     private suspend fun handleStopOutcome(outcome: LichVmStopResult) {

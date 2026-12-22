@@ -19,4 +19,12 @@ interface WarlockSocket {
     suspend fun write(text: String)
 
     fun close()
+
+    /**
+     * Closes the socket and waits for any protocol-level close handshake to finish. Most transports
+     * close synchronously, so the default only delegates to [close].
+     */
+    suspend fun closeAndAwait() {
+        close()
+    }
 }

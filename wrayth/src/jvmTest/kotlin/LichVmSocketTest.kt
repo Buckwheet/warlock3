@@ -589,6 +589,131 @@ class LichVmSocketTest {
     }
 
     @Test
+    fun unsolicitedStoppedBeforeCloseIsIgnored() {
+        val logReceived = CompletableDeferred<String>()
+        val stoppedOutcome = CompletableDeferred<LichVmStopResult>()
+        val payload = "U1FMaXRlIGZvcm1hdCAzAAB1bnNvbGljaXRlZA=="
+
+        withAgent(
+            handler = {
+                incoming.receive()
+                send(Frame.Text("""{"type":"started"}"""))
+                send(
+                    Frame.Text(
+                        """{"type":"stopped","request_id":"request-1","lich_db3_b64":"$payload"}""",
+                    ),
+                )
+                send(Frame.Binary(fin = true, data = byteArrayOf(1) + "after-unsolicited".encodeToByteArray()))
+                for (frame in incoming) {
+                    // Keep the connection open without answering the client's stop.
+                }
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val socket =
+                    connect(
+                        client = client,
+                        scope = scope,
+                        wsUrl = wsUrl,
+                        onLog = { logReceived.complete(it) },
+                        onStopped = { stoppedOutcome.complete(it) },
+                        stopAckTimeoutMillis = 100,
+                    )
+                // The reader processed the unsolicited stopped before this later log frame.
+                assertEquals("after-unsolicited", logReceived.await())
+
+                socket.closeAndAwait()
+
+                assertEquals(LichVmStopResult.TimedOut, stoppedOutcome.await())
+                assertEquals(LichVmStopResult.TimedOut, socket.awaitStopped())
+            }
+        }
+    }
+
+    @Test
+    fun stoppedWithMismatchedRequestIdIsIgnored() {
+        val stoppedOutcome = CompletableDeferred<LichVmStopResult>()
+        val payload = "U1FMaXRlIGZvcm1hdCAzAABtaXNtYXRjaGVk"
+
+        withAgent(
+            handler = {
+                incoming.receive()
+                send(Frame.Text("""{"type":"started"}"""))
+                incoming.receive()
+                send(
+                    Frame.Text(
+                        """{"type":"stopped","request_id":"other-request","lich_db3_b64":"$payload"}""",
+                    ),
+                )
+                for (frame in incoming) {
+                    // Drain until the client closes after the handshake timeout.
+                }
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val socket =
+                    connect(
+                        client = client,
+                        scope = scope,
+                        wsUrl = wsUrl,
+                        onStopped = { stoppedOutcome.complete(it) },
+                        stopAckTimeoutMillis = 100,
+                    )
+
+                socket.closeAndAwait()
+
+                assertEquals(LichVmStopResult.TimedOut, stoppedOutcome.await())
+                assertEquals(LichVmStopResult.TimedOut, socket.awaitStopped())
+            }
+        }
+    }
+
+    @Test
+    fun closeAndAwaitWaitsForStopCallbackToFinish() {
+        val callbackEntered = CompletableDeferred<Unit>()
+        val releaseCallback = CompletableDeferred<Unit>()
+
+        withAgent(
+            handler = {
+                incoming.receive()
+                send(Frame.Text("""{"type":"started"}"""))
+                val stop = assertIs<Frame.Text>(incoming.receive())
+                val stopRequestId =
+                    Json
+                        .parseToJsonElement(stop.readText())
+                        .jsonObject
+                        .getValue("request_id")
+                        .jsonPrimitive
+                        .content
+                send(Frame.Text("""{"type":"stopped","request_id":"$stopRequestId"}"""))
+                for (frame in incoming) {
+                    // Wait for the client to close after its callback completes.
+                }
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val socket =
+                    connect(
+                        client = client,
+                        scope = scope,
+                        wsUrl = wsUrl,
+                        onStopped = {
+                            callbackEntered.complete(Unit)
+                            releaseCallback.await()
+                        },
+                    )
+
+                val closing = async { socket.closeAndAwait() }
+                withTimeout(AWAIT_TIMEOUT_MILLIS) { callbackEntered.await() }
+                assertFalse(closing.isCompleted, "closeAndAwait returned before the stop callback finished")
+
+                releaseCallback.complete(Unit)
+                withTimeout(AWAIT_TIMEOUT_MILLIS) { closing.await() }
+            }
+        }
+    }
+
+    @Test
     fun abnormalDisconnectReportsDisconnectedWithoutStoppedPayload() {
         val stoppedOutcome = CompletableDeferred<LichVmStopResult>()
 

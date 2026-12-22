@@ -99,6 +99,8 @@ class LichVmSocket private constructor(
     private val started = CompletableDeferred<Unit>()
     private val locallyClosed = CompletableDeferred<Unit>()
     private val stopOutcome = CompletableDeferred<LichVmStopResult>()
+    private val closeCompletion = CompletableDeferred<Unit>()
+    private val stopPending = AtomicBoolean(false)
     private val stopDeliveryClaimed = AtomicBoolean(false)
     private val writeMutex = Mutex()
     private val cleanupClaimed = AtomicBoolean(false)
@@ -154,34 +156,57 @@ class LichVmSocket private constructor(
         closeScope.launch {
             try {
                 withContext(NonCancellable) {
-                    val sent =
-                        try {
-                            withTimeoutOrNull(STOP_SEND_TIMEOUT_MS) {
-                                writeMutex.withLock {
-                                    session.send(Frame.Text(LichVmProtocol.encodeStop(requestId)))
-                                    session.flush()
-                                }
-                            } != null
-                        } catch (_: Exception) {
-                            // The agent may already have disconnected.
-                            false
-                        }
                     val outcome =
-                        if (!sent) {
-                            stopOutcome.complete(LichVmStopResult.Disconnected)
+                        if (stopOutcome.isCompleted) {
+                            // The reader already reported an abnormal end; there is nothing to stop.
                             stopOutcome.await()
                         } else {
-                            withTimeoutOrNull(stopAckTimeoutMillis) {
+                            val sent =
+                                try {
+                                    withTimeoutOrNull(STOP_SEND_TIMEOUT_MS) {
+                                        writeMutex.withLock {
+                                            // Only a stop this socket requested may authorize a
+                                            // database sync, so mark it pending as it is sent.
+                                            stopPending.store(true)
+                                            try {
+                                                session.send(Frame.Text(LichVmProtocol.encodeStop(requestId)))
+                                                session.flush()
+                                            } catch (cause: Throwable) {
+                                                stopPending.store(false)
+                                                throw cause
+                                            }
+                                        }
+                                    } != null
+                                } catch (_: Exception) {
+                                    // The agent may already have disconnected.
+                                    false
+                                }
+                            if (!sent) {
+                                stopOutcome.complete(LichVmStopResult.Disconnected)
                                 stopOutcome.await()
-                            } ?: LichVmStopResult.TimedOut.also { stopOutcome.complete(it) }
+                            } else {
+                                withTimeoutOrNull(stopAckTimeoutMillis) {
+                                    stopOutcome.await()
+                                } ?: if (stopOutcome.complete(LichVmStopResult.TimedOut)) {
+                                    LichVmStopResult.TimedOut
+                                } else {
+                                    stopOutcome.await()
+                                }
+                            }
                         }
                     cleanup(cancelReader = true)
                     deliverStopOutcome(outcome)
                 }
             } finally {
+                closeCompletion.complete(Unit)
                 closeScope.cancel()
             }
         }
+    }
+
+    override suspend fun closeAndAwait() {
+        close()
+        closeCompletion.await()
     }
 
     /** Waits for the bounded `stop` handshake outcome. */
@@ -340,6 +365,14 @@ class LichVmSocket private constructor(
             }
 
             is LichVmControl.Stopped -> {
+                if (control.requestId != null && control.requestId != requestId) {
+                    return true
+                }
+                // A `stopped` frame may only authorize a local overwrite while our own stop is
+                // pending; an unsolicited one must not complete the outcome.
+                if (!stopPending.load()) {
+                    return true
+                }
                 stopOutcome.complete(
                     LichVmStopResult.Stopped(
                         requestId = control.requestId,

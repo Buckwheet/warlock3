@@ -185,10 +185,16 @@ internal class FakeLichVmAgent(
                                         startupJob?.cancel()
                                         when (val response = script.stopResponse) {
                                             is StopResponse.Stopped -> {
+                                                response.gate?.await()
                                                 sendText(
                                                     sendMutex,
                                                     FakeAgentWire.stopped(
-                                                        requestId = FakeAgentWire.requestId(control),
+                                                        requestId =
+                                                            if (response.echoRequestId) {
+                                                                FakeAgentWire.requestId(control)
+                                                            } else {
+                                                                response.requestId
+                                                            },
                                                         lichDb3Base64 = response.lichDb3Base64,
                                                     ),
                                                 )
@@ -311,6 +317,14 @@ internal class FakeLichVmAgent(
 
             is AgentEvent.Exit -> {
                 sendText(sendMutex, FakeAgentWire.exit(event.character, event.code))
+                true
+            }
+
+            is AgentEvent.Stopped -> {
+                sendText(
+                    sendMutex,
+                    FakeAgentWire.stopped(event.requestId, event.lichDb3Base64),
+                )
                 true
             }
 

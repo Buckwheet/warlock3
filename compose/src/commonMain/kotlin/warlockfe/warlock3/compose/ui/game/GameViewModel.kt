@@ -18,6 +18,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.BufferOverflow
@@ -41,6 +42,7 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
 import warlockfe.warlock3.compose.components.DEFAULT_PANEL_SCALE
 import warlockfe.warlock3.compose.model.CommandBroadcast
@@ -981,8 +983,13 @@ class GameViewModel(
         } catch (e: Exception) {
             logger.d(e) { "Couldn't send the parting quit" }
         } finally {
-            client.close()
-            windowRegistry.close()
+            // Await completion before the caller can exit and release the shared HTTP client, so
+            // a bounded stop handshake (and any database sync it triggers) is not cut off.
+            // Completion must not depend on the caller's cancellation either.
+            withContext(NonCancellable) {
+                client.closeAndAwait()
+                windowRegistry.close()
+            }
         }
     }
 

@@ -1,6 +1,7 @@
 package warlockfe.warlock3.compose.lichvm
 
 import io.ktor.client.HttpClient
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -121,6 +122,89 @@ class LichVmDb3SyncBackTest {
         }
 
     @Test
+    fun unsolicitedStoppedLeavesLocalDatabaseAndBackupUntouched() =
+        syncTest { httpClient, scope, target, warnings ->
+            val original = sqliteBytes("original")
+            val remote = sqliteBytes("remote")
+            Files.write(target, original)
+            val afterUnsolicited = CompletableDeferred<Unit>()
+            val script =
+                AgentScript(
+                    runningEvents =
+                        listOf(
+                            AgentEvent.Stopped(lichDb3Base64 = encode(remote)),
+                            AgentEvent.Log("after-unsolicited"),
+                        ),
+                    stopResponse = StopResponse.NoReply,
+                )
+
+            withFakeLichVmAgent(script) { fake ->
+                val agent =
+                    newAgent(
+                        fake = fake,
+                        httpClient = httpClient,
+                        scope = scope,
+                        warnings = warnings,
+                        stopAckTimeoutMillis = 100,
+                        onLog = { line -> if (line == "after-unsolicited") afterUnsolicited.complete(Unit) },
+                    )
+                agent.configureSyncBack(
+                    LichVmDb3SyncSettings(enabled = true, databasePath = target.toString()),
+                    LichVmDb3SyncWriter(Dispatchers.IO),
+                )
+                startAgent(agent, fake)
+                withTimeout(5_000) { afterUnsolicited.await() }
+
+                agent.close()
+
+                awaitWarnings(warnings)
+                assertContentEquals(original, Files.readAllBytes(target))
+                assertFalse(Files.exists(target.resolveSibling("lich.db3.bak")))
+                assertTrue(warnings.single().contains("not changed", ignoreCase = true), "warning was not explicit: $warnings")
+            }
+        }
+
+    @Test
+    fun mismatchedStoppedRequestIdLeavesLocalDatabaseAndBackupUntouched() =
+        syncTest { httpClient, scope, target, warnings ->
+            val original = sqliteBytes("original")
+            val remote = sqliteBytes("remote")
+            Files.write(target, original)
+            val script =
+                AgentScript(
+                    stopResponse =
+                        StopResponse.Stopped(
+                            lichDb3Base64 = encode(remote),
+                            requestId = "other-request",
+                            echoRequestId = false,
+                        ),
+                )
+
+            withFakeLichVmAgent(script) { fake ->
+                val agent =
+                    newAgent(
+                        fake = fake,
+                        httpClient = httpClient,
+                        scope = scope,
+                        warnings = warnings,
+                        stopAckTimeoutMillis = 100,
+                    )
+                agent.configureSyncBack(
+                    LichVmDb3SyncSettings(enabled = true, databasePath = target.toString()),
+                    LichVmDb3SyncWriter(Dispatchers.IO),
+                )
+                startAgent(agent, fake)
+
+                agent.close()
+
+                awaitWarnings(warnings)
+                assertContentEquals(original, Files.readAllBytes(target))
+                assertFalse(Files.exists(target.resolveSibling("lich.db3.bak")))
+                assertTrue(warnings.single().contains("not changed", ignoreCase = true), "warning was not explicit: $warnings")
+            }
+        }
+
+    @Test
     fun invalidRemotePayloadLeavesLocalDatabaseUnchangedAndWarns() =
         syncTest { httpClient, scope, target, warnings ->
             val original = sqliteBytes("original")
@@ -170,9 +254,11 @@ class LichVmDb3SyncBackTest {
         scope: CoroutineScope,
         warnings: CopyOnWriteArrayList<String>,
         stopAckTimeoutMillis: Long = 5_000,
+        onLog: (String) -> Unit = {},
     ) = LichVmSocketAgent(
         httpClient = { httpClient },
         scope = scope,
+        onLog = onLog,
         requestId = { "request-1" },
         onSyncWarning = { warnings += it },
         stopAckTimeoutMillis = stopAckTimeoutMillis,

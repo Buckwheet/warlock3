@@ -8,6 +8,7 @@ import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toPersistentHashSet
 import kotlinx.collections.immutable.toPersistentList
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -1735,6 +1736,17 @@ class WraythClient(
     override fun getComponents(): Map<String, StyledString> = components
 
     override fun getComponent(name: String): StyledString? = components.getIgnoringCase(name)
+
+    override suspend fun closeAndAwait() {
+        close()
+        try {
+            socket.closeAndAwait()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // The transport may already have been closed by the read loop.
+        }
+    }
 
     override fun close() {
         // Retire feed admission before cancelling: a read loop parked in its commit gate is not cancellable there and could otherwise commit a sample and publish a stall after close.

@@ -2,8 +2,10 @@ package warlockfe.warlock3.core.lichvm
 
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.util.Base64
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -115,6 +117,48 @@ class LichVmDb3SyncWriterTest {
             assertTrue(rejected.message.contains("32 MiB"))
             assertContentEquals(original, Files.readAllBytes(target))
             assertFalse(Files.exists(target.resolveSibling("lich.db3.bak")))
+        }
+
+    @Test
+    fun failsAndPreservesExistingTargetWhenAtomicReplacementIsUnsupported() =
+        runTest {
+            val target = root.resolve("lich.db3")
+            val original = sqliteBytes("original")
+            val replacement = sqliteBytes("replacement")
+            Files.write(target, original)
+            val absoluteTarget = target.toAbsolutePath()
+            val writer =
+                LichVmDb3SyncWriter(
+                    ioDispatcher = StandardTestDispatcher(testScheduler),
+                    moveAtomic = { source, destination ->
+                        if (destination == absoluteTarget) {
+                            throw AtomicMoveNotSupportedException(
+                                source.toString(),
+                                destination.toString(),
+                                "atomic move unsupported",
+                            )
+                        }
+                        Files.move(
+                            source,
+                            destination,
+                            StandardCopyOption.ATOMIC_MOVE,
+                            StandardCopyOption.REPLACE_EXISTING,
+                        )
+                    },
+                )
+
+            val result = writer.sync(settings(target), encode(replacement))
+
+            val failed = assertIs<LichVmDb3SyncResult.Failed>(result)
+            assertTrue(failed.message.contains("atomic", ignoreCase = true))
+            assertContentEquals(original, Files.readAllBytes(target))
+            val leftovers =
+                Files
+                    .list(root)
+                    .use { paths ->
+                        paths.map { it.fileName.toString() }.toList()
+                    }.filter { it.endsWith(".tmp") }
+            assertTrue(leftovers.isEmpty(), "temporary files left behind: $leftovers")
         }
 
     @Test
