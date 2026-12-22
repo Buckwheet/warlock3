@@ -2,6 +2,7 @@ package warlockfe.warlock3.core.lichvm
 
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpRedirect
+import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.expectSuccess
 import io.ktor.client.plugins.pluginOrNull
 import io.ktor.client.plugins.timeout
@@ -33,6 +34,9 @@ class LichVmApi(
     init {
         require(httpClient.pluginOrNull(HttpRedirect) == null) {
             "LichVmApi requires an HttpClient with followRedirects disabled."
+        }
+        require(httpClient.pluginOrNull(HttpTimeout) != null) {
+            "LichVmApi requires an HttpClient with the HttpTimeout plugin installed."
         }
     }
 
@@ -265,7 +269,10 @@ class LichVmApi(
         const val REDACTED = "[redacted]"
 
         val SESSION_TOKEN = Regex("[a-fA-F0-9]{64}")
-        val HEX_TOKEN = Regex("[a-fA-F0-9]{64}")
+
+        // Matches a whole contiguous run, not 64-character chunks: a token adjacent to other hex
+        // text would otherwise leave its tail past the chunk boundary in the diagnostic.
+        val HEX_TOKEN = Regex("[a-fA-F0-9]{64,}")
         val BEARER_TOKEN = Regex("""(?i)Bearer\s+\S+""")
         val LINE_BREAKS = Regex("""[\r\n]+""")
     }

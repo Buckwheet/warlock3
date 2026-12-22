@@ -445,10 +445,56 @@ class LichVmApiTest {
         }
 
     @Test
+    fun serverDiagnosticsRedactEntireContiguousHexRun() =
+        runTest {
+            // The other token follows hex text immediately: a 64-character chunk match would
+            // consume the prefix and the token's head, leaving its tail in the diagnostic.
+            val hexPrefix = "deadbeef"
+            val otherToken = "fedcba9876543210".repeat(4)
+            val tail = otherToken.takeLast(16)
+            withResponse(
+                status = HttpStatusCode.BadGateway,
+                body = """{"error":"failed $hexPrefix$otherToken"}""",
+            ) { api ->
+                val result =
+                    assertIs<LichVmResult.Unavailable>(
+                        api.createSession(CONTROL_TOKEN),
+                    )
+
+                assertTrue(result.message.contains("failed"))
+                assertFalse(result.message.contains(tail))
+                assertFalse(result.message.contains(otherToken))
+                assertFalse(result.message.contains(hexPrefix))
+            }
+        }
+
+    @Test
     fun redirectEnabledClientIsRejected() {
         val client =
             HttpClient(MockEngine { respond("", HttpStatusCode.OK) }) {
                 followRedirects = true
+                install(HttpTimeout) {
+                    requestTimeoutMillis = 30_000L
+                }
+            }
+
+        try {
+            assertFailsWith<IllegalArgumentException> {
+                LichVmApi(
+                    httpClient = client,
+                    baseUrl = BASE_URL,
+                )
+            }
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun clientWithoutHttpTimeoutIsRejected() {
+        val client =
+            HttpClient(MockEngine { respond("", HttpStatusCode.OK) }) {
+                followRedirects = false
             }
 
         try {

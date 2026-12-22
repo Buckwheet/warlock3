@@ -1,14 +1,24 @@
 package warlockfe.warlock3.compose
 
+import io.ktor.client.HttpClient
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.job
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertNull
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -35,60 +45,146 @@ class LichVmClientLifecycleTest {
         }
 
     @Test
-    fun slotCreatesOnceAndHandsTheResourceToClose() {
-        val resource = FakeResource()
-        var creations = 0
-        val slot =
-            LazyCloseableSlot(
-                create = {
-                    creations++
-                    resource
-                },
-                dispose = { it.disposed = true },
-            )
+    fun slotCreatesOnceAndHandsTheResourceToClose() =
+        runTest {
+            val resource = FakeResource()
+            var creations = 0
+            val slot =
+                LazyCloseableSlot(
+                    create = {
+                        creations++
+                        resource
+                    },
+                    dispose = { it.disposed = true },
+                )
 
-        assertSame(resource, slot.get())
-        assertSame(resource, slot.get())
-        assertEquals(1, creations)
-        assertSame(resource, slot.close())
-        assertFalse(resource.disposed)
-        assertNull(slot.close())
-        assertFailsWith<IllegalStateException> { slot.get() }
+            assertSame(resource, slot.get())
+            assertSame(resource, slot.get())
+            assertEquals(1, creations)
+            assertEquals(listOf(resource), slot.close())
+            assertFalse(resource.disposed)
+            assertTrue(slot.close().isEmpty())
+            assertFailsWith<IllegalStateException> { slot.get() }
+        }
+
+    @Test
+    fun slotDoesNotCreateAResourceAfterClose() =
+        runTest {
+            var creations = 0
+            val slot =
+                LazyCloseableSlot(
+                    create = {
+                        creations++
+                        FakeResource()
+                    },
+                    dispose = { it.disposed = true },
+                )
+
+            assertTrue(slot.close().isEmpty())
+            assertFailsWith<IllegalStateException> { slot.get() }
+            assertEquals(0, creations)
+        }
+
+    @Test
+    fun closeWaitsForAResourceCreatedWhileShutdownRacesIt() {
+        runBlocking {
+            val resource = FakeResource()
+            val constructionStarted = CountDownLatch(1)
+            val finishConstruction = CountDownLatch(1)
+            val slot =
+                LazyCloseableSlot(
+                    create = {
+                        constructionStarted.countDown()
+                        finishConstruction.await()
+                        resource
+                    },
+                    dispose = { it.disposed = true },
+                )
+            var creationFailure: Throwable? = null
+            val creator =
+                thread(name = "slot-first-use") {
+                    creationFailure =
+                        try {
+                            slot.get()
+                            null
+                        } catch (t: Throwable) {
+                            t
+                        }
+                }
+            try {
+                assertTrue(constructionStarted.await(5, TimeUnit.SECONDS))
+                val closing = async(start = CoroutineStart.UNDISPATCHED) { slot.close() }
+                assertFalse(closing.isCompleted, "close() returned while construction was in progress")
+
+                // A caller arriving during shutdown is refused without constructing another value.
+                assertFailsWith<IllegalStateException> { slot.get() }
+
+                finishConstruction.countDown()
+                val closed = closing.await()
+                creator.join()
+
+                assertEquals(listOf(resource), closed)
+                assertFalse(resource.disposed)
+                assertIs<IllegalStateException>(creationFailure)
+            } finally {
+                finishConstruction.countDown()
+                creator.join()
+            }
+        }
     }
 
     @Test
-    fun slotDoesNotCreateAResourceAfterClose() {
-        var creations = 0
-        val slot =
-            LazyCloseableSlot(
-                create = {
-                    creations++
-                    FakeResource()
-                },
-                dispose = { it.disposed = true },
-            )
+    fun closeWaitsForTheEngineOfAClientRacingFirstUse() {
+        runBlocking {
+            val dir = Files.createTempDirectory("lich-vm-client-lifecycle")
+            val constructionStarted = CountDownLatch(1)
+            val finishConstruction = CountDownLatch(1)
+            val constructed = AtomicReference<HttpClient?>()
+            var creationFailure: Throwable? = null
+            try {
+                val container =
+                    testAppContainer(
+                        dir = dir,
+                        ioDispatcher = Dispatchers.IO,
+                        lichVmClientFactory = {
+                            constructionStarted.countDown()
+                            finishConstruction.await()
+                            newLichVmHttpClient(Dispatchers.IO).also { constructed.set(it) }
+                        },
+                    )
+                container.externalScope.cancel()
+                val creator =
+                    thread(name = "lich-vm-first-use") {
+                        creationFailure =
+                            try {
+                                container.createLichVmApi("https://lich-vm.example.test")
+                                null
+                            } catch (t: Throwable) {
+                                t
+                            }
+                    }
+                try {
+                    assertTrue(constructionStarted.await(5, TimeUnit.SECONDS))
+                    val closing = async(start = CoroutineStart.UNDISPATCHED) { container.close() }
+                    assertFalse(closing.isCompleted, "close() returned while the client was still being constructed")
 
-        assertNull(slot.close())
-        assertFailsWith<IllegalStateException> { slot.get() }
-        assertEquals(0, creations)
-    }
+                    finishConstruction.countDown()
+                    closing.await()
+                    creator.join()
 
-    @Test
-    fun slotDisposesAResourceCreatedWhileShutdownRacesIt() {
-        val resource = FakeResource()
-        lateinit var slot: LazyCloseableSlot<FakeResource>
-        slot =
-            LazyCloseableSlot(
-                create = {
-                    // Shutdown lands after the slot read its open state and before creation commits.
-                    slot.close()
-                    resource
-                },
-                dispose = { it.disposed = true },
-            )
-
-        assertFailsWith<IllegalStateException> { slot.get() }
-        assertTrue(resource.disposed)
-        assertNull(slot.close())
+                    assertIs<IllegalStateException>(creationFailure)
+                    val client = assertNotNull(constructed.get())
+                    assertTrue(
+                        client.engine.coroutineContext.job.isCompleted,
+                        "the racing client's engine outlived container teardown",
+                    )
+                } finally {
+                    finishConstruction.countDown()
+                    creator.join()
+                }
+            } finally {
+                deleteTestDir(dir)
+            }
+        }
     }
 }
