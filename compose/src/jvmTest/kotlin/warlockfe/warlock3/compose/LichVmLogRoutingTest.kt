@@ -32,6 +32,7 @@ import warlockfe.warlock3.compose.ui.window.StreamLine
 import warlockfe.warlock3.compose.ui.window.StreamTextLine
 import warlockfe.warlock3.core.client.ClientPromptEvent
 import warlockfe.warlock3.core.client.WarlockClient
+import warlockfe.warlock3.core.lichvm.LichVmUploads
 import java.nio.file.Files
 import java.util.Collections
 import java.util.concurrent.CopyOnWriteArrayList
@@ -111,6 +112,7 @@ class LichVmLogRoutingTest {
                         frontend = "stormfront",
                         sal = listOf("GAME=GS3", "KEY=fake-sge-key"),
                     ),
+                    LichVmUploads(),
                 )
                 var gameClient: WarlockClient? = null
                 val realStarter = container.gameViewModelFactory.starter(gameState)

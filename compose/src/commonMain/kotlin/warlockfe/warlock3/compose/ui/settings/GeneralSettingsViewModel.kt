@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.io.files.Path
 import warlockfe.warlock3.core.client.GameCharacter
+import warlockfe.warlock3.core.lichvm.LichVmUploadSettings
 import warlockfe.warlock3.core.prefs.LichVmSettings
 import warlockfe.warlock3.core.prefs.ReleaseChannelSetting
 import warlockfe.warlock3.core.prefs.ThemeSetting
@@ -86,6 +87,27 @@ class GeneralSettingsViewModel(
     var lichVmSaving by mutableStateOf(false)
         private set
 
+    var lichVmUploadScripts by mutableStateOf(false)
+        private set
+
+    var lichVmUploadDatabase by mutableStateOf(false)
+        private set
+
+    var lichVmScriptsDirectory by mutableStateOf<String?>(null)
+        private set
+
+    var lichVmDatabasePath by mutableStateOf<String?>(null)
+        private set
+
+    val lichVmUploadSettings: LichVmUploadSettings
+        get() =
+            LichVmUploadSettings(
+                uploadScripts = lichVmUploadScripts,
+                uploadDatabase = lichVmUploadDatabase,
+                scriptsDirectory = lichVmScriptsDirectory,
+                databasePath = lichVmDatabasePath,
+            )
+
     private var lichVmLoadedSettings: LichVmSettings = LichVmSettings()
 
     init {
@@ -93,6 +115,7 @@ class GeneralSettingsViewModel(
         lichVmLoadedSettings = settings
         lichVmBaseUrlState.setTextAndPlaceCursorAtEnd(settings.baseUrl)
         lichVmControlTokenState.setTextAndPlaceCursorAtEnd(settings.controlToken)
+        applyLichVmUploadSettings(settings)
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -217,9 +240,33 @@ class GeneralSettingsViewModel(
         viewModelScope.launch { clientSettingRepository.putLoggingTimestamps(value) }
     }
 
+    fun updateLichVmUploadScripts(enabled: Boolean) {
+        lichVmUploadScripts = enabled
+    }
+
+    fun updateLichVmUploadDatabase(enabled: Boolean) {
+        lichVmUploadDatabase = enabled
+    }
+
+    fun updateLichVmScriptsDirectory(path: String?) {
+        lichVmScriptsDirectory = path?.trim()?.ifBlank { null }
+    }
+
+    fun updateLichVmDatabasePath(path: String?) {
+        lichVmDatabasePath = path?.trim()?.ifBlank { null }
+    }
+
+    private fun applyLichVmUploadSettings(settings: LichVmSettings) {
+        lichVmUploadScripts = settings.uploadScripts
+        lichVmUploadDatabase = settings.uploadDatabase
+        lichVmScriptsDirectory = settings.scriptsDirectoryOverride
+        lichVmDatabasePath = settings.databasePathOverride
+    }
+
     /**
-     * Saves the Lich MicroVM URL and API token together. Shows a validation error on failure, and
-     * requires re-entering the token when the URL moves to a different deployment origin.
+     * Saves the Lich MicroVM URL, API token and local-file upload settings together. Shows a
+     * validation error on failure, and requires re-entering the token when the URL moves to a
+     * different deployment origin.
      */
     fun saveLichVmSettings() {
         if (lichVmSaving) return
@@ -233,6 +280,10 @@ class GeneralSettingsViewModel(
                     LichVmSettings(
                         baseUrl = lichVmBaseUrlState.text.toString(),
                         controlToken = lichVmControlTokenState.text.toString(),
+                        uploadScripts = lichVmUploadScripts,
+                        uploadDatabase = lichVmUploadDatabase,
+                        scriptsDirectoryOverride = lichVmScriptsDirectory,
+                        databasePathOverride = lichVmDatabasePath,
                     )
                 val requestedToken = requested.controlToken.trim()
                 clientSettingRepository
@@ -240,6 +291,7 @@ class GeneralSettingsViewModel(
                     .onSuccess { saved ->
                         lichVmLoadedSettings = saved
                         lichVmBaseUrlState.setTextAndPlaceCursorAtEnd(saved.baseUrl)
+                        applyLichVmUploadSettings(saved)
                         if (saved.controlToken.isEmpty() && lichVmControlTokenState.text.isNotEmpty()) {
                             lichVmControlTokenState.clearText()
                         } else if (saved.controlToken != lichVmControlTokenState.text.toString()) {

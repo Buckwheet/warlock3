@@ -208,10 +208,18 @@ class LichVmProtocolTest {
     }
 
     @Test
-    fun requestToStringDoesNotExposeSalKey() {
-        val request = startRequest()
+    fun requestToStringDoesNotExposeSalKeyOrUploadPayloads() {
+        val request =
+            LichVmStartRequest(
+                requestId = "request-1",
+                characters = startRequest().characters,
+                scriptsTarGzBase64 = "sensitive-script-payload",
+                lichDb3Base64 = "sensitive-database-payload",
+            )
 
         assertFalse(request.toString().contains("test-key"))
+        assertFalse(request.toString().contains("sensitive-script-payload"))
+        assertFalse(request.toString().contains("sensitive-database-payload"))
         assertFalse(
             request.characters
                 .single()

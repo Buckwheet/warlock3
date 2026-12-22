@@ -20,6 +20,11 @@ import warlockfe.warlock3.core.client.WarlockSocket
 import warlockfe.warlock3.core.lichvm.LichVmApi
 import warlockfe.warlock3.core.lichvm.LichVmResult
 import warlockfe.warlock3.core.lichvm.LichVmStartRequest
+import warlockfe.warlock3.core.lichvm.LichVmUploadException
+import warlockfe.warlock3.core.lichvm.LichVmUploadPreparer
+import warlockfe.warlock3.core.lichvm.LichVmUploadSettings
+import warlockfe.warlock3.core.lichvm.LichVmUploads
+import warlockfe.warlock3.core.lichvm.toLichVmUploadSettings
 import warlockfe.warlock3.core.prefs.LichVmSettings
 import warlockfe.warlock3.core.prefs.validateLichVmSettings
 import warlockfe.warlock3.core.sge.SgeSettings
@@ -57,7 +62,10 @@ internal interface LichVmSessionApi {
 internal interface LichVmAgent {
     suspend fun connect(session: LichVmSession)
 
-    suspend fun start(character: LichVmCharacter)
+    suspend fun start(
+        character: LichVmCharacter,
+        uploads: LichVmUploads,
+    )
 
     suspend fun awaitStarted()
 
@@ -106,6 +114,8 @@ internal class LichVmConnectionAttempt<T>(
     private val createClient: suspend (
         LichVmAgent,
     ) -> LichVmClientHandle<T>,
+    private val uploadPreparer: LichVmUploadPreparer = LichVmUploadPreparer.NONE,
+    private val uploadSettings: LichVmUploadSettings = LichVmUploadSettings(),
     private val cleanupTimeoutMillis: Long = 5_000L,
 ) {
     suspend fun connect(
@@ -117,12 +127,18 @@ internal class LichVmConnectionAttempt<T>(
         var agent: LichVmAgent? = null
         var client: LichVmClientHandle<T>? = null
         var handedOff = false
-        var stage = Stage.LOGIN
+        var uploads = LichVmUploads()
+        var stage = Stage.UPLOAD
         var failureMessage: String? = null
 
         try {
             currentCoroutineContext().ensureActive()
 
+            stage = Stage.UPLOAD
+            uploads = uploadPreparer.prepare(uploadSettings)
+            currentCoroutineContext().ensureActive()
+
+            stage = Stage.LOGIN
             onStatus("Logging in to SGE...")
 
             val sal = login()
@@ -161,7 +177,9 @@ internal class LichVmConnectionAttempt<T>(
                     frontend = "stormfront",
                     sal = sal,
                 ),
+                uploads,
             )
+            uploads = LichVmUploads()
 
             agent.awaitStarted()
 
@@ -178,6 +196,8 @@ internal class LichVmConnectionAttempt<T>(
             throw e
         } catch (e: LichVmLoginException) {
             failureMessage = e.message ?: "Could not log in to SGE."
+        } catch (e: LichVmUploadException) {
+            failureMessage = e.message ?: "Unable to prepare local Lich files."
         } catch (e: LichVmConfigurationException) {
             failureMessage = e.message ?: "Lich MicroVM is not configured."
         } catch (e: LichVmCreateException) {
@@ -249,6 +269,7 @@ internal class LichVmConnectionAttempt<T>(
     private enum class Stage(
         val failureMessage: String,
     ) {
+        UPLOAD("Unable to prepare local Lich files."),
         LOGIN("Could not log in to SGE."),
         CREATE("Could not create the cloud session."),
         CONNECT("Could not connect to the cloud session."),
@@ -266,6 +287,7 @@ internal class LichVmConnectionAttempt<T>(
 class LichVmConnectUseCase internal constructor(
     private val api: LichVmSessionApi,
     private val settingsProvider: () -> LichVmSettings,
+    private val uploadPreparer: LichVmUploadPreparer,
     private val authenticate: suspend (SgeSettings, StoredConnection, String) -> List<String>,
     private val createAgent: () -> LichVmAgent,
     private val createGame: suspend (
@@ -295,6 +317,8 @@ class LichVmConnectUseCase internal constructor(
             LichVmConnectionAttempt<Unit>(
                 api = api,
                 settings = settings,
+                uploadPreparer = uploadPreparer,
+                uploadSettings = settings.toLichVmUploadSettings(),
                 login = {
                     authenticate(sgeSettings, connection, password)
                 },
@@ -438,7 +462,10 @@ internal class LichVmSocketAgent(
         this.session = session
     }
 
-    override suspend fun start(character: LichVmCharacter) {
+    override suspend fun start(
+        character: LichVmCharacter,
+        uploads: LichVmUploads,
+    ) {
         val activeSession = session ?: throw LichVmAgentException()
         val request =
             LichVmStartRequest(
@@ -452,6 +479,8 @@ internal class LichVmSocketAgent(
                             sal = character.sal,
                         ),
                     ),
+                scriptsTarGzBase64 = uploads.scriptsTarGzB64,
+                lichDb3Base64 = uploads.lichDb3B64,
             )
         try {
             connectedSocket =

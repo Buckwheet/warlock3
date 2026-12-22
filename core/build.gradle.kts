@@ -149,6 +149,8 @@ kotlin {
                 // provider that routes ktor's and dbus-java's logging into Kermit. See
                 // KermitSlf4jProvider.
                 implementation(libs.slf4j.api)
+                // POSIX tar headers for the local Lich scripts upload. Gzip and Base64 are in the JDK.
+                implementation(libs.commons.compress)
             }
         }
         jvmMain {

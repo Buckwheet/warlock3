@@ -162,6 +162,10 @@ class ClientSettingRepository(
             LichVmSettings(
                 baseUrl = config.lichVmBaseUrl.orEmpty(),
                 controlToken = config.lichVmControlToken.orEmpty(),
+                uploadScripts = config.lichVmUploadScripts,
+                uploadDatabase = config.lichVmUploadDatabase,
+                scriptsDirectoryOverride = config.lichVmScriptsDirectory,
+                databasePathOverride = config.lichVmDatabasePath,
             )
         }
 
@@ -209,8 +213,23 @@ class ClientSettingRepository(
                     baselineOrigin != null && baselineOrigin == newOrigin -> requestedToken
                     else -> null
                 }
-            persisted = LichVmSettings(newUrl.orEmpty(), effectiveToken.orEmpty())
-            current.copy(lichVmBaseUrl = newUrl, lichVmControlToken = effectiveToken)
+            persisted =
+                LichVmSettings(
+                    baseUrl = newUrl.orEmpty(),
+                    controlToken = effectiveToken.orEmpty(),
+                    uploadScripts = target.uploadScripts,
+                    uploadDatabase = target.uploadDatabase,
+                    scriptsDirectoryOverride = target.scriptsDirectoryOverride,
+                    databasePathOverride = target.databasePathOverride,
+                )
+            current.copy(
+                lichVmBaseUrl = newUrl,
+                lichVmControlToken = effectiveToken,
+                lichVmUploadScripts = target.uploadScripts,
+                lichVmUploadDatabase = target.uploadDatabase,
+                lichVmScriptsDirectory = target.scriptsDirectoryOverride,
+                lichVmDatabasePath = target.databasePathOverride,
+            )
         }
         return Result.success(persisted)
     }

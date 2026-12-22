@@ -10,12 +10,19 @@ import io.ktor.http.Url
 data class LichVmSettings(
     val baseUrl: String = "",
     val controlToken: String = "",
+    val uploadScripts: Boolean = false,
+    val uploadDatabase: Boolean = false,
+    val scriptsDirectoryOverride: String? = null,
+    val databasePathOverride: String? = null,
 ) {
     /** Whether both a control-plane URL and a token are present. Presence only, not URL validation. */
     val isConfigured: Boolean
         get() = baseUrl.isNotBlank() && controlToken.isNotBlank()
 
-    override fun toString(): String = "LichVmSettings(baseUrl=<redacted>, controlToken=<redacted>)"
+    override fun toString(): String =
+        "LichVmSettings(baseUrl=<redacted>, controlToken=<redacted>, " +
+            "uploadScripts=$uploadScripts, uploadDatabase=$uploadDatabase, " +
+            "scriptsDirectoryOverride=<redacted>, databasePathOverride=<redacted>)"
 }
 
 private val URL_SCHEME = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://")
@@ -102,6 +109,10 @@ fun validateLichVmSettings(settings: LichVmSettings): Result<LichVmSettings> {
         LichVmSettings(
             baseUrl = normalizedUrl,
             controlToken = settings.controlToken.trim(),
+            uploadScripts = settings.uploadScripts,
+            uploadDatabase = settings.uploadDatabase,
+            scriptsDirectoryOverride = settings.scriptsDirectoryOverride?.trim()?.ifBlank { null },
+            databasePathOverride = settings.databasePathOverride?.trim()?.ifBlank { null },
         ),
     )
 }

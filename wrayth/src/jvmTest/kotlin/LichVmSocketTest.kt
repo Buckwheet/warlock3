@@ -43,6 +43,7 @@ import warlockfe.warlock3.core.lichvm.LichVmCharacter
 import warlockfe.warlock3.core.lichvm.LichVmStartRequest
 import warlockfe.warlock3.wrayth.network.LichVmException
 import warlockfe.warlock3.wrayth.network.LichVmSocket
+import warlockfe.warlock3.wrayth.network.RedactionSecrets
 import warlockfe.warlock3.wrayth.network.stripCommandPrefix
 import java.io.InputStream
 import java.net.InetAddress
@@ -183,6 +184,171 @@ class LichVmSocketTest {
                 assertTrue(message.contains("[REDACTED]"), "no redaction marker in: $message")
             }
         }
+    }
+
+    @Test
+    fun startupErrorRedactsUploadPayloads() {
+        val scriptsPayload = "scripts-upload-payload-sentinel"
+        val databasePayload = "database-upload-payload-sentinel"
+        val request =
+            startRequest(
+                scripts = scriptsPayload,
+                database = databasePayload,
+            )
+
+        withAgent(
+            handler = {
+                incoming.receive()
+                send(
+                    Frame.Text(
+                        """{"type":"error","message":"bad upload scripts=$scriptsPayload database=$databasePayload"}""",
+                    ),
+                )
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val failure =
+                    assertFailsWith<LichVmException> {
+                        connect(
+                            client = client,
+                            scope = scope,
+                            wsUrl = wsUrl,
+                            request = request,
+                        )
+                    }
+                val message = failure.message.orEmpty()
+                assertFalse(message.contains(scriptsPayload), "scripts payload leaked: $message")
+                assertFalse(message.contains(databasePayload), "database payload leaked: $message")
+                assertTrue(message.contains("[REDACTED]"), "no redaction marker in: $message")
+            }
+        }
+    }
+
+    @Test
+    fun logFramesRedactUploadPayloads() {
+        val scriptsPayload = "scripts-log-payload-sentinel"
+        val databasePayload = "database-log-payload-sentinel"
+        val request =
+            startRequest(
+                scripts = scriptsPayload,
+                database = databasePayload,
+            )
+        val logReceived = CompletableDeferred<String>()
+
+        withAgent(
+            handler = {
+                incoming.receive()
+                send(
+                    Frame.Binary(
+                        fin = true,
+                        data =
+                            byteArrayOf(1) +
+                                "agent log scripts=$scriptsPayload database=$databasePayload".encodeToByteArray(),
+                    ),
+                )
+                send(Frame.Text("""{"type":"started"}"""))
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val socket =
+                    connect(
+                        client = client,
+                        scope = scope,
+                        wsUrl = wsUrl,
+                        request = request,
+                        onLog = { logReceived.complete(it) },
+                    )
+                try {
+                    val log = logReceived.await()
+                    assertFalse(log.contains(scriptsPayload), "scripts payload leaked: $log")
+                    assertFalse(log.contains(databasePayload), "database payload leaked: $log")
+                    assertTrue(log.contains("[REDACTED]"), "no redaction marker in: $log")
+                } finally {
+                    socket.close()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun postStartupDiagnosticsStillRedactReleasedUploadPayloads() {
+        val scriptsPayload = "c2NyaXB0cy1yZWxlYXNlZC1wYXlsb2FkLXNlbnRpbmVsLTAxMjM0NTY3ODk="
+        val databasePayload = "ZGF0YWJhc2UtcmVsZWFzZWQtcGF5bG9hZC1zZW50aW5lbC0wMTIzNDU2Nzg5"
+        val request = startRequest(scripts = scriptsPayload, database = databasePayload)
+        val logReceived = CompletableDeferred<String>()
+        val release = CompletableDeferred<Unit>()
+
+        withAgent(
+            handler = {
+                incoming.receive()
+                send(Frame.Text("""{"type":"started"}"""))
+                send(
+                    Frame.Binary(
+                        fin = true,
+                        data =
+                            byteArrayOf(1) +
+                                "post-startup log scripts=$scriptsPayload database=$databasePayload".encodeToByteArray(),
+                    ),
+                )
+                send(
+                    Frame.Text(
+                        """{"type":"error","message":"post-startup error scripts=$scriptsPayload database=$databasePayload"}""",
+                    ),
+                )
+                release.await()
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val socket =
+                    connect(
+                        client = client,
+                        scope = scope,
+                        wsUrl = wsUrl,
+                        request = request,
+                        onLog = { logReceived.complete(it) },
+                    )
+                try {
+                    val log = logReceived.await()
+                    assertFalse(log.contains(scriptsPayload), "scripts payload leaked: $log")
+                    assertFalse(log.contains(databasePayload), "database payload leaked: $log")
+                    assertTrue(log.contains("[REDACTED]"), "no redaction marker in: $log")
+
+                    val failure = assertFailsWith<IOException> { socket.readLine() }
+                    val message = failure.message.orEmpty()
+                    assertFalse(message.contains(scriptsPayload), "scripts payload leaked: $message")
+                    assertFalse(message.contains(databasePayload), "database payload leaked: $message")
+                    assertTrue(message.contains("[REDACTED]"), "no redaction marker in: $message")
+                } finally {
+                    release.complete(Unit)
+                    socket.close()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun redactionSecretsRedactUploadPayloadsWithoutRetainingThem() {
+        val scriptsPayload = "c2NyaXB0cy1yZWxlYXNlZC1wYXlsb2FkLXNlbnRpbmVsLTAxMjM0NTY3ODk="
+        val databasePayload = "ZGF0YWJhc2UtcmVsZWFzZWQtcGF5bG9hZC1zZW50aW5lbC0wMTIzNDU2Nzg5"
+        val redactor =
+            RedactionSecrets(
+                listOf("session-secret"),
+                scriptsPayload,
+                databasePayload,
+            )
+
+        for (field in RedactionSecrets::class.java.declaredFields) {
+            field.isAccessible = true
+            val value = field.get(redactor).toString()
+            assertFalse(value.contains(scriptsPayload), "scripts payload retained by ${field.name}")
+            assertFalse(value.contains(databasePayload), "database payload retained by ${field.name}")
+        }
+
+        val result = redactor.redact("scripts=$scriptsPayload database=$databasePayload session=session-secret")
+        assertFalse(result.contains(scriptsPayload), "scripts payload leaked: $result")
+        assertFalse(result.contains(databasePayload), "database payload leaked: $result")
+        assertFalse(result.contains("session-secret"), "fixed secret leaked: $result")
+        assertTrue(result.contains("[REDACTED]"), "no redaction marker in: $result")
     }
 
     @Test
@@ -892,23 +1058,28 @@ class LichVmSocketTest {
             onLog = onLog,
         )
 
-    private fun startRequest(key: String = "test-key") =
-        LichVmStartRequest(
-            requestId = "request-1",
-            characters =
-                listOf(
-                    LichVmCharacter(
-                        name = "Aether",
-                        gameCode = "GS3",
-                        sal =
-                            listOf(
-                                "GAME=STORM",
-                                "GAMECODE=GS3",
-                                "KEY=$key",
-                            ),
-                    ),
+    private fun startRequest(
+        key: String = "test-key",
+        scripts: String? = null,
+        database: String? = null,
+    ) = LichVmStartRequest(
+        requestId = "request-1",
+        characters =
+            listOf(
+                LichVmCharacter(
+                    name = "Aether",
+                    gameCode = "GS3",
+                    sal =
+                        listOf(
+                            "GAME=STORM",
+                            "GAMECODE=GS3",
+                            "KEY=$key",
+                        ),
                 ),
-        )
+            ),
+        scriptsTarGzBase64 = scripts,
+        lichDb3Base64 = database,
+    )
 
     private suspend fun readHttpHead(input: InputStream) {
         var state = 0

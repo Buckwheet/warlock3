@@ -42,6 +42,7 @@ import warlockfe.warlock3.compose.shim.WarlockScrollableColumn
 import warlockfe.warlock3.compose.shim.WarlockTextField
 import warlockfe.warlock3.compose.ui.settings.GeneralSettingsViewModel
 import warlockfe.warlock3.compose.ui.settings.LichVmSettingsSection
+import warlockfe.warlock3.compose.ui.settings.LichVmUploadSettingsSection
 import warlockfe.warlock3.compose.ui.settings.SettingsCharacterSelector
 import warlockfe.warlock3.compose.util.createPlatformDialogSettings
 import warlockfe.warlock3.core.client.GameCharacter
@@ -342,6 +343,24 @@ fun DesktopGeneralSettingsView(
 
             Spacer(Modifier.height(16.dp))
 
+            val lichVmScriptsDirectoryLauncher =
+                rememberDirectoryPickerLauncher(
+                    dialogSettings = FileKitDialogSettings.createPlatformDialogSettings("Choose Lich scripts directory"),
+                    directory = viewModel.lichVmScriptsDirectory?.let { PlatformFile(it) },
+                ) { directory ->
+                    if (directory != null) {
+                        viewModel.updateLichVmScriptsDirectory(directory.absolutePath())
+                    }
+                }
+            val lichVmDatabaseLauncher =
+                rememberFilePickerLauncher(
+                    dialogSettings = FileKitDialogSettings.createPlatformDialogSettings("Choose lich.db3"),
+                    directory = viewModel.lichVmDatabasePath?.let { PlatformFile(it) },
+                ) { file ->
+                    if (file != null) {
+                        viewModel.updateLichVmDatabasePath(file.absolutePath())
+                    }
+                }
             LichVmSettingsSection(
                 baseUrlState = viewModel.lichVmBaseUrlState,
                 controlTokenState = viewModel.lichVmControlTokenState,
@@ -349,6 +368,15 @@ fun DesktopGeneralSettingsView(
                 savedMessage = if (viewModel.lichVmSaved) "Lich MicroVM settings saved." else null,
                 saving = viewModel.lichVmSaving,
                 onSave = viewModel::saveLichVmSettings,
+                uploadSection = {
+                    LichVmUploadSettingsSection(
+                        settings = viewModel.lichVmUploadSettings,
+                        onUploadScriptsChange = viewModel::updateLichVmUploadScripts,
+                        onUploadDatabaseChange = viewModel::updateLichVmUploadDatabase,
+                        onChooseScriptsDirectory = { lichVmScriptsDirectoryLauncher.launch() },
+                        onChooseDatabase = { lichVmDatabaseLauncher.launch() },
+                    )
+                },
             )
             Spacer(Modifier.width(0.dp))
         }

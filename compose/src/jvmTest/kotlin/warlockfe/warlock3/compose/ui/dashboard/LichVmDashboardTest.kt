@@ -33,6 +33,8 @@ import warlockfe.warlock3.compose.deleteTestDir
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.testAppContainer
+import warlockfe.warlock3.core.lichvm.LichVmUploadPreparer
+import warlockfe.warlock3.core.lichvm.LichVmUploads
 import warlockfe.warlock3.core.mudmobile.MudMobileApi
 import warlockfe.warlock3.core.prefs.LichVmSettings
 import warlockfe.warlock3.core.sge.AutoConnectResult
@@ -109,13 +111,18 @@ class LichVmDashboardTest {
     ) : LichVmAgent {
         var closed = false
         var character: LichVmCharacter? = null
+        var uploads: LichVmUploads? = null
 
         override suspend fun connect(session: LichVmSession) {
             onConnect()
         }
 
-        override suspend fun start(character: LichVmCharacter) {
+        override suspend fun start(
+            character: LichVmCharacter,
+            uploads: LichVmUploads,
+        ) {
             this.character = character
+            this.uploads = uploads
             onStart()
         }
 
@@ -171,6 +178,7 @@ class LichVmDashboardTest {
     ) = LichVmConnectUseCase(
         api = api,
         settingsProvider = settingsProvider,
+        uploadPreparer = LichVmUploadPreparer.NONE,
         authenticate = authenticate,
         createAgent = createAgent,
         createGame = createGame,

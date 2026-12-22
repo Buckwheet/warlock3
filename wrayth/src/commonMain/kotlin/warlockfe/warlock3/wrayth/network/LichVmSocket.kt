@@ -70,7 +70,7 @@ class LichVmSocket private constructor(
     private val ownedClient: HttpClient,
     private val attemptJob: Job,
     private val requestId: String,
-    private val secrets: List<String>,
+    private val secrets: RedactionSecrets,
     private val onLog: (String) -> Unit,
 ) : WarlockSocket {
     private val gameStream = ByteChannel(autoFlush = true)
@@ -277,7 +277,7 @@ class LichVmSocket private constructor(
 
             is LichVmControl.Error -> {
                 throw LichVmException(
-                    redactSecrets(control.message, secrets),
+                    secrets.redact(control.message),
                 )
             }
 
@@ -312,7 +312,7 @@ class LichVmSocket private constructor(
             }
 
             LichVmChannel.LOG -> {
-                val text = redactSecrets(message.payload.decodeToString(), secrets)
+                val text = secrets.redact(message.payload.decodeToString())
                 try {
                     onLog(text)
                 } catch (e: Exception) {
@@ -408,7 +408,12 @@ class LichVmSocket private constructor(
                                 ownedClient = ownedClient,
                                 attemptJob = job,
                                 requestId = request.requestId,
-                                secrets = buildSecrets(sessionToken, request),
+                                secrets =
+                                    RedactionSecrets(
+                                        buildSecrets(sessionToken, request),
+                                        request.scriptsTarGzBase64,
+                                        request.lichDb3Base64,
+                                    ),
                                 onLog = onLog,
                             )
                         socket = created
@@ -430,9 +435,15 @@ class LichVmSocket private constructor(
                                     }
                                 }
 
+                        logger.d {
+                            "Sending Lich MicroVM start: " +
+                                "scripts=${request.scriptsTarGzBase64 != null}, " +
+                                "database=${request.lichDb3Base64 != null}"
+                        }
                         session.send(
                             Frame.Text(
-                                LichVmProtocol.encodeStart(request),
+                                true,
+                                LichVmProtocol.encodeStartBytes(request),
                             ),
                         )
 
@@ -507,6 +518,26 @@ internal fun stripCommandPrefix(bytes: ByteArray): ByteArray {
     }
 
     return bytes
+}
+
+internal class RedactionSecrets(
+    secrets: List<String>,
+    scripts: String?,
+    database: String?,
+) {
+    private val secrets: List<String> = secrets
+
+    // Match long Base64 runs instead of retaining upload payloads on the live socket.
+    private val uploadPattern: Regex? =
+        listOfNotNull(scripts, database)
+            .filter { it.isNotBlank() }
+            .minOfOrNull { it.length }
+            ?.let { Regex("[A-Za-z0-9+/=_-]{${it.coerceAtLeast(4)},}") }
+
+    fun redact(value: String): String {
+        val result = redactSecrets(value, secrets)
+        return uploadPattern?.let { result.replace(it, "[REDACTED]") } ?: result
+    }
 }
 
 private fun buildSecrets(

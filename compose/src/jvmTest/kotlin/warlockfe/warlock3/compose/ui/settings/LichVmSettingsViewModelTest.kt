@@ -51,7 +51,11 @@ class LichVmSettingsViewModelTest {
     private suspend fun createContainer(dispatcher: kotlinx.coroutines.CoroutineDispatcher): AppContainer {
         val job = kotlinx.coroutines.SupervisorJob()
         containerJob = job
-        return testAppContainer(dir, dispatcher, parentJob = job).also { activeContainer = it }
+        return testAppContainer(
+            dir,
+            dispatcher,
+            parentJob = job,
+        ).also { activeContainer = it }
     }
 
     private fun viewModel(container: AppContainer): GeneralSettingsViewModel =
@@ -72,6 +76,95 @@ class LichVmSettingsViewModelTest {
             assertEquals("saved-control-token", viewModel.lichVmControlTokenState.text.toString())
             assertNull(viewModel.lichVmError)
             assertFalse(viewModel.lichVmSaved)
+        }
+
+    @Test
+    fun loadsSavedUploadSettingsIntoTheDraft() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = createContainer(StandardTestDispatcher(testScheduler))
+            container.clientSettings.saveLichVmSettings(
+                LichVmSettings(
+                    baseUrl = "https://lich.example.com",
+                    controlToken = "saved-control-token",
+                    uploadScripts = true,
+                    uploadDatabase = false,
+                    scriptsDirectoryOverride = "/local/scripts",
+                    databasePathOverride = "/local/lich.db3",
+                ),
+            )
+
+            val viewModel = viewModel(container)
+
+            assertTrue(viewModel.lichVmUploadScripts)
+            assertFalse(viewModel.lichVmUploadDatabase)
+            assertEquals("/local/scripts", viewModel.lichVmScriptsDirectory)
+            assertEquals("/local/lich.db3", viewModel.lichVmDatabasePath)
+        }
+
+    @Test
+    fun savingPersistsUploadTogglesAndPaths() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = createContainer(StandardTestDispatcher(testScheduler))
+            val viewModel = viewModel(container)
+            viewModel.updateLichVmUploadScripts(true)
+            viewModel.updateLichVmUploadDatabase(true)
+            viewModel.updateLichVmScriptsDirectory("  /local/scripts  ")
+            viewModel.updateLichVmDatabasePath(" /local/lich.db3 ")
+
+            viewModel.saveLichVmSettings()
+            advanceUntilIdle()
+
+            assertNull(viewModel.lichVmError)
+            assertTrue(viewModel.lichVmSaved)
+            assertEquals("/local/scripts", viewModel.lichVmScriptsDirectory)
+            assertEquals("/local/lich.db3", viewModel.lichVmDatabasePath)
+            assertEquals(
+                LichVmSettings(
+                    uploadScripts = true,
+                    uploadDatabase = true,
+                    scriptsDirectoryOverride = "/local/scripts",
+                    databasePathOverride = "/local/lich.db3",
+                ),
+                container.clientSettings.getLichVmSettings(),
+            )
+        }
+
+    @Test
+    fun disablingUploadRetainsPathAndClearingRestoresDefault() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = createContainer(StandardTestDispatcher(testScheduler))
+            val viewModel = viewModel(container)
+            viewModel.updateLichVmUploadScripts(true)
+            viewModel.updateLichVmScriptsDirectory("/local/scripts")
+            viewModel.saveLichVmSettings()
+            advanceUntilIdle()
+
+            viewModel.updateLichVmUploadScripts(false)
+            viewModel.saveLichVmSettings()
+            advanceUntilIdle()
+
+            assertFalse(viewModel.lichVmUploadScripts)
+            assertEquals("/local/scripts", viewModel.lichVmScriptsDirectory)
+            assertEquals(
+                LichVmSettings(
+                    uploadScripts = false,
+                    scriptsDirectoryOverride = "/local/scripts",
+                ),
+                container.clientSettings.getLichVmSettings(),
+            )
+
+            viewModel.updateLichVmScriptsDirectory(null)
+            viewModel.saveLichVmSettings()
+            advanceUntilIdle()
+
+            assertEquals(null, viewModel.lichVmScriptsDirectory)
+            assertEquals(
+                LichVmSettings(uploadScripts = false, scriptsDirectoryOverride = null),
+                container.clientSettings.getLichVmSettings(),
+            )
         }
 
     @Test

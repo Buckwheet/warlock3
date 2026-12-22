@@ -1,8 +1,13 @@
 package warlockfe.warlock3.compose.ui.settings
 
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.runComposeUiTest
@@ -69,6 +74,29 @@ class LichVmSettingsSectionTest {
         }
 
     @Test
+    fun uploadSectionIsShown() =
+        runComposeUiTest {
+            setContent {
+                IntUiTheme(
+                    theme = JewelTheme.lightThemeDefinition(),
+                    styling = ComponentStyling.default(),
+                ) {
+                    LichVmSettingsSection(
+                        baseUrlState = TextFieldState("https://lich.example.com"),
+                        controlTokenState = TextFieldState("saved-control-token"),
+                        error = null,
+                        savedMessage = null,
+                        saving = false,
+                        onSave = {},
+                        uploadSection = { UploadSectionProbe() },
+                    )
+                }
+            }
+
+            onNodeWithTag("uploadSectionProbe").assertIsDisplayed()
+        }
+
+    @Test
     fun savedTokenIsMaskedByDefault() =
         runComposeUiTest {
             setContent {
@@ -89,4 +117,12 @@ class LichVmSettingsSectionTest {
 
             onNodeWithText("•".repeat("saved-control-token".length)).assertIsDisplayed()
         }
+
+    @Composable
+    private fun UploadSectionProbe() {
+        BasicText(
+            "Upload local Lich scripts",
+            modifier = Modifier.testTag("uploadSectionProbe"),
+        )
+    }
 }

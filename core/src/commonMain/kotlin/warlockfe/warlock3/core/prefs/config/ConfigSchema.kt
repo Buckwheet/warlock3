@@ -377,6 +377,14 @@ data class ClientConfig(
     val lichVmBaseUrl: String? = null,
     @TomlComment("Lich VM control token. Treat like a password; it can start billable cloud sessions.")
     val lichVmControlToken: String? = null,
+    @TomlComment("Copy the local Lich scripts directory into a Lich MicroVM session when it starts.")
+    val lichVmUploadScripts: Boolean = false,
+    @TomlComment("Copy the local lich.db3 into a Lich MicroVM session when it starts.")
+    val lichVmUploadDatabase: Boolean = false,
+    @TomlComment("Scripts directory for MicroVM upload.")
+    val lichVmScriptsDirectory: String? = null,
+    @TomlComment("Local lich.db3 path for MicroVM upload.")
+    val lichVmDatabasePath: String? = null,
     @TomlComment("When true, the last launched connection is reconnected automatically on startup.")
     val autoConnectLastConnection: Boolean = false,
     @TomlComment("How far the global default-macro set has been merged in. Managed automatically; do not edit.")
@@ -393,6 +401,10 @@ data class ClientConfig(
             "mudMobileToken=${mudMobileToken.redacted()}, " +
             "lichVmBaseUrl=${lichVmBaseUrl.redacted()}, " +
             "lichVmControlToken=${lichVmControlToken.redacted()}, " +
+            "lichVmUploadScripts=$lichVmUploadScripts, " +
+            "lichVmUploadDatabase=$lichVmUploadDatabase, " +
+            "lichVmScriptsDirectory=${lichVmScriptsDirectory.redacted()}, " +
+            "lichVmDatabasePath=${lichVmDatabasePath.redacted()}, " +
             "autoConnectLastConnection=$autoConnectLastConnection, " +
             "macroDefaultsVersion=$macroDefaultsVersion)"
 }

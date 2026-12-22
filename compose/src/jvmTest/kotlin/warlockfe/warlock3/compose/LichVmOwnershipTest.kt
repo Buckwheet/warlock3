@@ -22,6 +22,8 @@ import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.core.client.WarlockClient
 import warlockfe.warlock3.core.client.WarlockSocket
 import warlockfe.warlock3.core.lichvm.LichVmApi
+import warlockfe.warlock3.core.lichvm.LichVmUploadPreparer
+import warlockfe.warlock3.core.lichvm.LichVmUploads
 import warlockfe.warlock3.core.prefs.LichVmSettings
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
 import warlockfe.warlock3.core.sge.SgeSettings
@@ -116,7 +118,10 @@ class LichVmOwnershipTest {
 
         override suspend fun connect(session: LichVmSession) = Unit
 
-        override suspend fun start(character: LichVmCharacter) = Unit
+        override suspend fun start(
+            character: LichVmCharacter,
+            uploads: LichVmUploads,
+        ) = Unit
 
         override suspend fun awaitStarted() = Unit
 
@@ -152,6 +157,7 @@ class LichVmOwnershipTest {
                 LichVmConnectUseCase(
                     api = api,
                     settingsProvider = { lichVmSettings() },
+                    uploadPreparer = LichVmUploadPreparer.NONE,
                     authenticate = { _, _, _ -> listOf("GAME=GS3", "KEY=fake-key") },
                     createAgent = { agent },
                     createGame = { agent, reconnect, starter ->
@@ -199,6 +205,7 @@ class LichVmOwnershipTest {
                 LichVmConnectUseCase(
                     api = api,
                     settingsProvider = { lichVmSettings() },
+                    uploadPreparer = LichVmUploadPreparer.NONE,
                     authenticate = { _, _, _ -> listOf("GAME=GS3", "KEY=fake-key") },
                     createAgent = { agent },
                     createGame = { agent, reconnect, starter ->
@@ -236,6 +243,7 @@ class LichVmOwnershipTest {
                 LichVmConnectUseCase(
                     api = api,
                     settingsProvider = { lichVmSettings() },
+                    uploadPreparer = LichVmUploadPreparer.NONE,
                     authenticate = { _, _, _ -> listOf("GAME=GS3", "KEY=fake-key") },
                     createAgent = { agent },
                     createGame = { agent, reconnect, starter ->
@@ -279,7 +287,10 @@ class LichVmOwnershipTest {
                             awaitCancellation()
                         }
 
-                        override suspend fun start(character: LichVmCharacter) = Unit
+                        override suspend fun start(
+                            character: LichVmCharacter,
+                            uploads: LichVmUploads,
+                        ) = Unit
 
                         override suspend fun awaitStarted() = Unit
 
