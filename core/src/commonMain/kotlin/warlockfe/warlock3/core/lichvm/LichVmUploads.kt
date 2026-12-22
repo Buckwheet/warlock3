@@ -1,6 +1,5 @@
 package warlockfe.warlock3.core.lichvm
 
-import kotlinx.io.files.Path
 import warlockfe.warlock3.core.prefs.LichVmSettings
 
 /** Inclusive bounds for what one session-start upload may copy into the MicroVM agent. */
@@ -32,13 +31,7 @@ class LichVmUploads(
     val scriptsTarGzB64: String? = scriptsTarGzB64?.takeIf { it.isNotEmpty() }
     val lichDb3B64: String? = lichDb3B64?.takeIf { it.isNotEmpty() }
 
-    val hasScripts: Boolean
-        get() = scriptsTarGzB64 != null
-
-    val hasDatabase: Boolean
-        get() = lichDb3B64 != null
-
-    override fun toString(): String = "LichVmUploads(hasScripts=$hasScripts, hasDatabase=$hasDatabase)"
+    override fun toString(): String = "LichVmUploads(hasScripts=${scriptsTarGzB64 != null}, hasDatabase=${lichDb3B64 != null})"
 }
 
 interface LichVmUploadPreparer {
@@ -58,37 +51,10 @@ class LichVmUploadException(
     cause: Throwable? = null,
 ) : Exception(message, cause)
 
-/**
- * Resolves the runtime upload settings for a connection attempt. Explicit MicroVM overrides win;
- * when [lichHome] is available, `<lichHome>/scripts` and `<lichHome>/data/lich.db3` fill the gaps.
- * A blank override or missing home yields a null path rather than a relative one, so an empty path
- * can never resolve to the process working directory.
- */
-fun resolveLichVmUploadSettings(
-    lichHome: String?,
-    uploadScripts: Boolean,
-    uploadDatabase: Boolean,
-    scriptsDirectoryOverride: String?,
-    databasePathOverride: String?,
-): LichVmUploadSettings {
-    val home = lichHome?.trim()?.takeIf { it.isNotEmpty() }?.let { Path(it) }
-    return LichVmUploadSettings(
+fun LichVmSettings.toLichVmUploadSettings(): LichVmUploadSettings =
+    LichVmUploadSettings(
         uploadScripts = uploadScripts,
         uploadDatabase = uploadDatabase,
-        scriptsDirectory =
-            scriptsDirectoryOverride?.trim()?.takeIf { it.isNotEmpty() }
-                ?: home?.let { Path(it, "scripts").toString() },
-        databasePath =
-            databasePathOverride?.trim()?.takeIf { it.isNotEmpty() }
-                ?: home?.let { Path(Path(it, "data"), "lich.db3").toString() },
-    )
-}
-
-fun LichVmSettings.toLichVmUploadSettings(lichHome: String? = null): LichVmUploadSettings =
-    resolveLichVmUploadSettings(
-        lichHome = lichHome,
-        uploadScripts = uploadScripts,
-        uploadDatabase = uploadDatabase,
-        scriptsDirectoryOverride = scriptsDirectoryOverride,
-        databasePathOverride = databasePathOverride,
+        scriptsDirectory = scriptsDirectoryOverride?.trim()?.takeIf { it.isNotEmpty() },
+        databasePath = databasePathOverride?.trim()?.takeIf { it.isNotEmpty() },
     )

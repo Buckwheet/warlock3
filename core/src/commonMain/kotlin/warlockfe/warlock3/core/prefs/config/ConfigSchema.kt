@@ -381,9 +381,9 @@ data class ClientConfig(
     val lichVmUploadScripts: Boolean = false,
     @TomlComment("Copy the local lich.db3 into a Lich MicroVM session when it starts.")
     val lichVmUploadDatabase: Boolean = false,
-    @TomlComment("Scripts directory for MicroVM upload; blank uses the Lich home default when one is configured.")
+    @TomlComment("Scripts directory for MicroVM upload.")
     val lichVmScriptsDirectory: String? = null,
-    @TomlComment("Local lich.db3 path for MicroVM upload; blank uses the Lich home default when one is configured.")
+    @TomlComment("Local lich.db3 path for MicroVM upload.")
     val lichVmDatabasePath: String? = null,
     @TomlComment("When true, the last launched connection is reconnected automatically on startup.")
     val autoConnectLastConnection: Boolean = false,

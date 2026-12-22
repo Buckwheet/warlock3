@@ -82,41 +82,33 @@ class LichVmUploadSettingsSectionTest {
         }
 
     @Test
-    fun pathsFollowTogglesAndClearButtonsAppearOnlyForConfiguredPaths() =
+    fun configuredPathsAreDisplayedWhenEnabled() =
         runComposeUiTest {
             setContent {
                 IntUiTheme(
                     theme = JewelTheme.lightThemeDefinition(),
                     styling = ComponentStyling.default(),
                 ) {
-                    var settings by remember {
-                        mutableStateOf(
+                    LichVmUploadSettingsSection(
+                        settings =
                             LichVmUploadSettings(
                                 uploadScripts = true,
                                 uploadDatabase = true,
                                 scriptsDirectory = "/local/scripts",
                                 databasePath = "/local/lich.db3",
                             ),
-                        )
-                    }
-                    LichVmUploadSettingsSection(
-                        settings = settings,
-                        onUploadScriptsChange = { settings = settings.copy(uploadScripts = it) },
-                        onUploadDatabaseChange = { settings = settings.copy(uploadDatabase = it) },
+                        onUploadScriptsChange = {},
+                        onUploadDatabaseChange = {},
                         onChooseScriptsDirectory = {},
                         onChooseDatabase = {},
-                        onClearScriptsDirectory = { settings = settings.copy(scriptsDirectory = null) },
-                        onClearDatabasePath = { settings = settings.copy(databasePath = null) },
                     )
                 }
             }
 
-            onNodeWithTag("lichVmScriptsDirectory").assertTextContains("/local/scripts")
-            onNodeWithTag("lichVmDatabasePath").assertTextContains("/local/lich.db3")
-            onNodeWithTag("lichVmScriptsClear").assertIsEnabled().performClick()
-            onNodeWithTag("lichVmDatabaseClear").assertIsEnabled().performClick()
-            onNodeWithTag("lichVmScriptsClear").assertDoesNotExist()
-            onNodeWithTag("lichVmDatabaseClear").assertDoesNotExist()
+            onNodeWithTag("lichVmScriptsDirectory").assertIsEnabled().assertTextContains("/local/scripts")
+            onNodeWithTag("lichVmDatabasePath").assertIsEnabled().assertTextContains("/local/lich.db3")
+            onNodeWithTag("lichVmScriptsBrowse").assertIsEnabled()
+            onNodeWithTag("lichVmDatabaseBrowse").assertIsEnabled()
         }
 
     @Test

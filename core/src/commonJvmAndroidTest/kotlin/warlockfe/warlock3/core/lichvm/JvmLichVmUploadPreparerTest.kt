@@ -48,7 +48,6 @@ class JvmLichVmUploadPreparerTest {
             val uploads = preparer.prepare(scriptsSettings(scripts))
 
             assertNull(uploads.lichDb3B64)
-            assertTrue(uploads.hasScripts)
             val entries = extract(assertNotNull(uploads.scriptsTarGzB64))
 
             assertEquals(
@@ -80,7 +79,6 @@ class JvmLichVmUploadPreparerTest {
             val uploads = preparer.prepare(scriptsSettings(root.resolve("missing")))
 
             assertNull(uploads.scriptsTarGzB64)
-            assertFalse(uploads.hasScripts)
         }
 
     @Test

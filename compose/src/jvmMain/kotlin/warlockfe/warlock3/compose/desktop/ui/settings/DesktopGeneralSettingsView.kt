@@ -375,8 +375,6 @@ fun DesktopGeneralSettingsView(
                         onUploadDatabaseChange = viewModel::updateLichVmUploadDatabase,
                         onChooseScriptsDirectory = { lichVmScriptsDirectoryLauncher.launch() },
                         onChooseDatabase = { lichVmDatabaseLauncher.launch() },
-                        onClearScriptsDirectory = { viewModel.updateLichVmScriptsDirectory(null) },
-                        onClearDatabasePath = { viewModel.updateLichVmDatabasePath(null) },
                     )
                 },
             )

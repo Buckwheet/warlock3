@@ -78,8 +78,8 @@ class LichVmStartUploadsTest {
 
         assertFalse("sensitive-script-payload" in description)
         assertFalse("sensitive-database-payload" in description)
-        assertTrue(uploads.hasScripts)
-        assertTrue(uploads.hasDatabase)
+        assertTrue("hasScripts=true" in description)
+        assertTrue("hasDatabase=true" in description)
     }
 
     @Test
@@ -88,48 +88,30 @@ class LichVmStartUploadsTest {
 
         assertNull(uploads.scriptsTarGzB64)
         assertNull(uploads.lichDb3B64)
-        assertFalse(uploads.hasScripts)
-        assertFalse(uploads.hasDatabase)
     }
 
     @Test
-    fun resolverPrefersOverridesAndUsesLichHomeDefaults() {
+    fun settingsExtensionLeavesBlankPathsAbsent() {
         val resolved =
-            resolveLichVmUploadSettings(
-                lichHome = "/opt/lich",
-                uploadScripts = true,
-                uploadDatabase = true,
-                scriptsDirectoryOverride = "/custom/scripts",
-                databasePathOverride = null,
-            )
-
-        assertEquals("/custom/scripts", resolved.scriptsDirectory)
-        assertEquals("/opt/lich/data/lich.db3", resolved.databasePath)
-    }
-
-    @Test
-    fun resolverLeavesPathsAbsentWithoutHomeOrOverrides() {
-        val resolved =
-            resolveLichVmUploadSettings(
-                lichHome = null,
+            LichVmSettings(
                 uploadScripts = true,
                 uploadDatabase = true,
                 scriptsDirectoryOverride = "  ",
                 databasePathOverride = "",
-            )
+            ).toLichVmUploadSettings()
 
         assertNull(resolved.scriptsDirectory)
         assertNull(resolved.databasePath)
     }
 
     @Test
-    fun settingsExtensionCarriesTogglesAndOverrides() {
+    fun settingsExtensionCarriesTogglesAndTrimmedOverrides() {
         val resolved =
             LichVmSettings(
                 uploadScripts = true,
                 uploadDatabase = false,
-                scriptsDirectoryOverride = "/tmp/scripts",
-                databasePathOverride = "/tmp/lich.db3",
+                scriptsDirectoryOverride = " /tmp/scripts ",
+                databasePathOverride = " /tmp/lich.db3 ",
             ).toLichVmUploadSettings()
 
         assertTrue(resolved.uploadScripts)

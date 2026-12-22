@@ -2,7 +2,6 @@ package warlockfe.warlock3.compose.ui.settings
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.rememberTextFieldState
@@ -84,95 +83,90 @@ fun LichVmUploadSettingsSection(
     onChooseScriptsDirectory: () -> Unit,
     onChooseDatabase: () -> Unit,
     modifier: Modifier = Modifier,
-    onClearScriptsDirectory: () -> Unit = {},
-    onClearDatabasePath: () -> Unit = {},
 ) {
-    val scriptsDirectoryState = rememberTextFieldState(settings.scriptsDirectory.orEmpty())
-    LaunchedEffect(settings.scriptsDirectory) {
-        scriptsDirectoryState.setTextAndPlaceCursorAtEnd(settings.scriptsDirectory.orEmpty())
-    }
-    val databasePathState = rememberTextFieldState(settings.databasePath.orEmpty())
-    LaunchedEffect(settings.databasePath) {
-        databasePathState.setTextAndPlaceCursorAtEnd(settings.databasePath.orEmpty())
-    }
-
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         WarlockText("Local files")
 
-        WarlockCheckboxRow(
+        LichVmUploadTargetControl(
             checked = settings.uploadScripts,
             onCheckedChange = onUploadScriptsChange,
-            text = "Upload local Lich scripts",
-            modifier = Modifier.testTag("lichVmUploadScripts"),
-        )
-        WarlockText("Scripts directory")
-        WarlockTextField(
-            state = scriptsDirectoryState,
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .testTag("lichVmScriptsDirectory"),
-            enabled = settings.uploadScripts,
-            readOnly = true,
+            checkboxLabel = "Upload local Lich scripts",
+            checkboxTag = "lichVmUploadScripts",
+            fieldLabel = "Scripts directory",
+            path = settings.scriptsDirectory,
             placeholder = "Choose a scripts directory",
+            fieldTag = "lichVmScriptsDirectory",
+            browseTag = "lichVmScriptsBrowse",
+            onBrowse = onChooseScriptsDirectory,
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            WarlockOutlinedButton(
-                onClick = onChooseScriptsDirectory,
-                text = "Browse...",
-                enabled = settings.uploadScripts,
-                modifier = Modifier.testTag("lichVmScriptsBrowse"),
-            )
-            if (settings.scriptsDirectory != null) {
-                WarlockOutlinedButton(
-                    onClick = onClearScriptsDirectory,
-                    text = "Clear",
-                    enabled = settings.uploadScripts,
-                    modifier = Modifier.testTag("lichVmScriptsClear"),
-                )
-            }
-        }
 
-        WarlockCheckboxRow(
+        LichVmUploadTargetControl(
             checked = settings.uploadDatabase,
             onCheckedChange = onUploadDatabaseChange,
-            text = "Upload local Lich settings (lich.db3)",
-            modifier = Modifier.testTag("lichVmUploadDatabase"),
-        )
-        WarlockText("Database file")
-        WarlockTextField(
-            state = databasePathState,
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .testTag("lichVmDatabasePath"),
-            enabled = settings.uploadDatabase,
-            readOnly = true,
+            checkboxLabel = "Upload local Lich settings (lich.db3)",
+            checkboxTag = "lichVmUploadDatabase",
+            fieldLabel = "Database file",
+            path = settings.databasePath,
             placeholder = "Choose lich.db3",
+            fieldTag = "lichVmDatabasePath",
+            browseTag = "lichVmDatabaseBrowse",
+            onBrowse = onChooseDatabase,
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            WarlockOutlinedButton(
-                onClick = onChooseDatabase,
-                text = "Browse...",
-                enabled = settings.uploadDatabase,
-                modifier = Modifier.testTag("lichVmDatabaseBrowse"),
-            )
-            if (settings.databasePath != null) {
-                WarlockOutlinedButton(
-                    onClick = onClearDatabasePath,
-                    text = "Clear",
-                    enabled = settings.uploadDatabase,
-                    modifier = Modifier.testTag("lichVmDatabaseClear"),
-                )
-            }
-        }
 
         WarlockSecondaryText(
             "Files are copied into the remote session when it starts. " +
                 "Changes made remotely are not synchronized back.",
+        )
+    }
+}
+
+@Composable
+private fun LichVmUploadTargetControl(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    checkboxLabel: String,
+    checkboxTag: String,
+    fieldLabel: String,
+    path: String?,
+    placeholder: String,
+    fieldTag: String,
+    browseTag: String,
+    onBrowse: () -> Unit,
+) {
+    val pathState = rememberTextFieldState(path.orEmpty())
+    LaunchedEffect(path) {
+        pathState.setTextAndPlaceCursorAtEnd(path.orEmpty())
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        WarlockCheckboxRow(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            text = checkboxLabel,
+            modifier = Modifier.testTag(checkboxTag),
+        )
+        WarlockText(fieldLabel)
+        WarlockTextField(
+            state = pathState,
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .testTag(fieldTag),
+            enabled = checked,
+            readOnly = true,
+            placeholder = placeholder,
+        )
+        WarlockOutlinedButton(
+            onClick = onBrowse,
+            text = "Browse...",
+            enabled = checked,
+            modifier = Modifier.testTag(browseTag),
         )
     }
 }
