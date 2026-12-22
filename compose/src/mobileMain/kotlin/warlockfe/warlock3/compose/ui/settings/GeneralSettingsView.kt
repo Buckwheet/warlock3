@@ -51,6 +51,7 @@ import warlockfe.warlock3.compose.generated.resources.Res
 import warlockfe.warlock3.compose.generated.resources.delete
 import warlockfe.warlock3.compose.generated.resources.error_filled
 import warlockfe.warlock3.compose.util.createPlatformDialogSettings
+import warlockfe.warlock3.compose.util.directoryPickerReturnsFilesystemPath
 import warlockfe.warlock3.core.client.GameCharacter
 import warlockfe.warlock3.core.prefs.ThemeSetting
 import warlockfe.warlock3.core.prefs.config.GLOBAL_CHARACTER_ID
@@ -424,6 +425,23 @@ fun GeneralSettingsView(
 
             Spacer(Modifier.height(16.dp))
 
+            val canBrowseLogsDirectory = directoryPickerReturnsFilesystemPath()
+            val lichVmLogsDirectoryLauncher =
+                rememberDirectoryPickerLauncher(
+                    dialogSettings = FileKitDialogSettings.createPlatformDialogSettings("Choose local Lich logs directory"),
+                    directory =
+                        viewModel.lichVmLogsDirectoryState.text
+                            .toString()
+                            .takeIf { it.isNotBlank() }
+                            ?.let { PlatformFile(it) },
+                ) { directory ->
+                    // Only filesystem paths can be written by the local log writer; ignore a
+                    // provider URI if a picker ever returns one.
+                    val path = directory?.absolutePath()
+                    if (path != null && !path.startsWith("content://", ignoreCase = true)) {
+                        viewModel.updateLichVmLogsDirectory(path)
+                    }
+                }
             LichVmSettingsSection(
                 baseUrlState = viewModel.lichVmBaseUrlState,
                 controlTokenState = viewModel.lichVmControlTokenState,
@@ -431,6 +449,13 @@ fun GeneralSettingsView(
                 savedMessage = if (viewModel.lichVmSaved) "Lich MicroVM settings saved." else null,
                 saving = viewModel.lichVmSaving,
                 onSave = viewModel::saveLichVmSettings,
+                logsDirectoryState = viewModel.lichVmLogsDirectoryState,
+                onChooseLogsDirectory =
+                    if (canBrowseLogsDirectory) {
+                        { lichVmLogsDirectoryLauncher.launch() }
+                    } else {
+                        null
+                    },
             )
         }
     }

@@ -387,6 +387,8 @@ data class ClientConfig(
     val lichVmDatabasePath: String? = null,
     @TomlComment("Write the remote lich.db3 back to the local path when a MicroVM session ends cleanly.")
     val lichVmSyncBackDb3: Boolean = true,
+    @TomlComment("Local directory for Lich log files streamed from a MicroVM session.")
+    val lichVmLogsDirectory: String? = null,
     @TomlComment("When true, the last launched connection is reconnected automatically on startup.")
     val autoConnectLastConnection: Boolean = false,
     @TomlComment("How far the global default-macro set has been merged in. Managed automatically; do not edit.")
@@ -408,6 +410,7 @@ data class ClientConfig(
             "lichVmScriptsDirectory=${lichVmScriptsDirectory.redacted()}, " +
             "lichVmDatabasePath=${lichVmDatabasePath.redacted()}, " +
             "lichVmSyncBackDb3=$lichVmSyncBackDb3, " +
+            "lichVmLogsDirectory=${lichVmLogsDirectory.redacted()}, " +
             "autoConnectLastConnection=$autoConnectLastConnection, " +
             "macroDefaultsVersion=$macroDefaultsVersion)"
 }

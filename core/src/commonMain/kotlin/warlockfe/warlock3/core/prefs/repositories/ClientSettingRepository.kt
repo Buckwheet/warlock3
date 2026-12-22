@@ -167,6 +167,7 @@ class ClientSettingRepository(
                 scriptsDirectoryOverride = config.lichVmScriptsDirectory,
                 databasePathOverride = config.lichVmDatabasePath,
                 syncBackDb3 = config.lichVmSyncBackDb3,
+                lichLogsDir = config.lichVmLogsDirectory.orEmpty(),
             )
         }
 
@@ -223,6 +224,7 @@ class ClientSettingRepository(
                     scriptsDirectoryOverride = target.scriptsDirectoryOverride,
                     databasePathOverride = target.databasePathOverride,
                     syncBackDb3 = target.syncBackDb3,
+                    lichLogsDir = target.lichLogsDir,
                 )
             current.copy(
                 lichVmBaseUrl = newUrl,
@@ -232,6 +234,7 @@ class ClientSettingRepository(
                 lichVmScriptsDirectory = target.scriptsDirectoryOverride,
                 lichVmDatabasePath = target.databasePathOverride,
                 lichVmSyncBackDb3 = target.syncBackDb3,
+                lichVmLogsDirectory = target.lichLogsDir.ifBlank { null },
             )
         }
         return Result.success(persisted)

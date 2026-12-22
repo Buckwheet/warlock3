@@ -168,6 +168,61 @@ class LichVmSettingsViewModelTest {
         }
 
     @Test
+    fun loadsAndSavesLocalLichLogsDirectory() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = createContainer(StandardTestDispatcher(testScheduler))
+            container.clientSettings.saveLichVmSettings(
+                LichVmSettings(
+                    baseUrl = "https://lich.example.com",
+                    controlToken = "saved-control-token",
+                    lichLogsDir = "/local/lich/logs",
+                ),
+            )
+
+            val viewModel = viewModel(container)
+            assertEquals("/local/lich/logs", viewModel.lichVmLogsDirectoryState.text.toString())
+
+            viewModel.updateLichVmLogsDirectory("  /other/lich/logs  ")
+            viewModel.saveLichVmSettings()
+            advanceUntilIdle()
+
+            assertTrue(viewModel.lichVmSaved)
+            assertEquals("/other/lich/logs", viewModel.lichVmLogsDirectoryState.text.toString())
+            assertEquals("/other/lich/logs", container.clientSettings.getLichVmSettings().lichLogsDir)
+
+            viewModel.updateLichVmLogsDirectory(null)
+            viewModel.saveLichVmSettings()
+            advanceUntilIdle()
+
+            assertEquals("", viewModel.lichVmLogsDirectoryState.text.toString())
+            assertEquals("", container.clientSettings.getLichVmSettings().lichLogsDir)
+        }
+
+    @Test
+    fun rejectsSchemeUriForLocalLichLogsDirectory() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = createContainer(StandardTestDispatcher(testScheduler))
+            container.clientSettings.saveLichVmSettings(
+                LichVmSettings(
+                    baseUrl = "https://lich.example.com",
+                    controlToken = "saved-control-token",
+                    lichLogsDir = "/local/lich/logs",
+                ),
+            )
+            val viewModel = viewModel(container)
+            viewModel.updateLichVmLogsDirectory("content://com.android.externalstorage.documents/tree/primary%3ALich")
+
+            viewModel.saveLichVmSettings()
+            advanceUntilIdle()
+
+            assertNotNull(viewModel.lichVmError)
+            assertFalse(viewModel.lichVmSaved)
+            assertEquals("/local/lich/logs", container.clientSettings.getLichVmSettings().lichLogsDir)
+        }
+
+    @Test
     fun savingNormalizesTheUrlAndPersistsBothValues() =
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))

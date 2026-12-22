@@ -12,6 +12,7 @@ import warlockfe.warlock3.compose.crash.CrashReporting
 import warlockfe.warlock3.core.client.JavaProxy
 import warlockfe.warlock3.core.lichvm.JvmLichVmUploadPreparer
 import warlockfe.warlock3.core.lichvm.LichVmDb3SyncWriter
+import warlockfe.warlock3.core.lichvm.LichVmLogFileWriter
 import warlockfe.warlock3.core.prefs.PrefsDatabase
 import warlockfe.warlock3.core.prefs.SettingsUnreadableException
 import warlockfe.warlock3.core.util.DesktopSoundPlayer
@@ -52,6 +53,7 @@ internal fun openDesktopAppContainer(
                     soundPlayer = DesktopSoundPlayer(warlockDirs),
                     lichVmUploadPreparer = JvmLichVmUploadPreparer(),
                     lichVmDb3SyncHandler = LichVmDb3SyncWriter(),
+                    lichVmLogFileHandler = LichVmLogFileWriter(),
                     warlockProxyFactory = { JavaProxy(it) },
                     crashReporting = crashReporting,
                 ),

@@ -99,6 +99,7 @@ class LichVmSocket private constructor(
     private val requestId: String,
     private val secrets: RedactionSecrets,
     private val onLog: (String) -> Unit,
+    private val onLogFile: suspend (LichVmControl.LogFile) -> Unit,
     private val onStopped: suspend (LichVmStopResult) -> Unit,
     private val stopAckTimeoutMillis: Long,
 ) : WarlockSocket {
@@ -113,8 +114,10 @@ class LichVmSocket private constructor(
     private val shutdownAuthorized = AtomicBoolean(false)
     private val stopDeliveryClaimed = AtomicBoolean(false)
     private val stopDeliveryDone = CompletableDeferred<Unit>()
+    private val finalization = CompletableDeferred<Unit>()
     private val pendingStopPayload = AtomicReference<String?>(null)
     private val gameFrames = Channel<GameChunk>(capacity = 1)
+    private val logFiles = Channel<LichVmControl.LogFile>(capacity = LOG_FILE_QUEUE_CAPACITY)
     private val writeMutex = Mutex()
     private val cleanupClaimed = AtomicBoolean(false)
     private val channelFinalized = AtomicBoolean(false)
@@ -125,6 +128,9 @@ class LichVmSocket private constructor(
 
     @Volatile
     private var gameWriter: Job? = null
+
+    @Volatile
+    private var logWriter: Job? = null
 
     @Volatile
     private var startupSucceeded = false
@@ -222,7 +228,11 @@ class LichVmSocket private constructor(
                                 }
                             }
                         }
-                    cleanup(cancelReader = true)
+                    cleanup(cancelReader = true) {
+                        deliverStopOutcome(outcome)
+                    }
+                    finalization.await()
+                    // If the reader owned cleanup, its callback may not have been delivered yet.
                     deliverStopOutcome(outcome)
                 }
             } finally {
@@ -272,12 +282,14 @@ class LichVmSocket private constructor(
         cancelReader: Boolean,
         fromReader: Boolean = false,
         failure: Throwable? = null,
+        beforeLogDrain: suspend () -> Unit = {},
     ) {
         if (!cleanupClaimed.compareAndSet(false, true)) return
         withContext(NonCancellable) {
             try {
                 val readerJob = reader
                 val writerJob = gameWriter
+                val logWriterJob = logWriter
                 if (cancelReader) {
                     readerJob?.cancel()
                     writerJob?.cancel()
@@ -329,10 +341,25 @@ class LichVmSocket private constructor(
                 } catch (_: Exception) {
                     // The connection may already be unavailable.
                 }
+                // Report the stop outcome before waiting on queued log writes, so a slow disk
+                // cannot delay the stop callback. Accepted chunks still drain before completion.
+                beforeLogDrain()
+                logFiles.close()
+                if (logWriterJob != null) {
+                    // A stalled disk write must not hold the connection open indefinitely; the
+                    // stop acknowledgement and game stream teardown never wait on log file I/O.
+                    // Accepted chunks get a bounded drain before the writer is cancelled.
+                    val drained = withTimeoutOrNull(CLOSE_TIMEOUT_MS) { logWriterJob.join() } != null
+                    if (!drained) {
+                        logWriterJob.cancel()
+                        withTimeoutOrNull(CLOSE_TIMEOUT_MS) { logWriterJob.join() }
+                    }
+                }
                 session.coroutineContext[Job]?.cancel()
                 attemptJob.cancel()
             } finally {
                 ownedClient.close()
+                finalization.complete(Unit)
             }
         }
     }
@@ -406,9 +433,11 @@ class LichVmSocket private constructor(
             }
             // No more game frames will be produced; the writer drains what was queued first.
             gameFrames.close()
-            cleanup(cancelReader = false, fromReader = true, failure = failure)
-            if (abnormal && startupSucceeded) {
-                deliverStopOutcome(LichVmStopResult.Disconnected)
+            logFiles.close()
+            cleanup(cancelReader = false, fromReader = true, failure = failure) {
+                if (abnormal && startupSucceeded) {
+                    deliverStopOutcome(LichVmStopResult.Disconnected)
+                }
             }
         }
     }
@@ -464,7 +493,20 @@ class LichVmSocket private constructor(
         val accepted: CompletableDeferred<Unit>,
     )
 
-    private fun handleControl(text: String): Boolean {
+    private suspend fun writeLogFiles() {
+        for (logFile in logFiles) {
+            try {
+                onLogFile(logFile)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // A local log-file failure must not take the game connection down with it.
+                logger.w(e) { "Lich MicroVM log file callback failed" }
+            }
+        }
+    }
+
+    private suspend fun handleControl(text: String): Boolean {
         val control =
             try {
                 LichVmProtocol.decodeControl(text)
@@ -514,6 +556,18 @@ class LichVmSocket private constructor(
                 )
             }
 
+            is LichVmControl.LogFile -> {
+                // Never wait for disk I/O on the WebSocket reader: a stalled write would block
+                // later game frames and the `stopped` acknowledgement. A bounded queue keeps
+                // chunk order while shedding chunks instead of blocking the connection. Chunks
+                // remain accepted while a local close waits for `stopped`, since the agent may
+                // send its final log chunks before acknowledging the stop.
+                val queued = logFiles.trySend(control)
+                if (queued.isFailure && !queued.isClosed) {
+                    logger.w { "Lich MicroVM log file queue is full; dropping a chunk" }
+                }
+            }
+
             LichVmControl.Unknown -> {
                 Unit
             }
@@ -557,6 +611,7 @@ class LichVmSocket private constructor(
 
         private const val START_TIMEOUT_MS = 30_000L
         private const val CLOSE_TIMEOUT_MS = 2_000L
+        private const val LOG_FILE_QUEUE_CAPACITY = 32
         private const val STOP_SEND_TIMEOUT_MS = 2_000L
         private const val STOP_ACK_TIMEOUT_MS = 10_000L
 
@@ -567,6 +622,7 @@ class LichVmSocket private constructor(
             sessionToken: String,
             request: LichVmStartRequest,
             onLog: (String) -> Unit = {},
+            onLogFile: suspend (LichVmControl.LogFile) -> Unit = {},
             onStopped: suspend (LichVmStopResult) -> Unit = {},
             stopAckTimeoutMillis: Long = STOP_ACK_TIMEOUT_MS,
         ): LichVmSocket {
@@ -648,6 +704,7 @@ class LichVmSocket private constructor(
                                         request.lichDb3Base64,
                                     ),
                                 onLog = onLog,
+                                onLogFile = onLogFile,
                                 onStopped = onStopped,
                                 stopAckTimeoutMillis = stopAckTimeoutMillis,
                             )
@@ -672,6 +729,10 @@ class LichVmSocket private constructor(
                         created.gameWriter =
                             attemptScope.launch {
                                 created.writeGameFrames()
+                            }
+                        created.logWriter =
+                            attemptScope.launch {
+                                created.writeLogFiles()
                             }
 
                         logger.d {

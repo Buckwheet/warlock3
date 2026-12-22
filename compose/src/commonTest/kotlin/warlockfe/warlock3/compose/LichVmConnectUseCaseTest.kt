@@ -8,6 +8,9 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
 import kotlinx.coroutines.test.runTest
+import warlockfe.warlock3.core.lichvm.LichVmLogFileHandler
+import warlockfe.warlock3.core.lichvm.LichVmLogFileResult
+import warlockfe.warlock3.core.lichvm.LichVmLogFileSettings
 import warlockfe.warlock3.core.lichvm.LichVmUploadException
 import warlockfe.warlock3.core.lichvm.LichVmUploadPreparer
 import warlockfe.warlock3.core.lichvm.LichVmUploadSettings
@@ -760,6 +763,55 @@ class LichVmConnectUseCaseTest {
         }
 
     @Test
+    fun useCaseConfiguresLogFileWriterFromSettings() =
+        runTest {
+            val handler =
+                object : LichVmLogFileHandler {
+                    override suspend fun write(
+                        settings: LichVmLogFileSettings,
+                        path: String,
+                        dataB64: String,
+                    ): LichVmLogFileResult = LichVmLogFileResult.Written
+                }
+            val agent = FakeAgent(mutableListOf())
+            val useCase =
+                LichVmConnectUseCase(
+                    api =
+                        object : LichVmSessionApi {
+                            override suspend fun createSession(settings: LichVmSettings): LichVmSession =
+                                LichVmSession("session-1", "wss://example.invalid/session", "token-1")
+                        },
+                    settingsProvider = {
+                        lichVmSettings().copy(lichLogsDir = "  /local/lich/logs  ")
+                    },
+                    uploadPreparer = LichVmUploadPreparer.NONE,
+                    authenticate = { _, _, _ -> listOf("GAME=GS3", "KEY=fake-key") },
+                    createAgent = { agent },
+                    createGame = { _, _, _ -> LichVmClientHandle(Unit) {} },
+                    logFileHandler = handler,
+                )
+            val connection =
+                StoredConnection(
+                    id = "gs3:test",
+                    name = "Test",
+                    username = "acct",
+                    password = "pw",
+                    character = "TestCharacter",
+                    code = "GS3",
+                    proxySettings = ConnectionProxySettings.NONE,
+                    lichVm = true,
+                )
+            val sgeSettings = SgeSettings(host = "127.0.0.1", port = 1, certificate = ByteArray(0), secure = false)
+
+            assertEquals(
+                GameConnectResult.Started,
+                useCase(sgeSettings, connection, "pw", GameStarter { true }),
+            )
+            assertEquals(LichVmLogFileSettings("/local/lich/logs"), agent.logFileSettings)
+            assertTrue(agent.logFileHandler === handler)
+        }
+
+    @Test
     fun useCaseResolvesUploadSettingsFromConnectionSettings() =
         runTest {
             val preparer = FakeLichVmUploadPreparer()
@@ -984,6 +1036,8 @@ class LichVmConnectUseCaseTest {
     ) : LichVmAgent {
         var character: LichVmCharacter? = null
         var uploads: LichVmUploads? = null
+        var logFileSettings: LichVmLogFileSettings? = null
+        var logFileHandler: LichVmLogFileHandler? = null
         var closed = false
 
         var onConnect: suspend () -> Unit = {}
@@ -1004,6 +1058,14 @@ class LichVmConnectUseCaseTest {
 
             this.character = character
             this.uploads = uploads
+        }
+
+        override suspend fun configureLogFiles(
+            settings: LichVmLogFileSettings,
+            handler: LichVmLogFileHandler,
+        ) {
+            logFileSettings = settings
+            logFileHandler = handler
         }
 
         override suspend fun awaitStarted() {
