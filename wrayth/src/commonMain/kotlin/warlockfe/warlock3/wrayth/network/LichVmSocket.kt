@@ -6,6 +6,8 @@ import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.prepareRequest
 import io.ktor.client.request.url
+import io.ktor.http.URLProtocol
+import io.ktor.http.Url
 import io.ktor.utils.io.ByteChannel
 import io.ktor.utils.io.availableForRead
 import io.ktor.utils.io.writeFully
@@ -61,6 +63,7 @@ class LichVmException(
 @OptIn(ExperimentalAtomicApi::class)
 class LichVmSocket private constructor(
     private val session: WebSocketSession,
+    private val ownedClient: HttpClient,
     private val attemptJob: Job,
     private val requestId: String,
     private val secrets: List<String>,
@@ -146,24 +149,40 @@ class LichVmSocket private constructor(
     ) {
         if (!cleanupClaimed.compareAndSet(false, true)) return
         withContext(NonCancellable) {
-            if (cancelReader) reader?.cancel()
-            val readerJob = reader
-            if (!fromReader && readerJob != null) {
-                // The reader owns the channel's final flush and close; let it finish after its
-                // cancellation so no other coroutine touches the channel while it is writing.
-                withTimeoutOrNull(CLOSE_TIMEOUT_MS) { readerJob.join() }
-            }
-            // A reader that never started (or never finished in time) cannot finalize the channel.
-            finalizeGameStream(null)
             try {
-                withTimeoutOrNull(CLOSE_TIMEOUT_MS) {
-                    session.close()
+                if (cancelReader) reader?.cancel()
+                val readerJob = reader
+                val readerStopped =
+                    when {
+                        fromReader || readerJob == null -> {
+                            true
+                        }
+
+                        else -> {
+                            withTimeoutOrNull(CLOSE_TIMEOUT_MS) { readerJob.join() } != null
+                        }
+                    }
+                if (readerStopped) {
+                    // The reader owns the channel's final flush and close. A reader that never
+                    // entered its body left the channel untouched, so closing it is still safe.
+                    finalizeGameStream(null)
+                } else {
+                    // The reader may still be writing. close() would flush the same buffer that
+                    // writeFully() mutates; cancel() only flips the channel's closed state.
+                    abortGameStream()
                 }
-            } catch (_: Exception) {
-                // The connection may already be unavailable.
+                try {
+                    withTimeoutOrNull(CLOSE_TIMEOUT_MS) {
+                        session.close()
+                    }
+                } catch (_: Exception) {
+                    // The connection may already be unavailable.
+                }
+                session.coroutineContext[Job]?.cancel()
+                attemptJob.cancel()
+            } finally {
+                ownedClient.close()
             }
-            session.coroutineContext[Job]?.cancel()
-            attemptJob.cancel()
         }
     }
 
@@ -174,6 +193,11 @@ class LichVmSocket private constructor(
         } else {
             gameStream.close()
         }
+    }
+
+    private fun abortGameStream() {
+        if (!channelFinalized.compareAndSet(false, true)) return
+        gameStream.cancel(LichVmException("Lich MicroVM socket closed"))
     }
 
     private suspend fun receiveFrames() {
@@ -309,6 +333,10 @@ class LichVmSocket private constructor(
             request: LichVmStartRequest,
             onLog: (String) -> Unit = {},
         ): LichVmSocket {
+            validateWebSocketUrl(wsUrl)
+            // Redirects are off for this connection: the bearer token and SAL start frame must
+            // only ever reach the endpoint the caller (or its trusted orchestrator) addressed.
+            val ownedClient = client.config { followRedirects = false }
             var attemptJob: Job? = null
             var socket: LichVmSocket? = null
             try {
@@ -331,7 +359,7 @@ class LichVmSocket private constructor(
                         attemptScope.launch {
                             try {
                                 val statement =
-                                    client.prepareRequest {
+                                    ownedClient.prepareRequest {
                                         url(wsUrl)
                                         bearerAuth(sessionToken)
                                     }
@@ -363,6 +391,7 @@ class LichVmSocket private constructor(
                         val created =
                             LichVmSocket(
                                 session = session,
+                                ownedClient = ownedClient,
                                 attemptJob = job,
                                 requestId = request.requestId,
                                 secrets = buildSecrets(sessionToken, request),
@@ -370,9 +399,22 @@ class LichVmSocket private constructor(
                             )
                         socket = created
                         created.reader =
-                            attemptScope.launch {
-                                created.receiveFrames()
-                            }
+                            attemptScope
+                                .launch {
+                                    created.receiveFrames()
+                                }.also { reader ->
+                                    // invokeOnCompletion runs even when the scope is cancelled before
+                                    // the reader's body starts, so the startup waiter never stalls.
+                                    reader.invokeOnCompletion { cause ->
+                                        created.started.completeExceptionally(
+                                            if (cause is CancellationException) {
+                                                LichVmException("Lich MicroVM connection cancelled")
+                                            } else {
+                                                LichVmException("Lich MicroVM disconnected before startup")
+                                            },
+                                        )
+                                    }
+                                }
 
                         session.send(
                             Frame.Text(
@@ -396,10 +438,29 @@ class LichVmSocket private constructor(
                         }
                     }
                     attemptJob?.cancel()
+                    ownedClient.close()
                 }
                 throw exception
             }
         }
+    }
+}
+
+private fun validateWebSocketUrl(wsUrl: String) {
+    val url =
+        try {
+            Url(wsUrl)
+        } catch (cause: Exception) {
+            throw IllegalArgumentException("Invalid Lich MicroVM WebSocket URL", cause)
+        }
+    if (url.protocol != URLProtocol.WS && url.protocol != URLProtocol.WSS) {
+        throw IllegalArgumentException("Lich MicroVM WebSocket URL must use ws or wss")
+    }
+    if (url.host.isBlank()) {
+        throw IllegalArgumentException("Lich MicroVM WebSocket URL must include a host")
+    }
+    if (!url.user.isNullOrEmpty() || !url.password.isNullOrEmpty()) {
+        throw IllegalArgumentException("Lich MicroVM WebSocket URL must not embed credentials")
     }
 }
 

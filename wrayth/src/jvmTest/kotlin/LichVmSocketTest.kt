@@ -6,6 +6,8 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
 import io.ktor.server.application.install
 import io.ktor.server.engine.embeddedServer
+import io.ktor.server.response.respondRedirect
+import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
 import io.ktor.server.websocket.DefaultWebSocketServerSession
 import io.ktor.server.websocket.webSocket
@@ -13,6 +15,7 @@ import io.ktor.websocket.Frame
 import io.ktor.websocket.close
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,6 +40,9 @@ import warlockfe.warlock3.wrayth.network.stripCommandPrefix
 import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -551,6 +557,180 @@ class LichVmSocketTest {
         }
 
     @Test
+    fun redirectDoesNotReceiveBearerTokenOrStartFrame() =
+        runBlocking {
+            val redirectedAuthorization = CompletableDeferred<String?>()
+            val redirectedStart = CompletableDeferred<Frame>()
+            val server =
+                embeddedServer(ServerCIO, port = 0) {
+                    install(ServerWebSockets)
+                    routing {
+                        get("/v1/ws") {
+                            call.respondRedirect("/redirected")
+                        }
+                        webSocket("/redirected") {
+                            redirectedAuthorization.complete(
+                                call.request.headers[HttpHeaders.Authorization],
+                            )
+                            redirectedStart.complete(incoming.receive())
+                            send(Frame.Text("""{"type":"error","message":"redirected"}"""))
+                        }
+                    }
+                }.start(wait = false)
+            val client =
+                HttpClient(CIO) {
+                    install(WebSockets)
+                }
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val port =
+                    server.engine
+                        .resolvedConnectors()
+                        .first()
+                        .port
+                withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                    assertFailsWith<LichVmException> {
+                        connect(client, scope, "ws://127.0.0.1:$port/v1/ws")
+                    }
+                }
+                assertFalse(
+                    redirectedAuthorization.isCompleted,
+                    "redirected endpoint received the bearer credential",
+                )
+                assertFalse(
+                    redirectedStart.isCompleted,
+                    "redirected endpoint received the SAL-bearing start frame",
+                )
+            } finally {
+                scope.cancel()
+                client.close()
+                server.stop(gracePeriodMillis = 0, timeoutMillis = 1000)
+            }
+        }
+
+    @Test
+    fun rejectsNonWebSocketAndCredentialBearingUrls() =
+        runBlocking {
+            val client =
+                HttpClient(CIO) {
+                    install(WebSockets)
+                }
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                for (
+                url in
+                listOf(
+                    "http://example.invalid/v1/ws",
+                    "ws://user:pass@example.invalid/v1/ws",
+                    "not a url",
+                )
+                ) {
+                    assertFailsWith<IllegalArgumentException>(url) {
+                        LichVmSocket.connect(
+                            client = client,
+                            scope = scope,
+                            wsUrl = url,
+                            sessionToken = "test-session-token",
+                            request = startRequest(),
+                        )
+                    }
+                }
+            } finally {
+                scope.cancel()
+                client.close()
+            }
+        }
+
+    @Test
+    fun closeCancelsGameStreamWhenReaderDoesNotStop() {
+        val logEntered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        withAgent(
+            handler = {
+                incoming.receive()
+
+                send(Frame.Text("""{"type":"started"}"""))
+                send(Frame.Binary(fin = true, data = byteArrayOf(1) + "blocked".encodeToByteArray()))
+
+                for (frame in incoming) {
+                    // Drain until the client closes.
+                }
+            },
+        ) { client, scope, wsUrl ->
+            val socket =
+                withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                    connect(
+                        client = client,
+                        scope = scope,
+                        wsUrl = wsUrl,
+                        onLog = {
+                            logEntered.complete(Unit)
+                            release.await()
+                        },
+                    )
+                }
+
+            try {
+                withTimeout(AWAIT_TIMEOUT_MILLIS) { logEntered.await() }
+
+                coroutineScope {
+                    val read = async { runCatching { socket.readLine() } }
+
+                    // The reader is blocked in the log callback, so cleanup cannot join it and
+                    // must cancel the game stream without waiting for the reader to finish.
+                    socket.close()
+
+                    val outcome = withTimeout(STREAM_CANCEL_TIMEOUT_MILLIS) { read.await() }
+                    val failure = outcome.exceptionOrNull()
+                    assertTrue(
+                        failure is IOException,
+                        "expected the game stream to be cancelled, got $outcome",
+                    )
+                }
+            } finally {
+                release.countDown()
+                socket.close()
+            }
+        }
+    }
+
+    @Test
+    fun cancellingScopeBeforeReaderRunsFailsStartupPromptly() {
+        val startReceived = CompletableDeferred<Unit>()
+        withAgent(
+            handler = {
+                incoming.receive()
+                startReceived.complete(Unit)
+
+                for (frame in incoming) {
+                    // Wait for the client to close.
+                }
+            },
+        ) { client, _, wsUrl ->
+            val dispatcher = HoldSecondCallerDispatch(Thread.currentThread())
+            val job = SupervisorJob()
+            val scope = CoroutineScope(job + dispatcher)
+            coroutineScope {
+                val connecting =
+                    async {
+                        runCatching { connect(client, scope, wsUrl) }
+                    }
+
+                withTimeout(AWAIT_TIMEOUT_MILLIS) { startReceived.await() }
+                // The reader task is scheduled but has not started; cancelling the scope must
+                // still fail startup instead of waiting for the 30 second startup timeout.
+                job.cancel()
+                dispatcher.releaseHeld()
+
+                val outcome = withTimeout(AWAIT_TIMEOUT_MILLIS) { connecting.await() }
+                val failure = outcome.exceptionOrNull()
+                assertIs<LichVmException>(failure)
+                assertEquals("Lich MicroVM connection cancelled", failure.message)
+            }
+        }
+    }
+
+    @Test
     fun stripsOnlyOneLeadingCommandPrefix() {
         val cases =
             listOf(
@@ -679,5 +859,43 @@ class LichVmSocketTest {
 
     private companion object {
         const val AWAIT_TIMEOUT_MILLIS = 5_000L
+        const val STREAM_CANCEL_TIMEOUT_MILLIS = 10_000L
+    }
+}
+
+// Delegates to Dispatchers.Default, except for the second task scheduled from the caller's thread
+// (the reader launch), which is held so the reader never enters its body before cancellation.
+private class HoldSecondCallerDispatch(
+    private val callerThread: Thread,
+) : CoroutineDispatcher() {
+    private val lock = Any()
+    private var callerDispatches = 0
+    private val held = mutableListOf<Runnable>()
+
+    override fun dispatch(
+        context: CoroutineContext,
+        block: Runnable,
+    ) {
+        val hold =
+            synchronized(lock) {
+                if (Thread.currentThread() === callerThread) {
+                    callerDispatches++
+                    callerDispatches == 2
+                } else {
+                    false
+                }
+            }
+        if (hold) {
+            synchronized(lock) { held += block }
+        } else {
+            Dispatchers.Default.dispatch(context, block)
+        }
+    }
+
+    fun releaseHeld() {
+        val tasks = synchronized(lock) { held.toList().also { held.clear() } }
+        for (task in tasks) {
+            Dispatchers.Default.dispatch(EmptyCoroutineContext, task)
+        }
     }
 }
