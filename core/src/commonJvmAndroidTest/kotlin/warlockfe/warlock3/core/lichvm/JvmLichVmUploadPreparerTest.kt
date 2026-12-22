@@ -517,6 +517,136 @@ class JvmLichVmUploadPreparerTest {
             )
         }
 
+    @Test
+    fun defaultExclusionsSkipVcsLogsAndAssetFiles() =
+        runTest {
+            val preparer = JvmLichVmUploadPreparer(StandardTestDispatcher(testScheduler))
+            val scripts = Files.createDirectory(root.resolve("scripts"))
+
+            Files.write(scripts.resolve("main.lic"), "main".encodeToByteArray())
+            Files.write(scripts.resolve("data.json"), "{}".encodeToByteArray())
+            Files.write(scripts.resolve("config.yaml"), "a: b".encodeToByteArray())
+            Files.write(scripts.resolve("notes.txt"), "notes".encodeToByteArray())
+            Files.write(scripts.resolve("helper.rb"), "puts 1".encodeToByteArray())
+
+            val git = Files.createDirectories(scripts.resolve(".git/objects"))
+            Files.write(git.resolve("pack.pack"), "pack".encodeToByteArray())
+            Files.createDirectories(scripts.resolve(".hg"))
+            Files.write(scripts.resolve(".hg/store"), "hg".encodeToByteArray())
+            Files.createDirectories(scripts.resolve(".svn"))
+            Files.write(scripts.resolve(".svn/entries"), "svn".encodeToByteArray())
+            val nestedLogs = Files.createDirectories(scripts.resolve("custom/logs"))
+            Files.write(nestedLogs.resolve("run.log"), "log".encodeToByteArray())
+
+            Files.write(scripts.resolve("bundle.zip"), "zip".encodeToByteArray())
+            Files.write(scripts.resolve("bundle.ZIP"), "zip".encodeToByteArray())
+            Files.write(scripts.resolve("icon.png"), "png".encodeToByteArray())
+            Files.write(scripts.resolve("icon.PNG"), "png".encodeToByteArray())
+            Files.write(scripts.resolve("legacy.old"), "old".encodeToByteArray())
+            Files.write(scripts.resolve("legacy.OLD"), "old".encodeToByteArray())
+            Files.write(scripts.resolve("photo.JPEG"), "jpeg".encodeToByteArray())
+            Files.write(scripts.resolve("sprites.gif"), "gif".encodeToByteArray())
+            Files.write(scripts.resolve("index.idx"), "idx".encodeToByteArray())
+            Files.write(scripts.resolve("objects.pack"), "pack".encodeToByteArray())
+            Files.write(scripts.resolve("revision.rev"), "rev".encodeToByteArray())
+
+            val uploads = preparer.prepare(scriptsSettings(scripts))
+            val entries = extract(assertNotNull(uploads.scriptsTarGzB64))
+
+            assertEquals(
+                setOf(
+                    "./main.lic",
+                    "./data.json",
+                    "./config.yaml",
+                    "./notes.txt",
+                    "./helper.rb",
+                    "./custom/",
+                ),
+                entries.keys,
+            )
+        }
+
+    @Test
+    fun lichVmIgnoreAppliesCommentsDirectoriesGlobsExactPathsAndNegations() =
+        runTest {
+            val preparer = JvmLichVmUploadPreparer(StandardTestDispatcher(testScheduler))
+            val scripts = Files.createDirectory(root.resolve("scripts"))
+
+            Files.writeString(
+                scripts.resolve(".lichvmignore"),
+                """
+                # skip generated visualizer output
+
+                Visualizer/
+                *.bak
+                custom/*.tmp
+                exact/secret.lic
+                !important.png
+                !keep.bak
+                !Visualizer/keep.lic
+                !logs/keep.lic
+                """.trimIndent(),
+            )
+
+            Files.writeString(scripts.resolve("main.lic"), "main")
+            Files.writeString(scripts.resolve("important.png"), "important")
+            Files.writeString(scripts.resolve("other.png"), "other")
+            Files.writeString(scripts.resolve("notes.bak"), "bak")
+            Files.writeString(scripts.resolve("keep.bak"), "keep")
+
+            Files.createDirectories(scripts.resolve("Visualizer"))
+            Files.writeString(scripts.resolve("Visualizer/remove.lic"), "remove")
+            Files.writeString(scripts.resolve("Visualizer/keep.lic"), "keep")
+
+            Files.createDirectories(scripts.resolve("custom"))
+            Files.writeString(scripts.resolve("custom/discard.tmp"), "tmp")
+            Files.writeString(scripts.resolve("custom/keep.lic"), "custom")
+
+            Files.createDirectories(scripts.resolve("exact"))
+            Files.writeString(scripts.resolve("exact/secret.lic"), "secret")
+            Files.writeString(scripts.resolve("exact/public.lic"), "public")
+
+            Files.createDirectories(scripts.resolve("nested/Visualizer"))
+            Files.writeString(scripts.resolve("nested/Visualizer/deep.lic"), "deep")
+            Files.createDirectories(scripts.resolve("nested/exact"))
+            Files.writeString(scripts.resolve("nested/exact/secret.lic"), "nested")
+
+            Files.createDirectories(scripts.resolve("logs"))
+            Files.writeString(scripts.resolve("logs/drop.lic"), "drop")
+            Files.writeString(scripts.resolve("logs/keep.lic"), "keep-log")
+
+            val uploads = preparer.prepare(scriptsSettings(scripts))
+            val entries = extract(assertNotNull(uploads.scriptsTarGzB64))
+
+            assertEquals(
+                setOf(
+                    "./main.lic",
+                    "./important.png",
+                    "./keep.bak",
+                    "./Visualizer/",
+                    "./Visualizer/keep.lic",
+                    "./custom/",
+                    "./custom/keep.lic",
+                    "./exact/",
+                    "./exact/public.lic",
+                    "./logs/",
+                    "./logs/keep.lic",
+                    "./nested/",
+                    "./nested/exact/",
+                    "./nested/exact/secret.lic",
+                ),
+                entries.keys,
+            )
+            assertFalse("./.lichvmignore" in entries)
+            assertFalse("./other.png" in entries)
+            assertFalse("./notes.bak" in entries)
+            assertFalse("./custom/discard.tmp" in entries)
+            assertFalse("./exact/secret.lic" in entries)
+            assertFalse("./Visualizer/remove.lic" in entries)
+            assertFalse("./nested/Visualizer/" in entries)
+            assertFalse("./logs/drop.lic" in entries)
+        }
+
     private fun scriptsSettings(path: Path) =
         LichVmUploadSettings(
             uploadScripts = true,

@@ -24,7 +24,9 @@ import java.util.zip.GZIPOutputStream
  * JVM/Android upload preparation: builds a gzip-compressed POSIX tar of the local scripts tree and
  * reads `lich.db3`, encoding each as standard Base64 on [ioDispatcher]. Symlinks and special files
  * are skipped without following them; unsafe archive paths, invalid databases and anything over
- * the upload limits fail with a message the user can act on.
+ * the upload limits fail with a message the user can act on. VCS/log directories and large
+ * non-script assets are excluded by default, and an optional root `.lichvmignore` file can add
+ * directory, glob and exact-path rules as well as `!` negations.
  */
 class JvmLichVmUploadPreparer(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -84,7 +86,10 @@ class JvmLichVmUploadPreparer(
             )
         }
 
-        var entryCount = 0
+        val ignoreRules = readIgnoreRules(root.resolve(IGNORE_FILE_NAME))
+        val requiredDirectories = mutableSetOf<String>()
+        val pendingEntries = mutableListOf<PendingEntry>()
+        var candidateCount = 0
         var expandedBytes = 0L
 
         val output = ByteArrayOutputStream()
@@ -119,16 +124,43 @@ class JvmLichVmUploadPreparer(
                         continue
                     }
 
-                    if (++entryCount > LichVmUploadLimits.MAX_SCRIPT_ENTRIES) {
+                    val relative = root.relativize(path).joinToString("/") { it.toString() }
+
+                    if (relative == IGNORE_FILE_NAME) {
+                        continue
+                    }
+
+                    val directory = attributes.isDirectory
+                    val excluded = isExcluded(relative, directory, ignoreRules)
+
+                    if (directory) {
+                        if (!excluded && ++candidateCount > LichVmUploadLimits.MAX_SCRIPT_ENTRIES) {
+                            throw LichVmUploadException(
+                                "Lich scripts exceed the 5,000-entry upload limit.",
+                            )
+                        }
+                        pendingEntries +=
+                            PendingEntry(
+                                path = path,
+                                relative = relative,
+                                directory = true,
+                                size = 0L,
+                                included = !excluded,
+                            )
+                        continue
+                    }
+
+                    if (excluded) {
+                        continue
+                    }
+
+                    if (++candidateCount > LichVmUploadLimits.MAX_SCRIPT_ENTRIES) {
                         throw LichVmUploadException(
                             "Lich scripts exceed the 5,000-entry upload limit.",
                         )
                     }
 
-                    val name = archiveName(root, path)
-                    val directory = attributes.isDirectory
-                    val size = if (directory) 0L else attributes.size()
-
+                    val size = attributes.size()
                     if (size > LichVmUploadLimits.MAX_SCRIPT_BYTES - expandedBytes) {
                         throw LichVmUploadException(
                             "Lich scripts exceed the 16 MiB upload limit.",
@@ -136,35 +168,143 @@ class JvmLichVmUploadPreparer(
                     }
 
                     expandedBytes += size
+                    addAncestors(relative, requiredDirectories)
+                    pendingEntries +=
+                        PendingEntry(
+                            path = path,
+                            relative = relative,
+                            directory = false,
+                            size = size,
+                            included = true,
+                        )
+                }
+            }
 
-                    val entry =
-                        TarArchiveEntry(
-                            if (directory) "$name/" else name,
-                        ).apply {
-                            this.size = size
-                            // Decimal 493 and 420 are Unix 0755 and 0644; Kotlin has no octal literals.
-                            mode = if (directory) 493 else 420
-                            setModTime(0L)
-                        }
+            var entryCount = 0
 
-                    tar.putArchiveEntry(entry)
+            for (pending in pendingEntries) {
+                currentCoroutineContext().ensureActive()
 
-                    if (!directory) {
-                        Files.newInputStream(path, NOFOLLOW_LINKS).use { input ->
-                            copyFile(input, tar, size)
-                        }
+                if (pending.directory && !pending.included && pending.relative !in requiredDirectories) {
+                    continue
+                }
+
+                if (++entryCount > LichVmUploadLimits.MAX_SCRIPT_ENTRIES) {
+                    throw LichVmUploadException(
+                        "Lich scripts exceed the 5,000-entry upload limit.",
+                    )
+                }
+
+                val name = archiveName(root, pending.path)
+                val size = if (pending.directory) 0L else pending.size
+
+                val entry =
+                    TarArchiveEntry(
+                        if (pending.directory) "$name/" else name,
+                    ).apply {
+                        this.size = size
+                        // Decimal 493 and 420 are Unix 0755 and 0644; Kotlin has no octal literals.
+                        mode = if (pending.directory) 493 else 420
+                        setModTime(0L)
                     }
 
-                    tar.closeArchiveEntry()
+                tar.putArchiveEntry(entry)
+
+                if (!pending.directory) {
+                    Files.newInputStream(pending.path, NOFOLLOW_LINKS).use { input ->
+                        copyFile(input, tar, size)
+                    }
                 }
+
+                tar.closeArchiveEntry()
+            }
+
+            if (entryCount == 0) {
+                return null
             }
         }
 
-        if (entryCount == 0) {
-            return null
+        return output.toString("ISO-8859-1")
+    }
+
+    private fun addAncestors(
+        relative: String,
+        requiredDirectories: MutableSet<String>,
+    ) {
+        var slash = relative.lastIndexOf('/')
+        while (slash > 0) {
+            requiredDirectories += relative.substring(0, slash)
+            slash = relative.lastIndexOf('/', slash - 1)
+        }
+    }
+
+    private fun isExcluded(
+        relative: String,
+        directory: Boolean,
+        rules: List<IgnoreRule>,
+    ): Boolean {
+        var excluded = excludedByDefault(relative, directory)
+        for (rule in rules) {
+            if (rule.matches(relative, directory)) {
+                excluded = !rule.negated
+            }
+        }
+        return excluded
+    }
+
+    private fun excludedByDefault(
+        relative: String,
+        directory: Boolean,
+    ): Boolean {
+        val segments = relative.split('/')
+        val directorySegments = if (directory) segments else segments.dropLast(1)
+        if (directorySegments.any { it in DEFAULT_EXCLUDED_DIRECTORIES }) {
+            return true
+        }
+        if (!directory) {
+            val name = segments.last().lowercase()
+            if (DEFAULT_EXCLUDED_EXTENSIONS.any { name.endsWith(it) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun readIgnoreRules(file: Path): List<IgnoreRule> {
+        val attributes = attributesOrNull(file) ?: return emptyList()
+        if (!attributes.isRegularFile) {
+            return emptyList()
         }
 
-        return output.toString("ISO-8859-1")
+        return Files.readAllLines(file, Charsets.UTF_8).mapNotNull { line ->
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                return@mapNotNull null
+            }
+
+            val negated = trimmed.startsWith("!")
+            var raw = (if (negated) trimmed.substring(1) else trimmed).trim()
+            if (raw.isEmpty()) {
+                return@mapNotNull null
+            }
+
+            raw = raw.replace('\\', '/')
+            val directoryOnly = raw.endsWith("/")
+            raw = raw.trimEnd('/')
+            while (raw.startsWith("./")) {
+                raw = raw.removePrefix("./")
+            }
+            raw = raw.trimStart('/')
+            if (raw.isEmpty()) {
+                return@mapNotNull null
+            }
+
+            IgnoreRule(
+                segments = raw.split('/'),
+                negated = negated,
+                directoryOnly = directoryOnly,
+            )
+        }
     }
 
     private fun archiveName(
@@ -303,7 +443,83 @@ class JvmLichVmUploadPreparer(
             "The configured lich.db3 is not a valid SQLite database.",
         )
 
+    private class PendingEntry(
+        val path: Path,
+        val relative: String,
+        val directory: Boolean,
+        val size: Long,
+        val included: Boolean,
+    )
+
+    private class IgnoreRule(
+        val segments: List<String>,
+        val negated: Boolean,
+        val directoryOnly: Boolean,
+    ) {
+        fun matches(
+            relative: String,
+            directory: Boolean,
+        ): Boolean {
+            val pathSegments = relative.split('/')
+            if (directoryOnly) {
+                if (segments.size == 1) {
+                    val directorySegments = if (directory) pathSegments else pathSegments.dropLast(1)
+                    return directorySegments.any { globMatches(segments[0], it) }
+                }
+                if (pathSegments.size < segments.size) {
+                    return false
+                }
+                if (!segments.indices.all { globMatches(segments[it], pathSegments[it]) }) {
+                    return false
+                }
+                return pathSegments.size > segments.size || directory
+            }
+
+            if (segments.size == 1) {
+                return pathSegments.any { globMatches(segments[0], it) }
+            }
+            if (pathSegments.size < segments.size) {
+                return false
+            }
+            return segments.indices.all { globMatches(segments[it], pathSegments[it]) }
+        }
+    }
+
     private companion object {
         val SQLITE_HEADER = "SQLite format 3\u0000".encodeToByteArray()
+        const val IGNORE_FILE_NAME = ".lichvmignore"
+        val DEFAULT_EXCLUDED_DIRECTORIES = setOf(".git", ".hg", ".svn", "logs")
+        val DEFAULT_EXCLUDED_EXTENSIONS =
+            listOf(".zip", ".png", ".jpg", ".jpeg", ".gif", ".old", ".pack", ".idx", ".rev")
+
+        fun globMatches(
+            pattern: String,
+            text: String,
+        ): Boolean {
+            var patternIndex = 0
+            var textIndex = 0
+            var starIndex = -1
+            var starTextIndex = 0
+            while (textIndex < text.length) {
+                if (patternIndex < pattern.length &&
+                    (pattern[patternIndex] == '?' || pattern[patternIndex] == text[textIndex])
+                ) {
+                    patternIndex++
+                    textIndex++
+                } else if (patternIndex < pattern.length && pattern[patternIndex] == '*') {
+                    starIndex = patternIndex++
+                    starTextIndex = textIndex
+                } else if (starIndex >= 0) {
+                    patternIndex = starIndex + 1
+                    textIndex = ++starTextIndex
+                } else {
+                    return false
+                }
+            }
+            while (patternIndex < pattern.length && pattern[patternIndex] == '*') {
+                patternIndex++
+            }
+            return patternIndex == pattern.length
+        }
     }
 }
