@@ -17,9 +17,14 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SecureTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -149,6 +154,47 @@ actual fun WarlockTextField(
         label = placeholder?.let { @Composable { Text(it) } },
         lineLimits = TextFieldLineLimits.SingleLine,
     )
+}
+
+@Composable
+actual fun WarlockSecretField(
+    state: TextFieldState,
+    modifier: Modifier,
+    enabled: Boolean,
+    placeholder: String?,
+) {
+    var revealed by remember { mutableStateOf(false) }
+    Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
+        val fieldModifier = Modifier.weight(1f)
+        if (revealed) {
+            TextField(
+                state = state,
+                modifier = fieldModifier,
+                enabled = enabled,
+                label = placeholder?.let { @Composable { Text(it) } },
+                lineLimits = TextFieldLineLimits.SingleLine,
+            )
+        } else {
+            SecureTextField(
+                state = state,
+                modifier = fieldModifier,
+                enabled = enabled,
+                label = placeholder?.let { @Composable { Text(it) } },
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        OutlinedButton(onClick = { revealed = !revealed }, enabled = enabled) {
+            Text(if (revealed) "Hide" else "Show")
+        }
+    }
+}
+
+@Composable
+actual fun WarlockErrorText(
+    text: String,
+    modifier: Modifier,
+) {
+    Text(text, modifier = modifier, color = MaterialTheme.colorScheme.error)
 }
 
 @Composable

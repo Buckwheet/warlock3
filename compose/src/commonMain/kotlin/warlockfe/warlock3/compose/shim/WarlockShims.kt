@@ -100,6 +100,25 @@ expect fun WarlockTextField(
     placeholder: String? = null,
 )
 
+/**
+ * A single-line secret field that masks its value, with a Show/Hide reveal control. Used for tokens
+ * and similar credentials so they are never shown by default.
+ */
+@Composable
+expect fun WarlockSecretField(
+    state: TextFieldState,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    placeholder: String? = null,
+)
+
+/** A line of text in the platform's error color, for validation failures. */
+@Composable
+expect fun WarlockErrorText(
+    text: String,
+    modifier: Modifier = Modifier,
+)
+
 /** A column that scrolls vertically, with the platform's scrollbar. */
 @Composable
 expect fun WarlockScrollableColumn(

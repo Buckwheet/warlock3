@@ -41,6 +41,7 @@ import warlockfe.warlock3.compose.shim.WarlockOutlinedButton
 import warlockfe.warlock3.compose.shim.WarlockScrollableColumn
 import warlockfe.warlock3.compose.shim.WarlockTextField
 import warlockfe.warlock3.compose.ui.settings.GeneralSettingsViewModel
+import warlockfe.warlock3.compose.ui.settings.LichVmSettingsSection
 import warlockfe.warlock3.compose.ui.settings.SettingsCharacterSelector
 import warlockfe.warlock3.compose.util.createPlatformDialogSettings
 import warlockfe.warlock3.core.client.GameCharacter
@@ -338,6 +339,17 @@ fun DesktopGeneralSettingsView(
                     text = "Add timestamps to logs",
                 )
             }
+
+            Spacer(Modifier.height(16.dp))
+
+            LichVmSettingsSection(
+                baseUrlState = viewModel.lichVmBaseUrlState,
+                controlTokenState = viewModel.lichVmControlTokenState,
+                error = viewModel.lichVmError,
+                savedMessage = if (viewModel.lichVmSaved) "Lich MicroVM settings saved." else null,
+                saving = viewModel.lichVmSaving,
+                onSave = viewModel::saveLichVmSettings,
+            )
             Spacer(Modifier.width(0.dp))
         }
     }

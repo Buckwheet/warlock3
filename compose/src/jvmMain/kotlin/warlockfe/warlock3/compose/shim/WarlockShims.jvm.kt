@@ -9,6 +9,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import org.jetbrains.jewel.foundation.theme.JewelTheme
 import org.jetbrains.jewel.foundation.theme.LocalContentColor
 import org.jetbrains.jewel.ui.component.CheckboxRow
 import org.jetbrains.jewel.ui.component.DefaultButton
@@ -98,4 +99,27 @@ actual fun WarlockTextField(
         onKeyboardAction = onSubmit?.let { submit -> KeyboardActionHandler { submit() } },
         placeholder = placeholder?.let { @Composable { Text(it) } },
     )
+}
+
+@Composable
+actual fun WarlockSecretField(
+    state: TextFieldState,
+    modifier: Modifier,
+    enabled: Boolean,
+    placeholder: String?,
+) {
+    WarlockPasswordField(
+        state = state,
+        modifier = modifier,
+        enabled = enabled,
+        placeholder = placeholder,
+    )
+}
+
+@Composable
+actual fun WarlockErrorText(
+    text: String,
+    modifier: Modifier,
+) {
+    Text(text, modifier = modifier, color = JewelTheme.globalColors.text.error)
 }

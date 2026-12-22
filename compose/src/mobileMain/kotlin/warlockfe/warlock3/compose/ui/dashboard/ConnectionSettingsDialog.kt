@@ -9,7 +9,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
@@ -17,12 +21,15 @@ import kotlinx.coroutines.launch
 fun ConnectionSettingsDialog(
     name: String,
     windowTitle: String?,
+    lichVm: Boolean,
     updateName: (String) -> Unit,
     updateWindowTitle: (String?) -> Unit,
+    updateLichVm: (Boolean) -> Unit,
     closeDialog: () -> Unit,
 ) {
     val nameState = rememberTextFieldState(name)
     val windowTitleState = rememberTextFieldState(windowTitle ?: "")
+    var lichVmMode by rememberSaveable(lichVm) { mutableStateOf(lichVm) }
     val scope = rememberCoroutineScope()
     AlertDialog(
         onDismissRequest = closeDialog,
@@ -38,6 +45,9 @@ fun ConnectionSettingsDialog(
                         val newWindowTitle = trimmedTitle.ifBlank { null }
                         if (newWindowTitle != windowTitle) {
                             updateWindowTitle(newWindowTitle)
+                        }
+                        if (lichVmMode != lichVm) {
+                            updateLichVm(lichVmMode)
                         }
                         closeDialog()
                     }
@@ -66,6 +76,10 @@ fun ConnectionSettingsDialog(
                         Text("Leave blank to use the character name")
                     },
                     lineLimits = TextFieldLineLimits.SingleLine,
+                )
+                LichVmConnectionOption(
+                    checked = lichVmMode,
+                    onCheckedChange = { lichVmMode = it },
                 )
             }
         },

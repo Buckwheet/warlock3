@@ -381,7 +381,23 @@ data class ClientConfig(
     val autoConnectLastConnection: Boolean = false,
     @TomlComment("How far the global default-macro set has been merged in. Managed automatically; do not edit.")
     val macroDefaultsVersion: Int? = null,
-)
+) {
+    // Never let the generated data-class string leak the stored tokens or the deployment URL.
+    override fun toString(): String =
+        "ClientConfig(" +
+            "theme=$theme, compassStyle=$compassStyle, scrollback=$scrollback, " +
+            "markLinks=$markLinks, showImages=$showImages, suppressPrompts=$suppressPrompts, " +
+            "showNewTabUberBar=$showNewTabUberBar, logPath=$logPath, logType=$logType, " +
+            "logTimestamps=$logTimestamps, skinFile=$skinFile, releaseChannel=$releaseChannel, " +
+            "minCommandLength=$minCommandLength, historySize=$historySize, " +
+            "mudMobileToken=${mudMobileToken.redacted()}, " +
+            "lichVmBaseUrl=${lichVmBaseUrl.redacted()}, " +
+            "lichVmControlToken=${lichVmControlToken.redacted()}, " +
+            "autoConnectLastConnection=$autoConnectLastConnection, " +
+            "macroDefaultsVersion=$macroDefaultsVersion)"
+}
+
+private fun String?.redacted(): String = if (this == null) "null" else "<redacted>"
 
 /**
  * Root of `connections.toml`: the human-readable registry of known characters and the saved

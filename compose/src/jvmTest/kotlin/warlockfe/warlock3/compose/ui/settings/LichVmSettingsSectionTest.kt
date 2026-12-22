@@ -1,0 +1,92 @@
+package warlockfe.warlock3.compose.ui.settings
+
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.runComposeUiTest
+import org.jetbrains.jewel.foundation.theme.JewelTheme
+import org.jetbrains.jewel.intui.standalone.theme.IntUiTheme
+import org.jetbrains.jewel.intui.standalone.theme.default
+import org.jetbrains.jewel.intui.standalone.theme.lightThemeDefinition
+import org.jetbrains.jewel.ui.ComponentStyling
+import kotlin.test.Test
+import kotlin.test.assertTrue
+
+@OptIn(ExperimentalTestApi::class)
+class LichVmSettingsSectionTest {
+    @Test
+    fun sectionShowsFieldsErrorAndSaves() =
+        runComposeUiTest {
+            var saved = false
+            setContent {
+                IntUiTheme(
+                    theme = JewelTheme.lightThemeDefinition(),
+                    styling = ComponentStyling.default(),
+                ) {
+                    LichVmSettingsSection(
+                        baseUrlState = TextFieldState("https://lich.example.com"),
+                        controlTokenState = TextFieldState("saved-control-token"),
+                        error = "Enter a valid https:// control-plane URL.",
+                        savedMessage = null,
+                        saving = false,
+                        onSave = { saved = true },
+                    )
+                }
+            }
+
+            onNodeWithText("Lich MicroVM").assertIsDisplayed()
+            onNodeWithText("Control-plane URL").assertIsDisplayed()
+            onNodeWithText("API token").assertIsDisplayed()
+            onNodeWithText("Enter a valid https:// control-plane URL.").assertIsDisplayed()
+            onNodeWithText("Save Lich MicroVM settings").assertIsDisplayed().performClick()
+
+            runOnIdle { assertTrue(saved) }
+        }
+
+    @Test
+    fun sectionShowsSavedMessageAndDisablesSaveWhileSaving() =
+        runComposeUiTest {
+            setContent {
+                IntUiTheme(
+                    theme = JewelTheme.lightThemeDefinition(),
+                    styling = ComponentStyling.default(),
+                ) {
+                    LichVmSettingsSection(
+                        baseUrlState = TextFieldState("https://lich.example.com"),
+                        controlTokenState = TextFieldState(""),
+                        error = null,
+                        savedMessage = "Lich MicroVM settings saved.",
+                        saving = true,
+                        onSave = {},
+                    )
+                }
+            }
+
+            onNodeWithText("Lich MicroVM settings saved.").assertIsDisplayed()
+            onNodeWithText("Saving...").assertIsDisplayed()
+        }
+
+    @Test
+    fun savedTokenIsMaskedByDefault() =
+        runComposeUiTest {
+            setContent {
+                IntUiTheme(
+                    theme = JewelTheme.lightThemeDefinition(),
+                    styling = ComponentStyling.default(),
+                ) {
+                    LichVmSettingsSection(
+                        baseUrlState = TextFieldState("https://lich.example.com"),
+                        controlTokenState = TextFieldState("saved-control-token"),
+                        error = null,
+                        savedMessage = null,
+                        saving = false,
+                        onSave = {},
+                    )
+                }
+            }
+
+            onNodeWithText("•".repeat("saved-control-token".length)).assertIsDisplayed()
+        }
+}

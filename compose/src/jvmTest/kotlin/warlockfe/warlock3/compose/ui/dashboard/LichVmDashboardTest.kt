@@ -28,6 +28,7 @@ import warlockfe.warlock3.compose.deleteTestDir
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.testAppContainer
+import warlockfe.warlock3.core.prefs.LichVmSettings
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
 import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.sge.StoredConnection
@@ -38,6 +39,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -116,8 +118,14 @@ class LichVmDashboardTest {
         gameState: GameState,
         container: AppContainer,
         lichVm: LichVmConnectUseCase,
+        configureLichVm: Boolean = true,
     ): DashboardViewModel {
         val sgeSettings = SgeSettings(host = "127.0.0.1", port = 1, certificate = ByteArray(0), secure = false)
+        if (configureLichVm) {
+            container.clientSettings.saveLichVmSettings(
+                LichVmSettings(baseUrl = "https://lich.example.com", controlToken = "test-control-token"),
+            )
+        }
         return DashboardViewModel(
             gameState = gameState,
             sgeSettings = sgeSettings,
@@ -228,6 +236,13 @@ class LichVmDashboardTest {
             assertNull(viewModel.connectError)
             assertEquals(listOf("session-1"), api.created)
             assertTrue(api.deleted.isEmpty())
+
+            // Cancelling after the handoff must leave the established session alone.
+            viewModel.cancelConnect()
+            advanceUntilIdle()
+            assertTrue(api.deleted.isEmpty())
+            assertEquals(GameScreen.ConnectedGameState::class, gameState.screen::class)
+
             game.close()
             advanceUntilIdle()
         }
@@ -473,5 +488,151 @@ class LichVmDashboardTest {
             )
             game.close()
             advanceUntilIdle()
+        }
+
+    @Test
+    fun unconfiguredLichVmDoesNotProvision() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
+            val gameState = GameState(startupConnection = null)
+            val api = RecordingApi()
+            var logins = 0
+            val lichVm =
+                useCase(
+                    api = api,
+                    authenticate = { _, _, _ ->
+                        logins++
+                        listOf("GAME=GS3", "KEY=fake-key")
+                    },
+                    createAgent = { RecordingAgent() },
+                    createGame = { _, _, _ -> error("should not create a game") },
+                )
+            val viewModel = dashboard(gameState, container, lichVm, configureLichVm = false)
+
+            viewModel.connect(connection())
+            awaitUntil { viewModel.connectError != null }
+
+            assertTrue(assertNotNull(viewModel.connectError).contains("Settings"))
+            assertEquals(0, logins)
+            assertTrue(api.created.isEmpty())
+            assertFalse(viewModel.busy)
+            assertEquals(GameScreen.Dashboard, gameState.screen)
+        }
+
+    @Test
+    fun malformedControlPlaneUrlDoesNotProvision() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
+            val gameState = GameState(startupConnection = null)
+            val api = RecordingApi()
+            var logins = 0
+            val lichVm =
+                useCase(
+                    api = api,
+                    authenticate = { _, _, _ ->
+                        logins++
+                        listOf("GAME=GS3", "KEY=fake-key")
+                    },
+                    createAgent = { RecordingAgent() },
+                    createGame = { _, _, _ -> error("should not create a game") },
+                )
+            val viewModel = dashboard(gameState, container, lichVm)
+            container.clientSettings.putLichVmBaseUrl("not-a-url")
+
+            viewModel.connect(connection())
+            awaitUntil { viewModel.connectError != null }
+
+            assertNotNull(viewModel.connectError)
+            assertEquals(0, logins)
+            assertTrue(api.created.isEmpty())
+            assertFalse(viewModel.busy)
+        }
+
+    @Test
+    fun conflictingConnectionModesDoNotProvision() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
+            val gameState = GameState(startupConnection = null)
+            val api = RecordingApi()
+            val lichVm =
+                useCase(
+                    api = api,
+                    authenticate = { _, _, _ -> listOf("GAME=GS3", "KEY=fake-key") },
+                    createAgent = { RecordingAgent() },
+                    createGame = { _, _, _ -> error("should not create a game") },
+                )
+            val viewModel = dashboard(gameState, container, lichVm)
+
+            viewModel.connect(connection().copy(mudMobile = true))
+            awaitUntil { viewModel.connectError != null }
+            assertNotNull(viewModel.connectError)
+            assertTrue(api.created.isEmpty())
+            assertFalse(viewModel.busy)
+
+            viewModel.dismissConnectError()
+            viewModel.connect(
+                connection().copy(
+                    proxySettings = ConnectionProxySettings(enabled = true, launchCommand = "lich", host = null, port = null),
+                ),
+            )
+            awaitUntil { viewModel.connectError != null }
+            assertNotNull(viewModel.connectError)
+            assertTrue(api.created.isEmpty())
+            assertFalse(viewModel.busy)
+            assertEquals(GameScreen.Dashboard, gameState.screen)
+        }
+
+    @Test
+    fun rapidConnectProvisionsOnlyOnce() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
+            val gameState = GameState(startupConnection = null)
+            val api = RecordingApi()
+            val lichVm =
+                useCase(
+                    api = api,
+                    authenticate = { _, _, _ -> listOf("GAME=GS3", "KEY=fake-key") },
+                    createAgent = { RecordingAgent() },
+                    createGame = { _, _, _ -> LichVmClientHandle(Unit) {} },
+                )
+            val viewModel = dashboard(gameState, container, lichVm)
+
+            viewModel.connect(connection())
+            viewModel.connect(connection())
+            awaitUntil { !viewModel.busy }
+
+            assertEquals(1, api.created.size)
+            assertNull(viewModel.connectError)
+        }
+
+    @Test
+    fun cancelBeforeConnectStartsLeavesNoBusyState() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
+            val gameState = GameState(startupConnection = null)
+            val api = RecordingApi()
+            val lichVm =
+                useCase(
+                    api = api,
+                    authenticate = { _, _, _ -> listOf("GAME=GS3", "KEY=fake-key") },
+                    createAgent = { RecordingAgent() },
+                    createGame = { _, _, _ -> error("should not create a game") },
+                )
+            val viewModel = dashboard(gameState, container, lichVm)
+
+            viewModel.connect(connection())
+            viewModel.cancelConnect()
+            advanceUntilIdle()
+
+            assertFalse(viewModel.busy)
+            assertNull(viewModel.message)
+            assertNull(viewModel.connectError)
+            assertTrue(api.created.isEmpty())
+            assertEquals(GameScreen.Dashboard, gameState.screen)
         }
 }

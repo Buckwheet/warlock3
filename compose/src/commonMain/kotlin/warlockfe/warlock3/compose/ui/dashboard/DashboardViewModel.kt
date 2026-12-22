@@ -7,11 +7,13 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import co.touchlab.kermit.Logger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -35,6 +37,7 @@ import warlockfe.warlock3.core.prefs.repositories.AccountRepository
 import warlockfe.warlock3.core.prefs.repositories.ClientSettingRepository
 import warlockfe.warlock3.core.prefs.repositories.ConnectionRepository
 import warlockfe.warlock3.core.prefs.repositories.ConnectionSettingsRepository
+import warlockfe.warlock3.core.prefs.validateLichVmSettings
 import warlockfe.warlock3.core.sge.AutoConnectResult
 import warlockfe.warlock3.core.sge.ConnectionProtocol
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
@@ -231,8 +234,8 @@ class DashboardViewModel(
         previous?.cancel()
         busy = true
         connectError = null
-        connectJob =
-            viewModelScope.launch {
+        val job =
+            viewModelScope.launch(start = CoroutineStart.LAZY) {
                 try {
                     // A superseded attempt's cancellation cleanup runs before the replacement starts.
                     connectMutex.withLock {
@@ -245,14 +248,18 @@ class DashboardViewModel(
                 } catch (e: Exception) {
                     logger.e(e) { "Error connecting" }
                     if (generation == connectGeneration) connectError = "Error: ${e.message}"
-                } finally {
-                    if (generation == connectGeneration) {
-                        message = null
-                        connectJob = null
-                        busy = false
-                    }
                 }
             }
+        connectJob = job
+        // Completion handles a job cancelled before its body ever starts, where no `finally` runs.
+        job.invokeOnCompletion {
+            if (generation == connectGeneration) {
+                if (connectJob === job) connectJob = null
+                message = null
+                busy = false
+            }
+        }
+        job.start()
     }
 
     /** How a login to a stored connection ended. [Started]: the game is on its tab. */
@@ -299,6 +306,10 @@ class DashboardViewModel(
     }
 
     fun connect(connection: StoredConnection) {
+        connectionModeConflict(connection)?.let {
+            connectError = it
+            return
+        }
         // A telnet MUD is dialed directly: no login server, no password of ours.
         if (connection.protocol == ConnectionProtocol.TELNET) {
             connectTelnet(connection)
@@ -392,17 +403,40 @@ class DashboardViewModel(
     }
 
     private fun connectLichVm(connection: StoredConnection) {
+        val settings =
+            validateLichVmSettings(clientSettingRepository.getLichVmSettings())
+                .getOrElse { error ->
+                    connectError = error.message ?: "Lich MicroVM is not configured. Check Settings."
+                    return
+                }
+        if (!settings.isConfigured) {
+            connectError = "Configure the Lich MicroVM control-plane URL and API token in Settings."
+            return
+        }
         launchConnect("Connecting...", cancelExisting = true) {
             // Remember this as the last launched connection (for auto-connect-on-startup).
             clientSettingRepository.putLastConnectionId(connection.id)
+            val attemptJob = currentCoroutineContext().job
             val result =
-                lichVmConnectUseCase(
-                    sgeSettings = sgeSettings,
-                    connection = connection,
-                    password = connection.password ?: "",
-                    starter = gameStarter,
-                    onStatus = { status -> message = status },
-                )
+                try {
+                    lichVmConnectUseCase(
+                        sgeSettings = sgeSettings,
+                        connection = connection,
+                        password = connection.password ?: "",
+                        starter = gameStarter,
+                        onStatus = { status ->
+                            if (attemptJob.isActive) message = status
+                        },
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // The use case maps its own failures; anything escaping it is unexpected and its
+                    // message could carry a credential, so report only a generic sanitized failure.
+                    logger.e { "Lich MicroVM connection failed unexpectedly" }
+                    connectError = "Unable to connect to Lich MicroVM. Please try again."
+                    return@launchConnect
+                }
             currentCoroutineContext().ensureActive()
             if (result is GameConnectResult.Failure) {
                 connectError = result.message
@@ -685,6 +719,28 @@ class DashboardViewModel(
     ) {
         viewModelScope.launch {
             connectionSettingsRepository.saveProxySettings(characterId, proxySettings)
+        }
+    }
+
+    /** Persists the connection mode and proxy settings together, so conflicting saves settle in one order. */
+    fun updateConnectionSettings(
+        id: String,
+        lichVm: Boolean,
+        proxySettings: ConnectionProxySettings,
+    ) {
+        viewModelScope.launch {
+            connectionRepository.saveLichVmMode(id, lichVm)
+            connectionSettingsRepository.saveProxySettings(id, proxySettings)
+        }
+    }
+
+    /** Sets whether a saved play.net connection connects through Lich MicroVM. */
+    fun updateLichVmMode(
+        id: String,
+        lichVm: Boolean,
+    ) {
+        viewModelScope.launch {
+            connectionRepository.saveLichVmMode(id, lichVm)
         }
     }
 

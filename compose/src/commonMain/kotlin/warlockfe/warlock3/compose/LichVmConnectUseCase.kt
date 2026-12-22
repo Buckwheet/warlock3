@@ -20,6 +20,8 @@ import warlockfe.warlock3.core.client.WarlockSocket
 import warlockfe.warlock3.core.lichvm.LichVmApi
 import warlockfe.warlock3.core.lichvm.LichVmResult
 import warlockfe.warlock3.core.lichvm.LichVmStartRequest
+import warlockfe.warlock3.core.prefs.LichVmSettings
+import warlockfe.warlock3.core.prefs.validateLichVmSettings
 import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.sge.StoredConnection
 import warlockfe.warlock3.core.window.WindowRegistry
@@ -176,7 +178,7 @@ internal class LichVmConnectionAttempt<T>(
         } catch (e: LichVmLoginException) {
             failureMessage = e.message ?: "Could not log in to SGE."
         } catch (e: LichVmConfigurationException) {
-            failureMessage = e.message ?: "Lich VM is not configured."
+            failureMessage = e.message ?: "Lich MicroVM is not configured."
         } catch (e: LichVmCreateException) {
             failureMessage = createFailureMessage(e.statusCode)
         } catch (_: LichVmAgentException) {
@@ -236,11 +238,11 @@ internal class LichVmConnectionAttempt<T>(
 
     private fun createFailureMessage(statusCode: Int): String =
         when (statusCode) {
-            401 -> "Cloud authentication failed. Check your control token."
-            502 -> "The cloud session failed to start. Please try again."
-            503 -> "The cloud service is unavailable. Please try again later."
-            504 -> "The cloud session timed out while starting."
-            else -> "Could not create the cloud session."
+            401 -> "Cloud authentication failed. Check your MicroVM control token."
+            502 -> "The Lich MicroVM failed to start. Please try again."
+            503 -> "The Lich MicroVM service is unavailable. Please try again later."
+            504 -> "The Lich MicroVM timed out while starting."
+            else -> "Could not start the Lich MicroVM session."
         }
 
     private enum class Stage(
@@ -320,13 +322,22 @@ internal class LichVmSessionApiAdapter(
     private val baseUrlProvider: () -> String?,
 ) : LichVmSessionApi {
     override suspend fun createSession(): LichVmSession {
-        val token = controlTokenProvider()?.trim().orEmpty()
-        val baseUrl = baseUrlProvider()?.trim().orEmpty()
-        if (token.isEmpty() || baseUrl.isEmpty()) {
+        val rawToken = controlTokenProvider()?.trim().orEmpty()
+        val rawBaseUrl = baseUrlProvider()?.trim().orEmpty()
+        if (rawToken.isEmpty() || rawBaseUrl.isEmpty()) {
             throw LichVmConfigurationException(
-                "Lich VM is not configured. Set the Lich VM control token and URL.",
+                "Lich MicroVM is not configured. Set the control-plane URL and API token in Settings.",
             )
         }
+        val validated =
+            validateLichVmSettings(LichVmSettings(baseUrl = rawBaseUrl, controlToken = rawToken))
+                .getOrElse {
+                    throw LichVmConfigurationException(
+                        "Lich MicroVM is not configured correctly. Check the control-plane URL and API token in Settings.",
+                    )
+                }
+        val token = validated.controlToken
+        val baseUrl = validated.baseUrl
 
         val api = apiForBaseUrl(baseUrl)
         return when (val result = api.createSession(token)) {

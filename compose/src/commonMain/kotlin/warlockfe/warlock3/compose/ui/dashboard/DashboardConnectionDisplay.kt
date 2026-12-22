@@ -24,7 +24,7 @@ internal fun connectionSubline(connection: StoredConnection): String? {
     }
     val context =
         when {
-            connection.lichVm -> "Lich VM"
+            connection.lichVm -> "Lich MicroVM"
             connection.mudMobile -> "MUD Mobile"
             connection.proxySettings.enabled -> "Lich proxy"
             else -> null
@@ -32,6 +32,31 @@ internal fun connectionSubline(connection: StoredConnection): String? {
     val parts = listOfNotNull(connection.code.ifBlank { null }, context)
     return parts.joinToString(" \u00b7 ").ifBlank { null }
 }
+
+/**
+ * Why [connection] cannot use its selected connection mode, or null when the modes are valid.
+ * Lich MicroVM, MUD Mobile, the Lich proxy and telnet are mutually exclusive: a hand-edited or
+ * imported connection with conflicting flags is refused before any network attempt.
+ */
+internal fun connectionModeConflict(connection: StoredConnection): String? =
+    when {
+        connection.lichVm && connection.protocol == ConnectionProtocol.TELNET -> {
+            "Lich MicroVM is not available for telnet connections. Choose a different connection settings."
+        }
+
+        connection.lichVm && connection.mudMobile -> {
+            "This connection is set to use both MUD Mobile and Lich MicroVM. Choose one in connection settings."
+        }
+
+        connection.lichVm && connection.proxySettings.enabled -> {
+            "This connection is set to use both a Lich proxy and Lich MicroVM. " +
+                "Disable one in connection settings."
+        }
+
+        else -> {
+            null
+        }
+    }
 
 /**
  * Whether logging in needs a password we do not have. A play.net login (direct or through MUD
