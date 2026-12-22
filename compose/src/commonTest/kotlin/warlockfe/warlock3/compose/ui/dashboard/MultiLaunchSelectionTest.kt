@@ -90,6 +90,15 @@ class MultiLaunchSelectionTest {
     }
 
     @Test
+    fun `tickedCount excludes a ticked connection whose mode no longer supports multi launch`() {
+        val selection = MultiLaunchSelection()
+        selection.toggle("a")
+        selection.toggle("b")
+        val connections = listOf(conn("a").copy(lichVm = true), conn("b"))
+        assertEquals(1, selection.tickedCount(connections))
+    }
+
+    @Test
     fun `tickedCount is zero with no ticks`() {
         val selection = MultiLaunchSelection()
         assertEquals(0, selection.tickedCount(listOf(conn("a"))))

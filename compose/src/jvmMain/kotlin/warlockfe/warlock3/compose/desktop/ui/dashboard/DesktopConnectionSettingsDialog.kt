@@ -27,6 +27,7 @@ import warlockfe.warlock3.compose.shim.WarlockButton
 import warlockfe.warlock3.compose.shim.WarlockDialog
 import warlockfe.warlock3.compose.shim.WarlockOutlinedButton
 import warlockfe.warlock3.compose.shim.WarlockTextField
+import warlockfe.warlock3.compose.ui.dashboard.LichVmConnectionOption
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
 
 @Suppress("ktlint:compose:modifier-missing-check")
@@ -34,13 +35,15 @@ import warlockfe.warlock3.core.sge.ConnectionProxySettings
 fun DesktopConnectionSettingsDialog(
     name: String,
     windowTitle: String?,
+    lichVm: Boolean,
     proxySettings: ConnectionProxySettings,
     updateName: (String) -> Unit,
     updateWindowTitle: (String?) -> Unit,
-    updateProxySettings: (ConnectionProxySettings) -> Unit,
+    updateConnectionSettings: (Boolean, ConnectionProxySettings) -> Unit,
     closeDialog: () -> Unit,
 ) {
-    var proxyEnabled by rememberSaveable(proxySettings) { mutableStateOf(proxySettings.enabled) }
+    var lichVmMode by rememberSaveable(lichVm) { mutableStateOf(lichVm) }
+    var proxyEnabled by rememberSaveable(proxySettings, lichVm) { mutableStateOf(proxySettings.enabled && !lichVm) }
     var disableGtk by rememberSaveable(proxySettings) { mutableStateOf(proxySettings.disableGtk) }
     var proxyEdited by rememberSaveable(proxySettings) { mutableStateOf(false) }
     val nameState = rememberTextFieldState(name)
@@ -114,20 +117,36 @@ fun DesktopConnectionSettingsDialog(
                         "\"{home}\" is replaced by the user home directory.",
                 )
 
+                LichVmConnectionOption(
+                    checked = lichVmMode,
+                    onCheckedChange = { enabled ->
+                        lichVmMode = enabled
+                        if (enabled) proxyEnabled = false
+                    },
+                )
+
+                if (lichVmMode) {
+                    Text(
+                        "Proxy settings are kept but not used while Lich MicroVM is enabled.",
+                        color = JewelTheme.globalColors.text.info,
+                    )
+                }
+
                 CheckboxRow(
                     checked = proxyEnabled,
                     onCheckedChange = { proxyEnabled = it },
                     text = "Enable proxy",
+                    enabled = !lichVmMode,
                 )
 
                 CheckboxRow(
                     checked = disableGtk,
                     onCheckedChange = { disableGtk = it },
                     text = "Disable GTK (--no-gtk)",
-                    enabled = proxyEnabled,
+                    enabled = proxyEnabled && !lichVmMode,
                 )
 
-                if (proxyEdited && !proxyEnabled) {
+                if (proxyEdited && !proxyEnabled && !lichVmMode) {
                     Text(
                         "Proxy settings edited, but the proxy is not enabled and will not be used.",
                         color = JewelTheme.globalColors.text.warning,
@@ -173,9 +192,10 @@ fun DesktopConnectionSettingsDialog(
                             if (newWindowTitle != windowTitle) {
                                 updateWindowTitle(newWindowTitle)
                             }
-                            updateProxySettings(
+                            updateConnectionSettings(
+                                lichVmMode,
                                 ConnectionProxySettings(
-                                    enabled = proxyEnabled,
+                                    enabled = proxyEnabled && !lichVmMode,
                                     launchCommand = proxyCommand.text.toString().ifBlank { null },
                                     host = proxyHost.text.toString().ifBlank { null },
                                     port = proxyPort.text.toString().ifBlank { null },

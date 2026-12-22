@@ -62,6 +62,36 @@ class ConnectionRepository(
     }
 
     /**
+     * Sets whether [id] connects through Lich MicroVM. Enabling it disables an enabled proxy on the
+     * connection while keeping the proxy's configured details, since the two connection modes are
+     * mutually exclusive. Telnet and MUD Mobile connections cannot use Lich MicroVM and are refused.
+     */
+    suspend fun saveLichVmMode(
+        id: String,
+        lichVm: Boolean,
+    ) {
+        store.mutateConnections { registry ->
+            val target = registry.connections.firstOrNull { it.id == id } ?: return@mutateConnections registry
+            if (target.mudMobile || ConnectionProtocol.fromConfig(target.protocol) == ConnectionProtocol.TELNET) {
+                return@mutateConnections registry
+            }
+            registry.copy(
+                connections =
+                    registry.connections.map { connection ->
+                        if (connection.id != id) {
+                            connection
+                        } else {
+                            connection.copy(
+                                lichVm = lichVm,
+                                proxyEnabled = if (lichVm) false else connection.proxyEnabled,
+                            )
+                        }
+                    },
+            )
+        }
+    }
+
+    /**
      * The custom window title for the connected character, or null if none is set (or it's blank).
      * Matched by `game:character` rather than connection id, since that's how the runtime character id
      * is formed (so it resolves for both direct play.net and MUD Mobile connections).

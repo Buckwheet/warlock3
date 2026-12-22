@@ -24,6 +24,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.core.lichvm.LichVmApi
+import warlockfe.warlock3.core.prefs.LichVmSettings
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
 import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.sge.StoredConnection
@@ -179,13 +180,13 @@ class LichVmSecretLoggingTest {
                         val api =
                             LichVmSessionApiAdapter(
                                 apiForBaseUrl = { LichVmApi(httpClient, it) },
-                                controlTokenProvider = { controlToken },
-                                baseUrlProvider = { control.baseUrl },
                             )
                         val agentLogs = Collections.synchronizedList(mutableListOf<String>())
+                        val lichVmSettings = LichVmSettings(control.baseUrl, controlToken)
                         val lichVm =
                             LichVmConnectUseCase(
                                 api = api,
+                                settingsProvider = { lichVmSettings },
                                 authenticate = { _, _, suppliedPassword ->
                                     assertEquals(password, suppliedPassword)
                                     listOf("GAME=GS3", "KEY=$sgeKey")
@@ -294,12 +295,12 @@ class LichVmSecretLoggingTest {
                         val api =
                             LichVmSessionApiAdapter(
                                 apiForBaseUrl = { LichVmApi(httpClient, it) },
-                                controlTokenProvider = { controlToken },
-                                baseUrlProvider = { control.baseUrl },
                             )
+                        val lichVmSettings = LichVmSettings(control.baseUrl, controlToken)
                         val lichVm =
                             LichVmConnectUseCase(
                                 api = api,
+                                settingsProvider = { lichVmSettings },
                                 authenticate = { _, _, suppliedPassword ->
                                     assertEquals(password, suppliedPassword)
                                     listOf("GAME=GS3", "KEY=$sgeKey")

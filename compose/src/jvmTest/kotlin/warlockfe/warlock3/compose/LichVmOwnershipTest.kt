@@ -22,6 +22,7 @@ import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.core.client.WarlockClient
 import warlockfe.warlock3.core.client.WarlockSocket
 import warlockfe.warlock3.core.lichvm.LichVmApi
+import warlockfe.warlock3.core.prefs.LichVmSettings
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
 import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.sge.StoredConnection
@@ -68,12 +69,14 @@ class LichVmOwnershipTest {
 
     private fun settings() = SgeSettings(host = "127.0.0.1", port = 1, certificate = ByteArray(0), secure = false)
 
+    private fun lichVmSettings() = LichVmSettings(baseUrl = "https://lich.example.com", controlToken = "test-control-token")
+
     private class RecordingApi : LichVmSessionApi {
         val created = mutableListOf<String>()
         val deleted = mutableListOf<String>()
         private var counter = 0
 
-        override suspend fun createSession(): LichVmSession {
+        override suspend fun createSession(settings: LichVmSettings): LichVmSession {
             val id = "session-${++counter}"
             created += id
             return LichVmSession(id, "wss://example.invalid/session", "token-$counter") {
@@ -148,6 +151,7 @@ class LichVmOwnershipTest {
             val lichVm =
                 LichVmConnectUseCase(
                     api = api,
+                    settingsProvider = { lichVmSettings() },
                     authenticate = { _, _, _ -> listOf("GAME=GS3", "KEY=fake-key") },
                     createAgent = { agent },
                     createGame = { agent, reconnect, starter ->
@@ -194,6 +198,7 @@ class LichVmOwnershipTest {
             val lichVm =
                 LichVmConnectUseCase(
                     api = api,
+                    settingsProvider = { lichVmSettings() },
                     authenticate = { _, _, _ -> listOf("GAME=GS3", "KEY=fake-key") },
                     createAgent = { agent },
                     createGame = { agent, reconnect, starter ->
@@ -230,6 +235,7 @@ class LichVmOwnershipTest {
             val lichVm =
                 LichVmConnectUseCase(
                     api = api,
+                    settingsProvider = { lichVmSettings() },
                     authenticate = { _, _, _ -> listOf("GAME=GS3", "KEY=fake-key") },
                     createAgent = { agent },
                     createGame = { agent, reconnect, starter ->
@@ -243,7 +249,8 @@ class LichVmOwnershipTest {
                     },
                 )
 
-            val result = lichVm(settings(), connection(), "pw", container.gameViewModelFactory.starter(gameState))
+            val result =
+                lichVm(settings(), connection(), "pw", container.gameViewModelFactory.starter(gameState))
 
             assertIs<GameConnectResult.Failure>(result)
             assertEquals(listOf("session-1"), api.deleted)
@@ -263,8 +270,6 @@ class LichVmOwnershipTest {
                 val adapter =
                     LichVmSessionApiAdapter(
                         apiForBaseUrl = { url -> LichVmApi(httpClient, url) },
-                        controlTokenProvider = { token },
-                        baseUrlProvider = { baseUrl },
                     )
                 val entered = CompletableDeferred<Unit>()
                 val agent =
@@ -283,6 +288,7 @@ class LichVmOwnershipTest {
                 val attempt =
                     LichVmConnectionAttempt<Unit>(
                         api = adapter,
+                        settings = LichVmSettings(baseUrl = baseUrl, controlToken = token),
                         login = { listOf("GAME=GS3", "KEY=fake-key") },
                         createAgent = { agent },
                         createClient = { error("should not create a game") },

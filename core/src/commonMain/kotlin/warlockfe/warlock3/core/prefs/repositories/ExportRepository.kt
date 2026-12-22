@@ -304,6 +304,7 @@ class ExportRepository(
             proxyHost?.let { put("proxyHost", it) }
             proxyPort?.let { put("proxyPort", it) }
             put("proxyDisableGtk", proxyDisableGtk.toString())
+            put("lichVm", lichVm.toString())
         }
 
     // endregion
@@ -342,6 +343,7 @@ class ExportRepository(
                         proxyHost = proxy["proxyHost"],
                         proxyPort = proxy["proxyPort"],
                         proxyDisableGtk = proxy["proxyDisableGtk"]?.toBooleanStrictOrNull() == true,
+                        lichVm = proxy["lichVm"]?.toBooleanStrictOrNull() == true,
                         protocol = connection.protocol,
                         host = connection.host,
                         port = connection.port,

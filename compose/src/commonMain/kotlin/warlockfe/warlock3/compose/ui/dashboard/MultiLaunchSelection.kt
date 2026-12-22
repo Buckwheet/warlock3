@@ -13,8 +13,11 @@ internal class MultiLaunchSelection {
 
     fun isSelected(id: String): Boolean = id in ids
 
-    /** How many of [connections] are ticked. A tick for a connection that is no longer listed is not counted. */
-    fun tickedCount(connections: List<StoredConnection>): Int = connections.count { it.id in ids }
+    /**
+     * How many of [connections] are ticked and eligible for a multi launch. A tick for a connection
+     * that is no longer listed, or whose connection mode no longer supports multi launch, is not counted.
+     */
+    fun tickedCount(connections: List<StoredConnection>): Int = connections.count { it.id in ids && showsMultiLaunchCheckbox(it) }
 
     fun toggle(id: String) {
         ids = if (id in ids) ids - id else ids + id

@@ -135,6 +135,86 @@ class ExportImportAccountTest {
             assertFalse(imported.disableGtk)
         }
 
+    @Test
+    fun exportOmitsLichVmCredentialsAndImportPreservesLocalToken() =
+        runBlocking {
+            val sourceStore = loadedStore()
+            sourceStore.mutateClient {
+                it.copy(
+                    lichVmBaseUrl = "https://private.example.com",
+                    lichVmControlToken = "sensitive-control-token",
+                )
+            }
+
+            val export = newRepository(sourceStore).getExport()
+            assertTrue(export.settings.values.none { it.contains("sensitive-control-token") })
+            assertTrue(export.settings.values.none { it.contains("private.example.com") })
+            assertTrue("lichVmControlToken" !in export.settings)
+            assertTrue("lichVmBaseUrl" !in export.settings)
+
+            val targetDir = Path(dir, "target")
+            fs.createDirectories(targetDir)
+            val targetStore = loadedStore(targetDir.toString())
+            targetStore.mutateClient {
+                it.copy(
+                    lichVmBaseUrl = "https://local.example.com",
+                    lichVmControlToken = "local-control-token",
+                )
+            }
+            val incoming =
+                export.copy(
+                    settings =
+                        export.settings +
+                            mapOf(
+                                "lichVmBaseUrl" to "https://attacker.example.com",
+                                "lichVmControlToken" to "attacker-token",
+                            ),
+                )
+            ExportRepository(
+                accountDao = accountDao,
+                characterSettingDao = UnusedCharacterSettingDao,
+                clientSettingDao = RecordingClientSettingDao,
+                scriptDirDao = UnusedScriptDirDao,
+                windowSettingsDao = UnusedWindowSettingsDao,
+                characterConfigStore = CharacterConfigStore(configDir, fs),
+                clientConfigStore = targetStore,
+            ).importFull(incoming, resolutions = emptyMap())
+
+            val reopened = loadedStore(targetDir.toString()).currentClient()
+            assertEquals("https://local.example.com", reopened.lichVmBaseUrl)
+            assertEquals("local-control-token", reopened.lichVmControlToken)
+        }
+
+    @Test
+    fun exportImportRoundTripsLichVmConnectionMode() =
+        runBlocking {
+            val sourceStore = loadedStore()
+            sourceStore.mutateConnections { registry ->
+                registry.copy(
+                    connections =
+                        registry.connections +
+                            warlockfe.warlock3.core.prefs.config.ConnectionConfig(
+                                id = "gs4:tholan",
+                                name = "Tholan",
+                                username = "acct",
+                                gameCode = "GS4",
+                                character = "Tholan",
+                                lichVm = true,
+                            ),
+                )
+            }
+
+            val export = newRepository(sourceStore).getExport()
+            assertEquals("true", export.connections.single().settings["lichVm"])
+
+            val targetDir = Path(dir, "target")
+            fs.createDirectories(targetDir)
+            newRepository(loadedStore(targetDir.toString())).importFull(export, resolutions = emptyMap())
+
+            val imported = loadedStore(targetDir.toString()).currentConnections().connections.single()
+            assertTrue(imported.lichVm)
+        }
+
     private suspend fun loadedStore(targetConfigDir: String = configDir) = ClientConfigStore(targetConfigDir, fs).also { it.load() }
 
     private fun newRepository(clientConfigStore: ClientConfigStore = ClientConfigStore(configDir, fs)) =
@@ -230,6 +310,24 @@ private object UnusedClientSettingDao : ClientSettingDao {
     override suspend fun removeByKey(key: String) = error("unused")
 
     override suspend fun save(entity: ClientSettingEntity) = error("unused")
+}
+
+private object RecordingClientSettingDao : ClientSettingDao {
+    private val saved = mutableListOf<ClientSettingEntity>()
+
+    override suspend fun getAll(): List<ClientSettingEntity> = saved.toList()
+
+    override suspend fun getByKey(key: String): String? = saved.lastOrNull { it.key == key }?.value
+
+    override fun observeByKey(key: String): Flow<String?> = flowOf(saved.lastOrNull { it.key == key }?.value)
+
+    override suspend fun removeByKey(key: String) {
+        saved.removeAll { it.key == key }
+    }
+
+    override suspend fun save(entity: ClientSettingEntity) {
+        saved += entity
+    }
 }
 
 private object UnusedScriptDirDao : ScriptDirDao {

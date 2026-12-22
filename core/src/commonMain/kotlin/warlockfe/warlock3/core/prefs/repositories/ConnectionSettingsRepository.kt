@@ -29,7 +29,9 @@ class ConnectionSettingsRepository(
         store.mutateConnections { registry ->
             fun ConnectionConfig.withProxy() =
                 copy(
-                    proxyEnabled = proxySettings.enabled,
+                    // A Lich MicroVM connection manages its own transport; an enabled proxy would
+                    // be a conflicting connection mode, so keep the proxy details but not enabled.
+                    proxyEnabled = proxySettings.enabled && !lichVm,
                     proxyLaunchCommand = proxySettings.launchCommand,
                     proxyHost = proxySettings.host,
                     proxyPort = proxySettings.port,

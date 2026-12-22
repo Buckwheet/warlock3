@@ -20,6 +20,8 @@ import warlockfe.warlock3.core.client.WarlockSocket
 import warlockfe.warlock3.core.lichvm.LichVmApi
 import warlockfe.warlock3.core.lichvm.LichVmResult
 import warlockfe.warlock3.core.lichvm.LichVmStartRequest
+import warlockfe.warlock3.core.prefs.LichVmSettings
+import warlockfe.warlock3.core.prefs.validateLichVmSettings
 import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.sge.StoredConnection
 import warlockfe.warlock3.core.window.WindowRegistry
@@ -49,7 +51,7 @@ internal class LichVmCharacter(
 )
 
 internal interface LichVmSessionApi {
-    suspend fun createSession(): LichVmSession
+    suspend fun createSession(settings: LichVmSettings): LichVmSession
 }
 
 internal interface LichVmAgent {
@@ -98,6 +100,7 @@ internal class LichVmClientHandle<T>(
  */
 internal class LichVmConnectionAttempt<T>(
     private val api: LichVmSessionApi,
+    private val settings: LichVmSettings,
     private val login: suspend () -> List<String>,
     private val createAgent: () -> LichVmAgent,
     private val createClient: suspend (
@@ -136,7 +139,7 @@ internal class LichVmConnectionAttempt<T>(
 
             onStatus("Starting cloud session... (can take 10–30 s)")
 
-            session = api.createSession()
+            session = api.createSession(settings)
 
             currentCoroutineContext().ensureActive()
 
@@ -176,7 +179,7 @@ internal class LichVmConnectionAttempt<T>(
         } catch (e: LichVmLoginException) {
             failureMessage = e.message ?: "Could not log in to SGE."
         } catch (e: LichVmConfigurationException) {
-            failureMessage = e.message ?: "Lich VM is not configured."
+            failureMessage = e.message ?: "Lich MicroVM is not configured."
         } catch (e: LichVmCreateException) {
             failureMessage = createFailureMessage(e.statusCode)
         } catch (_: LichVmAgentException) {
@@ -236,11 +239,11 @@ internal class LichVmConnectionAttempt<T>(
 
     private fun createFailureMessage(statusCode: Int): String =
         when (statusCode) {
-            401 -> "Cloud authentication failed. Check your control token."
-            502 -> "The cloud session failed to start. Please try again."
-            503 -> "The cloud service is unavailable. Please try again later."
-            504 -> "The cloud session timed out while starting."
-            else -> "Could not create the cloud session."
+            401 -> "Cloud authentication failed. Check your MicroVM control token."
+            502 -> "The Lich MicroVM failed to start. Please try again."
+            503 -> "The Lich MicroVM service is unavailable. Please try again later."
+            504 -> "The Lich MicroVM timed out while starting."
+            else -> "Could not start the Lich MicroVM session."
         }
 
     private enum class Stage(
@@ -262,6 +265,7 @@ internal class LichVmConnectionAttempt<T>(
  */
 class LichVmConnectUseCase internal constructor(
     private val api: LichVmSessionApi,
+    private val settingsProvider: () -> LichVmSettings,
     private val authenticate: suspend (SgeSettings, StoredConnection, String) -> List<String>,
     private val createAgent: () -> LichVmAgent,
     private val createGame: suspend (
@@ -278,10 +282,19 @@ class LichVmConnectUseCase internal constructor(
         starter: GameStarter,
         onStatus: (String) -> Unit = {},
     ): GameConnectResult {
+        // A fresh snapshot per attempt (including a reconnect) stays fixed for its duration.
+        val settings =
+            validateLichVmSettings(settingsProvider()).getOrElse {
+                return GameConnectResult.Failure(it.message ?: "Could not use the Lich MicroVM settings.")
+            }
+        if (!settings.isConfigured) {
+            return GameConnectResult.Failure("Configure the Lich MicroVM control-plane URL and API token in Settings.")
+        }
         val propagateStatus: (String) -> Unit = { status -> onStatus(status) }
         val attempt =
             LichVmConnectionAttempt<Unit>(
                 api = api,
+                settings = settings,
                 login = {
                     authenticate(sgeSettings, connection, password)
                 },
@@ -311,22 +324,28 @@ class LichVmConnectUseCase internal constructor(
 }
 
 /**
- * Adapter from the #153 control-plane client to the orchestration seam. The control token and base
- * URL are resolved at call time so changes to the settings take effect on the next connection.
+ * Adapter from the #153 control-plane client to the orchestration seam. The validated settings
+ * snapshot supplied for one connection attempt is used to build the API and to delete the session
+ * that attempt created, so a later settings change cannot switch deployments mid-attempt.
  */
 internal class LichVmSessionApiAdapter(
     private val apiForBaseUrl: (String) -> LichVmApi,
-    private val controlTokenProvider: () -> String?,
-    private val baseUrlProvider: () -> String?,
 ) : LichVmSessionApi {
-    override suspend fun createSession(): LichVmSession {
-        val token = controlTokenProvider()?.trim().orEmpty()
-        val baseUrl = baseUrlProvider()?.trim().orEmpty()
-        if (token.isEmpty() || baseUrl.isEmpty()) {
+    override suspend fun createSession(settings: LichVmSettings): LichVmSession {
+        val validated =
+            validateLichVmSettings(settings)
+                .getOrElse {
+                    throw LichVmConfigurationException(
+                        "Lich MicroVM is not configured correctly. Check the control-plane URL and API token in Settings.",
+                    )
+                }
+        if (!validated.isConfigured) {
             throw LichVmConfigurationException(
-                "Lich VM is not configured. Set the Lich VM control token and URL.",
+                "Lich MicroVM is not configured. Set the control-plane URL and API token in Settings.",
             )
         }
+        val token = validated.controlToken
+        val baseUrl = validated.baseUrl
 
         val api = apiForBaseUrl(baseUrl)
         return when (val result = api.createSession(token)) {

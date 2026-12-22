@@ -67,6 +67,23 @@ class WarlockSettingsSyncTest {
         }
 
     @Test
+    fun `settings sync leaves local client config with the Lich VM token untouched`() =
+        runBlocking {
+            writeLocal(
+                "client.toml",
+                "lichVmBaseUrl = \"https://private.example.com\"\nlichVmControlToken = \"sensitive-control-token\"\n",
+            )
+            writeLocal(highlightsPath, "highlights = []\n")
+
+            sync.sync()
+
+            val local = readLocal("client.toml")
+            assertTrue(local!!.contains("sensitive-control-token"))
+            assertTrue(api.files.keys.none { it == "client.toml" })
+            assertTrue(api.files.values.none { it.content.contains("sensitive-control-token") })
+        }
+
+    @Test
     fun `second sync with no changes is a no-op`() =
         runBlocking {
             writeLocal(highlightsPath, "highlights = []\n")

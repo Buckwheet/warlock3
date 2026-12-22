@@ -18,8 +18,10 @@ internal data class MultiLaunchPlan(
 
 /**
  * Plans a multi launch. Only ids in [selectedIds] are considered, in the order of [orderedConnections]
- * (the on-screen order), never the order they were ticked. An id in [alreadyConnected] is skipped
- * first; then a connection that needs a password prompt is skipped. Unknown selected ids are ignored.
+ * (the on-screen order), never the order they were ticked. A connection whose mode is not eligible for
+ * multi launch (the same predicate that shows its checkbox) is ignored, even if its selection was
+ * retained from before the mode changed. An id in [alreadyConnected] is skipped first; then a
+ * connection that needs a password prompt is skipped. Unknown selected ids are ignored.
  */
 internal fun planMultiLaunch(
     orderedConnections: List<StoredConnection>,
@@ -28,12 +30,14 @@ internal fun planMultiLaunch(
 ): MultiLaunchPlan {
     val launches = mutableListOf<StoredConnection>()
     val skipped = mutableListOf<SkippedLaunch>()
-    orderedConnections.filter { it.id in selectedIds }.forEach { connection ->
-        when {
-            connection.id in alreadyConnected -> skipped += SkippedLaunch(connection, MultiLaunchSkip.ALREADY_CONNECTED)
-            connection.needsPasswordPrompt() -> skipped += SkippedLaunch(connection, MultiLaunchSkip.NEEDS_PASSWORD)
-            else -> launches += connection
+    orderedConnections
+        .filter { it.id in selectedIds && showsMultiLaunchCheckbox(it) }
+        .forEach { connection ->
+            when {
+                connection.id in alreadyConnected -> skipped += SkippedLaunch(connection, MultiLaunchSkip.ALREADY_CONNECTED)
+                connection.needsPasswordPrompt() -> skipped += SkippedLaunch(connection, MultiLaunchSkip.NEEDS_PASSWORD)
+                else -> launches += connection
+            }
         }
-    }
     return MultiLaunchPlan(launches, skipped)
 }

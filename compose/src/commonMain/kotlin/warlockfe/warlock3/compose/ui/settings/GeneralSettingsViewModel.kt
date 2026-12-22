@@ -1,5 +1,11 @@
 package warlockfe.warlock3.compose.ui.settings
 
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.clearText
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -13,6 +19,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.io.files.Path
 import warlockfe.warlock3.core.client.GameCharacter
+import warlockfe.warlock3.core.prefs.LichVmSettings
 import warlockfe.warlock3.core.prefs.ReleaseChannelSetting
 import warlockfe.warlock3.core.prefs.ThemeSetting
 import warlockfe.warlock3.core.prefs.config.GLOBAL_CHARACTER_ID
@@ -63,6 +70,30 @@ class GeneralSettingsViewModel(
 
     val logSettings: StateFlow<LogSettings?> =
         clientSettingRepository.observeLogSettings().stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    // Lich MicroVM settings drafts live in the ViewModel rather than saved instance state, so an
+    // unsaved token is never written to navigation arguments or a SavedStateHandle. The masked
+    // field renders these states directly.
+    val lichVmBaseUrlState = TextFieldState()
+    val lichVmControlTokenState = TextFieldState()
+
+    var lichVmError by mutableStateOf<String?>(null)
+        private set
+
+    var lichVmSaved by mutableStateOf(false)
+        private set
+
+    var lichVmSaving by mutableStateOf(false)
+        private set
+
+    private var lichVmLoadedSettings: LichVmSettings = LichVmSettings()
+
+    init {
+        val settings = clientSettingRepository.getLichVmSettings()
+        lichVmLoadedSettings = settings
+        lichVmBaseUrlState.setTextAndPlaceCursorAtEnd(settings.baseUrl)
+        lichVmControlTokenState.setTextAndPlaceCursorAtEnd(settings.controlToken)
+    }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     val scriptDirs: StateFlow<List<String>> =
@@ -184,6 +215,52 @@ class GeneralSettingsViewModel(
 
     fun putLoggingTimestamps(value: Boolean) {
         viewModelScope.launch { clientSettingRepository.putLoggingTimestamps(value) }
+    }
+
+    /**
+     * Saves the Lich MicroVM URL and API token together. Shows a validation error on failure, and
+     * requires re-entering the token when the URL moves to a different deployment origin.
+     */
+    fun saveLichVmSettings() {
+        if (lichVmSaving) return
+        lichVmSaving = true
+        lichVmError = null
+        lichVmSaved = false
+        viewModelScope.launch {
+            try {
+                val initial = lichVmLoadedSettings
+                val requested =
+                    LichVmSettings(
+                        baseUrl = lichVmBaseUrlState.text.toString(),
+                        controlToken = lichVmControlTokenState.text.toString(),
+                    )
+                val requestedToken = requested.controlToken.trim()
+                clientSettingRepository
+                    .saveLichVmSettings(requested, previousSettings = initial)
+                    .onSuccess { saved ->
+                        lichVmLoadedSettings = saved
+                        lichVmBaseUrlState.setTextAndPlaceCursorAtEnd(saved.baseUrl)
+                        if (saved.controlToken.isEmpty() && lichVmControlTokenState.text.isNotEmpty()) {
+                            lichVmControlTokenState.clearText()
+                        } else if (saved.controlToken != lichVmControlTokenState.text.toString()) {
+                            lichVmControlTokenState.setTextAndPlaceCursorAtEnd(saved.controlToken)
+                        }
+                        if (saved.controlToken.isEmpty() && saved.baseUrl.isNotEmpty() && requestedToken.isNotEmpty()) {
+                            // The previous deployment's token was not carried over to a new origin.
+                            lichVmError = "Re-enter the API token for the new Lich MicroVM URL."
+                            lichVmSaved = false
+                        } else {
+                            lichVmError = null
+                            lichVmSaved = true
+                        }
+                    }.onFailure { error ->
+                        lichVmError = error.message ?: "Could not save Lich MicroVM settings."
+                        lichVmSaved = false
+                    }
+            } finally {
+                lichVmSaving = false
+            }
+        }
     }
 
     /** Imports a Wrayth settings file for the selected character, then hands [onResult] its messages. */

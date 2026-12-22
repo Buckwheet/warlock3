@@ -355,7 +355,7 @@ private fun ConnectionListPane(
         Text("Saved connections", fontWeight = FontWeight.SemiBold)
         MultiLaunchRow(
             ticked = viewModel.multiLaunch.tickedCount(connections),
-            busy = viewModel.busy,
+            busy = viewModel.busy || viewModel.mudMobileConnecting,
             hasTabs = hasTabGroup(viewModel.multiLaunchTabs),
             onLaunch = { viewModel.launchSelected(connections) },
             onClear = { viewModel.multiLaunch.clear() },
@@ -450,6 +450,7 @@ private fun ConnectionRow(
     val stripeColor = if (connection.mudMobile) MudMobileAccent else JewelTheme.globalColors.borders.normal
 
     fun login() {
+        if (viewModel.busy || viewModel.mudMobileConnecting) return
         // A play.net connection logs in with its account's saved password; prompt to set one when
         // it's missing (both MUD Mobile and play.net logins need it) instead of attempting a doomed
         // login. A telnet MUD asks for its own.
@@ -487,7 +488,11 @@ private fun ConnectionRow(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                WarlockButton(onClick = { login() }, text = "Login")
+                WarlockButton(
+                    onClick = { login() },
+                    text = "Login",
+                    enabled = !viewModel.busy && !viewModel.mudMobileConnecting,
+                )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(connection.name, fontSize = 16.sp)
                     connectionSubline(connection)?.let {
@@ -647,7 +652,7 @@ private fun DashboardDialogs(
                 note = "Your password stays on this machine; it is never sent to MUD Mobile.",
                 confirmText = "Play",
                 onConnect = { password ->
-                    viewModel.connectMudMobile(connection, password)
+                    viewModel.updatePasswordAndConnect(connection, password)
                     ui.passwordPrompt = null
                 },
                 onDismiss = { ui.passwordPrompt = null },
@@ -693,10 +698,13 @@ private fun DashboardDialogs(
         DesktopConnectionSettingsDialog(
             name = connection.name,
             windowTitle = connection.windowTitle,
+            lichVm = connection.lichVm,
             proxySettings = connection.proxySettings,
             updateName = { viewModel.renameConnection(connection.id, it) },
             updateWindowTitle = { viewModel.updateWindowTitle(connection.id, it) },
-            updateProxySettings = { viewModel.updateProxySettings(connection.id, it) },
+            updateConnectionSettings = { lichVm, settings ->
+                viewModel.updateConnectionSettings(connection.id, lichVm, settings)
+            },
             closeDialog = { ui.editConnection = null },
         )
     }

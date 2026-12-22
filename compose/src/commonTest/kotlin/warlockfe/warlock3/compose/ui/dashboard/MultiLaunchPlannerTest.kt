@@ -87,6 +87,15 @@ class MultiLaunchPlannerTest {
     }
 
     @Test
+    fun `a selected connection switched to Lich MicroVM is not launched`() {
+        val a = sge("a").copy(lichVm = true)
+        val b = sge("b")
+        val plan = planMultiLaunch(listOf(a, b), setOf("a", "b"), emptySet())
+        assertEquals(listOf("b"), plan.launches.map { it.id })
+        assertTrue(plan.skipped.isEmpty())
+    }
+
+    @Test
     fun `a non-blank password and not connected is launched`() {
         val a = sge("a", password = "x")
         val plan = planMultiLaunch(listOf(a), setOf("a"), emptySet())

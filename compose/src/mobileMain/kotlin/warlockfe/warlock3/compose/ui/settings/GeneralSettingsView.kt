@@ -421,6 +421,17 @@ fun GeneralSettingsView(
                     text = "Add timestamps to logs",
                 )
             }
+
+            Spacer(Modifier.height(16.dp))
+
+            LichVmSettingsSection(
+                baseUrlState = viewModel.lichVmBaseUrlState,
+                controlTokenState = viewModel.lichVmControlTokenState,
+                error = viewModel.lichVmError,
+                savedMessage = if (viewModel.lichVmSaved) "Lich MicroVM settings saved." else null,
+                saving = viewModel.lichVmSaving,
+                onSave = viewModel::saveLichVmSettings,
+            )
         }
     }
 }

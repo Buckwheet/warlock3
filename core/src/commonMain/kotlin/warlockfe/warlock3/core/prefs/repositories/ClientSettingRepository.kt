@@ -3,14 +3,17 @@ package warlockfe.warlock3.core.prefs.repositories
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import warlockfe.warlock3.core.prefs.CompassStyle
+import warlockfe.warlock3.core.prefs.LichVmSettings
 import warlockfe.warlock3.core.prefs.ReleaseChannelSetting
 import warlockfe.warlock3.core.prefs.SettingsProblems
 import warlockfe.warlock3.core.prefs.ThemeSetting
 import warlockfe.warlock3.core.prefs.config.ClientConfig
 import warlockfe.warlock3.core.prefs.config.ClientConfigStore
 import warlockfe.warlock3.core.prefs.dao.ClientSettingDao
+import warlockfe.warlock3.core.prefs.deploymentOriginOrNull
 import warlockfe.warlock3.core.prefs.models.ClientSettingEntity
 import warlockfe.warlock3.core.prefs.persistToDatabase
+import warlockfe.warlock3.core.prefs.validateLichVmSettings
 import warlockfe.warlock3.core.util.LogSettings
 import warlockfe.warlock3.core.util.LogType
 import warlockfe.warlock3.core.util.WarlockDirs
@@ -154,6 +157,14 @@ class ClientSettingRepository(
 
     // --- Lich VM control plane ---
 
+    fun getLichVmSettings(): LichVmSettings =
+        clientConfigStore.currentClient().let { config ->
+            LichVmSettings(
+                baseUrl = config.lichVmBaseUrl.orEmpty(),
+                controlToken = config.lichVmControlToken.orEmpty(),
+            )
+        }
+
     fun getLichVmBaseUrl(): String? = clientConfigStore.currentClient().lichVmBaseUrl
 
     suspend fun putLichVmBaseUrl(value: String?) {
@@ -166,6 +177,42 @@ class ClientSettingRepository(
 
     suspend fun putLichVmControlToken(value: String?) {
         clientConfigStore.mutateClient { it.copy(lichVmControlToken = value?.trim()?.ifBlank { null }) }
+    }
+
+    /**
+     * Validates and stores the URL and token together in one update. Clearing the URL clears its
+     * bound token, and an unchanged token from another origin (or with no bound origin) is not
+     * carried over: the returned settings then have a blank token until one is entered.
+     *
+     * When [previousSettings] is provided (the settings loaded into a UI draft), origin changes
+     * and token edits are evaluated against that draft's baseline rather than whatever another
+     * window may have saved in the meantime.
+     */
+    suspend fun saveLichVmSettings(
+        settings: LichVmSettings,
+        previousSettings: LichVmSettings? = null,
+    ): Result<LichVmSettings> {
+        val target = validateLichVmSettings(settings).getOrElse { return Result.failure(it) }
+
+        var persisted = target
+        clientConfigStore.mutateClient { current ->
+            val newUrl = target.baseUrl.ifBlank { null }
+            val requestedToken = target.controlToken.ifBlank { null }
+            val baselineUrl = (previousSettings?.baseUrl ?: current.lichVmBaseUrl)?.trim()?.ifBlank { null }
+            val baselineToken = (previousSettings?.controlToken ?: current.lichVmControlToken)?.trim()?.ifBlank { null }
+            val baselineOrigin = baselineUrl?.let { deploymentOriginOrNull(it) ?: it.lowercase() }
+            val newOrigin = newUrl?.let { deploymentOriginOrNull(it) ?: it.lowercase() }
+            val effectiveToken =
+                when {
+                    newUrl == null || requestedToken == null -> null
+                    requestedToken != baselineToken -> requestedToken
+                    baselineOrigin != null && baselineOrigin == newOrigin -> requestedToken
+                    else -> null
+                }
+            persisted = LichVmSettings(newUrl.orEmpty(), effectiveToken.orEmpty())
+            current.copy(lichVmBaseUrl = newUrl, lichVmControlToken = effectiveToken)
+        }
+        return Result.success(persisted)
     }
 
     fun observeShowImages(): Flow<Boolean> = clientConfigStore.observeClient().map { it.showImages }

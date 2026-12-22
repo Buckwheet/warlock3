@@ -140,13 +140,16 @@ fun DashboardView(
                     modifier = Modifier.weight(1f),
                     connections = connections,
                     mudMobileConnected = mudMobileConnected,
+                    loginEnabled = !viewModel.busy && !viewModel.mudMobileConnecting,
                     onLogin = { connection ->
-                        // Prompt to set the account password when none is saved, rather than attempting
-                        // a doomed empty-password login. A telnet MUD asks for its own.
-                        if (connection.needsPasswordPrompt()) {
-                            passwordPrompt = connection
-                        } else {
-                            viewModel.connect(connection)
+                        if (!viewModel.busy && !viewModel.mudMobileConnecting) {
+                            // Prompt to set the account password when none is saved, rather than attempting
+                            // a doomed empty-password login. A telnet MUD asks for its own.
+                            if (connection.needsPasswordPrompt()) {
+                                passwordPrompt = connection
+                            } else {
+                                viewModel.connect(connection)
+                            }
                         }
                     },
                     onEdit = { editConnection = it },
@@ -183,11 +186,7 @@ fun DashboardView(
                 },
             confirmText = if (connection.mudMobile) "Play" else "Login",
             onConnect = { password ->
-                if (connection.mudMobile) {
-                    viewModel.connectMudMobile(connection, password)
-                } else {
-                    viewModel.updatePasswordAndConnect(connection, password)
-                }
+                viewModel.updatePasswordAndConnect(connection, password)
                 passwordPrompt = null
             },
             onDismiss = { passwordPrompt = null },
@@ -220,8 +219,10 @@ fun DashboardView(
         ConnectionSettingsDialog(
             name = connection.name,
             windowTitle = connection.windowTitle,
+            lichVm = connection.lichVm,
             updateName = { viewModel.renameConnection(connection.id, it) },
             updateWindowTitle = { viewModel.updateWindowTitle(connection.id, it) },
+            updateLichVm = { viewModel.updateLichVmMode(connection.id, it) },
             closeDialog = { editConnection = null },
         )
     }
@@ -422,6 +423,7 @@ private fun MudMobileControls(
 private fun ConnectionList(
     connections: List<StoredConnection>,
     mudMobileConnected: Boolean,
+    loginEnabled: Boolean,
     onLogin: (StoredConnection) -> Unit,
     onEdit: (StoredConnection) -> Unit,
     onDelete: (StoredConnection) -> Unit,
@@ -454,6 +456,7 @@ private fun ConnectionList(
         items(connections) { connection ->
             ConnectionRow(
                 connection = connection,
+                loginEnabled = loginEnabled,
                 onLogin = { onLogin(connection) },
                 onEdit = { onEdit(connection) },
                 onDelete = { onDelete(connection) },
@@ -465,6 +468,7 @@ private fun ConnectionList(
 @Composable
 private fun ConnectionRow(
     connection: StoredConnection,
+    loginEnabled: Boolean,
     onLogin: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
@@ -490,7 +494,7 @@ private fun ConnectionRow(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                FilledTonalButton(onClick = onLogin) {
+                FilledTonalButton(onClick = onLogin, enabled = loginEnabled) {
                     Text("Login")
                 }
                 Column(modifier = Modifier.weight(1f)) {

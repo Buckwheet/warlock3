@@ -8,6 +8,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
 import kotlinx.coroutines.test.runTest
+import warlockfe.warlock3.core.prefs.LichVmSettings
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
 import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.sge.StoredConnection
@@ -16,6 +17,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+
+private fun lichVmSettings() = LichVmSettings(baseUrl = "https://lich.example.com", controlToken = "test-control-token")
 
 class LichVmConnectUseCaseTest {
     @Test
@@ -519,7 +522,7 @@ class LichVmConnectUseCaseTest {
                 LichVmConnectUseCase(
                     api =
                         object : LichVmSessionApi {
-                            override suspend fun createSession(): LichVmSession {
+                            override suspend fun createSession(settings: LichVmSettings): LichVmSession {
                                 events += "create-${creates + 1}"
                                 val session = sessionByAttempt[creates++]
                                 return LichVmSession(session.id, session.websocketUrl, session.token) {
@@ -527,6 +530,7 @@ class LichVmConnectUseCaseTest {
                                 }
                             }
                         },
+                    settingsProvider = { lichVmSettings() },
                     authenticate = { _, _, _ ->
                         events += "sge-${logins + 1}"
                         salByAttempt[logins++]
@@ -576,6 +580,80 @@ class LichVmConnectUseCaseTest {
             assertTrue("delete-session-1" !in events)
         }
 
+    @Test
+    fun useCaseReconnectReadsAndValidatesFreshSettings() =
+        runTest {
+            var currentSettings = lichVmSettings()
+            val createdSettings = mutableListOf<LichVmSettings>()
+            var creates = 0
+            var logins = 0
+            val reconnects = mutableListOf<suspend () -> GameConnectResult>()
+            val useCase =
+                LichVmConnectUseCase(
+                    api =
+                        object : LichVmSessionApi {
+                            override suspend fun createSession(settings: LichVmSettings): LichVmSession {
+                                createdSettings += settings
+                                val id = "session-${++creates}"
+                                return LichVmSession(id, "wss://example.invalid/$id", "token-$creates")
+                            }
+                        },
+                    settingsProvider = { currentSettings },
+                    authenticate = { _, _, _ ->
+                        logins++
+                        listOf("GAME=GS3", "KEY=fake-key-$logins")
+                    },
+                    createAgent = { FakeAgent(mutableListOf()) },
+                    createGame = { _, reconnect, _ ->
+                        reconnects += reconnect
+                        LichVmClientHandle(Unit) {}
+                    },
+                )
+            val connection =
+                StoredConnection(
+                    id = "gs3:test",
+                    name = "Test",
+                    username = "acct",
+                    password = "pw",
+                    character = "TestCharacter",
+                    code = "GS3",
+                    proxySettings = ConnectionProxySettings.NONE,
+                    lichVm = true,
+                )
+            val settings = SgeSettings(host = "127.0.0.1", port = 1, certificate = ByteArray(0), secure = false)
+            val starter = GameStarter { true }
+
+            assertEquals(GameConnectResult.Started, useCase(settings, connection, "pw", starter))
+            assertEquals(listOf(lichVmSettings()), createdSettings)
+
+            val changed = LichVmSettings(baseUrl = "https://two.example.com", controlToken = "new-control-token")
+            currentSettings = changed
+            assertEquals(GameConnectResult.Started, reconnects.single().invoke())
+            assertEquals(listOf(lichVmSettings(), changed), createdSettings)
+            assertEquals(2, logins)
+
+            currentSettings = LichVmSettings()
+            val cleared = assertIs<GameConnectResult.Failure>(reconnects.last().invoke())
+            assertTrue(cleared.message.contains("Settings"))
+            assertEquals(2, creates)
+            assertEquals(2, logins)
+
+            currentSettings = LichVmSettings(baseUrl = "not-a-url", controlToken = "new-control-token")
+            assertIs<GameConnectResult.Failure>(reconnects.last().invoke())
+            assertEquals(2, creates)
+            assertEquals(2, logins)
+
+            currentSettings = LichVmSettings(baseUrl = "http://:8080", controlToken = "new-control-token")
+            assertIs<GameConnectResult.Failure>(reconnects.last().invoke())
+            assertEquals(2, creates)
+            assertEquals(2, logins)
+
+            currentSettings = LichVmSettings(baseUrl = "https://:8443", controlToken = "new-control-token")
+            assertIs<GameConnectResult.Failure>(reconnects.last().invoke())
+            assertEquals(2, creates)
+            assertEquals(2, logins)
+        }
+
     private class Fixture {
         val events = mutableListOf<String>()
         val statuses = mutableListOf<String>()
@@ -603,6 +681,7 @@ class LichVmConnectUseCaseTest {
         private val attempt =
             LichVmConnectionAttempt(
                 api = api,
+                settings = lichVmSettings(),
                 login = {
                     events += "sge"
                     onLogin()
@@ -642,7 +721,7 @@ class LichVmConnectUseCaseTest {
 
         var onDelete: suspend () -> Unit = {}
 
-        override suspend fun createSession(): LichVmSession {
+        override suspend fun createSession(settings: LichVmSettings): LichVmSession {
             events += "create"
 
             val created = onCreate()
