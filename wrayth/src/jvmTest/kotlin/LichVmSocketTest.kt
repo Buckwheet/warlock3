@@ -1,6 +1,8 @@
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.websocket.WebSockets
+import io.ktor.client.request.get
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
 import io.ktor.server.application.install
 import io.ktor.server.engine.embeddedServer
@@ -13,12 +15,17 @@ import io.ktor.websocket.readText
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.io.IOException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -27,6 +34,9 @@ import warlockfe.warlock3.core.lichvm.LichVmStartRequest
 import warlockfe.warlock3.wrayth.network.LichVmException
 import warlockfe.warlock3.wrayth.network.LichVmSocket
 import warlockfe.warlock3.wrayth.network.stripCommandPrefix
+import java.io.InputStream
+import java.net.InetAddress
+import java.net.ServerSocket
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -384,13 +394,16 @@ class LichVmSocketTest {
     }
 
     @Test
-    fun errorAfterStartedEndsTheStreamAsEof() {
+    fun errorAfterStartedFailsTheReadWithSanitizedMessage() {
+        val release = CompletableDeferred<Unit>()
         withAgent(
             handler = {
                 incoming.receive()
 
                 send(Frame.Text("""{"type":"started"}"""))
-                send(Frame.Text("""{"type":"error","message":"agent died"}"""))
+                send(Frame.Text("""{"type":"error","message":"agent died KEY=leaked-key"}"""))
+                // Keep the peer open until the client has observed the failure.
+                release.await()
             },
         ) { client, scope, wsUrl ->
             val socket =
@@ -400,14 +413,142 @@ class LichVmSocketTest {
 
             try {
                 withTimeout(AWAIT_TIMEOUT_MILLIS) {
-                    assertNull(socket.readLine())
+                    val failure = assertFailsWith<IOException> { socket.readLine() }
+                    val message = failure.message.orEmpty()
+                    assertTrue(message.contains("agent died"), "unexpected failure: $message")
+                    assertFalse(message.contains("leaked-key"), "SAL key leaked: $message")
+                    assertTrue(message.contains("[REDACTED]"), "no redaction marker in: $message")
                     assertFalse(socket.isClosed)
                 }
+            } finally {
+                release.complete(Unit)
+                socket.close()
+            }
+        }
+    }
+
+    @Test
+    fun localCloseDuringInFlightGameWriteFinalizesTheStream() {
+        val beforeLog = CompletableDeferred<Unit>()
+        val afterLog = CompletableDeferred<String>()
+        val stopFrame = CompletableDeferred<Frame>()
+        val clientClosed = CompletableDeferred<Unit>()
+        val payload = ByteArray(2 * 1024 * 1024) { 'A'.code.toByte() }
+
+        withAgent(
+            handler = {
+                incoming.receive()
+
+                send(Frame.Text("""{"type":"started"}"""))
+                send(Frame.Binary(fin = true, data = byteArrayOf(1) + "before".encodeToByteArray()))
+                send(Frame.Binary(fin = true, data = byteArrayOf(0) + payload))
+                send(Frame.Binary(fin = true, data = byteArrayOf(1) + "after".encodeToByteArray()))
+
+                stopFrame.complete(incoming.receive())
+                for (frame in incoming) {
+                    // Drain until the peer closes after the stop.
+                }
+                clientClosed.complete(Unit)
+            },
+        ) { client, scope, wsUrl ->
+            val socket =
+                withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                    connect(
+                        client = client,
+                        scope = scope,
+                        wsUrl = wsUrl,
+                        onLog = { message ->
+                            if (message == "before") beforeLog.complete(Unit)
+                            if (message == "after") afterLog.complete(message)
+                        },
+                    )
+                }
+
+            try {
+                withTimeout(AWAIT_TIMEOUT_MILLIS) { beforeLog.await() }
+                // With no consumer reading the game stream, the 2 MiB frame cannot finish its
+                // write; the later log frame would arrive if the reader were not parked in it.
+                assertNull(
+                    withTimeoutOrNull(200) { afterLog.await() },
+                    "the reader did not block on the in-flight game write",
+                )
+
+                socket.close()
+
+                withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                    assertIs<Frame.Text>(stopFrame.await())
+                    clientClosed.await()
+                }
+
+                var received = 0
+                while (true) {
+                    val chunk = socket.readAvailable()
+                    if (chunk == null) break
+                    received += chunk.length
+                }
+                assertEquals(payload.size, received)
             } finally {
                 socket.close()
             }
         }
     }
+
+    @Test
+    fun cancellingStartupClosesTheUpgradeWhileTheSharedClientStaysOpen() =
+        runBlocking {
+            val server = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
+            val requestReceived = CompletableDeferred<Unit>()
+            val connectionClosed = CompletableDeferred<Unit>()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val serverJob =
+                scope.launch(Dispatchers.IO) {
+                    server.accept().use { socket ->
+                        val input = socket.getInputStream()
+                        readHttpHead(input)
+                        requestReceived.complete(Unit)
+                        runCatching {
+                            while (input.read() != -1) {
+                                // Wait for the client to abandon the upgrade.
+                            }
+                        }
+                        connectionClosed.complete(Unit)
+                    }
+                    server.accept().use { socket ->
+                        val input = socket.getInputStream()
+                        readHttpHead(input)
+                        val response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        socket.getOutputStream().write(response.encodeToByteArray())
+                        socket.getOutputStream().flush()
+                    }
+                }
+            val client =
+                HttpClient(CIO) {
+                    install(WebSockets)
+                }
+            val wsUrl = "ws://127.0.0.1:${server.localPort}/v1/ws"
+            try {
+                withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                    val connecting = scope.launch { connect(client, scope, wsUrl) }
+                    requestReceived.await()
+                    assertFalse(connecting.isCompleted)
+
+                    connecting.cancelAndJoin()
+                    connectionClosed.await()
+
+                    assertTrue(
+                        client.coroutineContext[Job]?.isActive == true,
+                        "cancelling one connection closed the shared client",
+                    )
+                    val response = client.get("http://127.0.0.1:${server.localPort}/health")
+                    assertEquals("ok", response.bodyAsText())
+                }
+            } finally {
+                scope.cancel()
+                serverJob.cancel()
+                client.close()
+                server.close()
+            }
+        }
 
     @Test
     fun stripsOnlyOneLeadingCommandPrefix() {
@@ -488,6 +629,21 @@ class LichVmSocketTest {
                     ),
                 ),
         )
+
+    private suspend fun readHttpHead(input: InputStream) {
+        var state = 0
+        while (true) {
+            val byte = input.read()
+            if (byte == -1) return
+            when {
+                byte == '\r'.code && (state == 0 || state == 2) -> state++
+                byte == '\n'.code && (state == 1 || state == 3) -> state++
+                byte == '\r'.code -> state = 1
+                else -> state = 0
+            }
+            if (state == 4) return
+        }
+    }
 
     private fun withAgent(
         handler: suspend DefaultWebSocketServerSession.() -> Unit,

@@ -2,8 +2,9 @@ package warlockfe.warlock3.wrayth.network
 
 import co.touchlab.kermit.Logger
 import io.ktor.client.HttpClient
-import io.ktor.client.plugins.websocket.webSocketSession
+import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
 import io.ktor.client.request.bearerAuth
+import io.ktor.client.request.prepareRequest
 import io.ktor.client.request.url
 import io.ktor.utils.io.ByteChannel
 import io.ktor.utils.io.availableForRead
@@ -36,6 +37,8 @@ import warlockfe.warlock3.core.lichvm.LichVmProtocol
 import warlockfe.warlock3.core.lichvm.LichVmStartRequest
 import warlockfe.warlock3.core.util.encodeWindows1252
 import kotlin.concurrent.Volatile
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 class LichVmException(
     message: String,
@@ -52,27 +55,28 @@ class LichVmException(
  * The socket is returned only after the agent acknowledges startup with `started`. A local
  * [close] marks the socket closed immediately and sends a best-effort `stop` before closing the
  * WebSocket; a peer `exit` or close ends the game stream without reporting the socket as locally
- * closed, so the client notices EOF and disconnects normally.
+ * closed, so the client notices EOF and disconnects normally. An agent `error` after startup ends
+ * the game stream with that sanitized failure instead of a clean EOF.
  */
+@OptIn(ExperimentalAtomicApi::class)
 class LichVmSocket private constructor(
     private val session: WebSocketSession,
+    private val attemptJob: Job,
     private val requestId: String,
     private val secrets: List<String>,
     private val onLog: (String) -> Unit,
 ) : WarlockSocket {
-    private val logger = Logger.withTag("LichVmSocket")
     private val gameStream = ByteChannel(autoFlush = true)
     private val buffer = ByteArray(4096)
     private val started = CompletableDeferred<Unit>()
     private val locallyClosed = CompletableDeferred<Unit>()
     private val writeMutex = Mutex()
-    private val cleanupMutex = Mutex()
+    private val cleanupClaimed = AtomicBoolean(false)
+    private val channelFinalized = AtomicBoolean(false)
     private val closeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     @Volatile
     private var reader: Job? = null
-
-    private var cleanedUp = false
 
     override val isClosed: Boolean
         get() = locallyClosed.isCompleted
@@ -136,26 +140,44 @@ class LichVmSocket private constructor(
         }
     }
 
-    private suspend fun cleanup(cancelReader: Boolean) {
-        cleanupMutex.withLock {
-            if (cleanedUp) return@withLock
-            cleanedUp = true
-            withContext(NonCancellable) {
-                try {
-                    withTimeoutOrNull(CLOSE_TIMEOUT_MS) {
-                        session.close()
-                    }
-                } catch (_: Exception) {
-                    // The connection may already be unavailable.
-                }
-                if (cancelReader) reader?.cancel()
-                gameStream.close()
-                session.coroutineContext[Job]?.cancel()
+    private suspend fun cleanup(
+        cancelReader: Boolean,
+        fromReader: Boolean = false,
+    ) {
+        if (!cleanupClaimed.compareAndSet(false, true)) return
+        withContext(NonCancellable) {
+            if (cancelReader) reader?.cancel()
+            val readerJob = reader
+            if (!fromReader && readerJob != null) {
+                // The reader owns the channel's final flush and close; let it finish after its
+                // cancellation so no other coroutine touches the channel while it is writing.
+                withTimeoutOrNull(CLOSE_TIMEOUT_MS) { readerJob.join() }
             }
+            // A reader that never started (or never finished in time) cannot finalize the channel.
+            finalizeGameStream(null)
+            try {
+                withTimeoutOrNull(CLOSE_TIMEOUT_MS) {
+                    session.close()
+                }
+            } catch (_: Exception) {
+                // The connection may already be unavailable.
+            }
+            session.coroutineContext[Job]?.cancel()
+            attemptJob.cancel()
+        }
+    }
+
+    private fun finalizeGameStream(failure: Throwable?) {
+        if (!channelFinalized.compareAndSet(false, true)) return
+        if (failure != null) {
+            gameStream.cancel(failure)
+        } else {
+            gameStream.close()
         }
     }
 
     private suspend fun receiveFrames() {
+        var failure: Throwable? = null
         try {
             for (frame in session.incoming) {
                 when (frame) {
@@ -181,7 +203,7 @@ class LichVmSocket private constructor(
         } catch (exception: CancellationException) {
             throw exception
         } catch (exception: Exception) {
-            val failure =
+            val error =
                 when (exception) {
                     is LichVmException -> {
                         exception
@@ -193,9 +215,9 @@ class LichVmSocket private constructor(
                         )
                     }
                 }
-
-            if (!started.completeExceptionally(failure)) {
-                logger.d { "Lich MicroVM stream failed: ${failure.message}" }
+            failure = error
+            if (!started.completeExceptionally(error)) {
+                logger.d { "Lich MicroVM stream failed: ${error.message}" }
             }
         } finally {
             started.completeExceptionally(
@@ -203,7 +225,8 @@ class LichVmSocket private constructor(
                     "Lich MicroVM disconnected before startup",
                 ),
             )
-            cleanup(cancelReader = false)
+            finalizeGameStream(failure)
+            cleanup(cancelReader = false, fromReader = true)
         }
     }
 
@@ -273,6 +296,8 @@ class LichVmSocket private constructor(
     }
 
     companion object {
+        private val logger = Logger.withTag("LichVmSocket")
+
         private const val START_TIMEOUT_MS = 30_000L
         private const val CLOSE_TIMEOUT_MS = 2_000L
 
@@ -283,45 +308,98 @@ class LichVmSocket private constructor(
             sessionToken: String,
             request: LichVmStartRequest,
             onLog: (String) -> Unit = {},
-        ): LichVmSocket =
-            withTimeout(START_TIMEOUT_MS) {
-                val session =
-                    client.webSocketSession {
-                        url(wsUrl)
-                        bearerAuth(sessionToken)
-                    }
-
-                val socket =
-                    LichVmSocket(
-                        session = session,
-                        requestId = request.requestId,
-                        secrets = buildSecrets(sessionToken, request),
-                        onLog = onLog,
-                    )
-
-                try {
-                    scope.coroutineContext.ensureActive()
-                    socket.reader =
-                        scope.launch {
-                            socket.receiveFrames()
+        ): LichVmSocket {
+            var attemptJob: Job? = null
+            var socket: LichVmSocket? = null
+            try {
+                val result =
+                    withTimeout(START_TIMEOUT_MS) {
+                        scope.coroutineContext.ensureActive()
+                        val job = SupervisorJob(scope.coroutineContext[Job])
+                        attemptJob = job
+                        val attemptScope = CoroutineScope(scope.coroutineContext + job)
+                        val sessionDeferred = CompletableDeferred<WebSocketSession>()
+                        job.invokeOnCompletion { cause ->
+                            if (cause != null) {
+                                sessionDeferred.cancel(
+                                    CancellationException("Lich MicroVM connection cancelled", cause),
+                                )
+                            }
+                        }
+                        // The upgrade runs in this attempt's scope, not the shared client's, so
+                        // cancelling startup cancels the HTTP request instead of leaking it.
+                        attemptScope.launch {
+                            try {
+                                val statement =
+                                    client.prepareRequest {
+                                        url(wsUrl)
+                                        bearerAuth(sessionToken)
+                                    }
+                                statement.body<DefaultClientWebSocketSession, Unit> { session ->
+                                    val completed = CompletableDeferred<Unit>()
+                                    session.outgoing.invokeOnClose { cause ->
+                                        if (cause == null) {
+                                            completed.complete(Unit)
+                                        } else {
+                                            completed.completeExceptionally(cause)
+                                        }
+                                    }
+                                    sessionDeferred.complete(session)
+                                    completed.await()
+                                }
+                            } catch (cause: CancellationException) {
+                                sessionDeferred.completeExceptionally(cause)
+                                throw cause
+                            } catch (_: Throwable) {
+                                sessionDeferred.completeExceptionally(
+                                    LichVmException("Lich MicroVM WebSocket upgrade failed"),
+                                )
+                            }
                         }
 
-                    session.send(
-                        Frame.Text(
-                            LichVmProtocol.encodeStart(request),
-                        ),
-                    )
+                        val session = sessionDeferred.await()
+                        scope.coroutineContext.ensureActive()
 
-                    socket.started.await()
-                    socket
-                } catch (exception: Throwable) {
-                    withContext(NonCancellable) {
-                        socket.cleanup(cancelReader = true)
+                        val created =
+                            LichVmSocket(
+                                session = session,
+                                attemptJob = job,
+                                requestId = request.requestId,
+                                secrets = buildSecrets(sessionToken, request),
+                                onLog = onLog,
+                            )
+                        socket = created
+                        created.reader =
+                            attemptScope.launch {
+                                created.receiveFrames()
+                            }
+
+                        session.send(
+                            Frame.Text(
+                                LichVmProtocol.encodeStart(request),
+                            ),
+                        )
+
+                        created.started.await()
+                        created
                     }
-
-                    throw exception
+                // Ownership has transferred; cleanup below must not touch a live socket.
+                socket = null
+                attemptJob = null
+                return result
+            } catch (exception: Throwable) {
+                withContext(NonCancellable) {
+                    socket?.let { created ->
+                        try {
+                            created.cleanup(cancelReader = true)
+                        } catch (_: Exception) {
+                        }
+                    }
+                    attemptJob?.cancel()
                 }
+                throw exception
             }
+        }
     }
 }
 
