@@ -10,6 +10,10 @@ Pre-built desktop packages for Windows, macOS (Apple Silicon and Intel), and Lin
 
 Installed copies update themselves automatically against published releases. The Android and iOS versions are still a WIP and haven't had any official releases.
 
+## Documentation
+
+- [Lich MicroVM mode](docs/lich-microvm.md) — Run Lich 5 in an ephemeral remote microVM. Includes setup, privacy, connection behavior, and troubleshooting.
+
 ## Contributing
 
 Bug reports and pull requests are welcome.
