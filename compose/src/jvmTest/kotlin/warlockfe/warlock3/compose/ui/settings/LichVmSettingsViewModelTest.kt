@@ -34,13 +34,15 @@ class LichVmSettingsViewModelTest {
 
     @AfterTest
     fun tearDown() {
-        activeContainer?.close()
+        kotlinx.coroutines.runBlocking {
+            activeContainer?.close()
+        }
         activeContainer = null
         Dispatchers.resetMain()
         deleteTestDir(dir)
     }
 
-    private fun createContainer(dispatcher: kotlinx.coroutines.CoroutineDispatcher): AppContainer =
+    private suspend fun createContainer(dispatcher: kotlinx.coroutines.CoroutineDispatcher): AppContainer =
         testAppContainer(dir, dispatcher).also { activeContainer = it }
 
     private fun viewModel(container: AppContainer): GeneralSettingsViewModel =
