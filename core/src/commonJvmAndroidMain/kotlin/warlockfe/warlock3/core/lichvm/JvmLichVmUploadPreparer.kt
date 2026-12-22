@@ -325,7 +325,7 @@ class JvmLichVmUploadPreparer(
         }
 
         val rules = mutableListOf<IgnoreRule>()
-        for (line in bytes.toString(Charsets.UTF_8).lineSequence()) {
+        for (line in bytes.toString("UTF-8").lineSequence()) {
             currentCoroutineContext().ensureActive()
             val trimmed = line.trim()
             if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
