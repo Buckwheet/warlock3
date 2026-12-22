@@ -8,6 +8,7 @@ import java.io.ByteArrayOutputStream
 import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.Base64
 import java.util.zip.GZIPInputStream
 import kotlin.test.AfterTest
@@ -515,6 +516,298 @@ class JvmLichVmUploadPreparerTest {
                 dbBytes,
                 Base64.getDecoder().decode(assertNotNull(uploads.lichDb3B64)),
             )
+        }
+
+    @Test
+    fun defaultExclusionsSkipVcsLogsAndAssetFiles() =
+        runTest {
+            val preparer = JvmLichVmUploadPreparer(StandardTestDispatcher(testScheduler))
+            val scripts = Files.createDirectory(root.resolve("scripts"))
+
+            Files.write(scripts.resolve("main.lic"), "main".encodeToByteArray())
+            Files.write(scripts.resolve("data.json"), "{}".encodeToByteArray())
+            Files.write(scripts.resolve("config.yaml"), "a: b".encodeToByteArray())
+            Files.write(scripts.resolve("notes.txt"), "notes".encodeToByteArray())
+            Files.write(scripts.resolve("helper.rb"), "puts 1".encodeToByteArray())
+
+            val git = Files.createDirectories(scripts.resolve(".git/objects"))
+            Files.write(git.resolve("pack.pack"), "pack".encodeToByteArray())
+            Files.createDirectories(scripts.resolve(".hg"))
+            Files.write(scripts.resolve(".hg/store"), "hg".encodeToByteArray())
+            Files.createDirectories(scripts.resolve(".svn"))
+            Files.write(scripts.resolve(".svn/entries"), "svn".encodeToByteArray())
+            val nestedLogs = Files.createDirectories(scripts.resolve("custom/logs"))
+            Files.write(nestedLogs.resolve("run.log"), "log".encodeToByteArray())
+
+            Files.write(scripts.resolve("bundle.zip"), "zip".encodeToByteArray())
+            Files.write(scripts.resolve("bundle.ZIP"), "zip".encodeToByteArray())
+            Files.write(scripts.resolve("icon.png"), "png".encodeToByteArray())
+            Files.write(scripts.resolve("icon.PNG"), "png".encodeToByteArray())
+            Files.write(scripts.resolve("legacy.old"), "old".encodeToByteArray())
+            Files.write(scripts.resolve("legacy.OLD"), "old".encodeToByteArray())
+            Files.write(scripts.resolve("photo.JPEG"), "jpeg".encodeToByteArray())
+            Files.write(scripts.resolve("sprites.gif"), "gif".encodeToByteArray())
+            Files.write(scripts.resolve("index.idx"), "idx".encodeToByteArray())
+            Files.write(scripts.resolve("objects.pack"), "pack".encodeToByteArray())
+            Files.write(scripts.resolve("revision.rev"), "rev".encodeToByteArray())
+
+            val uploads = preparer.prepare(scriptsSettings(scripts))
+            val entries = extract(assertNotNull(uploads.scriptsTarGzB64))
+
+            assertEquals(
+                setOf(
+                    "./main.lic",
+                    "./data.json",
+                    "./config.yaml",
+                    "./notes.txt",
+                    "./helper.rb",
+                    "./custom/",
+                ),
+                entries.keys,
+            )
+        }
+
+    @Test
+    fun lichVmIgnoreAppliesCommentsDirectoriesGlobsExactPathsAndNegations() =
+        runTest {
+            val preparer = JvmLichVmUploadPreparer(StandardTestDispatcher(testScheduler))
+            val scripts = Files.createDirectory(root.resolve("scripts"))
+
+            Files.writeString(
+                scripts.resolve(".lichvmignore"),
+                """
+                # skip generated visualizer output
+
+                Visualizer/
+                *.bak
+                custom/*.tmp
+                exact/secret.lic
+                !important.png
+                !keep.bak
+                !Visualizer/keep.lic
+                !logs/keep.lic
+                """.trimIndent(),
+            )
+
+            Files.writeString(scripts.resolve("main.lic"), "main")
+            Files.writeString(scripts.resolve("# skip generated visualizer output"), "comment")
+            Files.writeString(scripts.resolve("important.png"), "important")
+            Files.writeString(scripts.resolve("other.png"), "other")
+            Files.writeString(scripts.resolve("notes.bak"), "bak")
+            Files.writeString(scripts.resolve("keep.bak"), "keep")
+
+            Files.createDirectories(scripts.resolve("Visualizer"))
+            Files.writeString(scripts.resolve("Visualizer/remove.lic"), "remove")
+            Files.writeString(scripts.resolve("Visualizer/keep.lic"), "keep")
+
+            Files.createDirectories(scripts.resolve("custom"))
+            Files.writeString(scripts.resolve("custom/discard.tmp"), "tmp")
+            Files.writeString(scripts.resolve("custom/keep.lic"), "custom")
+
+            Files.createDirectories(scripts.resolve("exact"))
+            Files.writeString(scripts.resolve("exact/secret.lic"), "secret")
+            Files.writeString(scripts.resolve("exact/public.lic"), "public")
+
+            Files.createDirectories(scripts.resolve("nested/Visualizer"))
+            Files.writeString(scripts.resolve("nested/Visualizer/deep.lic"), "deep")
+            Files.createDirectories(scripts.resolve("nested/exact"))
+            Files.writeString(scripts.resolve("nested/exact/secret.lic"), "nested")
+
+            Files.createDirectories(scripts.resolve("logs"))
+            Files.writeString(scripts.resolve("logs/drop.lic"), "drop")
+            Files.writeString(scripts.resolve("logs/keep.lic"), "keep-log")
+
+            val uploads = preparer.prepare(scriptsSettings(scripts))
+            val entries = extract(assertNotNull(uploads.scriptsTarGzB64))
+
+            assertEquals(
+                setOf(
+                    "./main.lic",
+                    "./# skip generated visualizer output",
+                    "./important.png",
+                    "./keep.bak",
+                    "./Visualizer/",
+                    "./Visualizer/keep.lic",
+                    "./custom/",
+                    "./custom/keep.lic",
+                    "./exact/",
+                    "./exact/public.lic",
+                    "./logs/",
+                    "./logs/keep.lic",
+                    "./nested/",
+                    "./nested/exact/",
+                    "./nested/exact/secret.lic",
+                ),
+                entries.keys,
+            )
+            assertFalse("./.lichvmignore" in entries)
+            assertFalse("./other.png" in entries)
+            assertFalse("./notes.bak" in entries)
+            assertFalse("./custom/discard.tmp" in entries)
+            assertFalse("./exact/secret.lic" in entries)
+            assertFalse("./Visualizer/remove.lic" in entries)
+            assertFalse("./nested/Visualizer/" in entries)
+            assertFalse("./logs/drop.lic" in entries)
+        }
+
+    @Test
+    fun excludedDirectoriesArePrunedBeforeBeingOpened() =
+        runTest {
+            if (!root.fileSystem.supportedFileAttributeViews().contains("posix")) return@runTest
+            val preparer = JvmLichVmUploadPreparer(StandardTestDispatcher(testScheduler))
+            val scripts = Files.createDirectory(root.resolve("scripts"))
+            Files.writeString(scripts.resolve("main.lic"), "main")
+            val git = Files.createDirectories(scripts.resolve(".git/objects"))
+            Files.writeString(git.resolve("pack.pack"), "pack")
+            val customLogs = Files.createDirectories(scripts.resolve("custom/logs"))
+            Files.writeString(customLogs.resolve("run.log"), "log")
+            val rootLogs = Files.createDirectories(scripts.resolve("logs"))
+            Files.writeString(rootLogs.resolve("keep.lic"), "keep")
+            Files.writeString(
+                scripts.resolve(".lichvmignore"),
+                "!custom/important.png\n!logs/keep.lic\nlogs/\n",
+            )
+            Files.writeString(scripts.resolve("custom/important.png"), "png")
+
+            val gitPermissions = scripts.resolve(".git")
+            val customLogsPermissions = scripts.resolve("custom/logs")
+            Files.setPosixFilePermissions(gitPermissions, PosixFilePermissions.fromString("---------"))
+            Files.setPosixFilePermissions(customLogsPermissions, PosixFilePermissions.fromString("---------"))
+            Files.setPosixFilePermissions(rootLogs, PosixFilePermissions.fromString("---------"))
+            try {
+                if (
+                    Files.isReadable(gitPermissions) ||
+                    Files.isReadable(customLogsPermissions) ||
+                    Files.isReadable(rootLogs)
+                ) {
+                    return@runTest
+                }
+
+                val uploads = preparer.prepare(scriptsSettings(scripts))
+                val entries = extract(assertNotNull(uploads.scriptsTarGzB64))
+
+                assertEquals(
+                    setOf("./main.lic", "./custom/", "./custom/important.png"),
+                    entries.keys,
+                )
+            } finally {
+                Files.setPosixFilePermissions(gitPermissions, PosixFilePermissions.fromString("rwxr-xr-x"))
+                Files.setPosixFilePermissions(customLogsPermissions, PosixFilePermissions.fromString("rwxr-xr-x"))
+                Files.setPosixFilePermissions(rootLogs, PosixFilePermissions.fromString("rwxr-xr-x"))
+            }
+        }
+
+    @Test
+    fun restoredEmptyDirectoryIncludesParentAndCountsTowardEntryLimit() =
+        runTest {
+            val preparer = JvmLichVmUploadPreparer(StandardTestDispatcher(testScheduler))
+            val scripts = Files.createDirectory(root.resolve("scripts"))
+            Files.writeString(scripts.resolve(".lichvmignore"), "Visualizer/\n!Visualizer/Keep/\n")
+            Files.createDirectories(scripts.resolve("Visualizer/Keep"))
+            Files.writeString(scripts.resolve("Visualizer/drop.lic"), "drop")
+
+            val uploads = preparer.prepare(scriptsSettings(scripts))
+            val entries = extract(assertNotNull(uploads.scriptsTarGzB64))
+
+            assertEquals(setOf("./Visualizer/", "./Visualizer/Keep/"), entries.keys)
+
+            repeat(LichVmUploadLimits.MAX_SCRIPT_ENTRIES - 1) { index ->
+                Files.createFile(scripts.resolve("$index.lic"))
+            }
+
+            val error =
+                assertFailsWith<LichVmUploadException> {
+                    preparer.prepare(scriptsSettings(scripts))
+                }
+            assertTrue(error.message.orEmpty().contains("5,000"))
+        }
+
+    @Test
+    fun laterSubtreeRuleOverridesEarlierDescendantNegation() =
+        runTest {
+            val preparer = JvmLichVmUploadPreparer(StandardTestDispatcher(testScheduler))
+            val scripts = Files.createDirectory(root.resolve("scripts"))
+            Files.writeString(scripts.resolve("main.lic"), "main")
+            Files.createDirectories(scripts.resolve("logs"))
+            Files.writeString(scripts.resolve("logs/keep.lic"), "keep")
+            Files.writeString(scripts.resolve(".lichvmignore"), "!logs/keep.lic\nlogs/\n")
+
+            val uploads = preparer.prepare(scriptsSettings(scripts))
+            val entries = extract(assertNotNull(uploads.scriptsTarGzB64))
+
+            assertEquals(setOf("./main.lic"), entries.keys)
+        }
+
+    @Test
+    fun largeNumberOfExcludedEntriesDoesNotExhaustEntryLimitAndOutputIsDeterministic() =
+        runTest {
+            val preparer = JvmLichVmUploadPreparer(StandardTestDispatcher(testScheduler))
+            val scripts = Files.createDirectory(root.resolve("scripts"))
+            repeat(LichVmUploadLimits.MAX_SCRIPT_ENTRIES + 10) { index ->
+                Files.createFile(scripts.resolve("asset-$index.png"))
+            }
+            val nested = Files.createDirectories(scripts.resolve("alpha/beta"))
+            Files.writeString(nested.resolve("one.lic"), "1")
+            Files.writeString(scripts.resolve("zeta.lic"), "2")
+
+            val first = preparer.prepare(scriptsSettings(scripts))
+            val second = preparer.prepare(scriptsSettings(scripts))
+
+            assertEquals(first.scriptsTarGzB64, second.scriptsTarGzB64)
+            assertEquals(
+                setOf("./alpha/", "./alpha/beta/", "./alpha/beta/one.lic", "./zeta.lic"),
+                extract(assertNotNull(first.scriptsTarGzB64)).keys,
+            )
+        }
+
+    @Test
+    fun ignoreFileIsMatchedByItsDirectoryEntryRegardlessOfCase() =
+        runTest {
+            val preparer = JvmLichVmUploadPreparer(StandardTestDispatcher(testScheduler))
+            val scripts = Files.createDirectory(root.resolve("scripts"))
+            Files.writeString(scripts.resolve(".LICHVMIGNORE"), "*.bak\n")
+            Files.writeString(scripts.resolve("main.lic"), "main")
+            Files.writeString(scripts.resolve("notes.bak"), "bak")
+
+            val uploads = preparer.prepare(scriptsSettings(scripts))
+            val entries = extract(assertNotNull(uploads.scriptsTarGzB64))
+
+            assertEquals(setOf("./main.lic"), entries.keys)
+        }
+
+    @Test
+    fun oversizedIgnoreFileIsRejected() =
+        runTest {
+            val preparer = JvmLichVmUploadPreparer(StandardTestDispatcher(testScheduler))
+            val scripts = Files.createDirectory(root.resolve("scripts"))
+            Files.writeString(scripts.resolve("main.lic"), "main")
+            Files.writeString(scripts.resolve(".lichvmignore"), "#".repeat(65 * 1024))
+
+            val error =
+                assertFailsWith<LichVmUploadException> {
+                    preparer.prepare(scriptsSettings(scripts))
+                }
+
+            assertTrue(error.message.orEmpty().contains("64 KiB"))
+        }
+
+    @Test
+    fun symlinkedIgnoreFileIsNotFollowed() =
+        runTest {
+            val preparer = JvmLichVmUploadPreparer(StandardTestDispatcher(testScheduler))
+            val scripts = Files.createDirectory(root.resolve("scripts"))
+            Files.writeString(scripts.resolve("main.lic"), "main")
+            Files.writeString(scripts.resolve("keep.bak"), "keep")
+            val outsideRules = root.resolve("outside-ignore")
+            Files.writeString(outsideRules, "*.bak\n")
+            if (!runCatching { Files.createSymbolicLink(scripts.resolve(".lichvmignore"), outsideRules) }.isSuccess) {
+                return@runTest
+            }
+
+            val uploads = preparer.prepare(scriptsSettings(scripts))
+            val entries = extract(assertNotNull(uploads.scriptsTarGzB64))
+
+            assertEquals(setOf("./main.lic", "./keep.bak"), entries.keys)
         }
 
     private fun scriptsSettings(path: Path) =
