@@ -6,6 +6,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
+import java.nio.ByteBuffer
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
@@ -13,7 +14,9 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.nio.file.SecureDirectoryStream
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributeView
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.Base64
 
@@ -25,6 +28,11 @@ import java.util.Base64
  * bytes or symlinks, and must name a `.log`, `.xml` or `.gz` file. Accepted chunks are appended
  * byte-for-byte on [ioDispatcher], creating parent directories as needed. Native Warlock logging
  * is unrelated and untouched.
+ *
+ * Containment is anchored to verified directory handles ([SecureDirectoryStream]) while walking
+ * the parent chain and opening the target, so replacing an ancestor directory with a symlink after
+ * validation cannot redirect an append outside the root. On a filesystem that cannot provide
+ * secure directory handles the write fails safely instead of falling back to a racy path.
  */
 class LichVmLogFileWriter(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -44,6 +52,9 @@ class LichVmLogFileWriter(
         dataB64: String,
     ): LichVmLogFileResult {
         if (logsDir.isBlank()) return LichVmLogFileResult.Skipped
+        if (URI_SCHEME.containsMatchIn(logsDir)) {
+            return LichVmLogFileResult.Rejected("the configured Lich logs directory must be a local filesystem folder")
+        }
 
         validateRelativePath(path)?.let { message ->
             return LichVmLogFileResult.Rejected(message)
@@ -131,56 +142,13 @@ class LichVmLogFileWriter(
                 return LichVmLogFileResult.Rejected("the configured Lich logs directory is not a directory")
             }
 
-            var directory = canonicalRoot
-            for (name in parentNames) {
-                directory = directory.resolve(name)
-                var attributes = attributesOrNull(directory)
-                if (attributes == null) {
-                    try {
-                        Files.createDirectory(directory)
-                    } catch (_: FileAlreadyExistsException) {
-                        // Another process created it between the check and the create.
-                    }
-                    attributes = attributesOrNull(directory)
-                }
-                if (attributes == null) {
-                    return LichVmLogFileResult.Failed("could not create the local Lich log directory")
-                }
-                if (attributes.isSymbolicLink) {
-                    return LichVmLogFileResult.Rejected("the log file path contains a symlink")
-                }
-                if (!attributes.isDirectory) {
-                    return LichVmLogFileResult.Rejected("the log file path parent is not a directory")
-                }
+            val rootHandle = openVerifiedDirectory(canonicalRoot)
+            if (rootHandle == null) {
+                return LichVmLogFileResult.Failed(UNSUPPORTED_FILESYSTEM_MESSAGE)
             }
-
-            val canonicalParent = directory.toRealPath()
-            if (!canonicalParent.startsWith(canonicalRoot)) {
-                return LichVmLogFileResult.Rejected("the log file path resolves outside the Lich logs directory")
+            rootHandle.use { handle ->
+                appendInDirectory(handle, canonicalRoot, parentNames, fileName, bytes)
             }
-            val target = canonicalParent.resolve(fileName).normalize()
-            if (!target.startsWith(canonicalRoot) || target == canonicalRoot) {
-                return LichVmLogFileResult.Rejected("the log file path resolves outside the Lich logs directory")
-            }
-
-            val targetAttributes = attributesOrNull(target)
-            if (targetAttributes != null) {
-                if (targetAttributes.isSymbolicLink) {
-                    return LichVmLogFileResult.Rejected("the log file target must not be a symlink")
-                }
-                if (!targetAttributes.isRegularFile) {
-                    return LichVmLogFileResult.Rejected("the log file target is not a regular file")
-                }
-            }
-
-            Files.write(
-                target,
-                bytes,
-                StandardOpenOption.CREATE,
-                StandardOpenOption.APPEND,
-                NOFOLLOW_LINKS,
-            )
-            LichVmLogFileResult.Written
         } catch (_: InvalidPathException) {
             LichVmLogFileResult.Rejected("the log file path is invalid")
         } catch (_: IOException) {
@@ -188,9 +156,165 @@ class LichVmLogFileWriter(
         } catch (_: SecurityException) {
             LichVmLogFileResult.Failed("permission denied while writing the local Lich log file")
         } catch (_: UnsupportedOperationException) {
-            LichVmLogFileResult.Failed("local filesystem cannot safely append the Lich log file")
+            LichVmLogFileResult.Failed(UNSUPPORTED_FILESYSTEM_MESSAGE)
         }
     }
+
+    /**
+     * Opens [directory] as a [SecureDirectoryStream] by walking from the filesystem root with
+     * handle-relative, no-follow steps. This anchors every ancestor, not just the final component.
+     * Returns null when the provider cannot give handle-relative operations.
+     */
+    private fun openVerifiedDirectory(directory: Path): SecureDirectoryStream<Path>? {
+        val rootPath = directory.root ?: return null
+        val names = rootPath.relativize(directory).map { it.toString() }.filter { it.isNotEmpty() }
+        var handle = openSecureDirectory(rootPath) ?: return null
+        try {
+            for (name in names) {
+                val next = handle.newDirectoryStream(Paths.get(name), NOFOLLOW_LINKS)
+                try {
+                    handle.close()
+                } catch (e: IOException) {
+                    try {
+                        next.close()
+                    } catch (_: IOException) {
+                    }
+                    throw e
+                }
+                handle = next
+            }
+            return handle
+        } catch (e: Throwable) {
+            try {
+                handle.close()
+            } catch (_: IOException) {
+            }
+            throw e
+        }
+    }
+
+    private fun openSecureDirectory(directory: Path): SecureDirectoryStream<Path>? {
+        val stream = Files.newDirectoryStream(directory)
+        val secure = stream as? SecureDirectoryStream<Path>
+        if (secure == null) stream.close()
+        return secure
+    }
+
+    private fun appendInDirectory(
+        directory: SecureDirectoryStream<Path>,
+        directoryPath: Path,
+        parentNames: List<String>,
+        fileName: String,
+        bytes: ByteArray,
+    ): LichVmLogFileResult {
+        if (parentNames.isEmpty()) {
+            return appendFile(directory, fileName, bytes)
+        }
+        val name = parentNames.first()
+        val remaining = parentNames.drop(1)
+        val childPath = directoryPath.resolve(name)
+
+        val existing = attributesIn(directory, name)
+        if (existing != null) {
+            if (existing.isSymbolicLink) {
+                return LichVmLogFileResult.Rejected("the log file path contains a symlink")
+            }
+            if (!existing.isDirectory) {
+                return LichVmLogFileResult.Rejected("the log file path parent is not a directory")
+            }
+        } else {
+            // SecureDirectoryStream has no directory-creation call relative to a handle. Create
+            // through the path, then verify through the pinned parent handle that the new
+            // directory is the one we actually opened; a raced creation fails this check.
+            try {
+                Files.createDirectory(childPath)
+            } catch (_: FileAlreadyExistsException) {
+                // Another process created it; the handle-relative checks below validate it.
+            } catch (_: IOException) {
+                return LichVmLogFileResult.Failed("could not create the local Lich log directory")
+            }
+            val created = attributesIn(directory, name)
+            if (created == null) {
+                return LichVmLogFileResult.Failed("could not create the local Lich log directory")
+            }
+            if (created.isSymbolicLink) {
+                return LichVmLogFileResult.Rejected("the log file path contains a symlink")
+            }
+            if (!created.isDirectory) {
+                return LichVmLogFileResult.Rejected("the log file path parent is not a directory")
+            }
+        }
+
+        val child =
+            try {
+                directory.newDirectoryStream(Paths.get(name), NOFOLLOW_LINKS)
+            } catch (_: NoSuchFileException) {
+                return LichVmLogFileResult.Failed("could not open the local Lich log directory")
+            } catch (_: IOException) {
+                return LichVmLogFileResult.Failed("could not open the local Lich log directory")
+            }
+        child.use { childHandle ->
+            return appendInDirectory(childHandle, childPath, remaining, fileName, bytes)
+        }
+    }
+
+    private fun appendFile(
+        directory: SecureDirectoryStream<Path>,
+        fileName: String,
+        bytes: ByteArray,
+    ): LichVmLogFileResult {
+        val existing = attributesIn(directory, fileName)
+        if (existing != null) {
+            if (existing.isSymbolicLink) {
+                return LichVmLogFileResult.Rejected("the log file target must not be a symlink")
+            }
+            if (!existing.isRegularFile) {
+                return LichVmLogFileResult.Rejected("the log file target is not a regular file")
+            }
+        }
+
+        val channel =
+            try {
+                directory.newByteChannel(
+                    Paths.get(fileName),
+                    setOf(
+                        StandardOpenOption.CREATE,
+                        StandardOpenOption.WRITE,
+                        StandardOpenOption.APPEND,
+                        NOFOLLOW_LINKS,
+                    ),
+                )
+            } catch (_: IOException) {
+                return LichVmLogFileResult.Failed("could not open the local Lich log file")
+            }
+        try {
+            val buffer = ByteBuffer.wrap(bytes)
+            while (buffer.hasRemaining()) {
+                val written = channel.write(buffer)
+                if (written <= 0) {
+                    return LichVmLogFileResult.Failed("could not write the local Lich log file")
+                }
+            }
+        } finally {
+            try {
+                channel.close()
+            } catch (_: IOException) {
+            }
+        }
+        return LichVmLogFileResult.Written
+    }
+
+    private fun attributesIn(
+        directory: SecureDirectoryStream<Path>,
+        name: String,
+    ): BasicFileAttributes? =
+        try {
+            directory
+                .getFileAttributeView(Paths.get(name), BasicFileAttributeView::class.java, NOFOLLOW_LINKS)
+                ?.readAttributes()
+        } catch (_: NoSuchFileException) {
+            null
+        }
 
     private fun attributesOrNull(path: Path): BasicFileAttributes? =
         try {
@@ -211,6 +335,9 @@ class LichVmLogFileWriter(
 
     companion object {
         private val ALLOWED_EXTENSIONS = listOf(".log", ".xml", ".gz")
+        private val URI_SCHEME = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://")
+        private const val UNSUPPORTED_FILESYSTEM_MESSAGE =
+            "the local filesystem cannot safely anchor the Lich log file write"
         private const val TOO_LARGE_MESSAGE = "the log chunk exceeds the 256 KiB limit"
         private val MAX_BASE64_LENGTH: Int =
             ((LichVmLogFileLimits.MAX_CHUNK_BYTES + 2) / 3) * 4

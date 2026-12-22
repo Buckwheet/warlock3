@@ -155,6 +155,19 @@ class LichVmSettingsTest {
     }
 
     @Test
+    fun validateSettingsRejectsSchemeUrisForLocalLogsDirectory() {
+        val result =
+            validateLichVmSettings(
+                LichVmSettings(
+                    baseUrl = "https://lich.example.com",
+                    controlToken = "token",
+                    lichLogsDir = "content://com.android.externalstorage.documents/tree/primary%3ALich",
+                ),
+            )
+        assertTrue(result.isFailure)
+    }
+
+    @Test
     fun validateSettingsAllowsClearingBothValues() {
         val validated = validateLichVmSettings(LichVmSettings()).getOrThrow()
         assertEquals("", validated.baseUrl)

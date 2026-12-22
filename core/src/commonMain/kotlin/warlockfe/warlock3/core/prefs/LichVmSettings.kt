@@ -112,6 +112,14 @@ fun validateLichVmSettings(settings: LichVmSettings): Result<LichVmSettings> {
         } else {
             normalizeLichVmBaseUrl(rawUrl).getOrElse { return Result.failure(it) }
         }
+    val rawLogsDir = settings.lichLogsDir.trim()
+    if (rawLogsDir.isNotEmpty() && URL_SCHEME.containsMatchIn(rawLogsDir)) {
+        // A platform tree/scheme URI (such as Android's content:// picker result) cannot be used
+        // as a filesystem path by the local log writer.
+        return Result.failure(
+            IllegalArgumentException("Enter a local filesystem folder for Lich logs."),
+        )
+    }
     return Result.success(
         LichVmSettings(
             baseUrl = normalizedUrl,
@@ -121,7 +129,7 @@ fun validateLichVmSettings(settings: LichVmSettings): Result<LichVmSettings> {
             scriptsDirectoryOverride = settings.scriptsDirectoryOverride?.trim()?.ifBlank { null },
             databasePathOverride = settings.databasePathOverride?.trim()?.ifBlank { null },
             syncBackDb3 = settings.syncBackDb3,
-            lichLogsDir = settings.lichLogsDir.trim(),
+            lichLogsDir = rawLogsDir,
         ),
     )
 }

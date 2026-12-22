@@ -202,6 +202,61 @@ class LichVmSocketTest {
     }
 
     @Test
+    fun pendingLogFileWriteDoesNotBlockStoppedAcknowledgement() {
+        val writeStarted = CompletableDeferred<Unit>()
+        val releaseWrite = CompletableDeferred<Unit>()
+        val stoppedOutcome = CompletableDeferred<LichVmStopResult>()
+
+        withAgent(
+            handler = {
+                incoming.receive()
+                send(Frame.Text("""{"type":"started","request_id":"request-1"}"""))
+                send(
+                    Frame.Text(
+                        """{"type":"log_file","character":0,"path":"GS3-Aether/2026/12/a.xml","data_b64":"aGVsbG8="}""",
+                    ),
+                )
+                val stop = assertIs<Frame.Text>(incoming.receive())
+                val stopJson = Json.parseToJsonElement(stop.readText()).jsonObject
+                assertEquals("stop", stopJson.getValue("type").jsonPrimitive.content)
+                val stopRequestId = stopJson.getValue("request_id").jsonPrimitive.content
+                send(Frame.Text("""{"type":"stopped","request_id":"$stopRequestId"}"""))
+                for (frame in incoming) {
+                    // Wait for the client to close after capturing the acknowledgement.
+                }
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val socket =
+                    connect(
+                        client = client,
+                        scope = scope,
+                        wsUrl = wsUrl,
+                        onLogFile = {
+                            writeStarted.complete(Unit)
+                            releaseWrite.await()
+                        },
+                        onStopped = { stoppedOutcome.complete(it) },
+                        stopAckTimeoutMillis = AWAIT_TIMEOUT_MILLIS,
+                    )
+                try {
+                    withTimeout(AWAIT_TIMEOUT_MILLIS) { writeStarted.await() }
+                    socket.close()
+                    val outcome =
+                        assertIs<LichVmStopResult.Stopped>(
+                            withTimeout(AWAIT_TIMEOUT_MILLIS) { stoppedOutcome.await() },
+                        )
+                    assertEquals("request-1", outcome.requestId)
+                    assertTrue(outcome.cleanShutdown)
+                } finally {
+                    releaseWrite.complete(Unit)
+                    socket.close()
+                }
+            }
+        }
+    }
+
+    @Test
     fun startupErrorSurfacesAgentMessage() {
         withAgent(
             handler = {

@@ -116,6 +116,7 @@ class LichVmSocket private constructor(
     private val stopDeliveryDone = CompletableDeferred<Unit>()
     private val pendingStopPayload = AtomicReference<String?>(null)
     private val gameFrames = Channel<GameChunk>(capacity = 1)
+    private val logFiles = Channel<LichVmControl.LogFile>(capacity = LOG_FILE_QUEUE_CAPACITY)
     private val writeMutex = Mutex()
     private val cleanupClaimed = AtomicBoolean(false)
     private val channelFinalized = AtomicBoolean(false)
@@ -126,6 +127,9 @@ class LichVmSocket private constructor(
 
     @Volatile
     private var gameWriter: Job? = null
+
+    @Volatile
+    private var logWriter: Job? = null
 
     @Volatile
     private var startupSucceeded = false
@@ -279,9 +283,11 @@ class LichVmSocket private constructor(
             try {
                 val readerJob = reader
                 val writerJob = gameWriter
+                val logWriterJob = logWriter
                 if (cancelReader) {
                     readerJob?.cancel()
                     writerJob?.cancel()
+                    logWriterJob?.cancel()
                 }
                 val readerStopped =
                     when {
@@ -322,6 +328,21 @@ class LichVmSocket private constructor(
                     // flush the same buffer that write buffer mutates; cancel() only flips the
                     // channel's closed state.
                     abortGameStream()
+                }
+                if (logWriterJob != null) {
+                    // A stalled disk write must not hold the connection open indefinitely; the
+                    // stop acknowledgement and game stream teardown never wait on log file I/O.
+                    // A peer exit lets the closed queue drain briefly before cancelling.
+                    val drained =
+                        if (cancelReader) {
+                            false
+                        } else {
+                            withTimeoutOrNull(CLOSE_TIMEOUT_MS) { logWriterJob.join() } != null
+                        }
+                    if (!drained) {
+                        logWriterJob.cancel()
+                        withTimeoutOrNull(CLOSE_TIMEOUT_MS) { logWriterJob.join() }
+                    }
                 }
                 try {
                     withTimeoutOrNull(CLOSE_TIMEOUT_MS) {
@@ -407,6 +428,7 @@ class LichVmSocket private constructor(
             }
             // No more game frames will be produced; the writer drains what was queued first.
             gameFrames.close()
+            logFiles.close()
             cleanup(cancelReader = false, fromReader = true, failure = failure)
             if (abnormal && startupSucceeded) {
                 deliverStopOutcome(LichVmStopResult.Disconnected)
@@ -465,6 +487,19 @@ class LichVmSocket private constructor(
         val accepted: CompletableDeferred<Unit>,
     )
 
+    private suspend fun writeLogFiles() {
+        for (logFile in logFiles) {
+            try {
+                onLogFile(logFile)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // A local log-file failure must not take the game connection down with it.
+                logger.w(e) { "Lich MicroVM log file callback failed" }
+            }
+        }
+    }
+
     private suspend fun handleControl(text: String): Boolean {
         val control =
             try {
@@ -516,13 +551,14 @@ class LichVmSocket private constructor(
             }
 
             is LichVmControl.LogFile -> {
-                try {
-                    onLogFile(control)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    // A local log-file failure must not take the game connection down with it.
-                    logger.w(e) { "Lich MicroVM log file callback failed" }
+                // Never wait for disk I/O on the WebSocket reader: a stalled write would block
+                // later game frames and the `stopped` acknowledgement. A bounded queue keeps
+                // chunk order while shedding chunks instead of blocking the connection.
+                if (!locallyClosed.isCompleted) {
+                    val queued = logFiles.trySend(control)
+                    if (queued.isFailure && !queued.isClosed) {
+                        logger.w { "Lich MicroVM log file queue is full; dropping a chunk" }
+                    }
                 }
             }
 
@@ -569,6 +605,7 @@ class LichVmSocket private constructor(
 
         private const val START_TIMEOUT_MS = 30_000L
         private const val CLOSE_TIMEOUT_MS = 2_000L
+        private const val LOG_FILE_QUEUE_CAPACITY = 32
         private const val STOP_SEND_TIMEOUT_MS = 2_000L
         private const val STOP_ACK_TIMEOUT_MS = 10_000L
 
@@ -686,6 +723,10 @@ class LichVmSocket private constructor(
                         created.gameWriter =
                             attemptScope.launch {
                                 created.writeGameFrames()
+                            }
+                        created.logWriter =
+                            attemptScope.launch {
+                                created.writeLogFiles()
                             }
 
                         logger.d {

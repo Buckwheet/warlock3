@@ -51,6 +51,7 @@ import warlockfe.warlock3.compose.generated.resources.Res
 import warlockfe.warlock3.compose.generated.resources.delete
 import warlockfe.warlock3.compose.generated.resources.error_filled
 import warlockfe.warlock3.compose.util.createPlatformDialogSettings
+import warlockfe.warlock3.compose.util.directoryPickerReturnsFilesystemPath
 import warlockfe.warlock3.core.client.GameCharacter
 import warlockfe.warlock3.core.prefs.ThemeSetting
 import warlockfe.warlock3.core.prefs.config.GLOBAL_CHARACTER_ID
@@ -424,6 +425,7 @@ fun GeneralSettingsView(
 
             Spacer(Modifier.height(16.dp))
 
+            val canBrowseLogsDirectory = directoryPickerReturnsFilesystemPath()
             val lichVmLogsDirectoryLauncher =
                 rememberDirectoryPickerLauncher(
                     dialogSettings = FileKitDialogSettings.createPlatformDialogSettings("Choose local Lich logs directory"),
@@ -433,8 +435,11 @@ fun GeneralSettingsView(
                             .takeIf { it.isNotBlank() }
                             ?.let { PlatformFile(it) },
                 ) { directory ->
-                    if (directory != null) {
-                        viewModel.updateLichVmLogsDirectory(directory.absolutePath())
+                    // Only filesystem paths can be written by the local log writer; ignore a
+                    // provider URI if a picker ever returns one.
+                    val path = directory?.absolutePath()
+                    if (path != null && !path.startsWith("content://", ignoreCase = true)) {
+                        viewModel.updateLichVmLogsDirectory(path)
                     }
                 }
             LichVmSettingsSection(
@@ -445,7 +450,12 @@ fun GeneralSettingsView(
                 saving = viewModel.lichVmSaving,
                 onSave = viewModel::saveLichVmSettings,
                 logsDirectoryState = viewModel.lichVmLogsDirectoryState,
-                onChooseLogsDirectory = { lichVmLogsDirectoryLauncher.launch() },
+                onChooseLogsDirectory =
+                    if (canBrowseLogsDirectory) {
+                        { lichVmLogsDirectoryLauncher.launch() }
+                    } else {
+                        null
+                    },
             )
         }
     }
