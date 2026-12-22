@@ -1,6 +1,8 @@
 package warlockfe.warlock3.compose.ui.game
 
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import warlockfe.warlock3.compose.AppContainer
 import warlockfe.warlock3.compose.GameConnectResult
@@ -54,6 +56,7 @@ class GameViewModelFactory(
             return false
         }
         var shown = false
+        var discarded = false
         try {
             val reconnect: (suspend () -> Unit)? =
                 connection.reconnect?.let { redial ->
@@ -80,14 +83,17 @@ class GameViewModelFactory(
                 }
                 // Once the client is reading, the game goes on screen even if we are cancelled now:
                 // showing it clears the dashboard's view model, which is what cancels most callers.
+                // But a caller cancelled before this commit must not publish the game: the attempt
+                // must see the cancellation so it can clean up what it still owns. Ownership goes
+                // only when the screen accepted the game; a closing tab discarded it itself.
+                val caller = currentCoroutineContext()
                 withContext(NonCancellable) {
-                    if (!gameState.closing) {
-                        gameState.setScreen(GameScreen.ConnectedGameState(viewModel))
-                        shown = true
-                    }
+                    caller.ensureActive()
+                    shown = gameState.setScreen(GameScreen.ConnectedGameState(viewModel))
+                    discarded = !shown
                 }
             } finally {
-                if (!shown) viewModel.discard()
+                if (!shown && !discarded) viewModel.discard()
             }
             return shown
         } finally {

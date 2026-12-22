@@ -97,7 +97,9 @@ class GameState(
     /** This window's SGE settings, including any overrides forwarded with its launch. */
     var sgeSettings: SgeSettings? = null
 
-    suspend fun setScreen(screen: GameScreen) {
+    /** Shows [screen]; false when the tab is closing, in which case a game is discarded here. */
+    suspend fun setScreen(screen: GameScreen): Boolean {
+        var shown = false
         withContext(Dispatchers.Main.immediate) {
             if (closing) {
                 // Closed while this login was finishing: nothing will show it, so drop it here.
@@ -113,7 +115,9 @@ class GameState(
                 beginRetire()
                 oldModel.onRetired { endRetire() }
             }
+            shown = true
         }
+        return shown
     }
 
     /** Shows the error screen with [message]; leaving it goes back to [returnTo]. */

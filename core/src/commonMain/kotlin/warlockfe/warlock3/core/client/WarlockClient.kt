@@ -91,6 +91,12 @@ interface WarlockClient {
 
     suspend fun debug(message: String)
 
+    // A line the client writes to the debug stream, kept in its bounded history even while no
+    // window shows it (agent startup logs, for a Debug window opened later).
+    suspend fun appendDebug(message: String) {
+        getStream("debug").appendLine(StyledString(message))
+    }
+
     suspend fun scriptDebug(message: String)
 
     suspend fun getStream(name: String): TextStream

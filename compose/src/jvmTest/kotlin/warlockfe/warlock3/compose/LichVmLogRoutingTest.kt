@@ -13,6 +13,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -24,6 +25,9 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
+import warlockfe.warlock3.compose.ui.window.ComposeTextStream
+import warlockfe.warlock3.compose.ui.window.StreamLine
+import warlockfe.warlock3.compose.ui.window.StreamTextLine
 import warlockfe.warlock3.core.client.ClientPromptEvent
 import warlockfe.warlock3.core.client.WarlockClient
 import java.nio.file.Files
@@ -55,7 +59,7 @@ class LichVmLogRoutingTest {
     }
 
     @Test
-    fun productionWiringDeliversLogsToDebugWithoutParsingThemAsGameXml() =
+    fun productionWiringDeliversLogsToDebugHistoryForAWindowOpenedLater() =
         runBlocking {
             Dispatchers.setMain(Dispatchers.Unconfined)
             val clientFrames = CopyOnWriteArrayList<String>()
@@ -78,7 +82,6 @@ class LichVmLogRoutingTest {
                         .port
                 val gameState = GameState(startupConnection = null)
                 val agentLogs = Collections.synchronizedList(mutableListOf<String>())
-                val debugLines = Collections.synchronizedList(mutableListOf<String>())
                 val promptEvents = CopyOnWriteArrayList<ClientPromptEvent>()
                 val agent =
                     LichVmSocketAgent(
@@ -102,10 +105,12 @@ class LichVmLogRoutingTest {
                         sal = listOf("GAME=GS3", "KEY=fake-sge-key"),
                     ),
                 )
+                var gameClient: WarlockClient? = null
                 val realStarter = container.gameViewModelFactory.starter(gameState)
                 val starter =
                     GameStarter { connection ->
-                        collectGameOutput(container, connection.client, debugLines, promptEvents)
+                        gameClient = connection.client
+                        collectPromptOutput(container, connection.client, promptEvents)
                         realStarter.start(connection)
                     }
                 val handle =
@@ -118,23 +123,29 @@ class LichVmLogRoutingTest {
                     )
                 assertEquals(Unit, handle.value)
 
+                val debugStream = assertIs<ComposeTextStream>(gameClient!!.getStream("debug"))
+                // Nothing subscribed to the Debug stream during startup: the logs must sit in its
+                // bounded history for a Debug window opened after login.
                 withTimeout(10.seconds) {
                     while (
-                        !debugLines.contains("Starting Lich...") ||
-                        !debugLines.contains("""<prompt time="99999">&gt;</prompt>""") ||
-                        promptEvents.isEmpty()
+                        promptEvents.isEmpty() ||
+                        !debugStream.lines.value.texts().containsAll(
+                            listOf("Starting Lich...", """<prompt time="99999">&gt;</prompt>"""),
+                        )
                     ) {
                         delay(10)
                     }
                 }
+                // A subscriber attaching after startup reads the buffered agent logs.
+                val buffered = debugStream.lines.first().texts()
+                assertTrue("Starting Lich..." in buffered)
+                assertTrue("""<prompt time="99999">&gt;</prompt>""" in buffered)
                 // No key or frontend handshake reached the agent from the remote client.
                 delay(200)
                 assertTrue(clientFrames.isEmpty(), "remote client sent frames: $clientFrames")
                 assertEquals(listOf("Starting Lich...", """<prompt time="99999">&gt;</prompt>"""), agentLogs)
                 // Only the game-channel prompt was parsed; the XML-shaped log stayed a log line.
                 assertEquals(1, promptEvents.size)
-                assertTrue(debugLines.contains("""<prompt time="99999">&gt;</prompt>"""))
-                assertTrue(debugLines.contains("Starting Lich..."))
 
                 val game = assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel
                 game.close()
@@ -163,19 +174,17 @@ class LichVmLogRoutingTest {
         }
     }
 
-    private fun collectGameOutput(
+    private fun collectPromptOutput(
         container: AppContainer,
         client: WarlockClient,
-        debugLines: MutableList<String>,
         promptEvents: MutableList<ClientPromptEvent>,
     ) {
-        container.externalScope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
-            client.streamLines("debug").collect { line -> debugLines += line.text }
-        }
         container.externalScope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
             client.eventFlow.collect { event ->
                 if (event is ClientPromptEvent) promptEvents += event
             }
         }
     }
+
+    private fun List<StreamLine>.texts(): List<String?> = map { (it as? StreamTextLine)?.text?.text }
 }

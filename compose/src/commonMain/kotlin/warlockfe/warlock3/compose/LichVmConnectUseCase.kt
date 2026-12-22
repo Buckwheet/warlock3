@@ -371,7 +371,7 @@ internal class LichVmSessionApiAdapter(
 internal interface LichVmAgentTransport {
     val socket: WarlockSocket
 
-    /** Routes the agent's sanitized log lines, including any buffered before startup, to [client]. */
+    /** Appends the agent's sanitized log lines, including any buffered before startup, to [client]'s debug stream. */
     fun attachDebugOutput(client: WarlockClient)
 }
 
@@ -408,7 +408,7 @@ internal class LichVmSocketAgent(
                     try {
                         bufferedLogs.consumeEach { line ->
                             try {
-                                client.debug(line)
+                                client.appendDebug(line)
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (_: Exception) {

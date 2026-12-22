@@ -176,6 +176,49 @@ class LichVmOwnershipTest {
         }
 
     @Test
+    fun cancellationBeforePublicationRefusesTheGameAndCleansUpTheSession() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val container = testAppContainer(dir, StandardTestDispatcher(testScheduler))
+            val gameState = GameState(startupConnection = null)
+            val api = RecordingApi()
+            val agent = TransportAgent()
+            val realStarter = container.gameViewModelFactory.starter(gameState)
+            val wrappedStarter =
+                GameStarter { connection ->
+                    // The connecting job is already cancelled when the real starter commits the
+                    // screen: it must refuse publication and let the attempt delete the session.
+                    currentCoroutineContext().job.cancel()
+                    realStarter.start(connection)
+                }
+            val lichVm =
+                LichVmConnectUseCase(
+                    api = api,
+                    authenticate = { _, _, _ -> listOf("GAME=GS3", "KEY=fake-key") },
+                    createAgent = { agent },
+                    createGame = { agent, reconnect, starter ->
+                        createLichVmGameHandle(
+                            agent = agent,
+                            reconnect = reconnect,
+                            starter = starter,
+                            warlockClientFactory = container.warlockClientFactory,
+                            windowRegistryFactory = container.windowRegistryFactory,
+                        )
+                    },
+                )
+
+            val attempt = async { lichVm(settings(), connection(), "pw", wrappedStarter) }
+            advanceUntilIdle()
+            attempt.join()
+
+            assertTrue(attempt.isCancelled)
+            assertEquals(GameScreen.Dashboard, gameState.screen)
+            assertEquals(listOf("session-1"), api.deleted)
+            assertTrue(agent.closed)
+            assertTrue(agent.socketClosed())
+        }
+
+    @Test
     fun starterRefusalOnClosingTabCleansUpSessionAndAgent() =
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))
