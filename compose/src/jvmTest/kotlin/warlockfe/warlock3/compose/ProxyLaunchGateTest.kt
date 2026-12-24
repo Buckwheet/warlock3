@@ -14,15 +14,17 @@ class ProxyLaunchGateTest {
         runTest {
             val gate = ProxyLaunchGate()
             val events = mutableListOf<String>()
-            val first = launch(start = CoroutineStart.UNDISPATCHED) {
-                gate.run(true) {
-                    events += "first"
-                    awaitCancellation()
+            val first =
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    gate.run(true) {
+                        events += "first"
+                        awaitCancellation()
+                    }
                 }
-            }
-            val second = launch(start = CoroutineStart.UNDISPATCHED) {
-                gate.run(true) { events += "second" }
-            }
+            val second =
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    gate.run(true) { events += "second" }
+                }
             gate.run(false) { events += "direct" }
             assertEquals(listOf("first", "direct"), events)
             first.cancelAndJoin()

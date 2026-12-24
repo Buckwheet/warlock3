@@ -331,6 +331,8 @@ internal fun nextProxyRetryDelayMs(attempt: Int): Long =
 internal class ProxyLaunchGate {
     private val mutex = Mutex()
 
-    suspend fun <T> run(launching: Boolean, action: suspend () -> T): T =
-        if (launching) mutex.withLock { action() } else action()
+    suspend fun <T> run(
+        launching: Boolean,
+        action: suspend () -> T,
+    ): T = if (launching) mutex.withLock { action() } else action()
 }
