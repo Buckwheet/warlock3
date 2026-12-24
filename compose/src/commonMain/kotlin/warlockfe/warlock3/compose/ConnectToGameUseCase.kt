@@ -4,6 +4,8 @@ import co.touchlab.kermit.Logger
 import io.ktor.network.selector.SelectorManager
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import warlockfe.warlock3.compose.ui.window.WindowRegistryFactory
 import warlockfe.warlock3.core.client.WarlockClientFactory
@@ -38,6 +40,17 @@ class ConnectToGameUseCase(
      * and hands it to [starter]. With a proxy that is still starting up, keeps trying for a while.
      */
     suspend operator fun invoke(
+        credentials: SimuGameCredentials,
+        proxySettings: ConnectionProxySettings,
+        starter: GameStarter,
+    ): GameConnectResult =
+        proxyLaunchGate.run(proxySettings.enabled && proxySettings.launchCommand != null) {
+            connect(credentials, proxySettings, starter)
+        }
+
+    private val proxyLaunchGate = ProxyLaunchGate()
+
+    private suspend fun connect(
         credentials: SimuGameCredentials,
         proxySettings: ConnectionProxySettings,
         starter: GameStarter,
@@ -312,3 +325,14 @@ internal fun nextProxyRetryDelayMs(attempt: Int): Long =
         attempt == 3 -> 400L
         else -> 500L
     }
+
+// Lich accepts one client on a shared local port. Keep process creation and the
+// socket handoff together so a sibling tab cannot claim this launch's listener.
+internal class ProxyLaunchGate {
+    private val mutex = Mutex()
+
+    suspend fun <T> run(
+        launching: Boolean,
+        action: suspend () -> T,
+    ): T = if (launching) mutex.withLock { action() } else action()
+}
