@@ -10,6 +10,10 @@ Pre-built desktop packages for Windows, macOS (Apple Silicon and Intel), and Lin
 
 Installed copies update themselves automatically against published releases. The Android and iOS versions are still a WIP and haven't had any official releases.
 
+## Documentation
+
+- [Telemetry and bug reporting](docs/telemetry.md) — What Warlock sends when you opt in, what is never sent, example scrubbed payloads, and how to preview, inspect, delete, or disable it.
+
 ## Contributing
 
 Bug reports and pull requests are welcome.
