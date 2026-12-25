@@ -198,6 +198,65 @@ class PostHogTelemetryClientTest {
         }
 
     @Test
+    fun `session health includes finite CPU fields and omits missing or non-finite ones`() =
+        withDir { dir ->
+            val prefs = TelemetryPreferences(performanceMetrics = true)
+            val cpuKeys = listOf("process_cpu_pct", "ui_thread_cpu_pct", "gc_thread_cpu_pct", "network_thread_cpu_pct")
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs }, "9.9.9")
+            c.recordSessionHealth(
+                60.0,
+                16.0,
+                100,
+                256,
+                5,
+                1,
+                2,
+                processCpuPct = 12.5,
+                uiThreadCpuPct = 3.25,
+                gcThreadCpuPct = 1.75,
+                networkThreadCpuPct = 0.5,
+            )
+            val props = payload(c.previewNextPayload()).props()
+            assertEquals(listOf("12.5", "3.25", "1.75", "0.5"), cpuKeys.map { props.getValue(it).jsonPrimitive.content })
+
+            val omitted =
+                PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "omitted")), { prefs }, "9.9.9")
+                    .also {
+                        it.recordSessionHealth(
+                            60.0,
+                            16.0,
+                            100,
+                            256,
+                            5,
+                            1,
+                            2,
+                            processCpuPct = null,
+                            uiThreadCpuPct = Double.NaN,
+                            gcThreadCpuPct = Double.POSITIVE_INFINITY,
+                            networkThreadCpuPct = null,
+                        )
+                    }
+            val omittedProps = payload(omitted.previewNextPayload()).props()
+            cpuKeys.forEach { assertFalse(omittedProps.containsKey(it), "expected $it to be omitted") }
+
+            val off = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "off")), { TelemetryPreferences() }, "9.9.9")
+            off.recordSessionHealth(
+                60.0,
+                16.0,
+                100,
+                256,
+                5,
+                1,
+                2,
+                processCpuPct = 12.5,
+                uiThreadCpuPct = 3.25,
+                gcThreadCpuPct = 1.75,
+                networkThreadCpuPct = 0.5,
+            )
+            assertEquals(emptyList(), payload(off.previewNextPayload()).events())
+        }
+
+    @Test
     fun `events are anonymous scrubbed and preference gated`() =
         withDir { dir ->
             val off = client(dir)

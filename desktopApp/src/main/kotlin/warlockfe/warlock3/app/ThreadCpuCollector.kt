@@ -51,6 +51,105 @@ internal fun jdkThreadCpuSource(): ThreadCpuSource? {
     }
 }
 
+internal enum class ThreadCpuGroup { UI, GC, NETWORK }
+
+// First matching pattern wins. GC includes HotSpot's GC/G1/Gang workers and the VM thread;
+// network covers the coroutine IO and HTTP client workers the sockets run on.
+internal fun threadCpuGroupOf(name: String?): ThreadCpuGroup? {
+    val n = name ?: return null
+    return when {
+        n == "main" || n.startsWith("AWT-") || n.startsWith("Skiko") -> ThreadCpuGroup.UI
+
+        n == "VM Thread" ||
+            n.startsWith("GC") ||
+            n.startsWith("G1 ") ||
+            n.startsWith("Gang worker") ||
+            n.startsWith("ZGC") ||
+            n.startsWith("Shenandoah") -> ThreadCpuGroup.GC
+
+        n.startsWith("DefaultDispatcher-worker") ||
+            n.startsWith("ktor-") ||
+            n.startsWith("HttpClient-") ||
+            n.startsWith("Selector") ||
+            n.startsWith("posthog-") -> ThreadCpuGroup.NETWORK
+
+        else -> null
+    }
+}
+
+/** Percent of one core spent by each group between two calls; a group with no live threads is null. */
+internal data class ThreadGroupCpuPct(
+    val uiPct: Double?,
+    val gcPct: Double?,
+    val networkPct: Double?,
+)
+
+internal class ThreadGroupCpu(
+    private val source: ThreadCpuSource? = runCatching { jdkThreadCpuSource() }.getOrNull(),
+    private val groupOf: (String?) -> ThreadCpuGroup? = ::threadCpuGroupOf,
+    private val now: () -> Long = System::nanoTime,
+) {
+    private val lastCpu = HashMap<Long, Long>()
+    private var lastNanos: Long? = null
+
+    init {
+        runCatching { source?.let(::prime) }
+    }
+
+    /** Restarts the interval at the current thread CPU totals, as when telemetry first turns on. */
+    @Synchronized
+    fun reset() {
+        runCatching { source?.let(::prime) }
+    }
+
+    @Synchronized
+    fun sample(): ThreadGroupCpuPct? =
+        runCatching {
+            val src = source ?: return@runCatching null
+            if (lastNanos == null) {
+                prime(src)
+                return@runCatching null
+            }
+            sampleLocked(src)
+        }.getOrNull()
+
+    private fun prime(src: ThreadCpuSource) {
+        val next = HashMap<Long, Long>()
+        for (id in src.threadIds()) {
+            val cpu = src.cpuNanos(id)
+            if (cpu >= 0) next[id] = cpu
+        }
+        lastCpu.clear()
+        lastCpu.putAll(next)
+        lastNanos = now()
+    }
+
+    private fun sampleLocked(src: ThreadCpuSource): ThreadGroupCpuPct? {
+        val previousNanos = lastNanos ?: return null
+        val currentNanos = now()
+        val elapsedNanos = currentNanos - previousNanos
+        if (elapsedNanos <= 0L) return null
+        val nextCpu = HashMap<Long, Long>()
+        val deltas = HashMap<ThreadCpuGroup, Long>()
+        val groups = HashSet<ThreadCpuGroup>()
+        for (id in src.threadIds()) {
+            val cpu = src.cpuNanos(id)
+            if (cpu < 0) continue
+            nextCpu[id] = cpu
+            val group = groupOf(src.name(id)) ?: continue
+            groups += group
+            val previous = lastCpu[id] ?: continue
+            deltas[group] = (deltas[group] ?: 0L) + (cpu - previous).coerceAtLeast(0L)
+        }
+        lastCpu.clear()
+        lastCpu.putAll(nextCpu)
+        lastNanos = currentNanos
+
+        fun pct(group: ThreadCpuGroup): Double? = if (group in groups) (deltas[group] ?: 0L) / elapsedNanos.toDouble() * 100.0 else null
+        return ThreadGroupCpuPct(pct(ThreadCpuGroup.UI), pct(ThreadCpuGroup.GC), pct(ThreadCpuGroup.NETWORK))
+    }
+}
+
 internal fun registerTopThreadCpu(
     registry: MetricRegistry,
     source: ThreadCpuSource? = jdkThreadCpuSource(),

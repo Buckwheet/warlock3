@@ -143,6 +143,7 @@ internal class PerformanceMonitor(
     private var interactionAttached: Boolean = true
     private var telemetryClient: PostHogTelemetryClient? = null
     private var performanceTelemetryClient: PostHogTelemetryClient? = null
+    private val threadGroupCpu = ThreadGroupCpu()
 
     init {
         StreamProfiling.enabled = initialEnabled
@@ -169,7 +170,10 @@ internal class PerformanceMonitor(
 
     internal fun setPerformanceTelemetry(client: PostHogTelemetryClient?) =
         synchronized(lock) {
-            if (client != null && performanceTelemetryClient == null) healthGcBaseline = readGcTotals()
+            if (client != null && performanceTelemetryClient == null) {
+                healthGcBaseline = readGcTotals()
+                threadGroupCpu.reset()
+            }
             performanceTelemetryClient = client
             val frameTiming = _state.value.enabled || client != null
             if (_state.value.frameTimingEnabled != frameTiming) _state.value = _state.value.copy(frameTimingEnabled = frameTiming)
@@ -310,7 +314,20 @@ internal class PerformanceMonitor(
             val state = _state.value
             val totals = readGcTotals()
             val delta = gcDelta(healthGcBaseline ?: totals, totals).also { healthGcBaseline = totals }
-            client.recordSessionHealth(state.fps, state.frameMaxMs, heap.used / MB, heap.max / MB, delta.timeMs, windowCount, tabCount)
+            val threadCpu = threadGroupCpu.sample()
+            client.recordSessionHealth(
+                state.fps,
+                state.frameMaxMs,
+                heap.used / MB,
+                heap.max / MB,
+                delta.timeMs,
+                windowCount,
+                tabCount,
+                processCpuPct = readProcessCpuPct(),
+                uiThreadCpuPct = threadCpu?.uiPct,
+                gcThreadCpuPct = threadCpu?.gcPct,
+                networkThreadCpuPct = threadCpu?.networkPct,
+            )
         }
     }
 

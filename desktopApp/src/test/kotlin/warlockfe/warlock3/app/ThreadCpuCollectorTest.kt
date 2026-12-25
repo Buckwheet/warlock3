@@ -125,4 +125,32 @@ class ThreadCpuCollectorTest {
         assertEquals(kotlinx.serialization.json.JsonPrimitive(false), registry.capabilitiesJson()["threadCpu"])
         assertEquals(JsonNull, registry.read()["threads.topCpu"])
     }
+
+    @Test
+    fun `group CPU percent is the group delta over elapsed time and absent groups stay null`() {
+        val cpu = mutableMapOf(1L to 100_000_000L, 2L to 50_000_000L, 3L to 10_000_000L)
+        val names = mapOf(1L to "AWT-EventQueue-0", 2L to "GC Thread#0", 3L to "unrelated-thread")
+        val source =
+            object : ThreadCpuSource {
+                override fun threadIds(): LongArray = longArrayOf(1, 2, 3)
+
+                override fun cpuNanos(id: Long): Long = cpu[id] ?: -1L
+
+                override fun name(id: Long): String? = names[id]
+            }
+        var nanos = 1_000_000_000L
+        val sampler = ThreadGroupCpu(source, now = { nanos })
+        nanos += 2_000_000_000L
+        cpu[1L] = 100_000_000L + 500_000_000L
+        cpu[2L] = 50_000_000L + 250_000_000L
+        val pct = sampler.sample()!!
+        assertEquals(25.0, pct.uiPct)
+        assertEquals(12.5, pct.gcPct)
+        assertEquals(null, pct.networkPct)
+    }
+
+    @Test
+    fun `group CPU is null without a thread CPU source`() {
+        assertEquals(null, ThreadGroupCpu(source = null).sample())
+    }
 }

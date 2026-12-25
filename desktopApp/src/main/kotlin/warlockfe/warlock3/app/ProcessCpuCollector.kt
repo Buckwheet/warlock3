@@ -8,6 +8,12 @@ internal fun cpuLoadOrNull(raw: Double): Double? = raw.takeIf { it >= 0.0 }
 internal fun readJdkProcessCpuLoad(): Double? =
     (ManagementFactory.getOperatingSystemMXBean() as? com.sun.management.OperatingSystemMXBean)?.let { cpuLoadOrNull(it.processCpuLoad) }
 
+/** Process CPU as a percentage of all cores (0..100), or null when the platform reports it unavailable. */
+internal fun readProcessCpuPct(read: () -> Double? = ::readJdkProcessCpuLoad): Double? =
+    runCatching { read()?.let(::cpuLoadPctOrNull) }.getOrNull()
+
+internal fun cpuLoadPctOrNull(raw: Double): Double? = cpuLoadOrNull(raw)?.takeIf { it.isFinite() }?.times(100.0)
+
 internal fun isJdkOperatingSystemBean(): Boolean = ManagementFactory.getOperatingSystemMXBean() is com.sun.management.OperatingSystemMXBean
 
 internal fun registerProcessCpu(
