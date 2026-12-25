@@ -13,6 +13,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
@@ -118,6 +119,77 @@ class PostHogTelemetryClientTest {
             }
         }
     }
+
+    @Test
+    fun `ui stall and session health are dropped unless performance metrics is on`() =
+        withDir { dir ->
+            val off = client(dir, TelemetryPreferences(interactionTiming = true, systemProfile = true))
+            off.recordUiStall(300.0, true, false, listOf("com.example.Frame.tick"))
+            off.recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2)
+            assertEquals(emptyList(), payload(off.previewNextPayload()).events())
+
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
+            val live =
+                PostHogTelemetryClient(
+                    TelemetryBatchRingBuffer(File(dir, "live")),
+                    { prefs.get() },
+                    "1.2.3",
+                    transport = { _, _ -> true },
+                )
+            live.recordUiStall(300.0, true, false, listOf("com.example.Frame.tick"))
+            live.recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2)
+            assertEquals(2, payload(live.previewNextPayload()).events().size)
+            prefs.set(TelemetryPreferences(performanceMetrics = true))
+            payload(live.previewNextPayload()).events().forEach { event ->
+                val props = event.getValue("properties").jsonObject
+                assertFalse(props.containsKey("os_name") || props.containsKey("renderer"))
+            }
+            prefs.set(TelemetryPreferences())
+            assertEquals(emptyList(), payload(live.previewNextPayload()).events())
+        }
+
+    @Test
+    fun `ui stall caps top frames at three and scrubs them`() =
+        withDir { dir ->
+            val c = client(dir, TelemetryPreferences(performanceMetrics = true))
+            c.recordUiStall(
+                gapMs = 350.0,
+                focusedBefore = true,
+                focusedAfter = null,
+                topFrames = listOf("C:\\Users\\alice\\Frame.kt", " -x", "com.example.Frame.tick", "com.example.Frame.extra"),
+            )
+            val event = payload(c.previewNextPayload()).events().single()
+            assertEquals("ui_stall", event.pr("event").content)
+            assertAnonymousBatch(listOf(event))
+            val props = event.getValue("properties").jsonObject
+            assertEquals("1.2.3", props.pr("app_release").content)
+            assertEquals(350.0, props.pr("gap_ms").content.toDouble())
+            assertEquals(JsonPrimitive(true), props["focused_before"])
+            assertEquals(JsonNull, props["focused_after"])
+            val frames = (props.getValue("top_frames") as JsonArray).map { it.jsonPrimitive.content }
+            assertEquals(listOf(FILTERED_TEXT, FILTERED_TEXT, "com.example.Frame.tick"), frames)
+            assertFalse(props.containsKey("os_name") || props.containsKey("renderer"))
+        }
+
+    @Test
+    fun `session health carries numeric fields and omits system profile when off`() =
+        withDir { dir ->
+            val c = client(dir, TelemetryPreferences(performanceMetrics = true), appRelease = "9.9.9")
+            c.recordSessionHealth(59.5, 16.7, 128, 512, 7, 2, 3)
+            val event = payload(c.previewNextPayload()).events().single()
+            assertEquals("session_health", event.pr("event").content)
+            assertAnonymousBatch(listOf(event))
+            val props = event.getValue("properties").jsonObject
+            assertEquals("9.9.9", props.pr("app_release").content)
+            assertEquals(59.5, props.pr("fps").content.toDouble())
+            assertEquals(16.7, props.pr("frame_max_ms").content.toDouble())
+            assertEquals(128L, props.pr("heap_used_mb").content.toLong())
+            assertEquals(512L, props.pr("heap_max_mb").content.toLong())
+            assertEquals(7L, props.pr("gc_delta_time_ms").content.toLong())
+            assertEquals(2, props.pr("window_count").content.toInt())
+            assertEquals(3, props.pr("tab_count").content.toInt())
+            assertFalse(props.containsKey("os_name") || props.containsKey("renderer"))
+        }
 
     @Test
     fun `events are anonymous scrubbed and preference gated`() =

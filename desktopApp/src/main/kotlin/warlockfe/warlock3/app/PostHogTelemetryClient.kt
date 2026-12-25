@@ -110,6 +110,58 @@ class PostHogTelemetryClient(
         enqueue("interaction_timing", properties)
     }
 
+    fun recordUiStall(
+        gapMs: Double,
+        focusedBefore: Boolean?,
+        focusedAfter: Boolean?,
+        topFrames: List<String>,
+    ) {
+        val prefs = preferences().also { if (!it.performanceMetrics) return }
+        val properties =
+            buildJsonObject {
+                put("\$process_person_profile", false)
+                put("app_release", appRelease)
+                put("gap_ms", gapMs.toTelemetryJson())
+                put("focused_before", focusedBefore)
+                put("focused_after", focusedAfter)
+                put("top_frames", JsonArray(topFrames.take(3).map { JsonPrimitive(it) }))
+                if (prefs.systemProfile) {
+                    put("os_name", System.getProperty("os.name")?.takeIf { it.isNotBlank() } ?: "unknown")
+                    put("renderer", System.getProperty("org.jetbrains.skiko.renderer")?.takeIf { it.isNotBlank() } ?: "compose")
+                }
+            }.withSafeStrings() as JsonObject
+        enqueue("ui_stall", properties)
+    }
+
+    fun recordSessionHealth(
+        fps: Double,
+        frameMaxMs: Double,
+        heapUsedMb: Long,
+        heapMaxMb: Long,
+        gcDeltaTimeMs: Long,
+        windowCount: Int,
+        tabCount: Int,
+    ) {
+        val prefs = preferences().also { if (!it.performanceMetrics) return }
+        val properties =
+            buildJsonObject {
+                put("\$process_person_profile", false)
+                put("app_release", appRelease)
+                put("fps", fps.toTelemetryJson())
+                put("frame_max_ms", frameMaxMs.toTelemetryJson())
+                put("heap_used_mb", heapUsedMb)
+                put("heap_max_mb", heapMaxMb)
+                put("gc_delta_time_ms", gcDeltaTimeMs)
+                put("window_count", windowCount)
+                put("tab_count", tabCount)
+                if (prefs.systemProfile) {
+                    put("os_name", System.getProperty("os.name")?.takeIf { it.isNotBlank() } ?: "unknown")
+                    put("renderer", System.getProperty("org.jetbrains.skiko.renderer")?.takeIf { it.isNotBlank() } ?: "compose")
+                }
+            }.withSafeStrings() as JsonObject
+        enqueue("session_health", properties)
+    }
+
     fun submitBugReport(
         summary: String,
         includeMetrics: Boolean = false,
@@ -143,8 +195,15 @@ class PostHogTelemetryClient(
         val prefs = preferences()
         return events.mapNotNull { event ->
             val props = event["properties"] as? JsonObject
+            val name = (event["event"] as? JsonPrimitive)?.content
+            val optedOut =
+                when (name) {
+                    "interaction_timing" -> !prefs.interactionTiming
+                    "ui_stall", "session_health" -> !prefs.performanceMetrics
+                    else -> false
+                }
             when {
-                (event["event"] as? JsonPrimitive)?.content == "interaction_timing" && !prefs.interactionTiming -> null
+                optedOut -> null
                 prefs.systemProfile || props == null -> event
                 else -> JsonObject(event + ("properties" to JsonObject(props - "os_name" - "renderer")))
             }

@@ -137,9 +137,11 @@ internal class PerformanceMonitor(
     // The CSV sampler owns gcBaseline; manual samples use their own interval.
     private var gcBaseline: GcTotals? = null
     private var manualGcBaseline: GcTotals? = null
+    private var healthGcBaseline: GcTotals? = null
     private var interactionEnabled: Boolean = initialEnabled
     private var interactionAttached: Boolean = true
     private var telemetryClient: PostHogTelemetryClient? = null
+    private var performanceTelemetryClient: PostHogTelemetryClient? = null
 
     init {
         StreamProfiling.enabled = initialEnabled
@@ -161,6 +163,13 @@ internal class PerformanceMonitor(
         synchronized(interactionLock) {
             telemetryClient = client
             syncInteractionLocked()
+        }
+    }
+
+    internal fun setPerformanceTelemetry(client: PostHogTelemetryClient?) {
+        synchronized(lock) {
+            if (client != null && performanceTelemetryClient == null) healthGcBaseline = readGcTotals()
+            performanceTelemetryClient = client
         }
     }
 
@@ -282,6 +291,36 @@ internal class PerformanceMonitor(
             while (frameStallEvents.size > MAX_FRAME_STALLS) frameStallEvents.removeFirst()
             _state.value = state.copy(frameStalls = frameStallEvents.toList())
             telemetry.frameStall(event)
+            performanceTelemetryClient?.recordUiStall(
+                gapMs = event.gapMs,
+                focusedBefore = event.focusedBefore,
+                focusedAfter = event.focusedAfter,
+                topFrames = event.stack,
+            )
+        }
+    }
+
+    /** Publishes one session health snapshot to PostHog; the client enforces the performanceMetrics opt-in. */
+    fun recordSessionHealth(
+        windowCount: Int,
+        tabCount: Int,
+    ) {
+        val heap = ManagementFactory.getMemoryMXBean().heapMemoryUsage
+        synchronized(lock) {
+            val client = performanceTelemetryClient ?: return
+            val state = _state.value
+            val totals = readGcTotals()
+            val delta = gcDelta(healthGcBaseline ?: totals, totals)
+            healthGcBaseline = totals
+            client.recordSessionHealth(
+                fps = state.fps,
+                frameMaxMs = state.frameMaxMs,
+                heapUsedMb = heap.used / MB,
+                heapMaxMb = heap.max / MB,
+                gcDeltaTimeMs = delta.timeMs,
+                windowCount = windowCount,
+                tabCount = tabCount,
+            )
         }
     }
 
@@ -399,6 +438,7 @@ internal class PerformanceMonitor(
             interactionSummaries.clear()
             val current = _state.value
             manualGcBaseline = readGcTotals().also { gcBaseline = it }
+            healthGcBaseline = null
             // Keep the run identity: resetting buffers must not admit a stale sampler.
             _state.value = PerformanceUiState(enabled = current.enabled, runId = current.runId)
         }

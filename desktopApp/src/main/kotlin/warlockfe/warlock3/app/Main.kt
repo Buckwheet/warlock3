@@ -90,6 +90,7 @@ import warlockfe.warlock3.core.sge.SimuGameCredentials
 import warlockfe.warlock3.core.sge.parseSalCredentials
 import java.io.File
 import kotlin.system.exitProcess
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
@@ -199,7 +200,10 @@ private class WarlockCommand : CliktCommand() {
                     preferenceLock = telemetryPreferences.lock,
                 ),
             )
+        // Filled once the window list exists; telemetry teardown runs on the way out and may see no composition.
+        var sessionCounts: () -> Pair<Int, Int> = { 0 to 0 }
         cleanups += {
+            sessionCounts().let { (windows, tabs) -> performanceMonitor.recordSessionHealth(windows, tabs) }
             applyTelemetryPreferences(TelemetryPreferences(), telemetry.client, performanceMonitor)
             telemetry.client.shutdown()
         }
@@ -257,6 +261,7 @@ private class WarlockCommand : CliktCommand() {
                 }
             }
         val allGames by derivedStateOf { windowGroups.flatMap { it.tabs } }
+        sessionCounts = { windowGroups.size to allGames.size }
 
         val updater = buildUpdater(appVersion = appVersion, clientSettings = clientSettings)
         val updateSupported = updater.isUpdateSupported()
@@ -279,6 +284,12 @@ private class WarlockCommand : CliktCommand() {
             // Interaction samples reach PostHog only while the user has opted in; keep monitor wiring intact.
             LaunchedEffect(telemetry) {
                 telemetry.preferences.preferences.collect { applyTelemetryPreferences(it, telemetry.client, performanceMonitor) }
+            }
+            LaunchedEffect(telemetry, performanceMonitor) {
+                while (true) {
+                    delay(15.minutes)
+                    sessionCounts().let { (windows, tabs) -> performanceMonitor.recordSessionHealth(windows, tabs) }
+                }
             }
             if (perfEnabled) {
                 // Keyed on the run, so Stop cancels this sampler and a restart starts a fresh one.
@@ -724,6 +735,7 @@ internal fun applyTelemetryPreferences(
 ) {
     if (monitor != null) {
         monitor.setTelemetryInteraction(client.takeIf { preferences.interactionTiming })
+        monitor.setPerformanceTelemetry(client.takeIf { preferences.performanceMetrics })
     } else {
         InteractionProfiling.enabled = preferences.interactionTiming
         InteractionProfiling.onInteraction =
