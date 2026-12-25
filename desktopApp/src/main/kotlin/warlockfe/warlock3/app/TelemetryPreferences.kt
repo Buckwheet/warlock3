@@ -20,8 +20,9 @@ data class TelemetryPreferences(
 )
 
 /**
- * Persists [TelemetryPreferences] as JSON beside the other app config. A missing or unreadable
- * file (including corrupt JSON) reads as the all-off defaults so telemetry never starts on its own.
+ * Persists [TelemetryPreferences] as JSON beside the other app config. A missing, unreadable or
+ * malformed file (including corrupt JSON, unknown fields or non-boolean flags) reads as the
+ * all-off defaults so telemetry never starts on its own.
  */
 class TelemetryPreferencesStore(
     configDir: File,
@@ -44,6 +45,7 @@ class TelemetryPreferencesStore(
         if (!file.isFile) return TelemetryPreferences()
         return runCatching {
             val obj = Json.parseToJsonElement(file.readText()).jsonObject
+            require(obj.keys.all { it in FLAG_NAMES }) { "unknown telemetry field" }
             TelemetryPreferences(
                 performanceMetrics = flag(obj, "performanceMetrics"),
                 interactionTiming = flag(obj, "interactionTiming"),
@@ -78,4 +80,8 @@ class TelemetryPreferencesStore(
             put("systemProfile", preferences.systemProfile)
             put("attachDiagnostics", preferences.attachDiagnostics)
         }.toString()
+
+    private companion object {
+        val FLAG_NAMES = setOf("performanceMetrics", "interactionTiming", "systemProfile", "attachDiagnostics")
+    }
 }

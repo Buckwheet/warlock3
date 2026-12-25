@@ -1,6 +1,7 @@
 package warlockfe.warlock3.app
 
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -19,7 +20,8 @@ class TelemetryBatchRingBuffer(
 
     /**
      * Writes [json] as the next batch. Rejects a batch whose UTF-8 bytes exceed [maxBytes] before
-     * writing or evicting anything; otherwise prunes older batches until the directory fits.
+     * writing or evicting anything; otherwise prunes older batches until the directory fits, and
+     * fails (removing the new copy) if pruning cannot bring it within [maxBytes].
      */
     fun save(
         id: String,
@@ -33,7 +35,12 @@ class TelemetryBatchRingBuffer(
             val sequence = (maxExistingSequence() + 1).toString().padStart(10, '0')
             val target = File(dir, "$sequence-${safeId(id)}.json")
             writeAtomically(target, json)
-            prune(keep = target)
+            try {
+                prune(keep = target)
+            } catch (e: IOException) {
+                target.delete()
+                throw e
+            }
             target
         }
 
@@ -44,11 +51,11 @@ class TelemetryBatchRingBuffer(
 
     fun read(file: File): String = file.readText()
 
-    fun deleteAll() {
+    /** Deletes everything under [dir]; returns the entries whose deletion failed. */
+    fun deleteAll(): List<File> =
         synchronized(lock) {
-            dir.listFiles()?.forEach { it.deleteRecursively() }
+            dir.listFiles()?.filter { !it.deleteRecursively() } ?: emptyList()
         }
-    }
 
     /** Deletes lowest-sequence files until the directory fits [maxBytes], never deleting [keep]. */
     private fun prune(keep: File) {
@@ -57,9 +64,10 @@ class TelemetryBatchRingBuffer(
         for (file in files) {
             if (total <= maxBytes) break
             if (file.absolutePath == keep.absolutePath) continue
-            total -= file.length()
-            file.delete()
+            val bytes = file.length()
+            if (file.delete()) total -= bytes
         }
+        if (total > maxBytes) throw IOException("telemetry batches still exceed maxBytes ($maxBytes) after pruning")
     }
 
     private fun maxExistingSequence(): Long =
