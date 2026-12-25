@@ -278,4 +278,27 @@ class PostHogTelemetryClientTest {
                 uiDispatcher.close()
             }
         }
+
+    @Test
+    fun `shutdown settles a send held in flight and keeps its local copy`() =
+        withDir { dir ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val started = CountDownLatch(1)
+            val cancelled = CountDownLatch(1)
+            val buffer = TelemetryBatchRingBuffer(dir)
+            val client =
+                client(dir, on, { _, _ ->
+                    started.countDown()
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        cancelled.countDown()
+                    }
+                }, buffer = buffer, scope = scope)
+            client.submitBugReport("game froze")
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            assertEquals(1, buffer.list().size, "the local copy is saved before the upload starts")
+            client.shutdown()
+            assertEquals(0L, cancelled.count, "shutdown waits for the in-flight send to be cancelled")
+        }
 }

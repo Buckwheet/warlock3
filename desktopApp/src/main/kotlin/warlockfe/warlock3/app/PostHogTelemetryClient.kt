@@ -4,8 +4,11 @@ import dev.nucleusframework.core.runtime.NucleusApp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -121,6 +124,12 @@ class PostHogTelemetryClient(
 
     fun flushAsync() = scheduleFlush(force = false)
 
+    fun shutdown() {
+        scope.coroutineContext[Job]?.let { runBlocking { it.cancelAndJoin() } }
+        val remaining = synchronized(lock) { pending.toList().also { pending.clear() } }
+        if (remaining.isNotEmpty()) runCatching { saveLocal(remaining) }
+    }
+
     private fun enqueue(
         eventName: String,
         properties: JsonObject,
@@ -150,15 +159,16 @@ class PostHogTelemetryClient(
                 return@withLock
             }
             val events = synchronized(lock) { if (pending.isEmpty()) return@withLock else pending.toList().also { pending.clear() } }
-            val localCopy = batchPayload(events.map { JsonObject(it - "distinct_id") }).toString()
-            val id = "posthog-${System.currentTimeMillis()}"
-            runCatching { ringBuffer.save(id, localCopy) }.onFailure { if (it is CancellationException) throw it }
+            runCatching { saveLocal(events) }.onFailure { if (it is CancellationException) throw it }
             if (synchronized(lock) { !force && System.currentTimeMillis() < nextAttemptAtMs }) return@withLock
             val body = gzip(batchPayload(events).toString())
             val ok = runCatching { transport(endpoint, body) }.getOrElse { if (it is CancellationException) throw it else false }
             markResult(ok)
         }
     }
+
+    private fun saveLocal(events: List<JsonObject>) =
+        ringBuffer.save("posthog-${System.currentTimeMillis()}", batchPayload(events.map { JsonObject(it - "distinct_id") }).toString())
 
     private fun isHttpsEndpoint(endpoint: String) =
         runCatching { URI(endpoint).let { it.scheme.equals("https", ignoreCase = true) && !it.host.isNullOrBlank() } }.getOrDefault(false)

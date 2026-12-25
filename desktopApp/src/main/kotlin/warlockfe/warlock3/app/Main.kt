@@ -44,7 +44,10 @@ import dev.nucleusframework.application.DecoratedWindow
 import dev.nucleusframework.application.nucleusApplication
 import dev.nucleusframework.core.runtime.NucleusApp
 import io.github.vinceglb.filekit.FileKit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.debounce
@@ -184,11 +187,20 @@ private class WarlockCommand : CliktCommand() {
 
         val telemetryPreferences = TelemetryPreferencesStore(File(appDirs.getUserConfigDir()))
         val telemetryBatches = TelemetryBatchRingBuffer(File(appDirs.getUserDataDir(), "telemetry-batches"))
-        val telemetryClient =
-            PostHogTelemetryClient(telemetryBatches, { telemetryPreferences.preferences.value }, appRelease = appVersion)
+        val telemetry =
+            TelemetryServices(
+                telemetryPreferences,
+                telemetryBatches,
+                PostHogTelemetryClient(
+                    telemetryBatches,
+                    { telemetryPreferences.preferences.value },
+                    appRelease = appVersion,
+                    scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+                ),
+            )
         cleanups += {
-            InteractionProfiling.onInteraction = null
-            InteractionProfiling.enabled = false
+            applyTelemetryPreferences(TelemetryPreferences(), telemetry.client)
+            telemetry.client.shutdown()
         }
 
         // Bound the process-wide Coil cache before the first image is loaded.
@@ -256,17 +268,7 @@ private class WarlockCommand : CliktCommand() {
         // Multiple Warlock processes are allowed rather than forwarding a second launch to the first.
         nucleusApplication(enableSingleInstance = false, exitProcessOnExit = false) {
             // Interaction samples reach PostHog only while the user has opted in; otherwise the hook is inert.
-            LaunchedEffect(telemetryPreferences) {
-                telemetryPreferences.preferences.collect { prefs ->
-                    InteractionProfiling.onInteraction =
-                        if (prefs.interactionTiming) {
-                            { sample -> telemetryClient.recordInteraction(sample.name, sample.durationMs, sample.itemCount) }
-                        } else {
-                            null
-                        }
-                    InteractionProfiling.enabled = prefs.interactionTiming
-                }
-            }
+            LaunchedEffect(telemetry) { telemetry.preferences.preferences.collect { applyTelemetryPreferences(it, telemetry.client) } }
             // One sampler for the app, alive only while profiling is on: switching it off cancels the loop.
             // Subscribe to the switch and run only: metric updates belong to the dialog, and letting them
             // recompose the app would add UI work to the frames being measured.
@@ -507,9 +509,7 @@ private class WarlockCommand : CliktCommand() {
                                             performanceMonitor = performanceMonitor,
                                             performanceLogPath = perfLogFile.absolutePath,
                                             windowCount = windowGroups.size,
-                                            telemetryPreferences = telemetryPreferences,
-                                            telemetryBatches = telemetryBatches,
-                                            telemetryClient = telemetryClient,
+                                            telemetry = telemetry,
                                         )
                                     }
                                 }
@@ -712,6 +712,15 @@ internal fun shouldExitApplicationOnLastWindowClose(
     scripted: Boolean,
     pendingSyncWarnings: List<String>,
 ): Boolean = scripted || pendingSyncWarnings.isEmpty()
+
+/** Routes UI interaction samples into telemetry only while the user has opted in. */
+internal fun applyTelemetryPreferences(
+    preferences: TelemetryPreferences,
+    client: PostHogTelemetryClient,
+) {
+    InteractionProfiling.onInteraction =
+        if (!preferences.interactionTiming) null else { s -> client.recordInteraction(s.first, s.second, s.third) }
+}
 
 @Suppress("ktlint:compose:modifier-missing-check")
 @Composable

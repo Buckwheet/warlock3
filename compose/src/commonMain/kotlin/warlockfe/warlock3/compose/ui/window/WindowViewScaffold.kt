@@ -332,7 +332,7 @@ private fun WindowViewContent(
         val scrollScope = rememberCoroutineScope()
         DisposableEffect(scrollController, windowName, scrollState) {
             val handler: (ScrollEvent) -> Unit = { event ->
-                scrollScope.launch { scrollState.applyScrollEvent(event) }
+                scrollScope.launch { scrollState.applyScrollEvent(event, windowName) }
             }
             scrollController.register(windowName, handler)
             onDispose { scrollController.unregister(windowName, handler) }

@@ -1,7 +1,6 @@
 package warlockfe.warlock3.app
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,64 +25,52 @@ import warlockfe.warlock3.compose.shim.WarlockDialog
 import warlockfe.warlock3.compose.shim.WarlockOutlinedButton
 import warlockfe.warlock3.compose.shim.WarlockTextField
 
+internal class TelemetryServices(
+    val preferences: TelemetryPreferencesStore,
+    val batches: TelemetryBatchRingBuffer,
+    val client: PostHogTelemetryClient,
+)
+
 @Suppress("ktlint:compose:modifier-missing-check")
 @Composable
 internal fun TelemetryDialog(
-    preferences: TelemetryPreferencesStore,
-    batches: TelemetryBatchRingBuffer,
-    client: PostHogTelemetryClient,
+    telemetry: TelemetryServices,
     onCloseRequest: () -> Unit,
     metricsJson: () -> JsonElement? = { null },
-    host: (@Composable (content: @Composable () -> Unit) -> Unit)? = null,
 ) {
-    val prefs by preferences.preferences.collectAsState()
-    val actions = remember(preferences, batches, client) { TelemetryDialogActions(preferences, batches, client, metricsJson) }
+    val prefs by telemetry.preferences.preferences.collectAsState()
+    val actions = remember(telemetry) { TelemetryDialogActions(telemetry.preferences, telemetry.batches, telemetry.client, metricsJson) }
     var preview by remember { mutableStateOf<String?>(null) }
     var localReports by remember { mutableStateOf(actions.localReportCount()) }
     var includeMetrics by remember { mutableStateOf(false) }
     val summary = rememberTextFieldState()
-    val content: @Composable () -> Unit = {
-        Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
+    WarlockDialog("Telemetry & Bug Reporting", onCloseRequest, 640.dp, 720.dp) {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
             Text(
-                "Telemetry is anonymous: every event sets \$process_person_profile: false and uses an ephemeral session ID " +
-                    "regenerated each launch. Warlock never collects your IP address, hostname, character or account names, " +
-                    "game text, or file paths. Everything below is off until you opt in.",
+                "Automatic telemetry is anonymous (\$process_person_profile: false, ephemeral per-launch session ID) and never collects your IP address, hostname, character or account names, game text, or file paths. Categories below are off until you opt in.",
             )
             WarlockCheckboxRow(prefs.performanceMetrics, actions::setPerformanceMetrics, "Performance & Lag Metrics")
             WarlockCheckboxRow(prefs.interactionTiming, actions::setInteractionTiming, "UI Interaction Timing")
             WarlockCheckboxRow(prefs.systemProfile, actions::setSystemProfile, "System & Hardware Profile")
             WarlockCheckboxRow(prefs.attachDiagnostics, actions::setAttachDiagnostics, "Auto-Attach Diagnostic Bundles")
             WarlockButton({ preview = actions.preview() }, "Preview Next Payload")
-            Box(Modifier.fillMaxWidth().height(110.dp).verticalScroll(rememberScrollState())) {
-                Text(preview ?: "Select Preview Next Payload to see the JSON that would be sent.", Modifier.fillMaxWidth())
-            }
+            Text(preview ?: "Preview to see the JSON that would be sent.", Modifier.height(110.dp).verticalScroll(rememberScrollState()))
             Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp)) {
                 Text("Local Reports: $localReports")
                 WarlockOutlinedButton({ localReports = actions.deleteLocalData() }, "Delete Local Data")
             }
             Text("Report a Bug")
+            Text("Bug reports: summary saved locally and sent as entered (trim 1000 chars); avoid personal info; metrics scrubbed.")
             WarlockTextField(summary, Modifier.fillMaxWidth(), placeholder = "Summary")
             WarlockCheckboxRow(includeMetrics, { includeMetrics = it }, "Attach scrubbed performance metrics")
-            WarlockButton(
-                { actions.submit(summary.text.toString(), includeMetrics) },
-                "Send Bug Report",
-                enabled = actions.canSubmit(summary.text),
-            )
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                WarlockOutlinedButton(onCloseRequest, "Close")
-            }
+            val send: () -> Unit = { actions.submit(summary.text.toString(), includeMetrics) }
+            WarlockButton(send, "Send Bug Report", enabled = actions.canSubmit(summary.text))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) { WarlockOutlinedButton(onCloseRequest, "Close") }
         }
     }
-    if (host != null) host(content) else WarlockDialog("Telemetry & Bug Reporting", onCloseRequest, 640.dp, 720.dp) { content() }
 }
 
-/**
- * The dialog's state changes without any Compose widgets, so the desktop test JVM (which cannot
- * load Jewel's newer class files) can drive the same production paths the dialog calls.
- */
+/** Drives the dialog's state without Compose so the desktop test JVM can exercise the same production paths. */
 internal class TelemetryDialogActions(
     private val preferences: TelemetryPreferencesStore,
     private val batches: TelemetryBatchRingBuffer,
@@ -102,22 +89,15 @@ internal class TelemetryDialogActions(
 
     fun localReportCount(): Int = runCatching { batches.list().size }.getOrDefault(0)
 
-    fun deleteLocalData(): Int {
-        try {
-            batches.deleteAll()
-        } catch (_: Exception) {
-        }
-        return localReportCount()
-    }
+    fun deleteLocalData(): Int = runCatching { batches.deleteAll() }.let { localReportCount() }
 
     fun canSubmit(summary: CharSequence): Boolean = summary.isNotBlank()
 
     fun submit(
         summary: String,
         includeMetrics: Boolean,
-    ): Boolean {
-        if (!canSubmit(summary)) return false
-        client.submitBugReport(summary, includeMetrics, if (includeMetrics) metricsJson() else null)
-        return true
-    }
+    ): Boolean =
+        canSubmit(summary).also { ok ->
+            if (ok) client.submitBugReport(summary, includeMetrics, if (includeMetrics) metricsJson() else null)
+        }
 }

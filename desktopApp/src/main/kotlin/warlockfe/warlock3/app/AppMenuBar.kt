@@ -51,20 +51,6 @@ internal fun fileMenu(
             ),
     )
 
-/** The Help menu, defined once so the dialogs open from the same actions the title bar shows. */
-internal fun helpMenu(
-    showUpdates: () -> Unit,
-    toggleAbout: () -> Unit,
-    showPerformance: (() -> Unit)? = null,
-    showTelemetry: (() -> Unit)? = null,
-): AppMenu =
-    AppMenu(
-        title = "Help",
-        items =
-            listOfNotNull(
-                AppMenuItem("Updates", onClick = showUpdates),
-                AppMenuItem("About", onClick = toggleAbout),
-                showPerformance?.let { AppMenuItem("Performance...", onClick = it) },
-                showTelemetry?.let { AppMenuItem("Telemetry & Bug Reporting...", onClick = it) },
-            ),
-    )
+/** The Help menu's telemetry entry, or null when telemetry is not configured. */
+internal fun helpTelemetryItem(showTelemetry: (() -> Unit)?): AppMenuItem? =
+    showTelemetry?.let { AppMenuItem("Telemetry & Bug Reporting...", onClick = it) }
