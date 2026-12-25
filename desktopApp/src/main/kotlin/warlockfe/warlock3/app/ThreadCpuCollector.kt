@@ -97,6 +97,9 @@ internal class ThreadGroupCpu(
     /** Restarts the interval at the current thread CPU totals, as when telemetry first turns on. */
     @Synchronized
     fun reset() {
+        // Drop the old baseline first so a failed prime cannot report CPU activity from before the reset.
+        lastCpu.clear()
+        lastNanos = null
         runCatching { source?.let(::prime) }
     }
 

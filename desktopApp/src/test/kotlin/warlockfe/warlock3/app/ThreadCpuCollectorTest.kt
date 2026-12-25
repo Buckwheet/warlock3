@@ -168,6 +168,40 @@ class ThreadCpuCollectorTest {
     }
 
     @Test
+    fun `a failed reset clears the previous baseline`() {
+        val cpu = mutableMapOf(1L to 100_000_000L)
+        val names = mapOf(1L to "AWT-EventQueue-0")
+        var fail = false
+        val source =
+            object : ThreadCpuSource {
+                override fun threadIds(): LongArray {
+                    if (fail) throw IllegalStateException("JMX unavailable")
+                    return longArrayOf(1)
+                }
+
+                override fun cpuNanos(id: Long): Long = cpu[id] ?: -1L
+
+                override fun name(id: Long): String? = names[id]
+            }
+        var nanos = 1_000_000_000L
+        val sampler = ThreadGroupCpu(source, now = { nanos })
+        nanos += 1_000_000_000L
+        cpu[1L] = cpu.getValue(1L) + 500_000_000L
+        assertEquals(50.0, sampler.sample()!!.uiPct)
+
+        fail = true
+        sampler.reset()
+        fail = false
+        nanos += 1_000_000_000L
+        cpu[1L] = cpu.getValue(1L) + 500_000_000L
+        assertEquals(null, sampler.sample())
+
+        nanos += 1_000_000_000L
+        cpu[1L] = cpu.getValue(1L) + 250_000_000L
+        assertEquals(25.0, sampler.sample()!!.uiPct)
+    }
+
+    @Test
     fun `a worker appearing after baseline capture leaves its group unmeasured`() {
         val cpu = mutableMapOf(1L to 100_000_000L, 2L to -1L)
         val names = mapOf(1L to "AWT-EventQueue-0", 2L to "GC Thread#0")
