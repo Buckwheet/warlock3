@@ -29,8 +29,7 @@ import kotlin.time.Instant
 
 /**
  * The crash-reporting SDK, as far as the rest of the app needs to know it. Implemented per platform:
- * [SentryCrashReporter] on desktop and Android, and in Swift on iOS, where the Cocoa SDK is started
- * from `iOSApp.swift`.
+ * [SentryCrashReporter] on desktop and Android, and a no-op in Swift on iOS for now.
  */
 interface CrashReporter {
     /**
