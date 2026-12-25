@@ -3,6 +3,7 @@ package warlockfe.warlock3.compose.ui.window
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.staticCompositionLocalOf
+import warlockfe.warlock3.compose.ui.game.MAIN_WINDOW_NAME
 import warlockfe.warlock3.core.macro.ScrollEvent
 
 /**
@@ -55,17 +56,28 @@ val LocalWindowScrollController = staticCompositionLocalOf { WindowScrollControl
  * the game has not written to yet - is left alone: there is no line to scroll to, and
  * `scrollToItem(-1)` throws.
  */
-internal suspend fun LazyListState.applyScrollEvent(event: ScrollEvent) {
-    val viewportHeight = layoutInfo.viewportSize.height.toFloat()
-    val lastIndex = layoutInfo.totalItemsCount - 1
+internal suspend fun LazyListState.applyScrollEvent(
+    event: ScrollEvent,
+    windowName: String,
+) {
+    val info = layoutInfo
+    val viewportHeight = info.viewportSize.height.toFloat()
+    val itemCount = info.totalItemsCount
+    val lastIndex = itemCount - 1
     when (event) {
-        ScrollEvent.PAGE_UP -> scrollBy(-viewportHeight)
-        ScrollEvent.PAGE_DOWN -> scrollBy(viewportHeight)
+        ScrollEvent.PAGE_UP -> measuredPageScroll(windowName == MAIN_WINDOW_NAME, itemCount) { scrollBy(-viewportHeight) }
+        ScrollEvent.PAGE_DOWN -> measuredPageScroll(windowName == MAIN_WINDOW_NAME, itemCount) { scrollBy(viewportHeight) }
         ScrollEvent.LINE_UP -> scrollBy(-LINE_SCROLL_PX)
         ScrollEvent.LINE_DOWN -> scrollBy(LINE_SCROLL_PX)
         ScrollEvent.BUFFER_BOTTOM -> if (lastIndex >= 0) scrollToItem(lastIndex)
         ScrollEvent.BUFFER_TOP -> if (lastIndex >= 0) scrollToItem(0)
     }
 }
+
+private inline fun measuredPageScroll(
+    profile: Boolean,
+    itemCount: Int,
+    block: () -> Unit,
+) = if (profile) InteractionProfiling.measure("story_page_scroll", itemCount, block) else block()
 
 private const val LINE_SCROLL_PX = 20f

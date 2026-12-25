@@ -1,0 +1,50 @@
+package warlockfe.warlock3.compose.ui.window
+
+import kotlin.concurrent.Volatile
+import kotlin.concurrent.atomics.AtomicLong
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.concurrent.atomics.incrementAndFetch
+import kotlin.time.TimeSource
+
+/** Lightweight UI interaction latency instrumentation; disabled by default. */
+@OptIn(ExperimentalAtomicApi::class)
+object InteractionProfiling {
+    @PublishedApi
+    internal val runId = AtomicLong(0L)
+
+    @Volatile
+    var enabled: Boolean = false
+        set(value) {
+            if (field == value) return
+            runId.incrementAndFetch()
+            field = value
+        }
+
+    @Volatile
+    var onInteraction: ((InteractionSample) -> Unit)? = null
+
+    /** Times [block] and reports it while profiling is on; otherwise just runs [block]. */
+    inline fun <T> measure(
+        name: String,
+        itemCount: Int = 0,
+        block: () -> T,
+    ): T {
+        if (!enabled) return block()
+        val callback = onInteraction ?: return block()
+        val run = runId.load()
+        val started = TimeSource.Monotonic.markNow()
+        return try {
+            block()
+        } finally {
+            if (enabled && runId.load() == run && onInteraction === callback) {
+                callback(InteractionSample(name, started.elapsedNow().inWholeNanoseconds / 1_000_000.0, itemCount))
+            }
+        }
+    }
+}
+
+data class InteractionSample(
+    val name: String,
+    val durationMs: Double,
+    val itemCount: Int = 0,
+)

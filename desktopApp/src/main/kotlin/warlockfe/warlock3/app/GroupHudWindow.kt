@@ -22,6 +22,7 @@ import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.game.GroupHudColumn
 import warlockfe.warlock3.compose.ui.game.GroupHudView
 import warlockfe.warlock3.compose.ui.game.extractGroupHudMember
+import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 
 /**
  * Floating single-window Group HUD for [group]: shows one compact row per connected tab with
@@ -32,6 +33,7 @@ internal fun GroupHudWindow(
     group: GameWindowGroup,
     appIcon: Painter,
     onCloseRequest: () -> Unit,
+    windowHost: (@Composable (@Composable () -> Unit) -> Unit)? = null,
 ) {
     val windowState = remember { WindowState(width = 980.dp, height = 260.dp) }
     var visibleColumns by remember { mutableStateOf(GroupHudColumn.defaultSet) }
@@ -44,50 +46,38 @@ internal fun GroupHudWindow(
             )
         }
 
-    DecoratedWindow(
-        title = "Warlock - Group HUD",
-        state = windowState,
-        icon = appIcon,
-        onCloseRequest = onCloseRequest,
-        minimumSize = DpSize(420.dp, 140.dp),
-        alwaysOnTop = controls.alwaysOnTop,
-    ) {
-        WarlockTitleBar {
-            Text(
-                text = "Group HUD",
-                modifier = Modifier.align(Alignment.Start).padding(start = 12.dp),
-            )
-        }
-
+    val content: @Composable () -> Unit = {
         val activeTab = group.activeTab
         val leaderTab = group.leaderTab
-        val connectedTabs = group.tabs.mapNotNull { tab -> defaultPanelSource(tab)?.let { tab to it } }
+        val connectedTabs = group.tabs.mapNotNull { tab -> group.panelSourceOf(tab)?.let { tab to it } }
         val tabById = mutableMapOf<String, GameState>()
 
         val members =
-            connectedTabs.mapIndexed { index, (tab, source) ->
-                key(tab) {
-                    val id = "tab-${group.tabIdOf(tab)}"
-                    tabById[id] = tab
-                    val name by source.characterName.collectAsState()
-                    val uberBar by remember(source) { source.panelObjects("UberBar") }.collectAsState()
-                    val miniVitals by remember(source) { source.panelObjects("minivitals") }.collectAsState()
-                    val injuriesPanel by remember(source) { source.panelObjects("injuries") }.collectAsState()
-                    val exprPanel by remember(source) { source.panelObjects("expr") }.collectAsState()
-                    val nativeRoomId by source.roomId.collectAsState()
-                    val indicators by source.indicators.collectAsState()
-                    extractGroupHudMember(
-                        id = id,
-                        name = name?.takeIf { it.isNotBlank() } ?: "Tab ${index + 1}",
-                        uberBar = uberBar,
-                        miniVitals = miniVitals,
-                        injuriesPanel = injuriesPanel,
-                        exprPanel = exprPanel,
-                        nativeRoomId = nativeRoomId,
-                        isLeader = tab === leaderTab,
-                        isActive = tab === activeTab,
-                        isDead = "dead" in indicators,
-                    )
+            InteractionProfiling.measure("group_hud_recompose", itemCount = connectedTabs.size) {
+                connectedTabs.mapIndexed { index, (tab, source) ->
+                    key(tab) {
+                        val id = "tab-${group.tabIdOf(tab)}"
+                        tabById[id] = tab
+                        val name by source.characterName.collectAsState()
+                        val uberBar by remember(source) { source.panelObjects("UberBar") }.collectAsState()
+                        val miniVitals by remember(source) { source.panelObjects("minivitals") }.collectAsState()
+                        val injuriesPanel by remember(source) { source.panelObjects("injuries") }.collectAsState()
+                        val exprPanel by remember(source) { source.panelObjects("expr") }.collectAsState()
+                        val nativeRoomId by source.roomId.collectAsState()
+                        val indicators by source.indicators.collectAsState()
+                        extractGroupHudMember(
+                            id = id,
+                            name = name?.takeIf { it.isNotBlank() } ?: "Tab ${index + 1}",
+                            uberBar = uberBar,
+                            miniVitals = miniVitals,
+                            injuriesPanel = injuriesPanel,
+                            exprPanel = exprPanel,
+                            nativeRoomId = nativeRoomId,
+                            isLeader = tab === leaderTab,
+                            isActive = tab === activeTab,
+                            isDead = "dead" in indicators,
+                        )
+                    }
                 }
             }
 
@@ -110,5 +100,21 @@ internal fun GroupHudWindow(
             onMinimize = controls::minimize,
             onClose = controls::close,
         )
+    }
+
+    if (windowHost != null) {
+        windowHost(content)
+    } else {
+        DecoratedWindow(
+            title = "Warlock - Group HUD",
+            state = windowState,
+            icon = appIcon,
+            onCloseRequest = onCloseRequest,
+            minimumSize = DpSize(420.dp, 140.dp),
+            alwaysOnTop = controls.alwaysOnTop,
+        ) {
+            WarlockTitleBar { Text("Group HUD", modifier = Modifier.align(Alignment.Start).padding(start = 12.dp)) }
+            content()
+        }
     }
 }
