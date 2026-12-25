@@ -7,7 +7,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -104,109 +104,139 @@ class PerformanceContractTest {
     @Test
     fun `posthog wire payload is anonymous and scrubs secret paths`() {
         val dir = Files.createTempDirectory("perf-contract-posthog").toFile()
-        val secretPath = "C:\\Users\\alice\\secret.txt"
-        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
-        val captured = CompletableDeferred<CapturedRequest>()
-        val serverFailure = AtomicReference<Throwable?>(null)
-        val handler =
-            thread(name = "perf-contract-loopback") {
-                try {
-                    server.accept().use { socket ->
-                        socket.soTimeout = 5_000
-                        val input = socket.getInputStream()
-                        val headerBytes = ByteArrayOutputStream()
-                        val tail = ArrayDeque<Int>(4)
-                        while (true) {
-                            val b = input.read()
-                            if (b == -1) error("connection closed before request headers completed")
-                            headerBytes.write(b)
-                            if (tail.size == 4) tail.removeFirst()
-                            tail.addLast(b)
-                            if (tail.toList() == listOf(13, 10, 13, 10)) break
-                        }
-                        val headers = headerBytes.toString(Charsets.ISO_8859_1)
-                        val contentLength =
-                            headers
-                                .lineSequence()
-                                .single { it.startsWith("Content-Length:", ignoreCase = true) }
-                                .substringAfter(':')
-                                .trim()
-                                .toInt()
-                        val body = input.readNBytes(contentLength)
-                        check(body.size == contentLength) { "expected $contentLength body bytes, read ${body.size}" }
-                        captured.complete(CapturedRequest(headers, body))
-                        val response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        socket.getOutputStream().apply {
-                            write(response.toByteArray(Charsets.ISO_8859_1))
-                            flush()
-                        }
-                    }
-                } catch (t: Throwable) {
-                    serverFailure.set(t)
-                    captured.completeExceptionally(t)
-                }
-            }
-        val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
-            val prefs = TelemetryPreferences(interactionTiming = true, systemProfile = true)
-            val client =
-                PostHogTelemetryClient(
-                    ringBuffer = TelemetryBatchRingBuffer(File(dir, "batches")),
-                    preferences = { prefs },
-                    appRelease = "1.2.3",
-                    host = "https://127.0.0.1:${server.localPort}",
-                    // The client only uploads to an https endpoint; deliver its gzipped body over
-                    // plain loopback through the production transport so the test sees the wire JSON.
-                    transport = { _, body ->
-                        defaultPostHogTransport("http://127.0.0.1:${server.localPort}/batch/", body, timeoutMs = 5_000L)
-                    },
-                    scope = clientScope,
-                    renderer = { "metal" },
-                    osName = { "Windows 11" },
-                    arch = { "amd64" },
-                )
-            client.recordInteraction(secretPath, 5.0, itemCount = 3)
-            client.recordSessionStart("jvm", 96)
-            runBlocking { withTimeout(5_000) { client.flushAsync().join() } }
-            val request = runBlocking { withTimeout(5_000) { captured.await() } }
-            handler.join(5_000)
-            assertFalse(handler.isAlive)
-            assertNull(serverFailure.get())
+            val secretPath = "C:\\Users\\alice\\secret.txt"
+            val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+            val captured = CompletableDeferred<CapturedRequest>()
+            val serverFailure = AtomicReference<Throwable?>(null)
+            val handler =
+                thread(name = "perf-contract-loopback") {
+                    try {
+                        server.accept().use { socket ->
+                            socket.soTimeout = 5_000
+                            val input = socket.getInputStream()
+                            val headerBytes = ByteArrayOutputStream()
+                            val tail = ArrayDeque<Int>(4)
+                            while (true) {
+                                val b = input.read()
+                                if (b == -1) error("connection closed before request headers completed")
+                                headerBytes.write(b)
+                                if (tail.size == 4) tail.removeFirst()
+                                tail.addLast(b)
+                                if (tail.toList() == listOf(13, 10, 13, 10)) break
+                            }
+                            val headers = headerBytes.toString(Charsets.ISO_8859_1)
+                            val contentLength =
+                                headers
+                                    .lineSequence()
+                                    .single { it.startsWith("Content-Length:", ignoreCase = true) }
+                                    .substringAfter(':')
+                                    .trim()
+                                    .toInt()
+                            val body = input.readNBytes(contentLength)
+                            check(body.size == contentLength) {
+                                "expected $contentLength body bytes, read ${body.size}"
+                            }
+                            captured.complete(CapturedRequest(headers, body))
+                            val response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            socket.getOutputStream().apply {
+                                write(response.toByteArray(Charsets.ISO_8859_1))
+                                flush()
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        serverFailure.set(t)
+                        captured.completeExceptionally(t)
+                    }
+                }
+            try {
+                val clientJob = SupervisorJob()
+                val clientScope = CoroutineScope(clientJob + Dispatchers.IO)
+                try {
+                    val prefs = TelemetryPreferences(interactionTiming = true, systemProfile = true)
+                    val client =
+                        PostHogTelemetryClient(
+                            ringBuffer = TelemetryBatchRingBuffer(File(dir, "batches")),
+                            preferences = { prefs },
+                            appRelease = "1.2.3",
+                            host = "https://127.0.0.1:${server.localPort}",
+                            // The client only uploads to an https endpoint; deliver its gzipped body
+                            // over plain loopback through the production transport so the test sees
+                            // the wire JSON.
+                            transport = { _, body ->
+                                defaultPostHogTransport(
+                                    "http://127.0.0.1:${server.localPort}/batch/",
+                                    body,
+                                    timeoutMs = 5_000L,
+                                )
+                            },
+                            scope = clientScope,
+                            renderer = { "metal" },
+                            osName = { "Windows 11" },
+                            arch = { "amd64" },
+                        )
+                    client.recordInteraction(secretPath, 5.0, itemCount = 3)
+                    client.recordSessionStart("jvm", 96)
+                    runBlocking { withTimeout(5_000) { client.flushAsync().join() } }
+                    val request = runBlocking { withTimeout(5_000) { captured.await() } }
+                    handler.join(5_000)
+                    assertFalse(handler.isAlive)
+                    assertNull(serverFailure.get())
 
-            assertTrue(
-                request.headers
-                    .lowercase()
-                    .lineSequence()
-                    .any { it.startsWith("content-encoding:") && it.substringAfter(':').trim() == "gzip" },
-                "expected a gzip-encoded POST body",
-            )
-            val wireText = String(GZIPInputStream(ByteArrayInputStream(request.body)).readAllBytes(), Charsets.UTF_8)
-            val payload = Json.parseToJsonElement(wireText).jsonObject
-            assertEquals(POSTHOG_API_KEY, payload.getValue("api_key").jsonPrimitive.content)
-            val events = (payload.getValue("batch") as JsonArray).map { it.jsonObject }
-            assertTrue(events.isNotEmpty())
-            val uuidPattern = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-            events.forEach { event ->
-                val distinctId = event.getValue("distinct_id").jsonPrimitive.content
-                assertTrue(uuidPattern.matches(distinctId), "distinct_id is not a UUID: $distinctId")
-                assertEquals(distinctId, UUID.fromString(distinctId).toString())
-                val props = event.getValue("properties").jsonObject
-                assertEquals(JsonPrimitive(false), props["\$process_person_profile"])
-                assertEquals(JsonPrimitive(true), props["\$geoip_disable"])
-            }
-            val interaction = events.single { it.getValue("event").jsonPrimitive.content == "interaction_timing" }
-            val props = interaction.getValue("properties").jsonObject
-            assertEquals("[filtered]", props.getValue("name").jsonPrimitive.content)
-            assertEquals("windows", props.getValue("os_name").jsonPrimitive.content)
-            assertEquals("metal", props.getValue("renderer").jsonPrimitive.content)
-            assertEquals(JsonPrimitive(3), props["item_count"])
-            listOf(secretPath, "alice", "secret.txt", "C:\\Users").forEach { probe ->
-                assertFalse(wireText.contains(probe), "wire payload leaked $probe")
+                    val requestLine = request.headers.lineSequence().first()
+                    assertTrue(
+                        requestLine.startsWith("POST "),
+                        "expected a POST request line, got: $requestLine",
+                    )
+                    assertTrue(
+                        request.headers
+                            .lowercase()
+                            .lineSequence()
+                            .any {
+                                it.startsWith("content-encoding:") &&
+                                    it.substringAfter(':').trim() == "gzip"
+                            },
+                        "expected a gzip-encoded POST body",
+                    )
+                    val wireText =
+                        String(GZIPInputStream(ByteArrayInputStream(request.body)).readAllBytes(), Charsets.UTF_8)
+                    val payload = Json.parseToJsonElement(wireText).jsonObject
+                    assertEquals(POSTHOG_API_KEY, payload.getValue("api_key").jsonPrimitive.content)
+                    val events = (payload.getValue("batch") as JsonArray).map { it.jsonObject }
+                    assertTrue(events.isNotEmpty())
+                    val uuidPattern = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+                    events.forEach { event ->
+                        val distinctId = event.getValue("distinct_id").jsonPrimitive.content
+                        assertTrue(uuidPattern.matches(distinctId), "distinct_id is not a UUID: $distinctId")
+                        assertEquals(distinctId, UUID.fromString(distinctId).toString())
+                        val props = event.getValue("properties").jsonObject
+                        assertEquals(JsonPrimitive(false), props["\$process_person_profile"])
+                        assertEquals(JsonPrimitive(true), props["\$geoip_disable"])
+                    }
+                    val interaction =
+                        events.single { it.getValue("event").jsonPrimitive.content == "interaction_timing" }
+                    val props = interaction.getValue("properties").jsonObject
+                    assertEquals("[filtered]", props.getValue("name").jsonPrimitive.content)
+                    assertEquals("windows", props.getValue("os_name").jsonPrimitive.content)
+                    assertEquals("metal", props.getValue("renderer").jsonPrimitive.content)
+                    assertEquals(JsonPrimitive(3), props["item_count"])
+                    listOf(secretPath, "alice", "secret.txt", "C:\\Users").forEach { probe ->
+                        assertFalse(wireText.contains(probe), "wire payload leaked $probe")
+                    }
+                } finally {
+                    // Join the client job before the fixture directory is removed: a flush that
+                    // timed out can still be writing its local batch.
+                    runBlocking { clientJob.cancelAndJoin() }
+                }
+            } finally {
+                try {
+                    server.close()
+                } catch (_: Exception) {
+                    // Closing an already-failed listener must not mask the test failure.
+                }
+                handler.join(5_000)
             }
         } finally {
-            clientScope.cancel()
-            runCatching { server.close() }
-            handler.join(5_000)
             dir.deleteRecursively()
         }
     }

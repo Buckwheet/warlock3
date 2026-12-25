@@ -105,6 +105,10 @@ tasks.register<Test>("perfTest") {
     testClassesDirs = sourceSets["test"].output.classesDirs
     classpath = sourceSets["test"].runtimeClasspath
     filter { includeTestsMatching("warlockfe.warlock3.app.PerformanceContractTest") }
+    // The prefix-sum budget comes from the environment of the current runner, so a previous
+    // result must never be reused: a tightened WARLOCK_PERF_PREFIX_SUM_MAX_MS has to be measured.
+    outputs.upToDateWhen { false }
+    outputs.cacheIf { false }
 }
 
 nucleus.application {
