@@ -53,8 +53,10 @@ internal fun jdkThreadCpuSource(): ThreadCpuSource? {
 
 internal enum class ThreadCpuGroup { UI, GC, NETWORK }
 
-// First matching pattern wins. GC includes HotSpot's GC/G1/Gang workers and the VM thread;
-// network covers the coroutine IO and HTTP client workers the sockets run on.
+// First matching pattern wins. GC includes HotSpot's GC/G1/Gang workers and the VM thread.
+// Network counts only a pool whose thread name identifies it as network-only (the JDK HttpClient);
+// the shared coroutine pool also runs frame-stall, mirror and feed work, so its CPU is not
+// attributable to network and the group is omitted.
 internal fun threadCpuGroupOf(name: String?): ThreadCpuGroup? {
     val n = name ?: return null
     return when {
@@ -67,17 +69,13 @@ internal fun threadCpuGroupOf(name: String?): ThreadCpuGroup? {
             n.startsWith("ZGC") ||
             n.startsWith("Shenandoah") -> ThreadCpuGroup.GC
 
-        n.startsWith("DefaultDispatcher-worker") ||
-            n.startsWith("ktor-") ||
-            n.startsWith("HttpClient-") ||
-            n.startsWith("Selector") ||
-            n.startsWith("posthog-") -> ThreadCpuGroup.NETWORK
+        n.startsWith("HttpClient-") -> ThreadCpuGroup.NETWORK
 
         else -> null
     }
 }
 
-/** Percent of one core spent by each group between two calls; a group with no live threads is null. */
+/** Percent of one core spent by each group between two calls; a group with no thread in both intervals is null. */
 internal data class ThreadGroupCpuPct(
     val uiPct: Double?,
     val gcPct: Double?,
@@ -137,8 +135,8 @@ internal class ThreadGroupCpu(
             if (cpu < 0) continue
             nextCpu[id] = cpu
             val group = groupOf(src.name(id)) ?: continue
-            groups += group
             val previous = lastCpu[id] ?: continue
+            groups += group
             deltas[group] = (deltas[group] ?: 0L) + (cpu - previous).coerceAtLeast(0L)
         }
         lastCpu.clear()

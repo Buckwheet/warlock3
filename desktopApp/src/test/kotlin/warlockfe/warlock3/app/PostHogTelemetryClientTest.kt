@@ -202,58 +202,48 @@ class PostHogTelemetryClientTest {
         withDir { dir ->
             val prefs = TelemetryPreferences(performanceMetrics = true)
             val cpuKeys = listOf("process_cpu_pct", "ui_thread_cpu_pct", "gc_thread_cpu_pct", "network_thread_cpu_pct")
-            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs }, "9.9.9")
-            c.recordSessionHealth(
-                60.0,
-                16.0,
-                100,
-                256,
-                5,
-                1,
-                2,
-                processCpuPct = 12.5,
-                uiThreadCpuPct = 3.25,
-                gcThreadCpuPct = 1.75,
-                networkThreadCpuPct = 0.5,
-            )
-            val props = payload(c.previewNextPayload()).props()
-            assertEquals(listOf("12.5", "3.25", "1.75", "0.5"), cpuKeys.map { props.getValue(it).jsonPrimitive.content })
 
-            val omitted =
-                PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "omitted")), { prefs }, "9.9.9")
-                    .also {
-                        it.recordSessionHealth(
-                            60.0,
-                            16.0,
-                            100,
-                            256,
-                            5,
-                            1,
-                            2,
-                            processCpuPct = null,
-                            uiThreadCpuPct = Double.NaN,
-                            gcThreadCpuPct = Double.POSITIVE_INFINITY,
-                            networkThreadCpuPct = null,
-                        )
-                    }
+            fun PostHogTelemetryClient.health(
+                process: Double? = null,
+                ui: Double? = null,
+                gc: Double? = null,
+                network: Double? = null,
+            ) = recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, process, ui, gc, network)
+
+            fun clientAt(
+                name: String,
+                p: TelemetryPreferences = prefs,
+            ) = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, name)), { p }, "9.9.9")
+            val live = clientAt("live").also { it.health(12.5, 3.25, 1.75, 0.5) }
+            val props = payload(live.previewNextPayload()).props()
+            assertEquals(listOf("12.5", "3.25", "1.75", "0.5"), cpuKeys.map { props.getValue(it).jsonPrimitive.content })
+            val omitted = clientAt("omitted").also { it.health(ui = Double.NaN, gc = Double.POSITIVE_INFINITY) }
             val omittedProps = payload(omitted.previewNextPayload()).props()
             cpuKeys.forEach { assertFalse(omittedProps.containsKey(it), "expected $it to be omitted") }
-
-            val off = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "off")), { TelemetryPreferences() }, "9.9.9")
-            off.recordSessionHealth(
-                60.0,
-                16.0,
-                100,
-                256,
-                5,
-                1,
-                2,
-                processCpuPct = 12.5,
-                uiThreadCpuPct = 3.25,
-                gcThreadCpuPct = 1.75,
-                networkThreadCpuPct = 0.5,
-            )
+            val off = clientAt("off", TelemetryPreferences()).also { it.health(12.5, 3.25, 1.75, 0.5) }
             assertEquals(emptyList(), payload(off.previewNextPayload()).events())
+        }
+
+    @Test
+    fun `performance monitor forwards distinct CPU readings to session_health`() =
+        withDir { dir ->
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { TelemetryPreferences(performanceMetrics = true) }, "9.9.9")
+            val cpu = mutableMapOf(1L to 100_000_000L, 2L to 50_000_000L, 3L to 10_000_000L)
+            val names = mapOf(1L to "AWT-EventQueue-0", 2L to "GC Thread#0", 3L to "HttpClient-1-Worker-0")
+            var nanos = 1_000_000_000L
+            val sampler = ThreadGroupCpu(FakeThreadCpuSource(longArrayOf(1, 2, 3), cpu, names), now = { nanos })
+            val monitor = PerformanceMonitor(processCpuReader = { 37.5 }, threadGroupCpu = sampler)
+            monitor.setPerformanceTelemetry(c)
+            nanos += 2_000_000_000L
+            cpu[1L] = cpu.getValue(1L) + 500_000_000L
+            cpu[2L] = cpu.getValue(2L) + 250_000_000L
+            cpu[3L] = cpu.getValue(3L) + 50_000_000L
+            monitor.recordSessionHealth(windowCount = 1, tabCount = 2)
+            val props = payload(c.previewNextPayload()).props()
+            assertEquals(JsonPrimitive(37.5), props["process_cpu_pct"])
+            assertEquals(JsonPrimitive(25.0), props["ui_thread_cpu_pct"])
+            assertEquals(JsonPrimitive(12.5), props["gc_thread_cpu_pct"])
+            assertEquals(JsonPrimitive(2.5), props["network_thread_cpu_pct"])
         }
 
     @Test

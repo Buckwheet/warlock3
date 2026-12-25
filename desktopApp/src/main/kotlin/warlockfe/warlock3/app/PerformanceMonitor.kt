@@ -116,6 +116,9 @@ internal class PerformanceMonitor(
     private val afterCsvSample: () -> Unit = {},
     private val telemetry: TelemetrySink = TelemetrySink.Off,
     private val groupMirror: () -> GroupMirrorReport? = { null },
+    // Injectable so tests can supply deterministic CPU readings without real collectors.
+    private val processCpuReader: () -> Double? = ::readProcessCpuPct,
+    private val threadGroupCpu: ThreadGroupCpu = ThreadGroupCpu(),
 ) {
     private val lock = Any()
     private val frames = ArrayDeque<Long>()
@@ -143,7 +146,6 @@ internal class PerformanceMonitor(
     private var interactionAttached: Boolean = true
     private var telemetryClient: PostHogTelemetryClient? = null
     private var performanceTelemetryClient: PostHogTelemetryClient? = null
-    private val threadGroupCpu = ThreadGroupCpu()
 
     init {
         StreamProfiling.enabled = initialEnabled
@@ -323,7 +325,7 @@ internal class PerformanceMonitor(
                 delta.timeMs,
                 windowCount,
                 tabCount,
-                processCpuPct = readProcessCpuPct(),
+                processCpuPct = processCpuReader(),
                 uiThreadCpuPct = threadCpu?.uiPct,
                 gcThreadCpuPct = threadCpu?.gcPct,
                 networkThreadCpuPct = threadCpu?.networkPct,

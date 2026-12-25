@@ -9,7 +9,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-private class FakeThreadCpuSource(
+internal class FakeThreadCpuSource(
     private val ids: LongArray,
     private val cpu: Map<Long, Long>,
     private val names: Map<Long, String?>,
@@ -152,5 +152,34 @@ class ThreadCpuCollectorTest {
     @Test
     fun `group CPU is null without a thread CPU source`() {
         assertEquals(null, ThreadGroupCpu(source = null).sample())
+    }
+
+    @Test
+    fun `shared coroutine pool CPU is not attributed to network but dedicated network threads are`() {
+        assertEquals(null, threadCpuGroupOf("DefaultDispatcher-worker-1"))
+        val cpu = mutableMapOf(1L to 100_000_000L, 2L to 10_000_000L)
+        val names = mapOf(1L to "DefaultDispatcher-worker-1", 2L to "HttpClient-1-Worker-0")
+        var nanos = 1_000_000_000L
+        val sampler = ThreadGroupCpu(FakeThreadCpuSource(longArrayOf(1, 2), cpu, names), now = { nanos })
+        nanos += 2_000_000_000L
+        cpu[1L] = cpu.getValue(1L) + 900_000_000L
+        cpu[2L] = cpu.getValue(2L) + 100_000_000L
+        assertEquals(5.0, sampler.sample()!!.networkPct)
+    }
+
+    @Test
+    fun `a worker appearing after baseline capture leaves its group unmeasured`() {
+        val cpu = mutableMapOf(1L to 100_000_000L, 2L to -1L)
+        val names = mapOf(1L to "AWT-EventQueue-0", 2L to "GC Thread#0")
+        var nanos = 1_000_000_000L
+        val sampler = ThreadGroupCpu(FakeThreadCpuSource(longArrayOf(1, 2), cpu, names), now = { nanos })
+        nanos += 1_000_000_000L
+        cpu[2L] = 500_000_000L
+        val first = sampler.sample()!!
+        assertEquals(0.0, first.uiPct)
+        assertEquals(null, first.gcPct)
+        nanos += 1_000_000_000L
+        cpu[2L] = cpu.getValue(2L) + 250_000_000L
+        assertEquals(25.0, sampler.sample()!!.gcPct)
     }
 }
