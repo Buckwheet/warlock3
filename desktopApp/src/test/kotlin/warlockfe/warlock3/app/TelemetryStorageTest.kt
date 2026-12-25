@@ -35,6 +35,7 @@ class TelemetryStorageTest {
                     """{"performanceMetrics":nope,"performanceMetrics":true}""",
                     """{"performanceMetrics":"nope","performanceMetrics":true}""",
                     """{"performanceMetrics":false,"performanceMetrics":true}""",
+                    """{"performanceMetrics":true "interactionTiming":true}""",
                     """{"performanceMetrics":true,"extra":true}""",
                 )
             for (text in malformed) {
@@ -122,6 +123,34 @@ class TelemetryStorageTest {
             val failed = TelemetryBatchRingBuffer(FaultyDir(dir, allowDelete = false)).deleteAll()
             assertEquals(listOf(first.name), failed.map { it.name })
             assertTrue(first.exists(), "failed deletion must not be reported as deleted")
+
+            assertTrue(TelemetryBatchRingBuffer(File(dir, "missing")).deleteAll().isEmpty())
+            assertTrue(dir.listFiles()!!.isNotEmpty(), "missing-dir no-op must not touch other dirs")
+            assertFailsWith<IOException> {
+                TelemetryBatchRingBuffer(FaultyDir(dir, failListAfter = 0)).deleteAll()
+            }
+            assertTrue(first.exists(), "unlistable directory must not look cleared")
+        }
+
+    @Test
+    fun `save rejects sequence exhaustion instead of reusing an earlier prefix`() =
+        withTempDir { dir ->
+            val last = File(dir, "9999999999-same-id.json")
+            last.writeText("last")
+            val buffer = TelemetryBatchRingBuffer(dir)
+            assertFailsWith<IOException> { buffer.save("same-id", "overflow") }
+            assertEquals(listOf(last), dir.listFiles()!!.toList())
+            assertEquals("last", last.readText())
+        }
+
+    @Test
+    fun `save rejects existing prefix beyond the filename format`() =
+        withTempDir { dir ->
+            val overflow = File(dir, "10000000000-same-id.json")
+            overflow.writeText("overflow")
+            assertFailsWith<IOException> { TelemetryBatchRingBuffer(dir).save("same-id", "new") }
+            assertEquals(listOf(overflow), dir.listFiles()!!.toList())
+            assertEquals("overflow", overflow.readText())
         }
 
     @Test

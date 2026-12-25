@@ -15,6 +15,7 @@ import kotlinx.serialization.encoding.decodeStructure
 import kotlinx.serialization.encoding.encodeStructure
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
 
@@ -50,7 +51,12 @@ class TelemetryPreferencesStore(
 
     private fun load(): TelemetryPreferences {
         if (!file.isFile) return TelemetryPreferences()
-        return runCatching { Json.decodeFromString(Serializer, file.readText()) }.getOrElse { TelemetryPreferences() }
+        return runCatching {
+            val text = file.readText()
+            // Parse strictly first so missing separators cannot slip past the streaming decoder.
+            if (Json.parseToJsonElement(text) !is JsonObject) throw SerializationException("telemetry preferences must be an object")
+            Json.decodeFromString(Serializer, text)
+        }.getOrElse { TelemetryPreferences() }
     }
 
     /** Validates every JSON occurrence in stream order before duplicate keys can collapse an invalid token. */

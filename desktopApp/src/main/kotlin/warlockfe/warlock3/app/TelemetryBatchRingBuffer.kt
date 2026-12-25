@@ -30,7 +30,11 @@ class TelemetryBatchRingBuffer(
                 throw IllegalArgumentException("telemetry batch exceeds maxBytes ($maxBytes)")
             }
             dir.mkdirs()
-            val sequence = (maxExistingSequence() + 1).toString().padStart(10, '0')
+            val lastSequence = maxExistingSequence()
+            if (lastSequence >= MAX_SEQUENCE) {
+                throw IOException("telemetry batch sequence exhausted ($MAX_SEQUENCE)")
+            }
+            val sequence = (lastSequence + 1).toString().padStart(10, '0')
             val target = File(dir, "$sequence-${safeId(id)}.json")
             writeAtomically(target, json)
             try {
@@ -46,8 +50,17 @@ class TelemetryBatchRingBuffer(
 
     fun read(file: File): String = file.readText()
 
-    /** Deletes everything under [dir]; returns the entries whose deletion failed. */
-    fun deleteAll(): List<File> = synchronized(lock) { dir.listFiles()?.filter { !it.deleteRecursively() } ?: emptyList() }
+    /**
+     * Deletes everything under [dir]; returns the entries whose deletion failed. A missing [dir]
+     * is a successful no-op, while an existing [dir] that cannot be listed throws so callers do
+     * not mistake leftover batches for a cleared directory.
+     */
+    fun deleteAll(): List<File> =
+        synchronized(lock) {
+            if (!dir.exists()) return emptyList()
+            val entries = dir.listFiles() ?: throw IOException("failed to list telemetry directory: $dir")
+            entries.filter { !it.deleteRecursively() }
+        }
 
     /** Deletes lowest-sequence files until the directory fits [maxBytes], never deleting [keep]. */
     private fun prune(keep: File) {
@@ -64,13 +77,8 @@ class TelemetryBatchRingBuffer(
 
     private fun maxExistingSequence(): Long =
         listDir()
-            .mapNotNull {
-                SEQUENCE_PREFIX
-                    .find(it.name)
-                    ?.groupValues
-                    ?.get(1)
-                    ?.toLongOrNull()
-            }.maxOrNull() ?: 0L
+            .mapNotNull { SEQUENCE_PREFIX.find(it.name)?.groupValues?.get(1) }
+            .maxOfOrNull { it.toLongOrNull() ?: Long.MAX_VALUE } ?: 0L
 
     private fun listDir(filter: FileFilter? = null): Array<File> =
         (if (filter == null) dir.listFiles() else dir.listFiles(filter))
@@ -85,7 +93,8 @@ class TelemetryBatchRingBuffer(
             .ifEmpty { "batch" }
 
     private companion object {
-        val SEQUENCE_PREFIX = Regex("^(\\d{10})-")
+        const val MAX_SEQUENCE = 9_999_999_999L
+        val SEQUENCE_PREFIX = Regex("^(\\d+)-")
         private val directoryLocks = ConcurrentHashMap<String, Any>()
 
         fun directoryLock(dir: File): Any {
