@@ -54,69 +54,79 @@ fun DesktopSettingsDialog(
     initialPage: SettingsPage = SettingsPage.General,
     initialWindowTarget: String? = null,
     windowLiveContext: WindowSettingsLiveContext? = null,
+    telemetryContent: @Composable () -> Unit = {},
+    host: (@Composable (content: @Composable () -> Unit) -> Unit)? = null,
 ) {
-    LocalNucleusApplicationScope.current.DecoratedDialog(
-        title = "Settings",
-        onCloseRequest = closeDialog,
-        resizable = true,
-        icon = painterResource(Res.drawable.app_icon),
-        state = rememberDialogState(width = 900.dp, height = 650.dp),
-    ) {
+    val body: @Composable () -> Unit = {
         var page: SettingsPage by remember { mutableStateOf(initialPage) }
-
-        // A dialog is its own Compose scene, so it provides its own clipboard and does not inherit
-        // the safe one the app window is running under; see [SafeClipboard].
-        ProvideSafeClipboard {
+        Row(modifier = Modifier.fillMaxSize()) {
             Column(
                 modifier =
                     Modifier
-                        .fillMaxSize()
-                        .background(JewelTheme.globalColors.panelBackground),
+                        // 180 fits the longest label plus its leading icon
+                        .width(180.dp)
+                        .fillMaxHeight()
+                        .padding(vertical = 8.dp),
             ) {
-                WarlockDialogTitleBar { Text("Settings") }
-                Row(modifier = Modifier.fillMaxSize()) {
-                    Column(
-                        modifier =
-                            Modifier
-                                // 180 fits the longest label plus its leading icon
-                                .width(180.dp)
-                                .fillMaxHeight()
-                                .padding(vertical = 8.dp),
-                    ) {
-                        SettingsGroup.entries.forEach { group ->
-                            if (group.title.isNotEmpty()) {
-                                Text(
-                                    text = group.title,
-                                    style = JewelTheme.defaultTextStyle.copy(fontWeight = FontWeight.Bold),
-                                    modifier = Modifier.padding(start = 8.dp, top = 12.dp, bottom = 2.dp),
-                                )
-                            }
-                            SettingsPage.entries.filter { it.group == group }.forEach { entry ->
-                                SettingsNavItem(
-                                    label = entry.title,
-                                    icon = entry.icon,
-                                    selected = page == entry,
-                                    onClick = { page = entry },
-                                )
-                            }
-                        }
-                    }
-                    Divider(orientation = Orientation.Vertical, modifier = Modifier.fillMaxHeight())
-                    Box(
-                        modifier =
-                            Modifier
-                                .fillMaxSize()
-                                .padding(16.dp),
-                    ) {
-                        DesktopSettingsContent(
-                            page = page,
-                            currentCharacter = currentCharacter,
-                            settingsViewModelFactory = settingsViewModelFactory,
-                            crashReporting = crashReporting,
-                            initialWindowTarget = initialWindowTarget,
-                            windowLiveContext = windowLiveContext,
+                SettingsGroup.entries.forEach { group ->
+                    if (group.title.isNotEmpty()) {
+                        Text(
+                            text = group.title,
+                            style = JewelTheme.defaultTextStyle.copy(fontWeight = FontWeight.Bold),
+                            modifier = Modifier.padding(start = 8.dp, top = 12.dp, bottom = 2.dp),
                         )
                     }
+                    SettingsPage.entries.filter { it.group == group }.forEach { entry ->
+                        SettingsNavItem(
+                            label = entry.title,
+                            icon = entry.icon,
+                            selected = page == entry,
+                            onClick = { page = entry },
+                        )
+                    }
+                }
+            }
+            Divider(orientation = Orientation.Vertical, modifier = Modifier.fillMaxHeight())
+            Box(
+                modifier =
+                    Modifier
+                        .fillMaxSize()
+                        .padding(16.dp),
+            ) {
+                DesktopSettingsContent(
+                    page = page,
+                    currentCharacter = currentCharacter,
+                    settingsViewModelFactory = settingsViewModelFactory,
+                    crashReporting = crashReporting,
+                    initialWindowTarget = initialWindowTarget,
+                    windowLiveContext = windowLiveContext,
+                    telemetryContent = telemetryContent,
+                )
+            }
+        }
+    }
+
+    if (host != null) {
+        host(body)
+    } else {
+        LocalNucleusApplicationScope.current.DecoratedDialog(
+            title = "Settings",
+            onCloseRequest = closeDialog,
+            resizable = true,
+            icon = painterResource(Res.drawable.app_icon),
+            state = rememberDialogState(width = 900.dp, height = 650.dp),
+        ) {
+            // A dialog is its own Compose scene, so it provides its own clipboard and does not inherit
+            // the safe one the app window is running under; see [SafeClipboard].
+            ProvideSafeClipboard {
+                Column(
+                    modifier =
+                        Modifier
+                            .fillMaxSize()
+                            .background(JewelTheme.globalColors.panelBackground),
+                ) {
+                    WarlockDialogTitleBar { Text("Settings") }
+                    body()
                 }
             }
         }

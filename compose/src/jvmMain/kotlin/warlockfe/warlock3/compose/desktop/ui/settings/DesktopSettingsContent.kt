@@ -21,6 +21,7 @@ fun DesktopSettingsContent(
     crashReporting: CrashReporting,
     initialWindowTarget: String? = null,
     windowLiveContext: WindowSettingsLiveContext? = null,
+    telemetryContent: @Composable () -> Unit = {},
 ) {
     ProvideSettingsViewModelStore {
         SettingsPageContent(
@@ -30,6 +31,7 @@ fun DesktopSettingsContent(
             crashReporting = crashReporting,
             initialWindowTarget = initialWindowTarget,
             windowLiveContext = windowLiveContext,
+            telemetryContent = telemetryContent,
         )
     }
 }
@@ -42,9 +44,15 @@ private fun SettingsPageContent(
     crashReporting: CrashReporting,
     initialWindowTarget: String?,
     windowLiveContext: WindowSettingsLiveContext?,
+    telemetryContent: @Composable () -> Unit,
     settingsViewModel: SettingsViewModel = viewModel { settingsViewModelFactory.settings() },
 ) {
     val characters by settingsViewModel.characters.collectAsState()
+
+    if (page == SettingsPage.CrashReports) {
+        DesktopCrashReportsView(crashReporting = crashReporting, telemetryContent = telemetryContent)
+        return
+    }
 
     // Each page's view models live as long as the page is showing.
     ProvideSettingsViewModelStore(page, currentCharacter) {
@@ -56,9 +64,7 @@ private fun SettingsPageContent(
                 )
             }
 
-            SettingsPage.CrashReports -> {
-                DesktopCrashReportsView(crashReporting = crashReporting)
-            }
+            SettingsPage.CrashReports -> {}
 
             SettingsPage.Variables -> {
                 DesktopVariablesView(
