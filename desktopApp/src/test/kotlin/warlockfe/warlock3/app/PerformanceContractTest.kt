@@ -80,9 +80,6 @@ class PerformanceContractTest {
         val average = measuredSum.toDouble() / measuredCount
         val expectedContentSize = measuredSum + (lines.size - measuredCount) * average
 
-        val samples = mutableListOf<InteractionSample>()
-        InteractionProfiling.enabled = true
-        InteractionProfiling.onInteraction = { samples += it }
         val model =
             LazyListMeasuredScrollModel(
                 state = LazyListState(),
@@ -91,11 +88,18 @@ class PerformanceContractTest {
                 isRendered = { true },
                 measuredHeights = measuredHeights,
             )
+        val samples = mutableListOf<InteractionSample>()
+        // Enable profiling only for the timed cold read so a rebuild moved into model construction
+        // cannot emit the sample before the stopwatch starts.
+        InteractionProfiling.enabled = true
+        InteractionProfiling.onInteraction = { samples += it }
         // Time the whole cold read: the model derives the average measured height before the
         // prefix_sum_rebuild span opens, so that work is part of the user-visible latency too.
         val startedAt = System.nanoTime()
         val contentSize = model.contentSize
         val coldReadMs = (System.nanoTime() - startedAt) / 1_000_000.0
+        InteractionProfiling.onInteraction = null
+        InteractionProfiling.enabled = false
         assertEquals(expectedContentSize, contentSize, 1e-6)
 
         val sample = samples.single { it.name == "prefix_sum_rebuild" }
