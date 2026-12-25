@@ -132,6 +132,7 @@ class PostHogTelemetryClient(
     fun flushAsync() = scheduleFlush(force = false)
 
     fun shutdown() {
+        runBlocking { withTimeoutOrNull(5_000L) { flushOnce(force = true) } }
         scope.coroutineContext[Job]?.let { runBlocking { it.cancelAndJoin() } }
         val remaining = synchronized(lock) { pending.toList().also { pending.clear() } }.let(::applyPreferences)
         if (remaining.isNotEmpty()) runCatching { saveLocal(remaining) }
@@ -162,10 +163,13 @@ class PostHogTelemetryClient(
                     "properties" to JsonObject(properties + ("\$geoip_disable" to JsonPrimitive(true))),
                 ),
             )
-        synchronized(lock) {
-            if (pending.size >= 1024) pending.removeFirst()
-            pending.addLast(event)
-        }
+        val shouldFlush =
+            synchronized(lock) {
+                if (pending.size >= 1024) pending.removeFirst()
+                pending.addLast(event)
+                pending.size >= 50
+            }
+        if (shouldFlush) scheduleFlush(force = false)
     }
 
     private fun batchPayload(events: List<JsonObject>) = JsonObject(mapOf("api_key" to JsonPrimitive(apiKey), "batch" to JsonArray(events)))
