@@ -1,23 +1,50 @@
 package warlockfe.warlock3.compose.ui.window
 
 import kotlin.concurrent.Volatile
+import kotlin.concurrent.atomics.AtomicLong
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.concurrent.atomics.incrementAndFetch
 import kotlin.time.TimeSource
 
-/** Lightweight UI interaction latency instrumentation; inert until a consumer installs a callback. */
+/** Lightweight UI interaction latency instrumentation; disabled by default. */
+@OptIn(ExperimentalAtomicApi::class)
 object InteractionProfiling {
-    private val epoch = TimeSource.Monotonic.markNow()
+    @PublishedApi
+    internal val runId = AtomicLong(0L)
 
     @Volatile
-    var onInteraction: ((String, Double, Int) -> Unit)? = null
+    var enabled: Boolean = false
+        set(value) {
+            if (field == value) return
+            runId.incrementAndFetch()
+            field = value
+        }
 
-    fun begin(): Long = if (onInteraction != null) epoch.elapsedNow().inWholeNanoseconds else -1L
+    @Volatile
+    var onInteraction: ((InteractionSample) -> Unit)? = null
 
-    fun end(
+    /** Times [block] and reports it while profiling is on; otherwise just runs [block]. */
+    inline fun <T> measure(
         name: String,
-        startNanos: Long,
         itemCount: Int = 0,
-    ) {
-        if (startNanos < 0L) return
-        onInteraction?.invoke(name, (epoch.elapsedNow().inWholeNanoseconds - startNanos) / 1_000_000.0, itemCount)
+        block: () -> T,
+    ): T {
+        if (!enabled) return block()
+        val callback = onInteraction ?: return block()
+        val run = runId.load()
+        val started = TimeSource.Monotonic.markNow()
+        return try {
+            block()
+        } finally {
+            if (enabled && runId.load() == run && onInteraction === callback) {
+                callback(InteractionSample(name, started.elapsedNow().inWholeNanoseconds / 1_000_000.0, itemCount))
+            }
+        }
     }
 }
+
+data class InteractionSample(
+    val name: String,
+    val durationMs: Double,
+    val itemCount: Int = 0,
+)

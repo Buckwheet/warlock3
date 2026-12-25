@@ -47,7 +47,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 
 private val HudSurface = Color(0xFF1A1B26)
 private val HudText = Color(0xFFE0E4F0)
@@ -78,7 +77,6 @@ fun GroupHudView(
     onMinimize: (() -> Unit)? = null,
     onClose: (() -> Unit)? = null,
 ) {
-    val hudStart = InteractionProfiling.begin()
     var showColumnPicker by remember { mutableStateOf(false) }
     val leaderRoom = remember(members) { members.firstOrNull { it.isLeader }?.room ?: members.firstOrNull()?.room }
     val orderedColumns = remember(visibleColumns) { GroupHudColumn.entries.filter { it in visibleColumns } }
@@ -172,7 +170,6 @@ fun GroupHudView(
                     style = TextStyle(color = HudMutedText, fontSize = 12.sp),
                 )
             }
-            InteractionProfiling.end("group_hud_recompose", hudStart, members.size)
             return
         }
 
@@ -275,7 +272,6 @@ fun GroupHudView(
             }
         }
     }
-    InteractionProfiling.end("group_hud_recompose", hudStart, members.size)
 }
 
 @Composable

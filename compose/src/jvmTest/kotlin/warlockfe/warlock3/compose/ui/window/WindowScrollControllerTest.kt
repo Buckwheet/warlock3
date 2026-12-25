@@ -11,6 +11,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.runBlocking
+import warlockfe.warlock3.compose.ui.game.MAIN_WINDOW_NAME
 import warlockfe.warlock3.core.macro.ScrollEvent
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
@@ -63,22 +64,43 @@ class WindowScrollControllerTest {
     @Test
     fun everyScrollIsSafeOnAnEmptyWindow() =
         withList(lineCount = 0) { _, scroll ->
-            ScrollEvent.entries.forEach { scroll(it) }
+            ScrollEvent.entries.forEach { scroll(it, MAIN_WINDOW_NAME) }
         }
 
     @Test
     fun bufferBottomAndTopReachTheEnds() =
         withList(lineCount = 100) { state, scroll ->
-            scroll(ScrollEvent.BUFFER_BOTTOM)
+            scroll(ScrollEvent.BUFFER_BOTTOM, MAIN_WINDOW_NAME)
             assertFalse(state.canScrollForward, "at the bottom")
-            scroll(ScrollEvent.BUFFER_TOP)
+            scroll(ScrollEvent.BUFFER_TOP, MAIN_WINDOW_NAME)
             assertEquals(0, state.firstVisibleItemIndex)
             assertFalse(state.canScrollBackward, "at the top")
         }
 
+    @Test
+    fun pageScrollsRecordOnlyStoryWindow() =
+        withList(lineCount = 100) { _, scroll ->
+            InteractionProfiling.enabled = true
+            val samples = mutableListOf<InteractionSample>()
+            InteractionProfiling.onInteraction = { samples += it }
+            try {
+                scroll(ScrollEvent.LINE_UP, MAIN_WINDOW_NAME)
+                scroll(ScrollEvent.PAGE_UP, "thoughts")
+                scroll(ScrollEvent.PAGE_DOWN, "thoughts")
+                assertTrue(samples.isEmpty(), "only Story page scrolls are instrumented")
+                scroll(ScrollEvent.PAGE_UP, MAIN_WINDOW_NAME)
+                scroll(ScrollEvent.PAGE_DOWN, MAIN_WINDOW_NAME)
+                assertEquals(listOf("story_page_scroll", "story_page_scroll"), samples.map { it.name })
+                assertTrue(samples.all { it.durationMs >= 0.0 && it.itemCount == 100 })
+            } finally {
+                InteractionProfiling.enabled = false
+                InteractionProfiling.onInteraction = null
+            }
+        }
+
     private fun withList(
         lineCount: Int,
-        block: (state: LazyListState, scroll: (ScrollEvent) -> Unit) -> Unit,
+        block: (state: LazyListState, scroll: (ScrollEvent, String) -> Unit) -> Unit,
     ) {
         val thread = Executors.newSingleThreadExecutor()
 
@@ -95,9 +117,9 @@ class WindowScrollControllerTest {
                     }
                     scene.render()
                 }
-                block(state) { event ->
+                block(state) { event, windowName ->
                     call {
-                        runBlocking { state.applyScrollEvent(event) }
+                        runBlocking { state.applyScrollEvent(event, windowName) }
                         scene.render()
                     }
                 }
