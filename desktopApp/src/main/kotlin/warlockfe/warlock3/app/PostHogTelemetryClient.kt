@@ -1,0 +1,177 @@
+package warlockfe.warlock3.app
+
+import dev.nucleusframework.core.runtime.NucleusApp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.io.ByteArrayOutputStream
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.time.Duration
+import java.util.UUID
+import java.util.zip.GZIPOutputStream
+import kotlin.coroutines.resume
+
+internal const val POSTHOG_HOST = "https://us.i.posthog.com"
+internal const val POSTHOG_API_KEY = "phc_snMgoDEM3dEDGLNwVw3yACAxjq5kNBcTr5SUSJXGWGS9"
+internal const val POSTHOG_BUG_REPORT_EVENT = "bug_report"
+
+private val postHogHttpClient: HttpClient by lazy { HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build() }
+
+internal suspend fun defaultPostHogTransport(
+    url: String,
+    body: ByteArray,
+    timeoutMs: Long = 15_000L,
+): Boolean {
+    val effectiveTimeoutMs = timeoutMs.coerceAtLeast(1L)
+    val request =
+        runCatching {
+            HttpRequest
+                .newBuilder(URI.create(url))
+                .timeout(Duration.ofMillis(effectiveTimeoutMs))
+                .headers("Content-Type", "application/json", "Content-Encoding", "gzip")
+                .POST(HttpRequest.BodyPublishers.ofByteArray(body))
+                .build()
+        }.getOrNull() ?: return false
+    return withTimeoutOrNull(effectiveTimeoutMs) {
+        suspendCancellableCoroutine { continuation ->
+            val future = postHogHttpClient.sendAsync(request, HttpResponse.BodyHandlers.discarding())
+            continuation.invokeOnCancellation { future.cancel(true) }
+            future.whenComplete { response, error ->
+                val ok = error == null && runCatching { response.statusCode() in 200..299 }.getOrDefault(false)
+                if (continuation.isActive) continuation.resume(ok)
+            }
+        }
+    } ?: false
+}
+
+private fun defaultAppRelease(): String = runCatching { NucleusApp.version }.getOrNull()?.takeIf { it.isNotBlank() } ?: "0.0.0-dev"
+
+class PostHogTelemetryClient(
+    private val ringBuffer: TelemetryBatchRingBuffer,
+    private val preferences: () -> TelemetryPreferences,
+    private val appRelease: String = defaultAppRelease(),
+    private val host: String = POSTHOG_HOST,
+    private val apiKey: String = POSTHOG_API_KEY,
+    private val transport: suspend (url: String, gzippedBody: ByteArray) -> Boolean = { url, body -> defaultPostHogTransport(url, body) },
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+) {
+    private val distinctId: String = UUID.randomUUID().toString()
+    private val lock = Any()
+    private val uploadMutex = Mutex()
+    private val pending = ArrayDeque<JsonObject>()
+    private var consecutiveFailures = 0
+    private var nextAttemptAtMs = 0L
+    private val prettyJson = Json { prettyPrint = true }
+
+    fun recordInteraction(
+        name: String,
+        durationMs: Double,
+        itemCount: Int = 0,
+    ) {
+        val prefs = preferences().also { if (!it.interactionTiming) return }
+        val properties =
+            buildJsonObject {
+                put("\$process_person_profile", false)
+                put("app_release", appRelease)
+                put("name", name)
+                put("duration_ms", durationMs.toTelemetryJson())
+                put("item_count", itemCount)
+                if (prefs.systemProfile) {
+                    put("os_name", System.getProperty("os.name")?.takeIf { it.isNotBlank() } ?: "unknown")
+                    put("renderer", System.getProperty("org.jetbrains.skiko.renderer")?.takeIf { it.isNotBlank() } ?: "compose")
+                }
+            }.withSafeStrings() as JsonObject
+        enqueue("interaction_timing", properties)
+    }
+
+    fun submitBugReport(
+        summary: String,
+        includeMetrics: Boolean = false,
+        metricsJson: JsonElement? = null,
+    ) {
+        val properties =
+            buildJsonObject {
+                put("\$process_person_profile", false)
+                put("app_release", safeName(appRelease))
+                put("summary", summary.trim().take(1000))
+                if (includeMetrics && metricsJson != null) put("metrics", metricsJson.withSafeStrings())
+            }
+        enqueue(POSTHOG_BUG_REPORT_EVENT, properties)
+        scheduleFlush(force = true)
+    }
+
+    fun previewNextPayload(): String =
+        synchronized(lock) { prettyJson.encodeToString(JsonElement.serializer(), batchPayload(pending.toList())) }
+
+    fun flushAsync() = scheduleFlush(force = false)
+
+    private fun enqueue(
+        eventName: String,
+        properties: JsonObject,
+    ) {
+        val event =
+            JsonObject(
+                mapOf("event" to JsonPrimitive(eventName), "distinct_id" to JsonPrimitive(distinctId), "properties" to properties),
+            )
+        synchronized(lock) {
+            if (pending.size >= 1024) pending.removeFirst()
+            pending.addLast(event)
+        }
+    }
+
+    private fun batchPayload(events: List<JsonObject>) = JsonObject(mapOf("api_key" to JsonPrimitive(apiKey), "batch" to JsonArray(events)))
+
+    private fun scheduleFlush(force: Boolean) =
+        scope.launch(Dispatchers.IO) {
+            runCatching { flushOnce(force) }.onFailure { if (it is CancellationException) throw it }
+        }
+
+    private suspend fun flushOnce(force: Boolean) {
+        uploadMutex.withLock {
+            val endpoint = "${host.trimEnd('/')}/batch/"
+            if (!isHttpsEndpoint(endpoint)) {
+                if (synchronized(lock) { pending.isNotEmpty() }) markResult(false)
+                return@withLock
+            }
+            val events = synchronized(lock) { if (pending.isEmpty()) return@withLock else pending.toList().also { pending.clear() } }
+            val localCopy = batchPayload(events.map { JsonObject(it - "distinct_id") }).toString()
+            val id = "posthog-${System.currentTimeMillis()}"
+            runCatching { ringBuffer.save(id, localCopy) }.onFailure { if (it is CancellationException) throw it }
+            if (synchronized(lock) { !force && System.currentTimeMillis() < nextAttemptAtMs }) return@withLock
+            val body = gzip(batchPayload(events).toString())
+            val ok = runCatching { transport(endpoint, body) }.getOrElse { if (it is CancellationException) throw it else false }
+            markResult(ok)
+        }
+    }
+
+    private fun isHttpsEndpoint(endpoint: String) =
+        runCatching { URI(endpoint).let { it.scheme.equals("https", ignoreCase = true) && !it.host.isNullOrBlank() } }.getOrDefault(false)
+
+    private fun gzip(text: String) =
+        ByteArrayOutputStream().also { out -> GZIPOutputStream(out).use { it.write(text.toByteArray(Charsets.UTF_8)) } }.toByteArray()
+
+    private fun markResult(uploaded: Boolean) {
+        synchronized(lock) {
+            val failures = consecutiveFailures
+            consecutiveFailures = if (uploaded) 0 else (failures + 1).coerceAtMost(16)
+            nextAttemptAtMs =
+                if (uploaded) 0L else System.currentTimeMillis() + (30_000L shl failures.coerceAtMost(6)).coerceAtMost(30 * 60_000L)
+        }
+    }
+}
