@@ -1,5 +1,6 @@
 package warlockfe.warlock3.app
 
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.runComposeUiTest
 import dev.nucleusframework.window.tao.TaoRenderBackend
@@ -591,25 +592,47 @@ class PostHogTelemetryClientTest {
 
     @OptIn(ExperimentalTestApi::class)
     @Test
-    fun `startup session wiring emits one start event with the window renderer`() =
+    fun `startup session wiring emits one start event with the window renderer and scale`() =
         withDir { dir ->
             val prefs = AtomicReference(TelemetryPreferences(systemProfile = true))
             val activeRenderer = AtomicReference("unknown")
             val recorded = AtomicBoolean(false)
             val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3", renderer = { activeRenderer.get() })
-            var sampled = false
+            val windowScale = 1.5f
+            val expectedDpi = displayDpiFromScale(windowScale, System.getProperty("os.name"))
+            // A window on a scaled display differs from the primary monitor's scale.
+            assertTrue(expectedDpi != displayDpiFromScale(1f, System.getProperty("os.name")))
+            val sampled = AtomicBoolean(false)
+            val providerDisposed = AtomicBoolean(false)
+            val contentMounted = AtomicBoolean(false)
             runComposeUiTest {
                 setContent {
-                    StartupSessionEffect(activeRenderer, recorded, c, backendProvider = { TaoRenderBackend.METAL }) { sampled = true }
+                    contentMounted.set(true)
+                    DisposableEffect(Unit) { onDispose { contentMounted.set(false) } }
+                    StartupSessionEffect(
+                        activeRenderer,
+                        recorded,
+                        c,
+                        backendProvider = {
+                            DisposableEffect(Unit) { onDispose { providerDisposed.set(true) } }
+                            TaoRenderBackend.METAL
+                        },
+                        scaleFactorProvider = { windowScale },
+                    ) { sampled.set(true) }
                 }
                 waitForIdle()
+                // The GPU provider must be disposed while the startup window is still mounted, not
+                // only when the window closes and tears down this composition.
+                assertTrue(contentMounted.get())
+                assertTrue(providerDisposed.get())
+                assertTrue(sampled.get())
             }
-            assertTrue(sampled)
             assertEquals("metal", activeRenderer.get())
             val events = payload(c.previewNextPayload()).events()
             assertEquals(listOf("app_session_start"), events.map { it.pr("event").content })
             val start = events.single().getValue("properties").jsonObject
             assertEquals("metal", start.pr("renderer").content)
+            assertEquals(JsonPrimitive(expectedDpi), start["display_dpi"])
         }
 
     @Test

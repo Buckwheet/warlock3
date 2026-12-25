@@ -42,9 +42,9 @@ import com.github.ajalt.clikt.parameters.options.versionOption
 import com.github.ajalt.clikt.parameters.types.boolean
 import com.github.ajalt.clikt.parameters.types.int
 import dev.nucleusframework.application.DecoratedWindow
+import dev.nucleusframework.application.LocalNucleusWindow
 import dev.nucleusframework.application.nucleusApplication
 import dev.nucleusframework.core.runtime.NucleusApp
-import dev.nucleusframework.window.tao.TaoMonitors
 import dev.nucleusframework.window.tao.TaoRenderBackend
 import dev.nucleusframework.window.tao.rememberTaoGpuRenderContext
 import io.github.vinceglb.filekit.FileKit
@@ -121,6 +121,7 @@ internal fun desktopRendererName(backend: TaoRenderBackend?): String = backend?.
 
 internal fun recordStartupSession(
     backend: TaoRenderBackend?,
+    scaleFactor: Float?,
     activeRenderer: AtomicReference<String>,
     sessionStartRecorded: AtomicBoolean,
     client: PostHogTelemetryClient,
@@ -129,8 +130,7 @@ internal fun recordStartupSession(
     activeRenderer.set(desktopRendererName(backend))
     if (sessionStartRecorded.compareAndSet(false, true)) {
         val runtime = if (System.getProperty("org.graalvm.nativeimage.imagecode") != null) "native" else "jvm"
-        val dpi = displayDpiFromScale(runCatching { TaoMonitors.primary().scaleFactor }.getOrNull(), System.getProperty("os.name"))
-        client.recordSessionStart(runtime, dpi)
+        client.recordSessionStart(runtime, displayDpiFromScale(scaleFactor, System.getProperty("os.name")))
     }
 }
 
@@ -140,6 +140,10 @@ internal fun StartupSessionEffect(
     sessionStartRecorded: AtomicBoolean,
     client: PostHogTelemetryClient,
     backendProvider: @Composable () -> TaoRenderBackend? = { rememberTaoGpuRenderContext()?.backend },
+    scaleFactorProvider: @Composable () -> Float? = {
+        LocalNucleusWindow.current.unsafe.taoWindow
+            ?.scaleFactor
+    },
     onSample: () -> Unit = {},
 ) {
     val sample = rememberUpdatedState(onSample)
@@ -147,9 +151,10 @@ internal fun StartupSessionEffect(
     // Stop reading the context once sampled so its GPU consumer lease is released immediately.
     if (!sampled) {
         val backend = backendProvider()
-        LaunchedEffect(backend) {
+        val scaleFactor = scaleFactorProvider()
+        LaunchedEffect(backend, scaleFactor) {
             if (backend == null) return@LaunchedEffect
-            recordStartupSession(backend, activeRenderer, sessionStartRecorded, client)
+            recordStartupSession(backend, scaleFactor, activeRenderer, sessionStartRecorded, client)
             sampled = true
             sample.value()
         }
