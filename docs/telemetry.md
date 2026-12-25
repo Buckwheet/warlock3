@@ -33,17 +33,27 @@ also does not set `$geoip_disable`.
   removed from local batch copies. Uploads go over HTTPS only to
   `https://us.i.posthog.com/batch/` (non-HTTPS endpoints are refused) and are
   gzip-compressed.
-- **IP addresses.** Event payloads contain no IP address field. The current
-  client does not send `$geoip_disable`; as with any HTTPS request, the network
-  peer sees the connection's source IP unless the PostHog project discards it
-  server-side.
-- **Free-text scrubbing.** Every string value in `interaction_timing`
-  properties and bug-report `metrics` passes through `safeName`: 1–64
-  characters of letters, digits, spaces and `._#@()[]-`, with no `=` or `:`, no
-  path separators, and no whitespace-preceded `-` flag. Anything else (empty
-  strings, filesystem paths, command lines, `key=value`) becomes `"[filtered]"`.
-  JSON keys, numbers, booleans and `null` are kept. Bug-report summaries are the
-  one unscrubbed free-text field.
+- **IP addresses.** Event payloads contain no IP address field and the client
+  does not send `$geoip_disable`. The PostHog server still sees the connection's
+  source IP at the network layer, and may log it in request logs, even if its
+  event ingestion discards or ignores the address afterward. Use a VPN or proxy
+  if you need to hide your source address.
+- **Format filter, not semantic redaction.** Every string value in
+  `interaction_timing` properties and bug-report `metrics` passes through
+  `safeName`: 1–64 characters of letters, digits, spaces and `._#@()[]-`, with
+  no `=`, `:`, `/` or `\`, and no whitespace-preceded `-` flag. Anything else
+  (empty strings, filesystem paths, command lines, `key=value`, ISO timestamps)
+  becomes `"[filtered]"`. It is a format filter only: because `.` and digits
+  are allowed, values such as `alice.local`, `example.com`, `192.0.2.1` or a
+  bare username like `alice` pass unchanged. JSON keys, numbers, booleans and
+  `null` are kept. Bug-report summaries are the one unscrubbed free-text field.
+- **System & Hardware Profile copies JVM system properties.** With this toggle
+  on, the client reads `os.name` (falling back to `unknown`) and
+  `org.jetbrains.skiko.renderer` (falling back to `compose`) and inserts their
+  values into `interaction_timing` (then runs them through the format filter).
+  Normally these are an OS name and renderer identifier, but they are
+  user-overridable JVM properties (`-Dos.name=...`), so they can carry any
+  string the filter accepts.
 - **Crash-report exception text is forwarded as provided.** See
   [Crash reports](#crash-reports): the disabled SDK categories stop automatic
   fields, but exception messages and stack traces are not rewritten.
@@ -59,7 +69,7 @@ is pending #182.
 | --- | --- |
 | **Performance & Lag Metrics** (`performanceMetrics`) | Stores opt-in only; the client sends no event solely because this is on. Local performance samples stay on disk unless you attach them to a bug report. |
 | **UI Interaction Timing** (`interactionTiming`) | Lets `recordInteraction` queue `interaction_timing` events: scrubbed `name`, `duration_ms`, `item_count`, `app_release`, `$process_person_profile: false`, and — only if **System & Hardware Profile** is also on — `os_name` and `renderer`. Instrumented interactions are `story_page_scroll`, `prefix_sum_rebuild`, and `group_hud_recompose`. When off, new interaction events are not queued; events already queued are not rewritten or removed by this branch's client. |
-| **System & Hardware Profile** (`systemProfile`) | Sends no event of its own. When on at the time an interaction is recorded, adds `os_name` (JVM `os.name`, or `unknown`) and `renderer` (Skiko renderer, or `compose`) to `interaction_timing`. |
+| **System & Hardware Profile** (`systemProfile`) | Sends no event of its own. When on at the time an interaction is recorded, adds `os_name` (JVM `os.name`, or `unknown`) and `renderer` (JVM `org.jetbrains.skiko.renderer`, or `compose`) to `interaction_timing`; both are filtered like any other string value. |
 | **Auto-Attach Diagnostic Bundles** (`attachDiagnostics`) | Stores opt-in only; nothing on this branch uploads diagnostic bundles automatically. Captures stay under `telemetry-<pid>/diag/`; no heap dump is taken. |
 
 ### Crash reports
@@ -74,8 +84,8 @@ On desktop and Android, the SDK's automatic collection of user info, server
 name/hostname, file paths, database query data, cookies, URL query values, HTTP
 headers and bodies, and GraphQL data is disabled, and `event.user` is cleared
 before sending (including Android's per-install ID). On iOS, `sendDefaultPii` is
-false and `event.user` is cleared. The Sentry project strips the sending IP and
-scrubs PII server-side.
+false and `event.user` is cleared. The Sentry server sees the connection's
+source IP; the Sentry project strips the sending IP and scrubs PII server-side.
 
 **Exception messages, stack traces and cause chains are sent as produced by the
 running code and are not rewritten by the client.** They can therefore contain a
@@ -96,20 +106,31 @@ builds a `bug_report` event when invoked; it is not gated by the four toggles.
   scrubbed. Do not include personal information, passwords, character or account
   names, or game text.
 - **Attach scrubbed performance metrics** — attaches a `metrics` object (a
-  `PerformanceSample.toTelemetryBody()` snapshot: windows, tabs, connected tabs,
-  heap, threads, GC, FPS, frame time). Every string goes through `safeName`, so
-  paths become `"[filtered]"`.
+  `PerformanceSample.toTelemetryBody()` snapshot: `sampledAt`, windows, tabs,
+  connected tabs, heap, threads, GC totals and deltas, FPS, frame time). Every
+  string goes through `safeName`, so paths and other unsafe values become
+  `"[filtered]"`.
 
 ### What is never sent
 
-Automatic product-telemetry payloads (pending #182) never include:
+Automatic product-telemetry payloads (pending #182) intentionally carry only
+the fields listed above: the event name, `app_release`, the scrubbed
+`interaction_timing` fields, the optional `os_name`/`renderer` system-property
+values, and — for bug reports — the trimmed summary and attached performance
+snapshot. They never include:
 
-- IP address fields, hostnames, or computer names (the network peer still sees
-  the source address; see above);
-- character names, account names, passwords, or Simutronics credentials;
+- IP address or hostname fields, or computer names collected by the client
+  (the network peer still sees the source address; see above). The format
+  filter does not detect hostname- or IP-shaped strings that fit its allowed
+  characters, and **System & Hardware Profile** forwards the JVM `os.name` and
+  `org.jetbrains.skiko.renderer` property values;
+- character names, account names, passwords, or Simutronics credentials
+  collected by the client (the format filter does not detect a personal name
+  that fits its allowed characters, and the bug-report summary is unscrubbed);
 - game text, typed commands, macro/script contents, or window contents;
-- file paths, OS usernames, command lines, or environment values (string values
-  are scrubbed; keys and non-strings are kept);
+- filesystem paths, command lines, or environment values collected by the
+  client (paths, `key=value` and flags are rejected by the format filter, but
+  keys and non-strings are kept);
 - a persistent cross-launch identifier (`distinct_id` is a fresh per-launch
   UUID, omitted from local copies);
 - heap dumps or diagnostic bundles.
@@ -170,7 +191,7 @@ With a metrics snapshot attached:
         "app_release": "3.2.0-beta.3",
         "summary": "Game froze after opening four tabs",
         "metrics": {
-          "sampledAt": "2026-12-01T12:00:00Z",
+          "sampledAt": "[filtered]",
           "windows": 2,
           "tabs": 4,
           "connected": 3,
@@ -180,6 +201,8 @@ With a metrics snapshot attached:
           "nonHeapUsedMb": 96,
           "threads": 42,
           "gcCount": 18,
+          "gcDeltaCount": 2,
+          "gcDeltaTimeMs": 13,
           "fps": 60.0,
           "frameMaxMs": 16.7
         }
@@ -190,7 +213,10 @@ With a metrics snapshot attached:
 ```
 
 The `summary` is sent verbatim after trimming; strings inside `metrics` are
-scrubbed (a path in a value becomes `"[filtered]"`).
+scrubbed. `sampledAt` is an ISO-8601 timestamp (`Instant.now().toString()`);
+its colons fail the format filter, so it is serialized as `"[filtered]"`. A
+path or other unsafe value in a metric string likewise becomes `"[filtered]"`.
+`fps` and `frameMaxMs` are numbers, or `null` when non-finite.
 
 ## What is stored locally
 
@@ -213,9 +239,13 @@ directories (`appDirs.getUserDataDir()`/`getUserConfigDir()` on desktop,
 
 - **Crash reports:** open **Settings → Crash reports** to read a saved report's
   full JSON in the right-hand pane. Uncheck **Send anonymous crash reports** at
-  any time; future reports are not started or sent until you opt in again.
-  **Delete these copies** (with confirmation) deletes the local JSON copies only,
-  not reports Sentry already received.
+  any time: the switch changes immediately, but the choice is written to disk
+  and the Sentry SDK is closed on a background worker. Closing the SDK can wait
+  for and flush reports already queued for sending, so a crash report queued
+  just before you uncheck may still reach Sentry. No new reports are started or
+  queued once the close completes, and the opt-out is read back on the next
+  launch. **Delete these copies** (with confirmation) deletes the local JSON
+  copies only, not reports Sentry already received.
 - **Local performance telemetry:** start or stop profiling with **Help →
   Performance...** or omit `--profile`. To remove the local files, stop
   profiling, then delete `<data dir>/telemetry-<pid>/` and
