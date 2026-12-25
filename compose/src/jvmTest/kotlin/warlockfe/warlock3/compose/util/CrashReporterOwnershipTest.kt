@@ -7,7 +7,9 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileNotFoundException
 import java.net.ServerSocket
+import java.net.Socket
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
@@ -63,11 +65,29 @@ class CrashReporterOwnershipTest {
                 scrubbed.length == 500 && scrubbed.startsWith("cannot read <path> and <path> ") &&
                 trace.size in 1..30 && trace.first().matches(Regex("""[\w.$]+\.[\w$]+\([\w.$-]+:\d+\)""")),
         )
-        val realErr = runCatching { FileInputStream("/Users/alice/Private Client Folder/secret notes.txt") }.exceptionOrNull()!!
         val secrets = "alice,Client,Folder,notes.txt,秘密,My Docs,secret.txt,Private,private/,/Users/a,C:\\Users\\a".split(',')
-        for (err in listOf(null, realErr, IllegalStateException("open private/秘密.txt"))) {
-            if (err != null) reporter.report(err) { _, j -> json = j }
-            assertTrue(secrets.none { it in json || it in gunzip(checkNotNull(got).first) })
+        assertTrue(!File("private notes.txt").exists() && !File("secret.txt").exists())
+        val failures =
+            listOf(
+                runCatching { FileInputStream("/Users/alice/Private Client Folder/secret notes.txt") }.exceptionOrNull()!!,
+                runCatching { FileInputStream("private notes.txt") }.exceptionOrNull()!!,
+                runCatching { FileInputStream("secret.txt") }.exceptionOrNull()!!,
+                IllegalStateException("open private/秘密.txt"),
+                IllegalArgumentException("cannot read \"private notes.txt\""),
+            )
+        for (err in failures) {
+            if (err is FileNotFoundException) assertTrue(err.message.orEmpty().isNotEmpty())
+            var callbackJson = ""
+            var sentBody: ByteArray? = null
+            val oneShot =
+                SentryCrashReporter("desktop", "3.2.0", true) { _, b ->
+                    sentBody = b
+                    true
+                }
+            oneShot.report(err) { _, j -> callbackJson = j }
+            val body = gunzip(sentBody ?: error("no upload for $err"))
+            assertTrue(callbackJson.isNotEmpty() && callbackJson == body)
+            assertTrue(secrets.none { it in callbackJson || it in body })
         }
     }
 
@@ -76,28 +96,86 @@ class CrashReporterOwnershipTest {
         for (scheme in listOf("http", "https")) {
             ServerSocket(0).use { server ->
                 val (rx, closed) = CountDownLatch(1) to CountDownLatch(1)
-                thread(isDaemon = true) {
-                    try {
-                        server.accept().use { s ->
-                            while (s.getInputStream().read() >= 0) rx.countDown()
-                            closed.countDown()
+                val lock = Any()
+                var accepted: Socket? = null
+                var closing = false
+                val reader =
+                    thread(isDaemon = true) {
+                        try {
+                            val s =
+                                synchronized(lock) {
+                                    if (closing) return@thread
+                                    server.accept().also { accepted = it }
+                                }
+                            s.use {
+                                while (it.getInputStream().read() >= 0) rx.countDown()
+                                closed.countDown()
+                            }
+                        } catch (_: Throwable) {
                         }
-                    } catch (_: Throwable) {
                     }
+                try {
+                    var upload: Pair<Thread, Boolean>? = null
+                    val url = "$scheme://127.0.0.1:${server.localPort}/batch/"
+                    val reporter =
+                        SentryCrashReporter("desktop", "3.2.0", true) { _, b ->
+                            upload = Thread.currentThread() to postToPostHog(url, b)
+                            true
+                        }
+                    val startNs = System.nanoTime()
+                    reporter.report(IllegalStateException("stalled $scheme")) { _, _ -> }
+                    val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                    val (worker, result) = checkNotNull(upload)
+                    assertTrue(rx.await(2, SECONDS) && !result && !worker.isAlive && elapsedMs in 3_500..5_000 && closed.await(2, SECONDS))
+                } finally {
+                    server.close()
+                    val s =
+                        synchronized(lock) {
+                            closing = true
+                            accepted
+                        }
+                    s?.close()
+                    reader.join(2_000)
                 }
-                var upload: Pair<Thread, Boolean>? = null
-                val url = "$scheme://127.0.0.1:${server.localPort}/batch/"
-                val reporter =
-                    SentryCrashReporter("desktop", "3.2.0", true) { _, b ->
-                        upload = Thread.currentThread() to postToPostHog(url, b)
-                        true
-                    }
-                val startNs = System.nanoTime()
-                reporter.report(IllegalStateException("stalled $scheme")) { _, _ -> }
-                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
-                val (worker, result) = checkNotNull(upload)
-                assertTrue(rx.await(2, SECONDS) && !result && !worker.isAlive && elapsedMs in 3_500..5_000 && closed.await(2, SECONDS))
             }
+        }
+    }
+
+    @Test
+    fun stalledDnsLookupIsCancelledAtTheDeadline() {
+        val lookupStarted = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val interrupted = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        var lookupThread: Thread? = null
+        val lookup: (String) -> List<String> = {
+            lookupThread = Thread.currentThread()
+            lookupStarted.countDown()
+            try {
+                release.await(30, SECONDS)
+            } catch (_: InterruptedException) {
+                interrupted.countDown()
+            } finally {
+                finished.countDown()
+            }
+            emptyList()
+        }
+        var upload: Pair<Thread, Boolean>? = null
+        val reporter =
+            SentryCrashReporter("desktop", "3.2.0", true) { _, b ->
+                upload = Thread.currentThread() to postToPostHog("https://crash.invalid/batch/", b, lookup)
+                true
+            }
+        val startNs = System.nanoTime()
+        try {
+            reporter.report(IllegalStateException("stalled dns")) { _, _ -> }
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            val (worker, result) = checkNotNull(upload)
+            assertTrue(lookupStarted.await(2, SECONDS) && !result && !worker.isAlive && elapsedMs in 3_500..5_000)
+            assertTrue(interrupted.await(2, SECONDS) && finished.await(2, SECONDS))
+        } finally {
+            release.countDown()
+            lookupThread?.join(2_000)
         }
     }
 

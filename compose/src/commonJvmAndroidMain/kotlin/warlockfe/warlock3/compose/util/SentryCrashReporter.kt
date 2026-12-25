@@ -8,10 +8,13 @@ import io.ktor.client.request.setBody
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonPrimitive
 import warlockfe.warlock3.compose.crash.CrashReporter
 import java.io.ByteArrayOutputStream
+import java.io.FileNotFoundException
+import java.net.InetAddress
 import java.util.UUID
 import java.util.zip.GZIPOutputStream
 import kotlin.concurrent.thread
@@ -20,10 +23,17 @@ internal const val POSTHOG_CRASH_ENDPOINT = "https://us.i.posthog.com/batch/"
 internal const val POSTHOG_CRASH_API_KEY = "phc_snMgoDEM3dEDGLNwVw3yACAxjq5kNBcTr5SUSJXGWGS9"
 internal const val CRASH_UPLOAD_TIMEOUT_MS = 5_000L
 
-private val QUOTED_PATHS = Regex(""""[^"<>\r\n]*[/\\][^"<>\r\n]*"|'[^'<>\r\n]*[/\\][^'<>\r\n]*'""")
+private val QUOTED_PATHS =
+    Regex(
+        """(?:"[^"<>\r\n]*[/\\][^"<>\r\n]*"|'[^'<>\r\n]*[/\\][^'<>\r\n]*'|"[^"<>\r\n]*\.[A-Za-z][A-Za-z0-9]{0,7}"|'[^'<>\r\n]*\.[A-Za-z][A-Za-z0-9]{0,7}')""",
+    )
 private val UNQUOTED_PATHS =
     Regex(
         """file:(?://)?[^\s"'<>]+|[A-Za-z]:[\\/][^\s"'<>]*|\\\\[^\s"'<>]+|(?<![^\s"'<>/\\:])/[^\s"'<>]+|[^\s"'<>/\\]+(?:[\\/][^\s"'<>/\\]+)+""",
+    )
+private val FILESYSTEM_FAILURE =
+    Regex(
+        """\((?:No such file or directory|Is a directory|Not a directory|Permission denied|Operation not permitted|No space left on device|Read-only file system|File name too long|Too many open files|Input/output error|Access is denied|The system cannot find the (?:file|path) specified)\)|open failed:\s*E[A-Z0-9]+""",
     )
 private val uploadOnThread = ThreadLocal<Pair<Long, Job>>()
 
@@ -93,20 +103,26 @@ class SentryCrashReporter(
         fun str(v: Any) = JsonPrimitive(v.toString()).toString()
         val props =
             "\"\$process_person_profile\":false,\"\$geoip_disable\":true,\"app_release\":${str("$platform@$version")}," +
-                "\"\$exception_type\":${str(throwable::class.java.name)},\"\$exception_message\":${str(scrubMessage(throwable.message))}," +
+                "\"\$exception_type\":${str(throwable::class.java.name)},\"\$exception_message\":${str(scrubMessage(throwable))}," +
                 "\"\$exception_stack_trace\":${str(stackTrace(throwable))}"
         val event = """{"event":"${'$'}exception","distinct_id":${str(UUID.randomUUID())},"properties":{$props}}"""
         return """{"api_key":${str(POSTHOG_CRASH_API_KEY)},"batch":[$event]}"""
     }
 
-    private fun scrubMessage(message: String?): String {
-        val s = message.orEmpty().replace(QUOTED_PATHS, "<path>")
+    private fun scrubMessage(throwable: Throwable): String {
+        val raw = throwable.message.orEmpty()
+        if (pathBearing(throwable) || FILESYSTEM_FAILURE.containsMatchIn(raw)) return "<redacted>"
+        val s = raw.replace(QUOTED_PATHS, "<path>")
         return when {
             !UNQUOTED_PATHS.containsMatchIn(s) -> s
             s.any(Char::isWhitespace) -> "<redacted>"
             else -> s.replace(UNQUOTED_PATHS, "<path>")
         }.take(500)
     }
+
+    private fun pathBearing(throwable: Throwable): Boolean =
+        throwable is FileNotFoundException ||
+            generateSequence<Class<*>>(throwable::class.java) { it.superclass }.any { it.name == "java.nio.file.FileSystemException" }
 
     private fun stackTrace(throwable: Throwable): String =
         throwable.stackTrace.take(30).joinToString("\n") { f ->
@@ -117,6 +133,7 @@ class SentryCrashReporter(
 internal fun postToPostHog(
     url: String,
     body: ByteArray,
+    lookup: (String) -> List<String> = { InetAddress.getAllByName(it).map { address -> address.hostAddress } },
 ): Boolean =
     runCatching {
         val (deadlineNs, job) = uploadOnThread.get() ?: ((System.nanoTime() + CRASH_UPLOAD_TIMEOUT_MS * 1_000_000L) to Job())
@@ -125,7 +142,11 @@ internal fun postToPostHog(
         runBlocking {
             val outer = coroutineContext.job
             job.invokeOnCompletion { outer.cancel() }
-            HttpClient(CIO).use { c ->
+            HttpClient(CIO) {
+                engine {
+                    dnsResolver = cancellableDnsResolver(lookup)
+                }
+            }.use { c ->
                 withTimeout(ms) {
                     c.post(url) {
                         header("Content-Type", "application/json")
@@ -136,3 +157,19 @@ internal fun postToPostHog(
             }
         }
     }.getOrDefault(false)
+
+/**
+ * Resolves on a daemon thread that cancellation can abandon and interrupt, so a blocked JVM lookup
+ * cannot keep the engine alive past the upload deadline.
+ */
+private fun cancellableDnsResolver(lookup: (String) -> List<String>): suspend (String) -> List<String> =
+    { host ->
+        suspendCancellableCoroutine { continuation ->
+            val worker =
+                thread(isDaemon = true, name = "posthog-dns") {
+                    val result = runCatching { lookup(host) }
+                    if (continuation.isActive) continuation.resumeWith(result)
+                }
+            continuation.invokeOnCancellation { worker.interrupt() }
+        }
+    }
