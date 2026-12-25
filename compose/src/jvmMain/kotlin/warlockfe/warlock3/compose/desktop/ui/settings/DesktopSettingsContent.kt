@@ -49,6 +49,11 @@ private fun SettingsPageContent(
 ) {
     val characters by settingsViewModel.characters.collectAsState()
 
+    if (page == SettingsPage.CrashReports) {
+        DesktopCrashReportsView(crashReporting = crashReporting, telemetryContent = telemetryContent)
+        return
+    }
+
     // Each page's view models live as long as the page is showing.
     ProvideSettingsViewModelStore(page, currentCharacter) {
         when (page) {
@@ -59,9 +64,7 @@ private fun SettingsPageContent(
                 )
             }
 
-            SettingsPage.CrashReports -> {
-                DesktopCrashReportsView(crashReporting = crashReporting, telemetryContent = telemetryContent)
-            }
+            SettingsPage.CrashReports -> {}
 
             SettingsPage.Variables -> {
                 DesktopVariablesView(

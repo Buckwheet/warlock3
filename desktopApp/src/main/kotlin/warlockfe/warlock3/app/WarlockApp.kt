@@ -505,18 +505,11 @@ internal fun DecoratedWindowScope.WarlockApp(
             initialWindowTarget = settingsWindowTarget,
             windowLiveContext = windowLiveContext,
             telemetryContent = {
-                telemetry?.let { services ->
-                    TelemetryControlsContent(
-                        services,
-                        metricsJson = {
-                            telemetryMetricsJson(
-                                performanceMonitor,
-                                windowCount,
-                                games.size,
-                                games.count { it.screen is GameScreen.ConnectedGameState },
-                            )
-                        },
-                    )
+                telemetry?.let {
+                    TelemetryControlsContent(it) {
+                        val connected = games.count { g -> g.screen is GameScreen.ConnectedGameState }
+                        telemetryMetricsJson(performanceMonitor, windowCount, games.size, connected)
+                    }
                 }
             },
         )

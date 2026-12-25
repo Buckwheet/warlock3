@@ -5,13 +5,18 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -45,6 +50,7 @@ import warlockfe.warlock3.compose.desktop.theme.WarlockDesktopTheme
 import warlockfe.warlock3.compose.ui.settings.SettingsPage
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.ui.window.LazyListMeasuredScrollModel
+import warlockfe.warlock3.core.client.GameCharacter
 import warlockfe.warlock3.core.prefs.PrefsDatabase
 import warlockfe.warlock3.core.prefs.PrefsDatabaseConstructor
 import warlockfe.warlock3.core.util.SoundPlayer
@@ -116,59 +122,52 @@ class TelemetryDialogTest {
     fun `telemetry controls render in the settings dialog's crash reports page`() {
         var database: PrefsDatabase? = null
         val dir = Files.createTempDirectory("telemetry-settings-slot-test").toFile()
-        val dirs = WarlockDirs(dir.path, dir.resolve("data").path, dir.resolve("config").path, dir.resolve("logs").path)
+        val dirs = WarlockDirs(dir.path, dir.path, dir.path, dir.path)
         try {
             androidx.compose.ui.test.v2.runComposeUiTest {
                 Dispatchers.setMain(Dispatchers.Unconfined)
                 val store = TelemetryPreferencesStore(dir)
                 val buffer = TelemetryBatchRingBuffer(dir)
                 val client = PostHogTelemetryClient(buffer, { store.preferences.value }, "test")
-                val container =
-                    AppContainer.open(
-                        AppPlatform(
-                            dirs,
-                            SystemFileSystem,
-                            object : SoundPlayer {
-                                override suspend fun playSound(filename: String): String? = null
-                            },
-                            { throw UnsupportedOperationException() },
-                            CrashReporting(
-                                dir.resolve("config").absolutePath,
-                                dir.resolve("data").absolutePath,
-                                SystemFileSystem,
-                                object : CrashReporter {
-                                    override fun start(onReport: (eventId: String, json: String) -> Unit) = Unit
+                val sound =
+                    object : SoundPlayer {
+                        override suspend fun playSound(filename: String): String? = null
+                    }
+                val reporter =
+                    object : CrashReporter {
+                        override fun start(onReport: (eventId: String, json: String) -> Unit) = Unit
 
-                                    override fun stop() = Unit
-                                },
-                                Dispatchers.Unconfined,
-                            ),
-                        ),
-                        Path(dir.absolutePath),
-                        { filename ->
-                            Room.databaseBuilder<PrefsDatabase>(name = filename) {
-                                PrefsDatabaseConstructor.initialize().also { database = it }
-                            }
-                        },
-                    )
+                        override fun stop() = Unit
+                    }
+                val crash = CrashReporting(dir.path, dir.path, SystemFileSystem, reporter, Dispatchers.Unconfined)
+                val platform = AppPlatform(dirs, SystemFileSystem, sound, { throw UnsupportedOperationException() }, crash)
+                val container =
+                    AppContainer.open(platform, Path(dir.path)) { name ->
+                        Room.databaseBuilder<PrefsDatabase>(name = name) { PrefsDatabaseConstructor.initialize().also { database = it } }
+                    }
+                var currentCharacter by mutableStateOf<GameCharacter?>(null)
                 try {
                     setContent {
                         SettingsDialog(
-                            currentCharacter = null,
-                            settingsViewModelFactory = container.settingsViewModelFactory,
-                            crashReporting = container.crashReporting,
-                            closeDialog = {},
-                            initialPage = SettingsPage.CrashReports,
+                            currentCharacter,
+                            container.settingsViewModelFactory,
+                            container.crashReporting,
+                            {},
+                            SettingsPage.CrashReports,
                             telemetryContent = { TelemetryControlsContent(TelemetryServices(store, buffer, client)) },
-                            host = { content -> WarlockDesktopTheme(isDark = false) { Box(Modifier.size(900.dp, 650.dp)) { content() } } },
+                            host = { WarlockDesktopTheme(isDark = false) { Box(Modifier.size(900.dp, 650.dp)) { it() } } },
                         )
                     }
-                    waitForIdle()
                     onNodeWithText(CrashReportingText.SETTING_LABEL).assertIsDisplayed()
                     onNodeWithText("Crash & telemetry").assertIsDisplayed()
                     click("Performance & Lag Metrics")
-                    onNodeWithText("Report a Bug").performScrollTo().assertIsDisplayed()
                     assertEquals(TelemetryPreferences(performanceMetrics = true), store.preferences.value)
+                    onNode(hasSetTextAction()).performScrollTo().performTextInput("unsent draft")
+                    click("Attach scrubbed performance metrics")
+                    currentCharacter = GameCharacter("char-1", "DR", "TestChar")
+                    onNode(hasSetTextAction()).performScrollTo().assertTextContains("unsent draft")
+                    onNodeWithText("Attach scrubbed performance metrics").performScrollTo().assertIsOn()
+                    onNodeWithText("Send Bug Report").performScrollTo().assertIsEnabled()
                 } finally {
                     withContext(NonCancellable) {
                         container.externalScope.coroutineContext[Job]?.cancelAndJoin()
