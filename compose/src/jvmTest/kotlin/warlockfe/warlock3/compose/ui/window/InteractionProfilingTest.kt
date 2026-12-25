@@ -2,6 +2,7 @@ package warlockfe.warlock3.compose.ui.window
 
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.snapshots.Snapshot
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -15,6 +16,7 @@ class InteractionProfilingTest {
     fun reset() {
         InteractionProfiling.enabled = false
         InteractionProfiling.onInteraction = null
+        InteractionProfiling.onSample = null
     }
 
     @Test
@@ -85,18 +87,35 @@ class InteractionProfilingTest {
         InteractionProfiling.enabled = true
         val samples = mutableListOf<InteractionSample>()
         InteractionProfiling.onInteraction = { samples += it }
+        val measuredHeights = mutableStateMapOf(0L to 20, 1L to 30)
         val model =
             LazyListMeasuredScrollModel(
                 LazyListState(),
                 { 3 },
                 { it.toLong() },
                 { true },
-                mutableStateMapOf(0L to 20, 1L to 30),
+                measuredHeights,
             )
-        assertTrue(model.contentSize >= 0.0)
-        val sample = samples.single()
-        assertEquals("prefix_sum_rebuild", sample.name)
-        assertTrue(sample.durationMs >= 0.0)
-        assertEquals(3, sample.itemCount)
+        // First read primes the cache: 20 + 30 + avg(25) = 75.
+        assertEquals(75.0, model.contentSize)
+        val initial = samples.single()
+        assertEquals("prefix_sum_rebuild", initial.name)
+        assertTrue(initial.durationMs >= 0.0)
+        assertEquals(3, initial.itemCount)
+
+        // Unchanged inputs hit the cache without emitting another sample.
+        assertEquals(75.0, model.contentSize)
+        assertEquals(1, samples.size)
+
+        // Mutate a measured height and flush snapshot notifications so prefixSums invalidates.
+        measuredHeights[0L] = 50
+        Snapshot.sendApplyNotifications()
+        // Next read returns 50 + 30 + avg(40) = 120 and records the rebuild.
+        assertEquals(120.0, model.contentSize)
+        assertEquals(2, samples.size)
+        val rebuilt = samples.last()
+        assertEquals("prefix_sum_rebuild", rebuilt.name)
+        assertTrue(rebuilt.durationMs >= 0.0)
+        assertEquals(3, rebuilt.itemCount)
     }
 }

@@ -7,6 +7,10 @@ import kotlinx.coroutines.runBlocking
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.ui.window.InteractionSample
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -20,6 +24,7 @@ class InteractionProfilingWiringTest {
     fun reset() {
         InteractionProfiling.enabled = false
         InteractionProfiling.onInteraction = null
+        InteractionProfiling.onSample = null
     }
 
     @Test
@@ -83,9 +88,65 @@ class InteractionProfilingWiringTest {
 
         cleanups.forEach { it() }
         assertNull(InteractionProfiling.onInteraction)
+        assertNull(InteractionProfiling.onSample)
         assertFalse(InteractionProfiling.enabled)
         InteractionProfiling.measure("group_hud_recompose", itemCount = 2) {}
         assertEquals(1, monitor.state.value.interactionSamples.size, "a measurement was recorded after cleanup")
+    }
+
+    @Test
+    fun `a sample paused after the profiler check is dropped after restart`() {
+        val monitor = PerformanceMonitor()
+        val cleanups = mutableListOf<() -> Unit>()
+        monitor.setEnabled(true)
+        registerPerformanceMonitor(monitor, cleanups)
+
+        val installedSample = InteractionProfiling.onSample!!
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val pauseNext = AtomicBoolean(true)
+        InteractionProfiling.onSample = { sample, runId ->
+            if (pauseNext.compareAndSet(true, false)) {
+                entered.countDown()
+                assertTrue(release.await(5, TimeUnit.SECONDS), "delivery was never released")
+            }
+            installedSample(sample, runId)
+        }
+
+        val worker =
+            thread {
+                InteractionProfiling.measure("story_page_scroll", itemCount = 12) {}
+            }
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS), "delivery never passed the profiler check")
+            monitor.setEnabled(false)
+            monitor.setEnabled(true)
+            release.countDown()
+            worker.join(5_000)
+
+            assertTrue(
+                monitor.state.value.interactionSamples
+                    .isEmpty(),
+                "a sample from the stopped run was recorded after restart",
+            )
+            assertTrue(
+                monitor.state.value.interactionSummaries
+                    .isEmpty(),
+            )
+
+            InteractionProfiling.measure("story_page_scroll", itemCount = 12) {}
+            assertEquals(1, monitor.state.value.interactionSamples.size)
+            assertEquals(
+                1,
+                monitor.state.value.interactionSummaries
+                    .getValue("story_page_scroll")
+                    .count,
+            )
+        } finally {
+            release.countDown()
+            worker.join(5_000)
+            cleanups.forEach { it() }
+        }
     }
 
     @Test

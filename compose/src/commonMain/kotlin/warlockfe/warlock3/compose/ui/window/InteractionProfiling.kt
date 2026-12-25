@@ -28,16 +28,24 @@ object InteractionProfiling {
     @Volatile
     var onInteraction: ((InteractionSample) -> Unit)? = null
 
+    /**
+     * Run-aware delivery hook for [PerformanceMonitor] so the run identity captured before the
+     * block can be revalidated under the monitor lock without adding lifecycle fields to
+     * [InteractionSample].
+     */
+    @Volatile
+    var onSample: ((InteractionSample, Long) -> Unit)? = null
+
     private val runId = AtomicLong(0L)
 
-    @PublishedApi
-    internal fun currentRun(): Long = runId.load()
+    fun currentRun(): Long = runId.load()
 
     @PublishedApi
     internal fun isCurrent(
         run: Long,
-        callback: (InteractionSample) -> Unit,
-    ): Boolean = enabled && runId.load() == run && onInteraction === callback
+        callback: ((InteractionSample) -> Unit)?,
+        sampleCallback: ((InteractionSample, Long) -> Unit)?,
+    ): Boolean = enabled && runId.load() == run && onInteraction === callback && onSample === sampleCallback
 
     /** Times [block] and reports it while profiling is on; otherwise just runs [block]. */
     inline fun <T> measure(
@@ -45,15 +53,19 @@ object InteractionProfiling {
         itemCount: Int = 0,
         block: () -> T,
     ): T {
-        if (!enabled || onInteraction == null) return block()
-        val callback = onInteraction ?: return block()
+        if (!enabled) return block()
+        val callback = onInteraction
+        val sampleCallback = onSample
+        if (callback == null && sampleCallback == null) return block()
         val run = currentRun()
         val started = TimeSource.Monotonic.markNow()
         return try {
             block()
         } finally {
-            if (isCurrent(run, callback)) {
-                callback.invoke(InteractionSample(name, started.elapsedMs(), itemCount))
+            if (isCurrent(run, callback, sampleCallback)) {
+                val sample = InteractionSample(name, started.elapsedMs(), itemCount)
+                callback?.invoke(sample)
+                sampleCallback?.invoke(sample, run)
             }
         }
     }

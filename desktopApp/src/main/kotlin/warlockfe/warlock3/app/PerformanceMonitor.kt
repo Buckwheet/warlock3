@@ -133,11 +133,13 @@ internal class PerformanceMonitor(
     // The CSV sampler owns gcBaseline; manual samples use their own interval.
     private var gcBaseline: GcTotals? = null
     private var manualGcBaseline: GcTotals? = null
+    private var interactionRunId: Long = 0L
 
     init {
         StreamProfiling.enabled = initialEnabled
         FeedProfiling.enabled = initialEnabled
         InteractionProfiling.enabled = initialEnabled
+        interactionRunId = InteractionProfiling.currentRun()
         _state.value = _state.value.copy(runId = StreamProfiling.currentSession().runId)
         if (initialEnabled) manualGcBaseline = readGcTotals().also { gcBaseline = it }
         if (initialEnabled) telemetry.runStarted(_state.value.runId)
@@ -148,6 +150,7 @@ internal class PerformanceMonitor(
             StreamProfiling.enabled = enabled
             FeedProfiling.enabled = enabled
             InteractionProfiling.enabled = enabled
+            interactionRunId = InteractionProfiling.currentRun()
             // Take the run from the profiler itself; every transition starts a new one, so a sampler
             // or writer left behind by the old run can no longer publish into it.
             val runId = StreamProfiling.currentSession().runId
@@ -250,12 +253,13 @@ internal class PerformanceMonitor(
         }
     }
 
-    fun recordInteraction(sample: InteractionSample) {
+    fun recordInteraction(
+        sample: InteractionSample,
+        runId: Long = InteractionProfiling.currentRun(),
+    ) {
         synchronized(lock) {
             val state = _state.value
-            // InteractionProfiling drops a measurement that crossed a Stop or restart; here anything
-            // arriving while the monitor is off is refused.
-            if (!state.enabled) return
+            if (!state.enabled || runId != interactionRunId || runId != InteractionProfiling.currentRun()) return
             interactionHistory.addLast(sample)
             while (interactionHistory.size > MAX_INTERACTIONS) interactionHistory.removeFirst()
             val durations = interactionDurations.getOrPut(sample.name) { ArrayDeque() }

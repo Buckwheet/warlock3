@@ -22,14 +22,14 @@ internal fun registerPerformanceMonitor(
     StreamProfiling.onStall = monitor::recordStall
     FeedProfiling.onReport = monitor::recordFeedReport
     FeedProfiling.onStall = monitor::recordFeedStall
-    InteractionProfiling.onInteraction = monitor::recordInteraction
+    InteractionProfiling.onSample = monitor::recordInteraction
     cleanups += {
         monitor.setEnabled(false)
         StreamProfiling.onReport = null
         StreamProfiling.onStall = null
         FeedProfiling.onReport = null
         FeedProfiling.onStall = null
-        InteractionProfiling.onInteraction = null
+        InteractionProfiling.onSample = null
     }
 }
 
