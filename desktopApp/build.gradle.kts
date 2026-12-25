@@ -96,6 +96,17 @@ tasks.named<Test>("test") {
     javaLauncher = devRuntime
 }
 
+// External CI/CD entry point for the performance and telemetry-privacy contracts. Self-contained:
+// no host-specific paths or runner config, only the optional WARLOCK_PERF_PREFIX_SUM_MAX_MS override.
+tasks.register<Test>("perfTest") {
+    description = "Runs PerformanceContractTest (story-scroll prefix-sum benchmark and PostHog privacy wire contract)."
+    group = "verification"
+    javaLauncher = devRuntime
+    testClassesDirs = sourceSets["test"].output.classesDirs
+    classpath = sourceSets["test"].runtimeClasspath
+    filter { includeTestsMatching("warlockfe.warlock3.app.PerformanceContractTest") }
+}
+
 nucleus.application {
     mainClass = "warlockfe.warlock3.app.MainKt"
 
