@@ -25,6 +25,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
@@ -90,14 +91,19 @@ class PerformanceContractTest {
                 isRendered = { true },
                 measuredHeights = measuredHeights,
             )
-        assertEquals(expectedContentSize, model.contentSize, 1e-6)
+        // Time the whole cold read: the model derives the average measured height before the
+        // prefix_sum_rebuild span opens, so that work is part of the user-visible latency too.
+        val startedAt = System.nanoTime()
+        val contentSize = model.contentSize
+        val coldReadMs = (System.nanoTime() - startedAt) / 1_000_000.0
+        assertEquals(expectedContentSize, contentSize, 1e-6)
 
         val sample = samples.single { it.name == "prefix_sum_rebuild" }
         assertEquals(lines.size, sample.itemCount)
         val maxMs = System.getenv(PREFIX_SUM_BUDGET_ENV)?.toDoubleOrNull() ?: 500.0
         assertTrue(
-            sample.durationMs < maxMs,
-            "prefix_sum_rebuild for ${lines.size} lines took ${sample.durationMs} ms (budget $maxMs ms)",
+            coldReadMs < maxMs,
+            "cold contentSize read for ${lines.size} lines took $coldReadMs ms (budget $maxMs ms)",
         )
     }
 
@@ -109,10 +115,20 @@ class PerformanceContractTest {
             val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
             val captured = CompletableDeferred<CapturedRequest>()
             val serverFailure = AtomicReference<Throwable?>(null)
+            // Teardown owns every socket the handler may be blocked on, so closing the fixture
+            // reliably unblocks accept() and reads even when the test fails mid-request.
+            val socketLock = Any()
+            var tearingDown = false
+            val acceptedSockets = mutableListOf<Socket>()
             val handler =
                 thread(name = "perf-contract-loopback") {
                     try {
                         server.accept().use { socket ->
+                            val accepted =
+                                synchronized(socketLock) {
+                                    if (tearingDown) false else acceptedSockets.add(socket)
+                                }
+                            if (!accepted) return@thread
                             socket.soTimeout = 5_000
                             val input = socket.getInputStream()
                             val headerBytes = ByteArrayOutputStream()
@@ -149,6 +165,7 @@ class PerformanceContractTest {
                         captured.completeExceptionally(t)
                     }
                 }
+            var primaryFailure: Throwable? = null
             try {
                 val clientJob = SupervisorJob()
                 val clientScope = CoroutineScope(clientJob + Dispatchers.IO)
@@ -199,7 +216,9 @@ class PerformanceContractTest {
                         "expected a gzip-encoded POST body",
                     )
                     val wireText =
-                        String(GZIPInputStream(ByteArrayInputStream(request.body)).readAllBytes(), Charsets.UTF_8)
+                        GZIPInputStream(ByteArrayInputStream(request.body)).use { gzip ->
+                            String(gzip.readAllBytes(), Charsets.UTF_8)
+                        }
                     val payload = Json.parseToJsonElement(wireText).jsonObject
                     assertEquals(POSTHOG_API_KEY, payload.getValue("api_key").jsonPrimitive.content)
                     val events = (payload.getValue("batch") as JsonArray).map { it.jsonObject }
@@ -228,13 +247,34 @@ class PerformanceContractTest {
                     // timed out can still be writing its local batch.
                     runBlocking { clientJob.cancelAndJoin() }
                 }
+            } catch (t: Throwable) {
+                primaryFailure = t
+                throw t
             } finally {
-                try {
-                    server.close()
-                } catch (_: Exception) {
-                    // Closing an already-failed listener must not mask the test failure.
+                synchronized(socketLock) {
+                    tearingDown = true
+                    for (socket in acceptedSockets) {
+                        try {
+                            socket.close()
+                        } catch (_: Exception) {
+                            // Closing an already-failed socket must not mask the test failure.
+                        }
+                    }
+                    try {
+                        server.close()
+                    } catch (_: Exception) {
+                        // Closing an already-failed listener must not mask the test failure.
+                    }
                 }
                 handler.join(5_000)
+                if (handler.isAlive) {
+                    val leaked = AssertionError("loopback handler did not exit after socket teardown")
+                    if (primaryFailure != null) {
+                        primaryFailure.addSuppressed(leaked)
+                    } else {
+                        throw leaked
+                    }
+                }
             }
         } finally {
             dir.deleteRecursively()
