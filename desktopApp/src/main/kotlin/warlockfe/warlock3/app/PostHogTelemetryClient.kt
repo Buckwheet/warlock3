@@ -71,6 +71,25 @@ internal suspend fun defaultPostHogTransport(
 
 private fun defaultAppRelease(): String = runCatching { NucleusApp.version }.getOrNull()?.takeIf { it.isNotBlank() } ?: "0.0.0-dev"
 
+private fun defaultRendererName(): String = System.getProperty("org.jetbrains.skiko.renderer")?.takeIf { it.isNotBlank() } ?: "unknown"
+
+private val APP_RELEASE_PATTERN = Regex("[vV]?[0-9][A-Za-z0-9.+_-]{0,63}")
+
+private fun safeAppRelease(raw: String): String = raw.trim().takeIf { APP_RELEASE_PATTERN.matches(it) } ?: FILTERED_TEXT
+
+internal val CONNECTION_MODES = setOf("direct", "local_proxy")
+internal val CONNECTION_ERROR_CATEGORIES = setOf("timeout", "dns", "refused", "tls", "proxy", "auth", "cancelled", "io", "unknown")
+internal val SESSION_RUNTIMES = setOf("jvm", "native")
+internal val DESKTOP_RENDERERS = setOf("metal", "opengl", "direct3d", "vulkan", "software", "angle", "unknown")
+
+private fun normalizeConnectionMode(raw: String): String? = raw.trim().lowercase().takeIf { it in CONNECTION_MODES }
+
+private fun normalizeErrorCategory(raw: String): String = raw.trim().lowercase().takeIf { it in CONNECTION_ERROR_CATEGORIES } ?: "unknown"
+
+private fun normalizeRuntime(raw: String): String = raw.trim().lowercase().takeIf { it in SESSION_RUNTIMES } ?: "unknown"
+
+private fun normalizeRenderer(raw: String): String = raw.trim().lowercase().takeIf { it in DESKTOP_RENDERERS } ?: "unknown"
+
 class PostHogTelemetryClient(
     private val ringBuffer: TelemetryBatchRingBuffer,
     private val preferences: () -> TelemetryPreferences,
@@ -81,6 +100,7 @@ class PostHogTelemetryClient(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val preferenceLock: Any = Any(),
     private val beforeDispatch: () -> Unit = {},
+    private val renderer: () -> String = ::defaultRendererName,
 ) {
     private val distinctId: String = UUID.randomUUID().toString()
     private val lock = Any()
@@ -136,12 +156,16 @@ class PostHogTelemetryClient(
         success: Boolean,
         errorCategory: String?,
         connectMs: Double,
-    ) = enqueueEvent("connection_outcome", { it.performanceMetrics }, includeSystemProfile = false) {
-        put("mode", mode)
-        put("sge_secure", sgeSecure)
-        put("success", success)
-        if (errorCategory != null) put("error_category", errorCategory)
-        put("connect_ms", connectMs.toTelemetryJson())
+    ) {
+        val normalizedMode = normalizeConnectionMode(mode) ?: return
+        val normalizedErrorCategory = errorCategory?.let(::normalizeErrorCategory)
+        enqueueEvent("connection_outcome", { it.performanceMetrics }, includeSystemProfile = false) {
+            put("mode", normalizedMode)
+            put("sge_secure", sgeSecure)
+            put("success", success)
+            if (normalizedErrorCategory != null) put("error_category", normalizedErrorCategory)
+            put("connect_ms", connectMs.toTelemetryJson())
+        }
     }
 
     fun recordSessionStart(
@@ -150,8 +174,8 @@ class PostHogTelemetryClient(
     ) = enqueueEvent("app_session_start", { it.systemProfile }, includeSystemProfile = false) {
         put("os_name", System.getProperty("os.name")?.takeIf { it.isNotBlank() } ?: "unknown")
         put("arch", System.getProperty("os.arch")?.takeIf { it.isNotBlank() } ?: "unknown")
-        put("renderer", System.getProperty("org.jetbrains.skiko.renderer")?.takeIf { it.isNotBlank() } ?: "compose")
-        put("runtime", runtime)
+        put("renderer", normalizeRenderer(renderer()))
+        put("runtime", normalizeRuntime(runtime))
         put("display_dpi", displayDpi)
     }
 
@@ -170,11 +194,11 @@ class PostHogTelemetryClient(
         val properties =
             buildJsonObject {
                 put("\$process_person_profile", false)
-                put("app_release", appRelease)
+                put("app_release", safeAppRelease(appRelease))
                 build()
                 if (includeSystemProfile && prefs.systemProfile) {
                     put("os_name", System.getProperty("os.name")?.takeIf { it.isNotBlank() } ?: "unknown")
-                    put("renderer", System.getProperty("org.jetbrains.skiko.renderer")?.takeIf { it.isNotBlank() } ?: "compose")
+                    put("renderer", normalizeRenderer(renderer()))
                 }
             }.withSafeStrings() as JsonObject
         enqueue(eventName, properties)
@@ -188,7 +212,7 @@ class PostHogTelemetryClient(
         val properties =
             buildJsonObject {
                 put("\$process_person_profile", false)
-                put("app_release", safeName(appRelease))
+                put("app_release", safeAppRelease(appRelease))
                 put("summary", summary.trim().take(1000))
                 if (includeMetrics && metricsJson != null) put("metrics", metricsJson.withSafeStrings())
             }

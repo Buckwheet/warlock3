@@ -1,5 +1,6 @@
 package warlockfe.warlock3.app
 
+import dev.nucleusframework.window.tao.TaoRenderBackend
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -597,7 +598,7 @@ class PostHogTelemetryClientTest {
                 ),
                 outcome.keys,
             )
-            assertEquals("direct" to FILTERED_TEXT, outcome.pr("mode").content to outcome.pr("error_category").content)
+            assertEquals("direct" to "unknown", outcome.pr("mode").content to outcome.pr("error_category").content)
             assertEquals(FILTERED_TEXT, outcome.pr("app_release").content)
             assertEquals(JsonPrimitive(true) to JsonPrimitive(false), outcome["sge_secure"] to outcome["success"])
             assertEquals(JsonPrimitive(42.5), outcome["connect_ms"])
@@ -616,7 +617,7 @@ class PostHogTelemetryClientTest {
                 start.keys,
             )
             listOf("os_name", "arch", "renderer").forEach { assertTrue(start.pr(it).content.isNotBlank()) }
-            assertEquals(FILTERED_TEXT to FILTERED_TEXT, start.pr("app_release").content to start.pr("runtime").content)
+            assertEquals(FILTERED_TEXT to "unknown", start.pr("app_release").content to start.pr("runtime").content)
             assertEquals(JsonPrimitive(192), start["display_dpi"])
             val end = events[2].getValue("properties").jsonObject
             assertEquals(
@@ -628,5 +629,83 @@ class PostHogTelemetryClientTest {
             listOf(hostname, character, "alice", "session.log", "C:\\Users").filter { it.isNotBlank() }.forEach { secret ->
                 assertFalse(payloadText.contains(secret), "payload leaked $secret")
             }
+        }
+
+    @Test
+    fun `session start records the active renderer from the initialized windowing path`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(systemProfile = true))
+            val names = listOf(TaoRenderBackend.METAL, TaoRenderBackend.OPENGL, null).map(::desktopRendererName)
+            assertEquals(listOf("metal", "opengl", "unknown"), names)
+            val activeRenderer = AtomicReference(desktopRendererName(TaoRenderBackend.METAL))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3", renderer = { activeRenderer.get() })
+            c.recordSessionStart(runtime = "jvm", displayDpi = 192)
+            val start =
+                payload(c.previewNextPayload())
+                    .events()
+                    .single()
+                    .getValue("properties")
+                    .jsonObject
+            assertEquals("metal", start.pr("renderer").content)
+        }
+
+    @Test
+    fun `constrained connection and session fields reject PII forms`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
+            val hostname = runCatching { InetAddress.getLocalHost().hostName }.getOrNull().orEmpty()
+            val character = "CharNameProbe"
+            val pii = listOf(hostname, character, "session.log").filter { it.isNotBlank() }
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, character, renderer = { character })
+            pii.forEach { c.recordConnectionOutcome(it, true, false, "timeout", 1.0) }
+            assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+            c.recordConnectionOutcome("direct", true, false, "timeout", 2.0)
+            pii.forEach { c.recordConnectionOutcome("local_proxy", false, false, it, 3.0) }
+            c.recordSessionStart(runtime = character, displayDpi = 192)
+            c.recordSessionEnd(cleanExit = true)
+            val payloadText = c.previewNextPayload()
+            val events = payload(payloadText).events()
+            assertEquals(3 + pii.size, events.size)
+            val outcomes = events.filter { it.pr("event").content == "connection_outcome" }
+            val firstOutcome = outcomes.first().getValue("properties").jsonObject
+            assertEquals("timeout", firstOutcome.pr("error_category").content)
+            outcomes.drop(1).forEach { event ->
+                val props = event.getValue("properties").jsonObject
+                assertEquals("local_proxy", props.pr("mode").content)
+                assertEquals("unknown", props.pr("error_category").content)
+            }
+            val start = events.single { it.pr("event").content == "app_session_start" }.getValue("properties").jsonObject
+            assertEquals(FILTERED_TEXT, start.pr("app_release").content)
+            assertEquals("unknown" to "unknown", start.pr("runtime").content to start.pr("renderer").content)
+            pii.forEach { assertFalse(payloadText.contains(it), "payload leaked $it") }
+        }
+
+    @Test
+    fun `desktop cleanup reports clean exit only when startup completes normally`() =
+        withDir { dir ->
+            fun cleanExit(throwDuringStartup: Boolean): JsonPrimitive {
+                val sub = File(dir, if (throwDuringStartup) "failed" else "ok").apply { mkdirs() }
+                val prefs = TelemetryPreferencesStore(sub).apply { update { it.copy(systemProfile = true) } }
+                val batches = TelemetryBatchRingBuffer(File(sub, "batches"))
+                val uploaded = AtomicReference<String?>(null)
+                val c =
+                    PostHogTelemetryClient(batches, { prefs.preferences.value }, "1.2.3", transport = { _, body ->
+                        uploaded.set(String(GZIPInputStream(ByteArrayInputStream(body)).readAllBytes()))
+                        true
+                    })
+                val outcome =
+                    runCatching {
+                        runWithDesktopCleanups { cleanups, exit ->
+                            val monitor = PerformanceMonitor(initialEnabled = false)
+                            registerTelemetryCleanups(TelemetryServices(prefs, batches, c), monitor, { 0 to 0 }, cleanups, exit)
+                            if (throwDuringStartup) throw IllegalStateException("startup failed")
+                        }
+                    }
+                assertEquals(throwDuringStartup, outcome.isFailure)
+                val end = payload(checkNotNull(uploaded.get())).events().single { it.pr("event").content == "app_session_end" }
+                return end.getValue("properties").jsonObject["clean_exit"] as JsonPrimitive
+            }
+            assertEquals(JsonPrimitive(false), cleanExit(throwDuringStartup = true))
+            assertEquals(JsonPrimitive(true), cleanExit(throwDuringStartup = false))
         }
 }
