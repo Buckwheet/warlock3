@@ -54,6 +54,7 @@ fun DesktopSettingsDialog(
     initialPage: SettingsPage = SettingsPage.General,
     initialWindowTarget: String? = null,
     windowLiveContext: WindowSettingsLiveContext? = null,
+    telemetryContent: @Composable () -> Unit = {},
 ) {
     LocalNucleusApplicationScope.current.DecoratedDialog(
         title = "Settings",
@@ -115,6 +116,7 @@ fun DesktopSettingsDialog(
                             crashReporting = crashReporting,
                             initialWindowTarget = initialWindowTarget,
                             windowLiveContext = windowLiveContext,
+                            telemetryContent = telemetryContent,
                         )
                     }
                 }

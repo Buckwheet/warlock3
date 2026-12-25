@@ -20,13 +20,20 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.io.files.SystemFileSystem
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import warlockfe.warlock3.compose.crash.CrashReporter
+import warlockfe.warlock3.compose.crash.CrashReporting
+import warlockfe.warlock3.compose.crash.CrashReportingText
 import warlockfe.warlock3.compose.desktop.theme.WarlockDesktopTheme
+import warlockfe.warlock3.compose.desktop.ui.settings.DesktopCrashReportsView
+import warlockfe.warlock3.compose.ui.settings.SettingsPage
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.ui.window.LazyListMeasuredScrollModel
 import java.io.File
@@ -85,6 +92,55 @@ class TelemetryDialogTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `crash reports settings page is titled for crash reports and telemetry`() {
+        assertEquals("Crash & telemetry", SettingsPage.CrashReports.title)
+    }
+
+    @Test
+    fun `telemetry controls render below crash reporting in the settings slot`() =
+        runComposeUiTest {
+            val dir = Files.createTempDirectory("telemetry-settings-slot-test").toFile()
+            try {
+                val store = TelemetryPreferencesStore(dir)
+                val buffer = TelemetryBatchRingBuffer(dir)
+                val client = PostHogTelemetryClient(buffer, { store.preferences.value }, "test")
+                val crashReporting =
+                    CrashReporting(
+                        configDir = dir.resolve("config").absolutePath,
+                        dataDir = dir.resolve("data").absolutePath,
+                        fileSystem = SystemFileSystem,
+                        reporter =
+                            object : CrashReporter {
+                                override fun start(onReport: (eventId: String, json: String) -> Unit) = Unit
+
+                                override fun stop() = Unit
+                            },
+                        background = Dispatchers.Unconfined,
+                    )
+                setContent {
+                    WarlockDesktopTheme(isDark = false) {
+                        Box(Modifier.size(640.dp, 720.dp)) {
+                            DesktopCrashReportsView(
+                                crashReporting = crashReporting,
+                                telemetryContent = {
+                                    TelemetryControlsContent(TelemetryServices(store, buffer, client))
+                                },
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+                onNodeWithText(CrashReportingText.SETTING_LABEL).assertIsDisplayed()
+                click("Performance & Lag Metrics")
+                onNodeWithText("Performance & Lag Metrics").performScrollTo().assertIsDisplayed()
+                onNodeWithText("Report a Bug").performScrollTo().assertIsDisplayed()
+                assertEquals(TelemetryPreferences(performanceMetrics = true), store.preferences.value)
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
 
     @Test
     fun `toggling preferences in the dialog updates the store and persists immediately`() =

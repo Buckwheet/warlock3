@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -45,6 +47,7 @@ import warlockfe.warlock3.compose.shim.WarlockOutlinedButton
 fun DesktopCrashReportsView(
     crashReporting: CrashReporting,
     modifier: Modifier = Modifier,
+    telemetryContent: @Composable () -> Unit = {},
 ) {
     val consent by crashReporting.consent.collectAsState()
     val reports by crashReporting.reports.collectAsState()
@@ -60,7 +63,10 @@ fun DesktopCrashReportsView(
         selectedText = if (report == null) "" else withContext(Dispatchers.IO) { crashReporting.readReport(report) }
     }
 
-    Column(modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(
+        modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
         Text(CrashReportingText.SETTINGS_DESCRIPTION)
         CheckboxRow(
             checked = consent == true,
@@ -78,7 +84,7 @@ fun DesktopCrashReportsView(
         if (reports.isEmpty()) {
             Text(CrashReportingText.NO_REPORTS)
         } else {
-            Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(Modifier.fillMaxWidth().height(220.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 LazyColumn(
                     modifier =
                         Modifier
@@ -117,6 +123,7 @@ fun DesktopCrashReportsView(
                 }
             }
         }
+        telemetryContent()
     }
 
     if (confirmDelete) {

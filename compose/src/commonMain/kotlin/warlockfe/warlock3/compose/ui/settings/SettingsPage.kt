@@ -34,7 +34,7 @@ enum class SettingsPage(
     val icon: DrawableResource,
 ) {
     General("General", SettingsGroup.General, Res.drawable.settings_filled),
-    CrashReports("Crash reports", SettingsGroup.General, Res.drawable.error_filled),
+    CrashReports("Crash & telemetry", SettingsGroup.General, Res.drawable.error_filled),
     TextStyles("Text styles", SettingsGroup.Appearance, Res.drawable.palette),
     Windows("Windows", SettingsGroup.Appearance, Res.drawable.space_dashboard_filled),
     Highlights("Highlights", SettingsGroup.Appearance, Res.drawable.star_shine),
