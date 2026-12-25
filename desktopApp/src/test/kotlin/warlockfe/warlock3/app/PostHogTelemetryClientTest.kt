@@ -123,9 +123,19 @@ class PostHogTelemetryClientTest {
     @Test
     fun `ui stall and session health are dropped unless performance metrics is on`() =
         withDir { dir ->
-            val off = client(dir, TelemetryPreferences(interactionTiming = true, systemProfile = true))
+            val offPrefs = AtomicReference(TelemetryPreferences(interactionTiming = true, systemProfile = true))
+            val off =
+                PostHogTelemetryClient(
+                    TelemetryBatchRingBuffer(dir),
+                    { offPrefs.get() },
+                    "1.2.3",
+                    transport = { _, _ -> true },
+                )
             off.recordUiStall(300.0, true, false, listOf("com.example.Frame.tick"))
             off.recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2)
+            assertEquals(emptyList(), payload(off.previewNextPayload()).events())
+            // Events recorded without consent must not appear in the queue after a later opt-in.
+            offPrefs.set(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
             assertEquals(emptyList(), payload(off.previewNextPayload()).events())
 
             val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true, systemProfile = true))

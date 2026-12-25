@@ -48,6 +48,7 @@ internal data class PerformanceSample(
 internal data class PerformanceUiState(
     val enabled: Boolean = false,
     val runId: Long = 0L,
+    val frameTimingEnabled: Boolean = false,
     val fps: Double = 0.0,
     val frameMaxMs: Double = 0.0,
     val streamReports: List<StreamProfileSnapshot> = emptyList(),
@@ -131,7 +132,7 @@ internal class PerformanceMonitor(
     private val pendingInteractions = ArrayDeque<InteractionSample>()
     private val interactionHistory = ArrayDeque<InteractionSample>()
     private val interactionSummaries = mutableMapOf<String, InteractionSummary>()
-    private val _state = MutableStateFlow(PerformanceUiState(enabled = initialEnabled))
+    private val _state = MutableStateFlow(PerformanceUiState(enabled = initialEnabled, frameTimingEnabled = initialEnabled))
     val state: StateFlow<PerformanceUiState> = _state.asStateFlow()
 
     // The CSV sampler owns gcBaseline; manual samples use their own interval.
@@ -170,6 +171,9 @@ internal class PerformanceMonitor(
         synchronized(lock) {
             if (client != null && performanceTelemetryClient == null) healthGcBaseline = readGcTotals()
             performanceTelemetryClient = client
+            val state = _state.value
+            val frameTiming = state.enabled || client != null
+            if (state.frameTimingEnabled != frameTiming) _state.value = state.copy(frameTimingEnabled = frameTiming)
         }
     }
 
@@ -205,6 +209,7 @@ internal class PerformanceMonitor(
             // or writer left behind by the old run can no longer publish into it.
             val runId = StreamProfiling.currentSession().runId
             val current = _state.value
+            val frameTiming = enabled || performanceTelemetryClient != null
             if (current.enabled != enabled) {
                 if (enabled) {
                     // Baseline now, not the process's whole GC history.
@@ -213,10 +218,10 @@ internal class PerformanceMonitor(
                 } else {
                     telemetry.runStopped()
                 }
-                _state.value = current.copy(enabled = enabled, runId = runId)
-            } else if (current.runId != runId) {
-                telemetry.runStarted(runId)
-                _state.value = current.copy(runId = runId)
+                _state.value = current.copy(enabled = enabled, runId = runId, frameTimingEnabled = frameTiming)
+            } else if (current.runId != runId || current.frameTimingEnabled != frameTiming) {
+                if (current.runId != runId) telemetry.runStarted(runId)
+                _state.value = current.copy(runId = runId, frameTimingEnabled = frameTiming)
             }
         }
     }
@@ -228,9 +233,9 @@ internal class PerformanceMonitor(
         if (deltaNanos <= 0) return
         synchronized(lock) {
             val state = _state.value
-            // A frame awaiting when profiling stopped or restarted belongs to neither run; check the
+            // A frame awaiting when frame timing stopped or restarted belongs to neither run; check the
             // switch under this lock too, so a caller still holding its previous flag cannot collect.
-            if (!state.enabled || runId != state.runId) return
+            if (!state.frameTimingEnabled || runId != state.runId) return
             frames.addLast(deltaNanos)
             while (frames.size > MAX_FRAMES) frames.removeFirst()
             val average = frames.sum() / frames.size
@@ -286,11 +291,13 @@ internal class PerformanceMonitor(
     ) {
         synchronized(lock) {
             val state = _state.value
-            if (!state.enabled || runId != state.runId) return
-            frameStallEvents.addLast(event)
-            while (frameStallEvents.size > MAX_FRAME_STALLS) frameStallEvents.removeFirst()
-            _state.value = state.copy(frameStalls = frameStallEvents.toList())
-            telemetry.frameStall(event)
+            if (!state.frameTimingEnabled || runId != state.runId) return
+            if (state.enabled) {
+                frameStallEvents.addLast(event)
+                while (frameStallEvents.size > MAX_FRAME_STALLS) frameStallEvents.removeFirst()
+                _state.value = state.copy(frameStalls = frameStallEvents.toList())
+                telemetry.frameStall(event)
+            }
             performanceTelemetryClient?.recordUiStall(
                 gapMs = event.gapMs,
                 focusedBefore = event.focusedBefore,
@@ -437,10 +444,15 @@ internal class PerformanceMonitor(
             interactionHistory.clear()
             interactionSummaries.clear()
             val current = _state.value
+            // Reset clears local buffers only; the production GC baseline must keep accruing for session health.
             manualGcBaseline = readGcTotals().also { gcBaseline = it }
-            healthGcBaseline = null
             // Keep the run identity: resetting buffers must not admit a stale sampler.
-            _state.value = PerformanceUiState(enabled = current.enabled, runId = current.runId)
+            _state.value =
+                PerformanceUiState(
+                    enabled = current.enabled,
+                    runId = current.runId,
+                    frameTimingEnabled = current.frameTimingEnabled,
+                )
         }
     }
 

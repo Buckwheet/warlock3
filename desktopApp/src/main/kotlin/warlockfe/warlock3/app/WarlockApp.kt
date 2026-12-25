@@ -66,14 +66,15 @@ internal fun FrameTimingEffect(
     // The process main thread's finder is injectable so a test can supply a thread with a known stack.
     mainThread: () -> Thread? = ::findProcessMainThread,
 ) {
-    // Window-owned, never per-tab: switching tabs must not interrupt it; profiling off runs nothing.
+    // Window-owned, never per-tab: switching tabs must not interrupt it; with neither local
+    // profiling nor performance telemetry active it runs nothing.
     if (!enabled) return
-    // enabled and the run identity travel as one snapshot: a Stop can reach the monitor a frame before
+    // The collection flag and the run identity travel as one snapshot: a Stop can reach the monitor a frame before
     // the parent passes down its new flag, and an effect restarted on that stopped run must not collect.
     val profile by
         remember(monitor) {
-            monitor.state.map { it.enabled to it.runId }.distinctUntilChanged()
-        }.collectAsState(monitor.state.value.let { it.enabled to it.runId })
+            monitor.state.map { it.frameTimingEnabled to it.runId }.distinctUntilChanged()
+        }.collectAsState(monitor.state.value.let { it.frameTimingEnabled to it.runId })
     if (!profile.first) return
     // Restart with the run: a frame that straddles a Stop/Start must not be credited to either run.
     val runId = profile.second

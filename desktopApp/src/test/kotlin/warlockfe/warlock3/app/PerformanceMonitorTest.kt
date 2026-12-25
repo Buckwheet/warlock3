@@ -1,6 +1,8 @@
 package warlockfe.warlock3.app
 
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -18,6 +20,11 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.window.StreamProfileSnapshot
 import warlockfe.warlock3.compose.ui.window.StreamProfiling
@@ -109,6 +116,25 @@ class PerformanceMonitorTest {
     )
 
     private fun frameStall(gapMs: Double = 300.0) = FrameStallEvent(gapMs = gapMs, focusedBefore = true, focusedAfter = false)
+
+    private fun telemetryClient(dir: File) =
+        PostHogTelemetryClient(
+            TelemetryBatchRingBuffer(dir),
+            { TelemetryPreferences(performanceMetrics = true) },
+            "1.2.3",
+            transport = { _, _ -> true },
+        )
+
+    private fun telemetryEvents(client: PostHogTelemetryClient): List<JsonObject> =
+        (Json.parseToJsonElement(client.previewNextPayload()).jsonObject.getValue("batch") as JsonArray).map { it.jsonObject }
+
+    private fun JsonObject.eventName() = getValue("event").jsonPrimitive.content
+
+    private fun JsonObject.prop(name: String) =
+        getValue("properties")
+            .jsonObject
+            .getValue(name)
+            .jsonPrimitive.content
 
     private class FakeMainThread(
         private val onSample: () -> Unit,
@@ -1023,6 +1049,78 @@ class PerformanceMonitorTest {
             } finally {
                 release.countDown()
                 scope.cancel()
+            }
+        }
+
+    @Test
+    fun `reset keeps the production GC baseline for the next session health snapshot`() {
+        val dir = Files.createTempDirectory("perf-monitor-test").toFile()
+        try {
+            val gc = AtomicReference(GcTotals(1, 100))
+            val monitor = PerformanceMonitor(gcReader = { gc.get() })
+            val client = telemetryClient(dir)
+            monitor.setPerformanceTelemetry(client)
+            gc.set(GcTotals(2, 130))
+            monitor.reset()
+            gc.set(GcTotals(3, 170))
+            monitor.recordSessionHealth(1, 2)
+            val event = telemetryEvents(client).single()
+            assertEquals("session_health", event.eventName())
+            assertEquals(70L, event.prop("gc_delta_time_ms").toLong())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `performance metrics opt-in collects frames and stalls while local profiling stays off`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val dir = Files.createTempDirectory("perf-monitor-test").toFile()
+            val client = telemetryClient(dir)
+            val monitor = PerformanceMonitor()
+            try {
+                applyTelemetryPreferences(TelemetryPreferences(performanceMetrics = true), client, monitor)
+                assertFalse(monitor.state.value.enabled)
+                assertTrue(monitor.state.value.frameTimingEnabled)
+                val stallNanos = AtomicLong(0L)
+                setContent {
+                    val state by monitor.state.collectAsState()
+                    FrameTimingEffect(monitor, state.frameTimingEnabled, stallClockNanos = { stallNanos.get() })
+                }
+                repeat(3) { mainClock.advanceTimeByFrame() }
+                waitForIdle()
+                assertTrue(monitor.state.value.fps > 0)
+                assertTrue(monitor.state.value.frameMaxMs > 0)
+                monitor.recordSessionHealth(1, 2)
+                stallNanos.set(300_000_000L)
+                mainClock.advanceTimeByFrame()
+                waitForIdle()
+                assertTrue(
+                    monitor.state.value.frameStalls
+                        .isEmpty(),
+                    "local profiling buffers filled without local profiling",
+                )
+                val events = telemetryEvents(client)
+                val health = events.single { it.eventName() == "session_health" }
+                assertTrue(health.prop("fps").toDouble() > 0)
+                assertTrue(health.prop("frame_max_ms").toDouble() > 0)
+                val stall = events.single { it.eventName() == "ui_stall" }
+                assertEquals(300.0, stall.prop("gap_ms").toDouble(), 0.01)
+                // Local profiling controls stay independent: exercising them does not drop frame collection.
+                monitor.setEnabled(true)
+                assertTrue(monitor.state.value.enabled)
+                monitor.setEnabled(false)
+                assertFalse(monitor.state.value.enabled)
+                monitor.reset()
+                waitForIdle()
+                repeat(3) { mainClock.advanceTimeByFrame() }
+                waitForIdle()
+                assertTrue(monitor.state.value.fps > 0, "frame collection stopped when local profiling stopped")
+            } finally {
+                applyTelemetryPreferences(TelemetryPreferences(), client, monitor)
+                dir.deleteRecursively()
             }
         }
 

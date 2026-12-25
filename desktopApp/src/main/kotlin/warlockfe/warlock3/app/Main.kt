@@ -281,6 +281,11 @@ private class WarlockCommand : CliktCommand() {
                     performanceMonitor.state.map { it.enabled to it.runId }.distinctUntilChanged()
                 }.collectAsState(performanceMonitor.state.value.let { it.enabled to it.runId })
             val (perfEnabled, perfRun) = perfStatus
+            // The frame collector runs for either local profiling or the performance telemetry opt-in.
+            val frameTimingEnabled by
+                remember(performanceMonitor) {
+                    performanceMonitor.state.map { it.frameTimingEnabled }.distinctUntilChanged()
+                }.collectAsState(performanceMonitor.state.value.frameTimingEnabled)
             // Interaction samples reach PostHog only while the user has opted in; keep monitor wiring intact.
             LaunchedEffect(telemetry) {
                 telemetry.preferences.preferences.collect { applyTelemetryPreferences(it, telemetry.client, performanceMonitor) }
@@ -480,7 +485,7 @@ private class WarlockCommand : CliktCommand() {
                                         group::tabMount,
                                         group::tabUnmount,
                                         performanceMonitor,
-                                        perfEnabled && windowGroups.firstOrNull { !it.closing } === group,
+                                        frameTimingEnabled && windowGroups.firstOrNull { !it.closing } === group,
                                     ) { tab ->
                                         if (crashReportingConsent == null && !crashNoticeClosed &&
                                             tab === allGames.firstOrNull()
