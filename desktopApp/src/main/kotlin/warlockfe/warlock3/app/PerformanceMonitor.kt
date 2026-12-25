@@ -3,6 +3,8 @@ package warlockfe.warlock3.app
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import warlockfe.warlock3.compose.ui.window.InteractionProfiling
+import warlockfe.warlock3.compose.ui.window.InteractionSample
 import warlockfe.warlock3.compose.ui.window.StreamProfileSnapshot
 import warlockfe.warlock3.compose.ui.window.StreamProfiling
 import warlockfe.warlock3.compose.ui.window.StreamStallEvent
@@ -21,6 +23,7 @@ private const val MAX_FEED_REPORTS = 20
 private const val MAX_FEED_STALLS = 20
 private const val MAX_FRAME_STALLS = 50
 private const val MAX_SAMPLES = 60
+private const val MAX_INTERACTIONS = 200
 private const val MB = 1024L * 1024L
 
 /** One JVM/session measurement; also the row written to the perf CSV. */
@@ -53,6 +56,20 @@ internal data class PerformanceUiState(
     val feedStalls: List<FeedStallEvent> = emptyList(),
     val frameStalls: List<FrameStallEvent> = emptyList(),
     val samples: List<PerformanceSample> = emptyList(),
+    val interactionSamples: List<InteractionSample> = emptyList(),
+    val interactionSummaries: Map<String, InteractionSummary> = emptyMap(),
+)
+
+/** Bounded recent statistics for one UI interaction name. */
+internal data class InteractionSummary(
+    val name: String,
+    val count: Int,
+    val maxMs: Double,
+    val p95Ms: Double,
+    val jank33: Int,
+    val jank50: Int,
+    val jank100: Int,
+    val jank250: Int,
 )
 
 internal data class GcTotals(
@@ -67,6 +84,24 @@ internal fun gcDelta(
 ): GcTotals = GcTotals((current.count - previous.count).coerceAtLeast(0), (current.timeMs - previous.timeMs).coerceAtLeast(0))
 
 internal fun formatDecimal(value: Double): String = ((value * 10).roundToLong() / 10.0).toString()
+
+private fun summarizeInteraction(
+    name: String,
+    durations: Collection<Double>,
+): InteractionSummary {
+    val sorted = durations.sorted()
+    val p95 = ((sorted.size * 95 + 99) / 100 - 1).coerceIn(0, sorted.lastIndex)
+    return InteractionSummary(
+        name = name,
+        count = sorted.size,
+        maxMs = sorted.last(),
+        p95Ms = sorted[p95],
+        jank33 = durations.count { it >= 33.0 },
+        jank50 = durations.count { it >= 50.0 },
+        jank100 = durations.count { it >= 100.0 },
+        jank250 = durations.count { it >= 250.0 },
+    )
+}
 
 /** Live session telemetry for `--profile` and Help -> Performance; every mutation takes [lock] and every buffer is bounded. */
 internal class PerformanceMonitor(
@@ -89,6 +124,9 @@ internal class PerformanceMonitor(
     private val feedStallEvents = ArrayDeque<FeedStallEvent>()
     private val frameStallEvents = ArrayDeque<FrameStallEvent>()
     private val sampleHistory = ArrayDeque<PerformanceSample>()
+    private val interactionHistory = ArrayDeque<InteractionSample>()
+    private val interactionDurations = mutableMapOf<String, ArrayDeque<Double>>()
+    private val interactionSummaries = mutableMapOf<String, InteractionSummary>()
     private val _state = MutableStateFlow(PerformanceUiState(enabled = initialEnabled))
     val state: StateFlow<PerformanceUiState> = _state.asStateFlow()
 
@@ -99,6 +137,7 @@ internal class PerformanceMonitor(
     init {
         StreamProfiling.enabled = initialEnabled
         FeedProfiling.enabled = initialEnabled
+        InteractionProfiling.enabled = initialEnabled
         _state.value = _state.value.copy(runId = StreamProfiling.currentSession().runId)
         if (initialEnabled) manualGcBaseline = readGcTotals().also { gcBaseline = it }
         if (initialEnabled) telemetry.runStarted(_state.value.runId)
@@ -108,6 +147,7 @@ internal class PerformanceMonitor(
         synchronized(lock) {
             StreamProfiling.enabled = enabled
             FeedProfiling.enabled = enabled
+            InteractionProfiling.enabled = enabled
             // Take the run from the profiler itself; every transition starts a new one, so a sampler
             // or writer left behind by the old run can no longer publish into it.
             val runId = StreamProfiling.currentSession().runId
@@ -210,6 +250,20 @@ internal class PerformanceMonitor(
         }
     }
 
+    fun recordInteraction(sample: InteractionSample) {
+        synchronized(lock) {
+            val state = _state.value
+            if (!state.enabled) return
+            interactionHistory.addLast(sample)
+            while (interactionHistory.size > MAX_INTERACTIONS) interactionHistory.removeFirst()
+            val durations = interactionDurations.getOrPut(sample.name) { ArrayDeque() }
+            durations.addLast(sample.durationMs)
+            while (durations.size > MAX_INTERACTIONS) durations.removeFirst()
+            interactionSummaries[sample.name] = summarizeInteraction(sample.name, durations)
+            _state.value = state.copy(interactionSamples = interactionHistory.toList(), interactionSummaries = interactionSummaries.toMap())
+        }
+    }
+
     // Only the CSV sampler advances [gcBaseline]; a manual sample advances its own interval, so it
     // neither re-reports work nor consumes the next row's interval.
     fun sample(
@@ -272,6 +326,9 @@ internal class PerformanceMonitor(
             feedStallEvents.clear()
             frameStallEvents.clear()
             sampleHistory.clear()
+            interactionHistory.clear()
+            interactionDurations.clear()
+            interactionSummaries.clear()
             val current = _state.value
             manualGcBaseline = readGcTotals().also { gcBaseline = it }
             // Keep the run identity: resetting buffers must not admit a stale sampler.

@@ -75,14 +75,16 @@ class LazyListMeasuredScrollModel(
         derivedStateOf {
             val count = itemCount()
             val average = averageHeight.value
-            val sums = DoubleArray(count + 1)
-            var total = 0.0
-            for (i in 0 until count) {
-                sums[i] = total
-                total += heightOf(i, average)
+            InteractionProfiling.measure("prefix_sum_rebuild", itemCount = count) {
+                val sums = DoubleArray(count + 1)
+                var total = 0.0
+                for (i in 0 until count) {
+                    sums[i] = total
+                    total += heightOf(i, average)
+                }
+                sums[count] = total
+                sums
             }
-            sums[count] = total
-            sums
         }
 
     private fun heightOf(

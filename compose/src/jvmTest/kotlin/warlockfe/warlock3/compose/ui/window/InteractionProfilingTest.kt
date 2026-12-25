@@ -1,0 +1,50 @@
+package warlockfe.warlock3.compose.ui.window
+
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.mutableStateMapOf
+import kotlin.test.AfterTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+class InteractionProfilingTest {
+    @AfterTest
+    fun reset() {
+        InteractionProfiling.enabled = false
+        InteractionProfiling.onInteraction = null
+    }
+
+    @Test
+    fun disabledIsNoOpAndEnabledRecordsNameDurationAndItemCount() {
+        val samples = mutableListOf<InteractionSample>()
+        InteractionProfiling.onInteraction = { samples += it }
+        assertEquals(7, InteractionProfiling.measure("story_page_scroll", itemCount = 3) { 7 })
+        assertTrue(samples.isEmpty())
+        InteractionProfiling.enabled = true
+        InteractionProfiling.measure("story_page_scroll", itemCount = 42) {}
+        val sample = samples.single()
+        assertEquals("story_page_scroll", sample.name)
+        assertTrue(sample.durationMs >= 0.0)
+        assertEquals(42, sample.itemCount)
+    }
+
+    @Test
+    fun prefixSumRebuildRecordsTheDerivation() {
+        InteractionProfiling.enabled = true
+        val samples = mutableListOf<InteractionSample>()
+        InteractionProfiling.onInteraction = { samples += it }
+        val model =
+            LazyListMeasuredScrollModel(
+                LazyListState(),
+                { 3 },
+                { it.toLong() },
+                { true },
+                mutableStateMapOf(0L to 20, 1L to 30),
+            )
+        assertTrue(model.contentSize >= 0.0)
+        val sample = samples.single()
+        assertEquals("prefix_sum_rebuild", sample.name)
+        assertTrue(sample.durationMs >= 0.0)
+        assertEquals(3, sample.itemCount)
+    }
+}

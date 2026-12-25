@@ -76,6 +76,27 @@ class WindowScrollControllerTest {
             assertFalse(state.canScrollBackward, "at the top")
         }
 
+    @Test
+    fun pageScrollsRecordProfilingSamples() {
+        InteractionProfiling.enabled = true
+        val samples = mutableListOf<InteractionSample>()
+        InteractionProfiling.onInteraction = { samples += it }
+        try {
+            withList(lineCount = 100) { _, scroll ->
+                scroll(ScrollEvent.LINE_UP)
+                assertTrue(samples.isEmpty(), "only page scrolls are instrumented")
+                scroll(ScrollEvent.PAGE_UP)
+                scroll(ScrollEvent.PAGE_DOWN)
+            }
+            assertEquals(listOf("story_page_scroll", "story_page_scroll"), samples.map { it.name })
+            assertTrue(samples.all { it.durationMs >= 0.0 })
+            assertEquals(listOf(100, 100), samples.map { it.itemCount })
+        } finally {
+            InteractionProfiling.enabled = false
+            InteractionProfiling.onInteraction = null
+        }
+    }
+
     private fun withList(
         lineCount: Int,
         block: (state: LazyListState, scroll: (ScrollEvent) -> Unit) -> Unit,
