@@ -109,8 +109,6 @@ private val appVersion = NucleusApp.version?.takeIf { it.isNotBlank() } ?: "0.0.
 // Any 0.0.0.x version is a dev build with no real release behind it.
 private val isDev = appVersion.startsWith("0.0.0")
 
-private fun desktopRuntimeName(): String = if (System.getProperty("org.graalvm.nativeimage.imagecode") != null) "native" else "jvm"
-
 internal fun displayDpiFromScale(
     scaleFactor: Float?,
     osName: String?,
@@ -118,9 +116,6 @@ internal fun displayDpiFromScale(
     val baseDpi = if (normalizeOsName(osName) == "macos") 72 else 96
     return scaleFactor?.let { (it * baseDpi).roundToInt().takeIf { dpi -> dpi > 0 } } ?: baseDpi
 }
-
-private fun desktopDisplayDpi(): Int =
-    displayDpiFromScale(runCatching { TaoMonitors.primary().scaleFactor }.getOrNull(), System.getProperty("os.name"))
 
 internal fun desktopRendererName(backend: TaoRenderBackend?): String = backend?.name?.lowercase() ?: "unknown"
 
@@ -133,7 +128,31 @@ internal fun recordStartupSession(
     if (backend == null) return
     activeRenderer.set(desktopRendererName(backend))
     if (sessionStartRecorded.compareAndSet(false, true)) {
-        client.recordSessionStart(desktopRuntimeName(), desktopDisplayDpi())
+        val runtime = if (System.getProperty("org.graalvm.nativeimage.imagecode") != null) "native" else "jvm"
+        val dpi = displayDpiFromScale(runCatching { TaoMonitors.primary().scaleFactor }.getOrNull(), System.getProperty("os.name"))
+        client.recordSessionStart(runtime, dpi)
+    }
+}
+
+@Composable
+internal fun StartupSessionEffect(
+    activeRenderer: AtomicReference<String>,
+    sessionStartRecorded: AtomicBoolean,
+    client: PostHogTelemetryClient,
+    backendProvider: @Composable () -> TaoRenderBackend? = { rememberTaoGpuRenderContext()?.backend },
+    onSample: () -> Unit = {},
+) {
+    val sample = rememberUpdatedState(onSample)
+    var sampled by remember { mutableStateOf(false) }
+    // Stop reading the context once sampled so its GPU consumer lease is released immediately.
+    if (!sampled) {
+        val backend = backendProvider()
+        LaunchedEffect(backend) {
+            if (backend == null) return@LaunchedEffect
+            recordStartupSession(backend, activeRenderer, sessionStartRecorded, client)
+            sampled = true
+            sample.value()
+        }
     }
 }
 
@@ -491,10 +510,7 @@ private class WarlockCommand : CliktCommand() {
                             minimumSize = DpSize(640.dp, 240.dp),
                             onPreviewKeyEvent = group.activeDockHost::cancelDragOnEscape,
                         ) {
-                            val renderContext = rememberTaoGpuRenderContext()
-                            LaunchedEffect(renderContext) {
-                                recordStartupSession(renderContext?.backend, activeRenderer, sessionStartRecorded, telemetry.client)
-                            }
+                            StartupSessionEffect(activeRenderer, sessionStartRecorded, telemetry.client)
                             Column(Modifier.fillMaxSize()) {
                                 CompositionLocalProvider(
                                     LocalSkin provides skin,
