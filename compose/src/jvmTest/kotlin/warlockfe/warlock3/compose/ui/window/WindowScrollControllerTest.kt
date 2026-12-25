@@ -9,7 +9,11 @@ import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import warlockfe.warlock3.core.macro.ScrollEvent
 import java.util.concurrent.Callable
@@ -17,6 +21,7 @@ import java.util.concurrent.Executors
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 class WindowScrollControllerTest {
@@ -62,13 +67,13 @@ class WindowScrollControllerTest {
     // scrollToItem(-1), which throws.
     @Test
     fun everyScrollIsSafeOnAnEmptyWindow() =
-        withList(lineCount = 0) { _, scroll ->
+        withList(lineCount = 0) { _, scroll, _ ->
             ScrollEvent.entries.forEach { scroll(it) }
         }
 
     @Test
     fun bufferBottomAndTopReachTheEnds() =
-        withList(lineCount = 100) { state, scroll ->
+        withList(lineCount = 100) { state, scroll, _ ->
             scroll(ScrollEvent.BUFFER_BOTTOM)
             assertFalse(state.canScrollForward, "at the bottom")
             scroll(ScrollEvent.BUFFER_TOP)
@@ -82,7 +87,7 @@ class WindowScrollControllerTest {
         val samples = mutableListOf<InteractionSample>()
         InteractionProfiling.onInteraction = { samples += it }
         try {
-            withList(lineCount = 100) { _, scroll ->
+            withList(lineCount = 100) { _, scroll, _ ->
                 scroll(ScrollEvent.LINE_UP)
                 assertTrue(samples.isEmpty(), "only page scrolls are instrumented")
                 scroll(ScrollEvent.PAGE_UP)
@@ -91,15 +96,59 @@ class WindowScrollControllerTest {
             assertEquals(listOf("story_page_scroll", "story_page_scroll"), samples.map { it.name })
             assertTrue(samples.all { it.durationMs >= 0.0 })
             assertEquals(listOf(100, 100), samples.map { it.itemCount })
+            assertTrue(samples.all { it.runId == InteractionProfiling.currentSession().runId })
         } finally {
             InteractionProfiling.enabled = false
             InteractionProfiling.onInteraction = null
         }
     }
 
+    // A page scroll suspends on the list's scroll mutex; a Stop or restart while it waits must not
+    // let the scroll report into the run that replaced it.
+    @Test
+    fun aPageScrollHeldAcrossStopAndRestartIsDropped() =
+        withList(lineCount = 100) { state, sendScroll, runOnList ->
+            InteractionProfiling.enabled = true
+            val samples = mutableListOf<InteractionSample>()
+            InteractionProfiling.onInteraction = { samples += it }
+            try {
+                runOnList {
+                    val stoppedRun = InteractionProfiling.currentSession().runId
+                    val holding = CompletableDeferred<Unit>()
+                    val release = CompletableDeferred<Unit>()
+                    val holder =
+                        launch {
+                            state.scroll {
+                                holding.complete(Unit)
+                                release.await()
+                            }
+                        }
+                    holding.await()
+                    val pageScroll = launch(start = CoroutineStart.UNDISPATCHED) { state.applyScrollEvent(ScrollEvent.PAGE_UP) }
+                    assertFalse(pageScroll.isCompleted, "the page scroll finished before Stop/Start")
+                    InteractionProfiling.enabled = false
+                    InteractionProfiling.enabled = true
+                    assertNotEquals(stoppedRun, InteractionProfiling.currentSession().runId, "the restart reused the stopped run")
+                    release.complete(Unit)
+                    holder.join()
+                    pageScroll.join()
+                }
+                assertTrue(samples.isEmpty(), "a page scroll from the stopped run was reported to the new run")
+                sendScroll(ScrollEvent.PAGE_DOWN)
+                val fresh = samples.single()
+                assertEquals("story_page_scroll", fresh.name)
+                assertTrue(fresh.durationMs >= 0.0)
+                assertEquals(100, fresh.itemCount)
+                assertEquals(InteractionProfiling.currentSession().runId, fresh.runId)
+            } finally {
+                InteractionProfiling.enabled = false
+                InteractionProfiling.onInteraction = null
+            }
+        }
+
     private fun withList(
         lineCount: Int,
-        block: (state: LazyListState, scroll: (ScrollEvent) -> Unit) -> Unit,
+        block: (state: LazyListState, scroll: (ScrollEvent) -> Unit, runOnList: (suspend CoroutineScope.() -> Unit) -> Unit) -> Unit,
     ) {
         val thread = Executors.newSingleThreadExecutor()
 
@@ -116,9 +165,17 @@ class WindowScrollControllerTest {
                     }
                     scene.render()
                 }
-                block(state) { event ->
+                block(
+                    state,
+                    { event ->
+                        call {
+                            runBlocking { state.applyScrollEvent(event) }
+                            scene.render()
+                        }
+                    },
+                ) { actions ->
                     call {
-                        runBlocking { state.applyScrollEvent(event) }
+                        runBlocking { actions() }
                         scene.render()
                     }
                 }

@@ -36,7 +36,6 @@ internal fun GroupHudWindow(
     onCloseRequest: () -> Unit,
 ) {
     val windowState = remember { WindowState(width = 980.dp, height = 260.dp) }
-    var visibleColumns by remember { mutableStateOf(GroupHudColumn.defaultSet) }
     val currentOnCloseRequest = rememberUpdatedState(onCloseRequest)
     val controls =
         remember {
@@ -61,28 +60,37 @@ internal fun GroupHudWindow(
             )
         }
 
-        val (members, tabById) = groupHudMembers(group)
-
-        GroupHudView(
-            members = members,
-            visibleColumns = visibleColumns,
-            onToggleColumn = { col ->
-                visibleColumns =
-                    if (col in visibleColumns) {
-                        visibleColumns - col
-                    } else {
-                        visibleColumns + col
-                    }
-            },
-            onSelectMember = { id ->
-                tabById[id]?.let { group.selectTab(it) }
-            },
-            alwaysOnTop = controls.alwaysOnTop,
-            onToggleAlwaysOnTop = controls::toggleAlwaysOnTop,
-            onMinimize = controls::minimize,
-            onClose = controls::close,
-        )
+        GroupHudContent(group, controls)
     }
+}
+
+/** The HUD's content inside the window frame, kept separate so tests can mount it. */
+@Composable
+internal fun GroupHudContent(
+    group: GameWindowGroup,
+    controls: GroupHudWindowControls,
+) {
+    var visibleColumns by remember { mutableStateOf(GroupHudColumn.defaultSet) }
+    val (members, tabById) = groupHudMembers(group)
+    GroupHudView(
+        members = members,
+        visibleColumns = visibleColumns,
+        onToggleColumn = { col ->
+            visibleColumns =
+                if (col in visibleColumns) {
+                    visibleColumns - col
+                } else {
+                    visibleColumns + col
+                }
+        },
+        onSelectMember = { id ->
+            tabById[id]?.let { group.selectTab(it) }
+        },
+        alwaysOnTop = controls.alwaysOnTop,
+        onToggleAlwaysOnTop = controls::toggleAlwaysOnTop,
+        onMinimize = controls::minimize,
+        onClose = controls::close,
+    )
 }
 
 /** Extracts the HUD's members and the tab lookup its click handler needs, timing the recomposition. */

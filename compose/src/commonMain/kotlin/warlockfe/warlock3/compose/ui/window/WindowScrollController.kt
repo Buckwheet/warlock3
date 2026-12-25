@@ -56,11 +56,13 @@ val LocalWindowScrollController = staticCompositionLocalOf { WindowScrollControl
  * `scrollToItem(-1)` throws.
  */
 internal suspend fun LazyListState.applyScrollEvent(event: ScrollEvent) {
-    val viewportHeight = layoutInfo.viewportSize.height.toFloat()
-    val lastIndex = layoutInfo.totalItemsCount - 1
+    val info = layoutInfo
+    val viewportHeight = info.viewportSize.height.toFloat()
+    val itemCount = info.totalItemsCount
+    val lastIndex = itemCount - 1
     when (event) {
-        ScrollEvent.PAGE_UP -> measuredPageScroll { scrollBy(-viewportHeight) }
-        ScrollEvent.PAGE_DOWN -> measuredPageScroll { scrollBy(viewportHeight) }
+        ScrollEvent.PAGE_UP -> measuredPageScroll(itemCount) { scrollBy(-viewportHeight) }
+        ScrollEvent.PAGE_DOWN -> measuredPageScroll(itemCount) { scrollBy(viewportHeight) }
         ScrollEvent.LINE_UP -> scrollBy(-LINE_SCROLL_PX)
         ScrollEvent.LINE_DOWN -> scrollBy(LINE_SCROLL_PX)
         ScrollEvent.BUFFER_BOTTOM -> if (lastIndex >= 0) scrollToItem(lastIndex)
@@ -68,8 +70,11 @@ internal suspend fun LazyListState.applyScrollEvent(event: ScrollEvent) {
     }
 }
 
-private inline fun LazyListState.measuredPageScroll(block: () -> Unit) {
-    InteractionProfiling.measure("story_page_scroll", itemCount = layoutInfo.totalItemsCount) { block() }
+private inline fun measuredPageScroll(
+    itemCount: Int,
+    block: () -> Unit,
+) {
+    InteractionProfiling.measure("story_page_scroll", itemCount = itemCount) { block() }
 }
 
 private const val LINE_SCROLL_PX = 20f
