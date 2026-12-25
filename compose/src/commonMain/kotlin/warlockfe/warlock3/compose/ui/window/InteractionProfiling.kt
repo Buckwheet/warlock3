@@ -4,19 +4,14 @@ import kotlin.concurrent.Volatile
 import kotlin.concurrent.atomics.AtomicLong
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.concurrent.atomics.incrementAndFetch
-import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
-/**
- * Lightweight UI interaction latency instrumentation; disabled by default.
- *
- * The switch carries an internal run identity, bumped whenever [enabled] flips, so a measurement
- * that suspended across a Stop or a restart is dropped instead of being charged to the run that
- * took its place. That bookkeeping stays out of [InteractionSample], whose schema is just the
- * measurement itself.
- */
+/** Lightweight UI interaction latency instrumentation; disabled by default. */
 @OptIn(ExperimentalAtomicApi::class)
 object InteractionProfiling {
+    @PublishedApi
+    internal val runId = AtomicLong(0L)
+
     @Volatile
     var enabled: Boolean = false
         set(value) {
@@ -28,16 +23,6 @@ object InteractionProfiling {
     @Volatile
     var onInteraction: ((InteractionSample) -> Unit)? = null
 
-    private val runId = AtomicLong(0L)
-
-    fun currentRun(): Long = runId.load()
-
-    @PublishedApi
-    internal fun isCurrent(
-        run: Long,
-        callback: (InteractionSample) -> Unit,
-    ): Boolean = enabled && runId.load() == run && onInteraction === callback
-
     /** Times [block] and reports it while profiling is on; otherwise just runs [block]. */
     inline fun <T> measure(
         name: String,
@@ -46,25 +31,20 @@ object InteractionProfiling {
     ): T {
         if (!enabled) return block()
         val callback = onInteraction ?: return block()
-        val run = currentRun()
+        val run = runId.load()
         val started = TimeSource.Monotonic.markNow()
         return try {
             block()
         } finally {
-            if (isCurrent(run, callback)) {
-                callback.invoke(InteractionSample(name, started.elapsedMs(), itemCount))
+            if (enabled && runId.load() == run && onInteraction === callback) {
+                callback(InteractionSample(name, started.elapsedNow().inWholeNanoseconds / 1_000_000.0, itemCount))
             }
         }
     }
-
-    data class InteractionSample(
-        val name: String,
-        val durationMs: Double,
-        val itemCount: Int = 0,
-    )
 }
 
-@PublishedApi
-internal fun TimeMark.elapsedMs(): Double = elapsedNow().inWholeNanoseconds / 1_000_000.0
-
-typealias InteractionSample = InteractionProfiling.InteractionSample
+data class InteractionSample(
+    val name: String,
+    val durationMs: Double,
+    val itemCount: Int = 0,
+)

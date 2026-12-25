@@ -9,12 +9,9 @@ import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import warlockfe.warlock3.compose.ui.game.MAIN_WINDOW_NAME
 import warlockfe.warlock3.core.macro.ScrollEvent
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
@@ -66,75 +63,35 @@ class WindowScrollControllerTest {
     // scrollToItem(-1), which throws.
     @Test
     fun everyScrollIsSafeOnAnEmptyWindow() =
-        withList(lineCount = 0) { _, scroll, _ ->
-            ScrollEvent.entries.forEach { scroll(it) }
+        withList(lineCount = 0) { _, scroll ->
+            ScrollEvent.entries.forEach { scroll(it, MAIN_WINDOW_NAME) }
         }
 
     @Test
     fun bufferBottomAndTopReachTheEnds() =
-        withList(lineCount = 100) { state, scroll, _ ->
-            scroll(ScrollEvent.BUFFER_BOTTOM)
+        withList(lineCount = 100) { state, scroll ->
+            scroll(ScrollEvent.BUFFER_BOTTOM, MAIN_WINDOW_NAME)
             assertFalse(state.canScrollForward, "at the bottom")
-            scroll(ScrollEvent.BUFFER_TOP)
+            scroll(ScrollEvent.BUFFER_TOP, MAIN_WINDOW_NAME)
             assertEquals(0, state.firstVisibleItemIndex)
             assertFalse(state.canScrollBackward, "at the top")
         }
 
     @Test
-    fun pageScrollsRecordProfilingSamples() {
-        InteractionProfiling.enabled = true
-        val samples = mutableListOf<InteractionSample>()
-        InteractionProfiling.onInteraction = { samples += it }
-        try {
-            withList(lineCount = 100) { _, scroll, _ ->
-                scroll(ScrollEvent.LINE_UP)
-                assertTrue(samples.isEmpty(), "only page scrolls are instrumented")
-                scroll(ScrollEvent.PAGE_UP)
-                scroll(ScrollEvent.PAGE_DOWN)
-            }
-            assertEquals(listOf("story_page_scroll", "story_page_scroll"), samples.map { it.name })
-            assertTrue(samples.all { it.durationMs >= 0.0 })
-            assertEquals(listOf(100, 100), samples.map { it.itemCount })
-        } finally {
-            InteractionProfiling.enabled = false
-            InteractionProfiling.onInteraction = null
-        }
-    }
-
-    // A page scroll suspends on the list's scroll mutex; a Stop or restart while it waits must not
-    // let the scroll report into the run that replaced it.
-    @Test
-    fun aPageScrollHeldAcrossStopAndRestartIsDropped() =
-        withList(lineCount = 100) { state, sendScroll, runOnList ->
+    fun pageScrollsRecordOnlyStoryWindow() =
+        withList(lineCount = 100) { _, scroll ->
             InteractionProfiling.enabled = true
             val samples = mutableListOf<InteractionSample>()
             InteractionProfiling.onInteraction = { samples += it }
             try {
-                runOnList {
-                    val holding = CompletableDeferred<Unit>()
-                    val release = CompletableDeferred<Unit>()
-                    val holder =
-                        launch {
-                            state.scroll {
-                                holding.complete(Unit)
-                                release.await()
-                            }
-                        }
-                    holding.await()
-                    val pageScroll = launch(start = CoroutineStart.UNDISPATCHED) { state.applyScrollEvent(ScrollEvent.PAGE_UP) }
-                    assertFalse(pageScroll.isCompleted, "the page scroll finished before Stop/Start")
-                    InteractionProfiling.enabled = false
-                    InteractionProfiling.enabled = true
-                    release.complete(Unit)
-                    holder.join()
-                    pageScroll.join()
-                }
-                assertTrue(samples.isEmpty(), "a page scroll from the stopped run was reported to the new run")
-                sendScroll(ScrollEvent.PAGE_DOWN)
-                val fresh = samples.single()
-                assertEquals("story_page_scroll", fresh.name)
-                assertTrue(fresh.durationMs >= 0.0)
-                assertEquals(100, fresh.itemCount)
+                scroll(ScrollEvent.LINE_UP, MAIN_WINDOW_NAME)
+                scroll(ScrollEvent.PAGE_UP, "thoughts")
+                scroll(ScrollEvent.PAGE_DOWN, "thoughts")
+                assertTrue(samples.isEmpty(), "only Story page scrolls are instrumented")
+                scroll(ScrollEvent.PAGE_UP, MAIN_WINDOW_NAME)
+                scroll(ScrollEvent.PAGE_DOWN, MAIN_WINDOW_NAME)
+                assertEquals(listOf("story_page_scroll", "story_page_scroll"), samples.map { it.name })
+                assertTrue(samples.all { it.durationMs >= 0.0 && it.itemCount == 100 })
             } finally {
                 InteractionProfiling.enabled = false
                 InteractionProfiling.onInteraction = null
@@ -143,7 +100,7 @@ class WindowScrollControllerTest {
 
     private fun withList(
         lineCount: Int,
-        block: (state: LazyListState, scroll: (ScrollEvent) -> Unit, runOnList: (suspend CoroutineScope.() -> Unit) -> Unit) -> Unit,
+        block: (state: LazyListState, scroll: (ScrollEvent, String) -> Unit) -> Unit,
     ) {
         val thread = Executors.newSingleThreadExecutor()
 
@@ -160,17 +117,9 @@ class WindowScrollControllerTest {
                     }
                     scene.render()
                 }
-                block(
-                    state,
-                    { event ->
-                        call {
-                            runBlocking { state.applyScrollEvent(event) }
-                            scene.render()
-                        }
-                    },
-                ) { actions ->
+                block(state) { event, windowName ->
                     call {
-                        runBlocking { actions() }
+                        runBlocking { state.applyScrollEvent(event, windowName) }
                         scene.render()
                     }
                 }

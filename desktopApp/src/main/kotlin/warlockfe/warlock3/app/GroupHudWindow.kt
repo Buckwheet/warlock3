@@ -33,8 +33,10 @@ internal fun GroupHudWindow(
     group: GameWindowGroup,
     appIcon: Painter,
     onCloseRequest: () -> Unit,
+    windowHost: (@Composable (@Composable () -> Unit) -> Unit)? = null,
 ) {
     val windowState = remember { WindowState(width = 980.dp, height = 260.dp) }
+    var visibleColumns by remember { mutableStateOf(GroupHudColumn.defaultSet) }
     val currentOnCloseRequest = rememberUpdatedState(onCloseRequest)
     val controls =
         remember {
@@ -44,83 +46,75 @@ internal fun GroupHudWindow(
             )
         }
 
-    DecoratedWindow(
-        title = "Warlock - Group HUD",
-        state = windowState,
-        icon = appIcon,
-        onCloseRequest = onCloseRequest,
-        minimumSize = DpSize(420.dp, 140.dp),
-        alwaysOnTop = controls.alwaysOnTop,
-    ) {
-        WarlockTitleBar {
-            Text(
-                text = "Group HUD",
-                modifier = Modifier.align(Alignment.Start).padding(start = 12.dp),
-            )
-        }
+    val content: @Composable () -> Unit = {
+        val activeTab = group.activeTab
+        val leaderTab = group.leaderTab
+        val connectedTabs = group.tabs.mapNotNull { tab -> group.panelSourceOf(tab)?.let { tab to it } }
+        val tabById = mutableMapOf<String, GameState>()
 
-        GroupHudContent(group, controls)
-    }
-}
-
-/** The HUD's content inside the window frame, kept separate so tests can mount it. */
-@Composable
-internal fun GroupHudContent(
-    group: GameWindowGroup,
-    controls: GroupHudWindowControls,
-) {
-    var visibleColumns by remember { mutableStateOf(GroupHudColumn.defaultSet) }
-    val activeTab = group.activeTab
-    val leaderTab = group.leaderTab
-    val connectedTabs = group.tabs.mapNotNull { tab -> group.panelSourceOf(tab)?.let { tab to it } }
-    val tabById = mutableMapOf<String, GameState>()
-
-    // InteractionProfiling.measure runs the block untouched while profiling is off.
-    val members =
-        InteractionProfiling.measure("group_hud_recompose", itemCount = connectedTabs.size) {
-            connectedTabs.mapIndexed { index, (tab, source) ->
-                key(tab) {
-                    val id = "tab-${group.tabIdOf(tab)}"
-                    tabById[id] = tab
-                    val name by source.characterName.collectAsState()
-                    val uberBar by remember(source) { source.panelObjects("UberBar") }.collectAsState()
-                    val miniVitals by remember(source) { source.panelObjects("minivitals") }.collectAsState()
-                    val injuriesPanel by remember(source) { source.panelObjects("injuries") }.collectAsState()
-                    val exprPanel by remember(source) { source.panelObjects("expr") }.collectAsState()
-                    val nativeRoomId by source.roomId.collectAsState()
-                    val indicators by source.indicators.collectAsState()
-                    extractGroupHudMember(
-                        id = id,
-                        name = name?.takeIf { it.isNotBlank() } ?: "Tab ${index + 1}",
-                        uberBar = uberBar,
-                        miniVitals = miniVitals,
-                        injuriesPanel = injuriesPanel,
-                        exprPanel = exprPanel,
-                        nativeRoomId = nativeRoomId,
-                        isLeader = tab === leaderTab,
-                        isActive = tab === activeTab,
-                        isDead = "dead" in indicators,
-                    )
+        val members =
+            InteractionProfiling.measure("group_hud_recompose", itemCount = connectedTabs.size) {
+                connectedTabs.mapIndexed { index, (tab, source) ->
+                    key(tab) {
+                        val id = "tab-${group.tabIdOf(tab)}"
+                        tabById[id] = tab
+                        val name by source.characterName.collectAsState()
+                        val uberBar by remember(source) { source.panelObjects("UberBar") }.collectAsState()
+                        val miniVitals by remember(source) { source.panelObjects("minivitals") }.collectAsState()
+                        val injuriesPanel by remember(source) { source.panelObjects("injuries") }.collectAsState()
+                        val exprPanel by remember(source) { source.panelObjects("expr") }.collectAsState()
+                        val nativeRoomId by source.roomId.collectAsState()
+                        val indicators by source.indicators.collectAsState()
+                        extractGroupHudMember(
+                            id = id,
+                            name = name?.takeIf { it.isNotBlank() } ?: "Tab ${index + 1}",
+                            uberBar = uberBar,
+                            miniVitals = miniVitals,
+                            injuriesPanel = injuriesPanel,
+                            exprPanel = exprPanel,
+                            nativeRoomId = nativeRoomId,
+                            isLeader = tab === leaderTab,
+                            isActive = tab === activeTab,
+                            isDead = "dead" in indicators,
+                        )
+                    }
                 }
             }
+
+        GroupHudView(
+            members = members,
+            visibleColumns = visibleColumns,
+            onToggleColumn = { col ->
+                visibleColumns =
+                    if (col in visibleColumns) {
+                        visibleColumns - col
+                    } else {
+                        visibleColumns + col
+                    }
+            },
+            onSelectMember = { id ->
+                tabById[id]?.let { group.selectTab(it) }
+            },
+            alwaysOnTop = controls.alwaysOnTop,
+            onToggleAlwaysOnTop = controls::toggleAlwaysOnTop,
+            onMinimize = controls::minimize,
+            onClose = controls::close,
+        )
+    }
+
+    if (windowHost != null) {
+        windowHost(content)
+    } else {
+        DecoratedWindow(
+            title = "Warlock - Group HUD",
+            state = windowState,
+            icon = appIcon,
+            onCloseRequest = onCloseRequest,
+            minimumSize = DpSize(420.dp, 140.dp),
+            alwaysOnTop = controls.alwaysOnTop,
+        ) {
+            WarlockTitleBar { Text("Group HUD", modifier = Modifier.align(Alignment.Start).padding(start = 12.dp)) }
+            content()
         }
-    GroupHudView(
-        members = members,
-        visibleColumns = visibleColumns,
-        onToggleColumn = { col ->
-            visibleColumns =
-                if (col in visibleColumns) {
-                    visibleColumns - col
-                } else {
-                    visibleColumns + col
-                }
-        },
-        onSelectMember = { id ->
-            tabById[id]?.let { group.selectTab(it) }
-        },
-        alwaysOnTop = controls.alwaysOnTop,
-        onToggleAlwaysOnTop = controls::toggleAlwaysOnTop,
-        onMinimize = controls::minimize,
-        onClose = controls::close,
-    )
+    }
 }
