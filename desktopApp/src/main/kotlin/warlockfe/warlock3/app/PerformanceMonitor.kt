@@ -167,15 +167,13 @@ internal class PerformanceMonitor(
         }
     }
 
-    internal fun setPerformanceTelemetry(client: PostHogTelemetryClient?) {
+    internal fun setPerformanceTelemetry(client: PostHogTelemetryClient?) =
         synchronized(lock) {
             if (client != null && performanceTelemetryClient == null) healthGcBaseline = readGcTotals()
             performanceTelemetryClient = client
-            val state = _state.value
-            val frameTiming = state.enabled || client != null
-            if (state.frameTimingEnabled != frameTiming) _state.value = state.copy(frameTimingEnabled = frameTiming)
+            val frameTiming = _state.value.enabled || client != null
+            if (_state.value.frameTimingEnabled != frameTiming) _state.value = _state.value.copy(frameTimingEnabled = frameTiming)
         }
-    }
 
     private fun syncInteractionLocked() {
         val m = interactionAttached
@@ -233,7 +231,7 @@ internal class PerformanceMonitor(
         if (deltaNanos <= 0) return
         synchronized(lock) {
             val state = _state.value
-            // A frame awaiting when frame timing stopped or restarted belongs to neither run; check the
+            // A frame awaiting when profiling stopped or restarted belongs to neither run; check the
             // switch under this lock too, so a caller still holding its previous flag cannot collect.
             if (!state.frameTimingEnabled || runId != state.runId) return
             frames.addLast(deltaNanos)
@@ -292,18 +290,12 @@ internal class PerformanceMonitor(
         synchronized(lock) {
             val state = _state.value
             if (!state.frameTimingEnabled || runId != state.runId) return
-            if (state.enabled) {
-                frameStallEvents.addLast(event)
-                while (frameStallEvents.size > MAX_FRAME_STALLS) frameStallEvents.removeFirst()
-                _state.value = state.copy(frameStalls = frameStallEvents.toList())
-                telemetry.frameStall(event)
-            }
-            performanceTelemetryClient?.recordUiStall(
-                gapMs = event.gapMs,
-                focusedBefore = event.focusedBefore,
-                focusedAfter = event.focusedAfter,
-                topFrames = event.stack,
-            )
+            performanceTelemetryClient?.recordUiStall(event.gapMs, event.focusedBefore, event.focusedAfter, event.stack)
+            if (!state.enabled) return
+            frameStallEvents.addLast(event)
+            while (frameStallEvents.size > MAX_FRAME_STALLS) frameStallEvents.removeFirst()
+            _state.value = state.copy(frameStalls = frameStallEvents.toList())
+            telemetry.frameStall(event)
         }
     }
 
@@ -317,17 +309,8 @@ internal class PerformanceMonitor(
             val client = performanceTelemetryClient ?: return
             val state = _state.value
             val totals = readGcTotals()
-            val delta = gcDelta(healthGcBaseline ?: totals, totals)
-            healthGcBaseline = totals
-            client.recordSessionHealth(
-                fps = state.fps,
-                frameMaxMs = state.frameMaxMs,
-                heapUsedMb = heap.used / MB,
-                heapMaxMb = heap.max / MB,
-                gcDeltaTimeMs = delta.timeMs,
-                windowCount = windowCount,
-                tabCount = tabCount,
-            )
+            val delta = gcDelta(healthGcBaseline ?: totals, totals).also { healthGcBaseline = totals }
+            client.recordSessionHealth(state.fps, state.frameMaxMs, heap.used / MB, heap.max / MB, delta.timeMs, windowCount, tabCount)
         }
     }
 
@@ -448,11 +431,7 @@ internal class PerformanceMonitor(
             manualGcBaseline = readGcTotals().also { gcBaseline = it }
             // Keep the run identity: resetting buffers must not admit a stale sampler.
             _state.value =
-                PerformanceUiState(
-                    enabled = current.enabled,
-                    runId = current.runId,
-                    frameTimingEnabled = current.frameTimingEnabled,
-                )
+                PerformanceUiState(enabled = current.enabled, runId = current.runId, frameTimingEnabled = current.frameTimingEnabled)
         }
     }
 

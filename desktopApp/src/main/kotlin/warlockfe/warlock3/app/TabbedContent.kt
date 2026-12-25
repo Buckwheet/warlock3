@@ -28,11 +28,12 @@ internal fun TabbedContent(
     performanceMonitor: PerformanceMonitor? = null,
     frameTimingEnabled: Boolean = false,
     awaitFrameNanos: suspend () -> Long = { withFrameNanos { it } },
+    stallClockNanos: () -> Long = System::nanoTime,
     content: @Composable (GameState) -> Unit,
 ) {
     // Frame timing belongs to the window, outside the keyed tab: a collector inside the tab would
     // restart on every switch, and not run at all while a closing tab is selected.
-    if (performanceMonitor != null) FrameTimingEffect(performanceMonitor, frameTimingEnabled, awaitFrameNanos)
+    if (performanceMonitor != null) FrameTimingEffect(performanceMonitor, frameTimingEnabled, awaitFrameNanos, stallClockNanos)
     if (activeTab.closing) return // its store is already cleared; composing it would start it again
     // Composition retires a selected tab's destinations, so the group needs the tab it actually released, not the one selected.
     val mount = rememberUpdatedState(onTabMount)

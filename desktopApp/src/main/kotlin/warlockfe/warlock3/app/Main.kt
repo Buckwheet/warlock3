@@ -17,6 +17,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
@@ -202,11 +203,7 @@ private class WarlockCommand : CliktCommand() {
             )
         // Filled once the window list exists; telemetry teardown runs on the way out and may see no composition.
         var sessionCounts: () -> Pair<Int, Int> = { 0 to 0 }
-        cleanups += { sessionCounts().let { (windows, tabs) -> performanceMonitor.recordSessionHealth(windows, tabs) } }
-        cleanups += {
-            applyTelemetryPreferences(TelemetryPreferences(), telemetry.client, performanceMonitor)
-            telemetry.client.shutdown()
-        }
+        registerTelemetryCleanups(telemetry, performanceMonitor, { sessionCounts() }, cleanups)
 
         // Bound the process-wide Coil cache before the first image is loaded.
         configureWarlockImageLoader()
@@ -281,21 +278,7 @@ private class WarlockCommand : CliktCommand() {
                     performanceMonitor.state.map { it.enabled to it.runId }.distinctUntilChanged()
                 }.collectAsState(performanceMonitor.state.value.let { it.enabled to it.runId })
             val (perfEnabled, perfRun) = perfStatus
-            // The frame collector runs for either local profiling or the performance telemetry opt-in.
-            val frameTimingEnabled by
-                remember(performanceMonitor) {
-                    performanceMonitor.state.map { it.frameTimingEnabled }.distinctUntilChanged()
-                }.collectAsState(performanceMonitor.state.value.frameTimingEnabled)
-            // Interaction samples reach PostHog only while the user has opted in; keep monitor wiring intact.
-            LaunchedEffect(telemetry) {
-                telemetry.preferences.preferences.collect { applyTelemetryPreferences(it, telemetry.client, performanceMonitor) }
-            }
-            LaunchedEffect(telemetry, performanceMonitor) {
-                while (true) {
-                    delay(15.minutes)
-                    sessionCounts().let { (windows, tabs) -> performanceMonitor.recordSessionHealth(windows, tabs) }
-                }
-            }
+            TelemetrySessionEffects(telemetry, performanceMonitor) { sessionCounts() }
             if (perfEnabled) {
                 // Keyed on the run, so Stop cancels this sampler and a restart starts a fresh one.
                 LaunchedEffect(perfRun) {
@@ -485,7 +468,7 @@ private class WarlockCommand : CliktCommand() {
                                         group::tabMount,
                                         group::tabUnmount,
                                         performanceMonitor,
-                                        frameTimingEnabled && windowGroups.firstOrNull { !it.closing } === group,
+                                        rememberFrameTimingEnabled(performanceMonitor, windowGroups, group),
                                     ) { tab ->
                                         if (crashReportingConsent == null && !crashNoticeClosed &&
                                             tab === allGames.firstOrNull()
@@ -731,6 +714,47 @@ internal fun shouldExitApplicationOnLastWindowClose(
     scripted: Boolean,
     pendingSyncWarnings: List<String>,
 ): Boolean = scripted || pendingSyncWarnings.isEmpty()
+
+internal fun registerTelemetryCleanups(
+    telemetry: TelemetryServices,
+    monitor: PerformanceMonitor,
+    sessionCounts: () -> Pair<Int, Int>,
+    cleanups: MutableList<() -> Unit>,
+) {
+    cleanups += { sessionCounts().let { (windows, tabs) -> monitor.recordSessionHealth(windows, tabs) } }
+    cleanups += {
+        applyTelemetryPreferences(TelemetryPreferences(), telemetry.client, monitor)
+        telemetry.client.shutdown()
+    }
+}
+
+@Composable
+internal fun TelemetrySessionEffects(
+    telemetry: TelemetryServices,
+    monitor: PerformanceMonitor,
+    sessionCounts: () -> Pair<Int, Int>,
+) {
+    val counts = rememberUpdatedState(sessionCounts)
+    LaunchedEffect(telemetry) { telemetry.preferences.preferences.collect { applyTelemetryPreferences(it, telemetry.client, monitor) } }
+    LaunchedEffect(telemetry, monitor) {
+        while (true) {
+            delay(15.minutes)
+            counts.value().let { (windows, tabs) -> monitor.recordSessionHealth(windows, tabs) }
+        }
+    }
+}
+
+@Composable
+internal fun rememberFrameTimingEnabled(
+    monitor: PerformanceMonitor,
+    windowGroups: List<GameWindowGroup>,
+    group: GameWindowGroup,
+): Boolean {
+    val enabled by
+        remember(monitor) { monitor.state.map { it.frameTimingEnabled }.distinctUntilChanged() }
+            .collectAsState(monitor.state.value.frameTimingEnabled)
+    return enabled && windowGroups.firstOrNull { !it.closing } === group
+}
 
 /** Routes UI interaction samples into telemetry only while the user has opted in. */
 internal fun applyTelemetryPreferences(

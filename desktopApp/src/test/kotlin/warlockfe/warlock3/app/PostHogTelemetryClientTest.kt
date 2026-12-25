@@ -124,13 +124,7 @@ class PostHogTelemetryClientTest {
     fun `ui stall and session health are dropped unless performance metrics is on`() =
         withDir { dir ->
             val offPrefs = AtomicReference(TelemetryPreferences(interactionTiming = true, systemProfile = true))
-            val off =
-                PostHogTelemetryClient(
-                    TelemetryBatchRingBuffer(dir),
-                    { offPrefs.get() },
-                    "1.2.3",
-                    transport = { _, _ -> true },
-                )
+            val off = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "off")), { offPrefs.get() }, "1.2.3")
             off.recordUiStall(300.0, true, false, listOf("com.example.Frame.tick"))
             off.recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2)
             assertEquals(emptyList(), payload(off.previewNextPayload()).events())
@@ -139,27 +133,21 @@ class PostHogTelemetryClientTest {
             assertEquals(emptyList(), payload(off.previewNextPayload()).events())
 
             val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
-            val live =
-                PostHogTelemetryClient(
-                    TelemetryBatchRingBuffer(File(dir, "live")),
-                    { prefs.get() },
-                    "1.2.3",
-                    transport = { _, _ -> true },
-                )
+            val live = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "live")), { prefs.get() }, "1.2.3")
             live.recordUiStall(300.0, true, false, listOf("com.example.Frame.tick"))
             live.recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2)
             val profiled = payload(live.previewNextPayload()).events()
-            assertEquals(2, profiled.size)
-            profiled.forEach { event ->
-                val props = event.getValue("properties").jsonObject
-                assertTrue(props.pr("os_name").content.isNotBlank())
-                assertTrue(props.pr("renderer").content.isNotBlank())
+            assertEquals(listOf("ui_stall", "session_health"), profiled.map { it.pr("event").content })
+            profiled.forEach { e ->
+                val props = e.getValue("properties").jsonObject
+                assertTrue(props.pr("os_name").content.isNotBlank() && props.pr("renderer").content.isNotBlank())
             }
             prefs.set(TelemetryPreferences(performanceMetrics = true))
-            payload(live.previewNextPayload()).events().forEach { event ->
-                val props = event.getValue("properties").jsonObject
-                assertFalse(props.containsKey("os_name") || props.containsKey("renderer"))
-            }
+            val stripped =
+                profiled.map { e ->
+                    JsonObject(e + ("properties" to JsonObject(e.getValue("properties").jsonObject - "os_name" - "renderer")))
+                }
+            assertEquals(stripped, payload(live.previewNextPayload()).events())
             prefs.set(TelemetryPreferences())
             assertEquals(emptyList(), payload(live.previewNextPayload()).events())
         }
@@ -168,12 +156,8 @@ class PostHogTelemetryClientTest {
     fun `ui stall caps top frames at three and scrubs them`() =
         withDir { dir ->
             val c = client(dir, TelemetryPreferences(performanceMetrics = true))
-            c.recordUiStall(
-                gapMs = 350.0,
-                focusedBefore = true,
-                focusedAfter = null,
-                topFrames = listOf("C:\\Users\\alice\\Frame.kt", " -x", "com.example.Frame.tick", "com.example.Frame.extra"),
-            )
+            val frames = listOf("C:\\Users\\alice\\Frame.kt", " -x", "com.example.Frame.tick", "com.example.Frame.extra")
+            c.recordUiStall(350.0, true, null, frames)
             val event = payload(c.previewNextPayload()).events().single()
             assertEquals("ui_stall", event.pr("event").content)
             assertAnonymousBatch(listOf(event))
@@ -182,8 +166,8 @@ class PostHogTelemetryClientTest {
             assertEquals(JsonPrimitive(350.0), props["gap_ms"])
             assertEquals(JsonPrimitive(true), props["focused_before"])
             assertEquals(JsonNull, props["focused_after"])
-            val frames = (props.getValue("top_frames") as JsonArray).map { it.jsonPrimitive.content }
-            assertEquals(listOf(FILTERED_TEXT, FILTERED_TEXT, "com.example.Frame.tick"), frames)
+            val expectedFrames = listOf(FILTERED_TEXT, FILTERED_TEXT, "com.example.Frame.tick")
+            assertEquals(expectedFrames, (props.getValue("top_frames") as JsonArray).map { it.jsonPrimitive.content })
             assertFalse(props.containsKey("os_name") || props.containsKey("renderer"))
         }
 

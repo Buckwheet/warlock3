@@ -1,8 +1,7 @@
 package warlockfe.warlock3.app
 
 import androidx.compose.foundation.text.BasicText
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -33,6 +32,7 @@ import warlockfe.warlock3.compose.ui.window.StreamWorkQueue
 import warlockfe.warlock3.wrayth.network.FeedProfileSnapshot
 import warlockfe.warlock3.wrayth.network.FeedProfiling
 import warlockfe.warlock3.wrayth.network.FeedStallEvent
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
@@ -42,6 +42,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.zip.GZIPInputStream
 import kotlin.concurrent.thread
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.AfterTest
@@ -51,6 +52,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.minutes
 
 class PerformanceMonitorTest {
     @AfterTest
@@ -117,24 +119,12 @@ class PerformanceMonitorTest {
 
     private fun frameStall(gapMs: Double = 300.0) = FrameStallEvent(gapMs = gapMs, focusedBefore = true, focusedAfter = false)
 
-    private fun telemetryClient(dir: File) =
-        PostHogTelemetryClient(
-            TelemetryBatchRingBuffer(dir),
-            { TelemetryPreferences(performanceMetrics = true) },
-            "1.2.3",
-            transport = { _, _ -> true },
-        )
-
-    private fun telemetryEvents(client: PostHogTelemetryClient): List<JsonObject> =
-        (Json.parseToJsonElement(client.previewNextPayload()).jsonObject.getValue("batch") as JsonArray).map { it.jsonObject }
+    private fun batchEvents(payloadJson: String): List<JsonObject> =
+        (Json.parseToJsonElement(payloadJson).jsonObject.getValue("batch") as JsonArray).map { it.jsonObject }
 
     private fun JsonObject.eventName() = getValue("event").jsonPrimitive.content
 
-    private fun JsonObject.prop(name: String) =
-        getValue("properties")
-            .jsonObject
-            .getValue(name)
-            .jsonPrimitive.content
+    private fun JsonObject.prop(name: String) = getValue("properties").jsonObject[name]!!.jsonPrimitive.content
 
     private class FakeMainThread(
         private val onSample: () -> Unit,
@@ -1052,74 +1042,77 @@ class PerformanceMonitorTest {
             }
         }
 
-    @Test
-    fun `reset keeps the production GC baseline for the next session health snapshot`() {
-        val dir = Files.createTempDirectory("perf-monitor-test").toFile()
-        try {
-            val gc = AtomicReference(GcTotals(1, 100))
-            val monitor = PerformanceMonitor(gcReader = { gc.get() })
-            val client = telemetryClient(dir)
-            monitor.setPerformanceTelemetry(client)
-            gc.set(GcTotals(2, 130))
-            monitor.reset()
-            gc.set(GcTotals(3, 170))
-            monitor.recordSessionHealth(1, 2)
-            val event = telemetryEvents(client).single()
-            assertEquals("session_health", event.eventName())
-            assertEquals(70L, event.prop("gc_delta_time_ms").toLong())
-        } finally {
-            dir.deleteRecursively()
-        }
-    }
-
     @OptIn(ExperimentalTestApi::class)
     @Test
-    fun `performance metrics opt-in collects frames and stalls while local profiling stays off`() =
+    fun `production telemetry wiring records stall, periodic snapshot, and shutdown snapshot with local profiling off`() =
         runComposeUiTest {
             mainClock.autoAdvance = false
             val dir = Files.createTempDirectory("perf-monitor-test").toFile()
-            val client = telemetryClient(dir)
-            val monitor = PerformanceMonitor()
+            val prefsStore = TelemetryPreferencesStore(dir)
+            val batches = TelemetryBatchRingBuffer(File(dir, "batches"))
+            val uploaded = mutableListOf<JsonObject>()
+            val client =
+                PostHogTelemetryClient(batches, { prefsStore.preferences.value }, "1.2.3", transport = { _, body ->
+                    uploaded += batchEvents(String(GZIPInputStream(ByteArrayInputStream(body)).readAllBytes()))
+                    true
+                })
+            val telemetry = TelemetryServices(prefsStore, batches, client)
+            val gc = AtomicReference(GcTotals(1, 100))
+            val monitor = PerformanceMonitor(initialEnabled = false, gcReader = { gc.get() })
+            val cleanups = mutableListOf<() -> Unit>()
+            val group = GameWindowGroup(1L, GameState()).apply { addTab(GameState(), select = false) }
+            val windowGroups = mutableStateListOf(group)
+            val sessionCounts = { windowGroups.size to windowGroups.sumOf { it.tabs.size } }
+            registerTelemetryCleanups(telemetry, monitor, sessionCounts, cleanups)
+            val stallNanos = AtomicLong(0L)
             try {
-                applyTelemetryPreferences(TelemetryPreferences(performanceMetrics = true), client, monitor)
+                setContent {
+                    TelemetrySessionEffects(telemetry, monitor, sessionCounts)
+                    TabbedContent(
+                        group.activeTab,
+                        group::viewModelStoreOwner,
+                        performanceMonitor = monitor,
+                        frameTimingEnabled = rememberFrameTimingEnabled(monitor, windowGroups, group),
+                        stallClockNanos = { stallNanos.get() },
+                    ) { BasicText("tab") }
+                }
+                waitForIdle()
+                assertFalse(monitor.state.value.frameTimingEnabled)
+                prefsStore.update { it.copy(performanceMetrics = true) }
+                waitForIdle()
                 assertFalse(monitor.state.value.enabled)
                 assertTrue(monitor.state.value.frameTimingEnabled)
-                val stallNanos = AtomicLong(0L)
-                setContent {
-                    val state by monitor.state.collectAsState()
-                    FrameTimingEffect(monitor, state.frameTimingEnabled, stallClockNanos = { stallNanos.get() })
-                }
                 repeat(3) { mainClock.advanceTimeByFrame() }
                 waitForIdle()
-                assertTrue(monitor.state.value.fps > 0)
-                assertTrue(monitor.state.value.frameMaxMs > 0)
-                monitor.recordSessionHealth(1, 2)
                 stallNanos.set(300_000_000L)
                 mainClock.advanceTimeByFrame()
                 waitForIdle()
-                assertTrue(
-                    monitor.state.value.frameStalls
-                        .isEmpty(),
-                    "local profiling buffers filled without local profiling",
-                )
-                val events = telemetryEvents(client)
-                val health = events.single { it.eventName() == "session_health" }
-                assertTrue(health.prop("fps").toDouble() > 0)
-                assertTrue(health.prop("frame_max_ms").toDouble() > 0)
-                val stall = events.single { it.eventName() == "ui_stall" }
-                assertEquals(300.0, stall.prop("gap_ms").toDouble(), 0.01)
-                // Local profiling controls stay independent: exercising them does not drop frame collection.
-                monitor.setEnabled(true)
-                assertTrue(monitor.state.value.enabled)
-                monitor.setEnabled(false)
-                assertFalse(monitor.state.value.enabled)
+                assertEquals(0, monitor.state.value.frameStalls.size)
+                assertEquals(listOf("ui_stall"), batchEvents(client.previewNextPayload()).map { it.eventName() })
+                gc.set(GcTotals(2, 130))
                 monitor.reset()
-                waitForIdle()
+                gc.set(GcTotals(3, 170))
                 repeat(3) { mainClock.advanceTimeByFrame() }
+                mainClock.advanceTimeBy(15.minutes.inWholeMilliseconds, ignoreFrameDuration = true)
                 waitForIdle()
-                assertTrue(monitor.state.value.fps > 0, "frame collection stopped when local profiling stopped")
+                val periodic = batchEvents(client.previewNextPayload())
+                assertEquals(listOf("ui_stall", "session_health"), periodic.map { it.eventName() })
+                assertTrue(periodic[1].prop("fps").toDouble() > 0)
+                assertEquals(
+                    Triple(70L, 1, 2),
+                    Triple(
+                        periodic[1].prop("gc_delta_time_ms").toLong(),
+                        periodic[1].prop("window_count").toInt(),
+                        periodic[1].prop("tab_count").toInt(),
+                    ),
+                )
+                gc.set(GcTotals(4, 195))
+                cleanups.forEach { it() }
+                assertEquals(listOf("ui_stall", "session_health", "session_health"), uploaded.map { it.eventName() })
+                assertEquals(25L to 2, uploaded.last().prop("gc_delta_time_ms").toLong() to uploaded.last().prop("tab_count").toInt())
             } finally {
                 applyTelemetryPreferences(TelemetryPreferences(), client, monitor)
+                runCatching { client.shutdown() }
                 dir.deleteRecursively()
             }
         }
