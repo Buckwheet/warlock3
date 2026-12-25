@@ -4,8 +4,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
@@ -44,15 +44,31 @@ class TelemetryPreferencesStore(
         if (!file.isFile) return TelemetryPreferences()
         return runCatching {
             val obj = Json.parseToJsonElement(file.readText()).jsonObject
-
-            fun flag(name: String): Boolean = (obj[name] as? JsonPrimitive)?.booleanOrNull ?: false
             TelemetryPreferences(
-                performanceMetrics = flag("performanceMetrics"),
-                interactionTiming = flag("interactionTiming"),
-                systemProfile = flag("systemProfile"),
-                attachDiagnostics = flag("attachDiagnostics"),
+                performanceMetrics = flag(obj, "performanceMetrics"),
+                interactionTiming = flag(obj, "interactionTiming"),
+                systemProfile = flag(obj, "systemProfile"),
+                attachDiagnostics = flag(obj, "attachDiagnostics"),
             )
         }.getOrElse { TelemetryPreferences() }
+    }
+
+    /**
+     * Reads a flag that must be a literal JSON boolean (`true`/`false`). An absent flag is off;
+     * any supplied value of another type or spelling throws so [load] falls back to all-off.
+     */
+    private fun flag(
+        obj: JsonObject,
+        name: String,
+    ): Boolean {
+        val element = obj[name] ?: return false
+        val primitive = element as? JsonPrimitive
+        if (primitive == null || primitive.isString) throw IllegalArgumentException("$name is not a JSON boolean")
+        return when (primitive.content) {
+            "true" -> true
+            "false" -> false
+            else -> throw IllegalArgumentException("$name is not a JSON boolean")
+        }
     }
 
     private fun encode(preferences: TelemetryPreferences): String =

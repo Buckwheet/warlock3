@@ -4,6 +4,7 @@ import java.io.File
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -41,6 +42,38 @@ class TelemetryStorageTest {
             assertFalse(store.preferences.value.interactionTiming)
             assertFalse(store.preferences.value.systemProfile)
             assertFalse(store.preferences.value.attachDiagnostics)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `non-literal boolean flag falls back to all off`() {
+        val dir = tempDir()
+        try {
+            val file = File(dir, "telemetry-preferences.json")
+            file.writeText(
+                """{"performanceMetrics":TRUE,"interactionTiming":true,"systemProfile":false,"attachDiagnostics":true}""",
+            )
+            val store = TelemetryPreferencesStore(dir)
+            assertEquals(TelemetryPreferences(), store.preferences.value)
+            assertFalse(store.preferences.value.performanceMetrics)
+            assertFalse(store.preferences.value.interactionTiming)
+            assertFalse(store.preferences.value.systemProfile)
+            assertFalse(store.preferences.value.attachDiagnostics)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `string boolean flag falls back to all off`() {
+        val dir = tempDir()
+        try {
+            val file = File(dir, "telemetry-preferences.json")
+            file.writeText("""{"performanceMetrics":"true","interactionTiming":true}""")
+            val store = TelemetryPreferencesStore(dir)
+            assertEquals(TelemetryPreferences(), store.preferences.value)
         } finally {
             dir.deleteRecursively()
         }
@@ -94,15 +127,37 @@ class TelemetryStorageTest {
     }
 
     @Test
-    fun `ring buffer keeps newest when the cap is smaller than a single batch`() {
+    fun `batch larger than the cap is rejected without writing or evicting`() {
+        val dir = tempDir()
+        try {
+            val buffer = TelemetryBatchRingBuffer(dir, maxBytes = 300)
+            val first = buffer.save("a", "a".repeat(140))
+            val second = buffer.save("b", "b".repeat(140))
+
+            assertFailsWith<IllegalArgumentException> {
+                buffer.save("big", "z".repeat(400))
+            }
+
+            assertTrue(first.exists(), "existing batch must be preserved on rejection")
+            assertTrue(second.exists(), "existing batch must be preserved on rejection")
+            assertEquals(listOf(second, first), buffer.list())
+            val total = dir.listFiles()!!.sumOf { it.length() }
+            assertTrue(total <= 300, "directory bytes $total exceeded cap")
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `oversized batch on an empty directory writes nothing`() {
         val dir = tempDir()
         try {
             val buffer = TelemetryBatchRingBuffer(dir, maxBytes = 100)
-            val old = buffer.save("old", "o".repeat(500))
-            val newest = buffer.save("new", "n".repeat(500))
-            assertFalse(old.exists())
-            assertTrue(newest.exists(), "the just-saved batch must survive pruning")
-            assertEquals(listOf(newest), buffer.list())
+            assertFailsWith<IllegalArgumentException> {
+                buffer.save("big", "x".repeat(500))
+            }
+            assertTrue(buffer.list().isEmpty())
+            assertTrue(dir.listFiles()?.isEmpty() ?: true)
         } finally {
             dir.deleteRecursively()
         }
@@ -122,6 +177,27 @@ class TelemetryStorageTest {
             assertEquals("two", buffer.read(second))
             assertEquals("three", buffer.read(third))
             assertEquals(listOf(third, second, first), buffer.list())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `two already-open buffers on the same empty directory do not overwrite each other`() {
+        val dir = tempDir()
+        try {
+            val firstBuffer = TelemetryBatchRingBuffer(dir, maxBytes = 5L * 1024L * 1024L)
+            val secondBuffer = TelemetryBatchRingBuffer(dir, maxBytes = 5L * 1024L * 1024L)
+
+            val first = firstBuffer.save("same-id", "one")
+            val second = secondBuffer.save("same-id", "two")
+            val third = firstBuffer.save("same-id", "three")
+
+            assertEquals(listOf(third, second, first), firstBuffer.list())
+            assertEquals(3, secondBuffer.list().size)
+            assertEquals("one", firstBuffer.read(first))
+            assertEquals("two", secondBuffer.read(second))
+            assertEquals("three", secondBuffer.read(third))
         } finally {
             dir.deleteRecursively()
         }

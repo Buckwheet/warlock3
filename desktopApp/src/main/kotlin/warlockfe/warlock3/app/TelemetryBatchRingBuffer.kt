@@ -1,34 +1,46 @@
 package warlockfe.warlock3.app
 
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Stores local telemetry batch copies as JSON files under [dir], capped at [maxBytes] in total.
  * Each file is named `<sequence>-<safeId>.json` with a zero-padded sequence so filename order is
  * age order and repeated ids never overwrite an earlier copy.
+ *
+ * Sequence allocation and publication are coordinated per directory, so several buffers opened on
+ * the same directory cannot hand out the same sequence or overwrite each other's batches.
  */
 class TelemetryBatchRingBuffer(
     private val dir: File,
     private val maxBytes: Long = 5L * 1024L * 1024L,
 ) {
-    private val lock = Any()
-    private var nextSequence: Long = maxExistingSequence() + 1
+    private val lock: Any = directoryLock(dir)
 
+    /**
+     * Writes [json] as the next batch. Rejects a batch whose UTF-8 bytes exceed [maxBytes] before
+     * writing or evicting anything; otherwise prunes older batches until the directory fits.
+     */
     fun save(
         id: String,
         json: String,
     ): File =
         synchronized(lock) {
+            if (json.toByteArray(Charsets.UTF_8).size > maxBytes) {
+                throw IllegalArgumentException("telemetry batch exceeds maxBytes ($maxBytes)")
+            }
             dir.mkdirs()
-            val sequence = nextSequence.toString().padStart(10, '0')
+            val sequence = (maxExistingSequence() + 1).toString().padStart(10, '0')
             val target = File(dir, "$sequence-${safeId(id)}.json")
             writeAtomically(target, json)
-            nextSequence = maxExistingSequence() + 1
             prune(keep = target)
             target
         }
 
-    fun list(): List<File> = dir.listFiles { f -> f.isFile }?.sortedByDescending { it.name } ?: emptyList()
+    fun list(): List<File> =
+        synchronized(lock) {
+            dir.listFiles { f -> f.isFile }?.sortedByDescending { it.name } ?: emptyList()
+        }
 
     fun read(file: File): String = file.readText()
 
@@ -72,5 +84,13 @@ class TelemetryBatchRingBuffer(
 
     private companion object {
         val SEQUENCE_PREFIX = Regex("^(\\d{10})-")
+
+        private val directoryLocks = ConcurrentHashMap<String, Any>()
+
+        /** One monitor per normalized directory path, shared by every buffer opened on it. */
+        fun directoryLock(dir: File): Any {
+            val key = runCatching { dir.canonicalPath }.getOrElse { dir.absolutePath }
+            return directoryLocks.computeIfAbsent(key) { Any() }
+        }
     }
 }
