@@ -232,7 +232,7 @@ class PostHogTelemetryClientTest {
     @Test
     fun `default transport times out and closes connection when peer sends headers and withholds body`() =
         withStalledPeer(sendHeaders = true) { port, _, closed ->
-            val ok = withTimeout(5_000) { defaultPostHogTransport("http://127.0.0.1:$port/batch/", byteArrayOf(1, 2, 3), timeoutMs = 150L) }
+            val ok = withTimeout(5_000) { defaultPostHogTransport("http://127.0.0.1:$port/batch/", byteArrayOf(1, 2, 3), timeoutMs = 500L) }
             assertFalse(ok)
             assertTrue(closed.await(5, TimeUnit.SECONDS))
         }
