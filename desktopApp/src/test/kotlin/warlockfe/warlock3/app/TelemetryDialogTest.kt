@@ -20,7 +20,15 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
+import androidx.room3.Room
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
+import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -28,14 +36,18 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import warlockfe.warlock3.compose.AppContainer
+import warlockfe.warlock3.compose.AppPlatform
 import warlockfe.warlock3.compose.crash.CrashReporter
 import warlockfe.warlock3.compose.crash.CrashReporting
 import warlockfe.warlock3.compose.crash.CrashReportingText
 import warlockfe.warlock3.compose.desktop.theme.WarlockDesktopTheme
-import warlockfe.warlock3.compose.desktop.ui.settings.DesktopCrashReportsView
 import warlockfe.warlock3.compose.ui.settings.SettingsPage
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.ui.window.LazyListMeasuredScrollModel
+import warlockfe.warlock3.core.prefs.PrefsDatabase
+import warlockfe.warlock3.core.util.SoundPlayer
+import warlockfe.warlock3.core.util.WarlockDirs
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
@@ -96,48 +108,74 @@ class TelemetryDialogTest {
     @Test
     fun `crash reports settings page is titled for crash reports and telemetry`() {
         assertEquals("Crash & telemetry", SettingsPage.CrashReports.title)
+        assertTrue(CrashReportingText.NOTICE_BODY.contains("Settings > Crash & telemetry"))
     }
 
     @Test
-    fun `telemetry controls render below crash reporting in the settings slot`() =
-        runComposeUiTest {
+    fun `telemetry controls render in the settings dialog's crash reports page`() =
+        androidx.compose.ui.test.v2.runComposeUiTest {
+            Dispatchers.setMain(Dispatchers.Unconfined)
             val dir = Files.createTempDirectory("telemetry-settings-slot-test").toFile()
             try {
                 val store = TelemetryPreferencesStore(dir)
                 val buffer = TelemetryBatchRingBuffer(dir)
                 val client = PostHogTelemetryClient(buffer, { store.preferences.value }, "test")
-                val crashReporting =
-                    CrashReporting(
-                        configDir = dir.resolve("config").absolutePath,
-                        dataDir = dir.resolve("data").absolutePath,
-                        fileSystem = SystemFileSystem,
-                        reporter =
-                            object : CrashReporter {
-                                override fun start(onReport: (eventId: String, json: String) -> Unit) = Unit
-
-                                override fun stop() = Unit
+                val container =
+                    AppContainer.open(
+                        AppPlatform(
+                            WarlockDirs(
+                                dir.absolutePath,
+                                dir.resolve("data").absolutePath,
+                                dir.resolve("config").absolutePath,
+                                dir.resolve("logs").absolutePath,
+                            ),
+                            SystemFileSystem,
+                            object : SoundPlayer {
+                                override suspend fun playSound(filename: String): String? = null
                             },
-                        background = Dispatchers.Unconfined,
-                    )
-                setContent {
-                    WarlockDesktopTheme(isDark = false) {
-                        Box(Modifier.size(640.dp, 720.dp)) {
-                            DesktopCrashReportsView(
-                                crashReporting = crashReporting,
-                                telemetryContent = {
-                                    TelemetryControlsContent(TelemetryServices(store, buffer, client))
+                            { throw UnsupportedOperationException() },
+                            CrashReporting(
+                                dir.resolve("config").absolutePath,
+                                dir.resolve("data").absolutePath,
+                                SystemFileSystem,
+                                object : CrashReporter {
+                                    override fun start(onReport: (eventId: String, json: String) -> Unit) = Unit
+
+                                    override fun stop() = Unit
                                 },
-                            )
-                        }
+                                Dispatchers.Unconfined,
+                            ),
+                            Dispatchers.IO,
+                        ),
+                        Path(dir.absolutePath),
+                        { Room.databaseBuilder<PrefsDatabase>(name = it) },
+                    )
+                try {
+                    setContent {
+                        SettingsDialog(
+                            currentCharacter = null,
+                            settingsViewModelFactory = container.settingsViewModelFactory,
+                            crashReporting = container.crashReporting,
+                            closeDialog = {},
+                            initialPage = SettingsPage.CrashReports,
+                            telemetryContent = { TelemetryControlsContent(TelemetryServices(store, buffer, client)) },
+                            host = { content -> WarlockDesktopTheme(isDark = false) { Box(Modifier.size(900.dp, 650.dp)) { content() } } },
+                        )
+                    }
+                    waitForIdle()
+                    onNodeWithText(CrashReportingText.SETTING_LABEL).assertIsDisplayed()
+                    onNodeWithText("Crash & telemetry").assertIsDisplayed()
+                    click("Performance & Lag Metrics")
+                    onNodeWithText("Report a Bug").performScrollTo().assertIsDisplayed()
+                    assertEquals(TelemetryPreferences(performanceMetrics = true), store.preferences.value)
+                } finally {
+                    withContext(NonCancellable) {
+                        container.externalScope.coroutineContext[Job]?.cancelAndJoin()
+                        container.close()
                     }
                 }
-                waitForIdle()
-                onNodeWithText(CrashReportingText.SETTING_LABEL).assertIsDisplayed()
-                click("Performance & Lag Metrics")
-                onNodeWithText("Performance & Lag Metrics").performScrollTo().assertIsDisplayed()
-                onNodeWithText("Report a Bug").performScrollTo().assertIsDisplayed()
-                assertEquals(TelemetryPreferences(performanceMetrics = true), store.preferences.value)
             } finally {
+                Dispatchers.resetMain()
                 dir.deleteRecursively()
             }
         }

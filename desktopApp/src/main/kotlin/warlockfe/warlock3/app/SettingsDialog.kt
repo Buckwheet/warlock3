@@ -18,6 +18,7 @@ fun SettingsDialog(
     initialWindowTarget: String? = null,
     windowLiveContext: WindowSettingsLiveContext? = null,
     telemetryContent: @Composable () -> Unit = {},
+    host: (@Composable (content: @Composable () -> Unit) -> Unit)? = null,
 ) {
     DesktopSettingsDialog(
         currentCharacter = currentCharacter,
@@ -28,5 +29,6 @@ fun SettingsDialog(
         initialWindowTarget = initialWindowTarget,
         windowLiveContext = windowLiveContext,
         telemetryContent = telemetryContent,
+        host = host,
     )
 }

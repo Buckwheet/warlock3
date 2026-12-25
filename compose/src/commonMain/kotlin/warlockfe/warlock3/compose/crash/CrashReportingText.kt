@@ -1,5 +1,7 @@
 package warlockfe.warlock3.compose.crash
 
+import warlockfe.warlock3.compose.ui.settings.SettingsPage
+
 /**
  * What the user is told about crash reporting, shared by the desktop and mobile UIs so the promise
  * reads the same everywhere. If what the SDK collects changes (see SentryCrashReporter.kt and iOSApp.swift),
@@ -8,12 +10,13 @@ package warlockfe.warlock3.compose.crash
 object CrashReportingText {
     const val NOTICE_TITLE = "Send crash reports?"
 
-    const val NOTICE_BODY =
-        "If Warlock crashes, it can send a crash report to help fix the problem.\n\n" +
-            "\u2022 Nothing intentionally identifies you: no account, character, password, or computer name.\n" +
-            "\u2022 Your information will never be sold.\n" +
-            "\u2022 Reports are sent to Sentry anonymously and used only to find and fix crashes.\n" +
-            "\u2022 You can change this, and read a copy of each report, under Settings > Crash reports."
+    val NOTICE_BODY: String
+        get() =
+            "If Warlock crashes, it can send a crash report to help fix the problem.\n\n" +
+                "\u2022 Nothing intentionally identifies you: no account, character, password, or computer name.\n" +
+                "\u2022 Your information will never be sold.\n" +
+                "\u2022 Reports are sent to Sentry anonymously and used only to find and fix crashes.\n" +
+                "\u2022 You can change this, and read a copy of each report, under Settings > ${SettingsPage.CrashReports.title}."
 
     const val ACCEPT = "Send crash reports"
     const val DECLINE = "Don't send"
