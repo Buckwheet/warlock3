@@ -183,7 +183,6 @@ internal fun DecoratedWindowScope.WarlockApp(
 
     var showAboutDialog by remember { mutableStateOf(false) }
     var showPerformanceDialog by remember { mutableStateOf(false) }
-    var showTelemetryDialog by remember { mutableStateOf(false) }
     var sideBarVisible by remember { mutableStateOf(false) }
     val wraythFileLauncher =
         rememberFilePickerLauncher(
@@ -356,7 +355,6 @@ internal fun DecoratedWindowScope.WarlockApp(
                         performanceMonitor?.let {
                             AppMenuItem("Performance...", onClick = { showPerformanceDialog = true })
                         },
-                        helpTelemetryItem(telemetry?.let { { showTelemetryDialog = true } }),
                     ),
             ),
         )
@@ -454,11 +452,6 @@ internal fun DecoratedWindowScope.WarlockApp(
             onCloseRequest = { showPerformanceDialog = false },
         )
     }
-    if (showTelemetryDialog && telemetry != null) {
-        TelemetryDialog(telemetry, { showTelemetryDialog = false }) {
-            telemetryMetricsJson(performanceMonitor, windowCount, games.size, games.count { it.screen is GameScreen.ConnectedGameState })
-        }
-    }
     if (reconnecting) {
         DesktopReconnectingDialog(onGoToDashboard = goToDashboard)
     }
@@ -511,6 +504,14 @@ internal fun DecoratedWindowScope.WarlockApp(
             initialPage = settingsInitialPage,
             initialWindowTarget = settingsWindowTarget,
             windowLiveContext = windowLiveContext,
+            telemetryContent = {
+                telemetry?.let {
+                    TelemetryControlsContent(it) {
+                        val connected = games.count { g -> g.screen is GameScreen.ConnectedGameState }
+                        telemetryMetricsJson(performanceMonitor, windowCount, games.size, connected)
+                    }
+                }
+            },
         )
     }
 }
