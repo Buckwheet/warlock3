@@ -60,10 +60,7 @@ private fun SettingsPageContent(
             }
 
             SettingsPage.CrashReports -> {
-                DesktopCrashReportsView(
-                    crashReporting = crashReporting,
-                    telemetryContent = telemetryContent,
-                )
+                DesktopCrashReportsView(crashReporting = crashReporting, telemetryContent = telemetryContent)
             }
 
             SettingsPage.Variables -> {

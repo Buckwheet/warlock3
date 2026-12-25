@@ -46,6 +46,7 @@ import warlockfe.warlock3.compose.ui.settings.SettingsPage
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.ui.window.LazyListMeasuredScrollModel
 import warlockfe.warlock3.core.prefs.PrefsDatabase
+import warlockfe.warlock3.core.prefs.PrefsDatabaseConstructor
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.util.WarlockDirs
 import java.io.File
@@ -112,23 +113,20 @@ class TelemetryDialogTest {
     }
 
     @Test
-    fun `telemetry controls render in the settings dialog's crash reports page`() =
-        androidx.compose.ui.test.v2.runComposeUiTest {
-            Dispatchers.setMain(Dispatchers.Unconfined)
-            val dir = Files.createTempDirectory("telemetry-settings-slot-test").toFile()
-            try {
+    fun `telemetry controls render in the settings dialog's crash reports page`() {
+        var database: PrefsDatabase? = null
+        val dir = Files.createTempDirectory("telemetry-settings-slot-test").toFile()
+        val dirs = WarlockDirs(dir.path, dir.resolve("data").path, dir.resolve("config").path, dir.resolve("logs").path)
+        try {
+            androidx.compose.ui.test.v2.runComposeUiTest {
+                Dispatchers.setMain(Dispatchers.Unconfined)
                 val store = TelemetryPreferencesStore(dir)
                 val buffer = TelemetryBatchRingBuffer(dir)
                 val client = PostHogTelemetryClient(buffer, { store.preferences.value }, "test")
                 val container =
                     AppContainer.open(
                         AppPlatform(
-                            WarlockDirs(
-                                dir.absolutePath,
-                                dir.resolve("data").absolutePath,
-                                dir.resolve("config").absolutePath,
-                                dir.resolve("logs").absolutePath,
-                            ),
+                            dirs,
                             SystemFileSystem,
                             object : SoundPlayer {
                                 override suspend fun playSound(filename: String): String? = null
@@ -145,10 +143,13 @@ class TelemetryDialogTest {
                                 },
                                 Dispatchers.Unconfined,
                             ),
-                            Dispatchers.IO,
                         ),
                         Path(dir.absolutePath),
-                        { Room.databaseBuilder<PrefsDatabase>(name = it) },
+                        { filename ->
+                            Room.databaseBuilder<PrefsDatabase>(name = filename) {
+                                PrefsDatabaseConstructor.initialize().also { database = it }
+                            }
+                        },
                     )
                 try {
                     setContent {
@@ -174,11 +175,13 @@ class TelemetryDialogTest {
                         container.close()
                     }
                 }
-            } finally {
-                Dispatchers.resetMain()
-                dir.deleteRecursively()
             }
+        } finally {
+            database?.close()
+            Dispatchers.resetMain()
+            dir.deleteRecursively()
         }
+    }
 
     @Test
     fun `toggling preferences in the dialog updates the store and persists immediately`() =
