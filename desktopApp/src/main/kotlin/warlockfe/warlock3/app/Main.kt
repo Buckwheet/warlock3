@@ -41,8 +41,11 @@ import com.github.ajalt.clikt.parameters.options.versionOption
 import com.github.ajalt.clikt.parameters.types.boolean
 import com.github.ajalt.clikt.parameters.types.int
 import dev.nucleusframework.application.DecoratedWindow
+import dev.nucleusframework.application.LocalNucleusWindow
 import dev.nucleusframework.application.nucleusApplication
 import dev.nucleusframework.core.runtime.NucleusApp
+import dev.nucleusframework.window.tao.TaoRenderBackend
+import dev.nucleusframework.window.tao.rememberTaoGpuRenderContext
 import io.github.vinceglb.filekit.FileKit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -89,6 +92,9 @@ import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.sge.SimuGameCredentials
 import warlockfe.warlock3.core.sge.parseSalCredentials
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
 import kotlin.system.exitProcess
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
@@ -101,6 +107,58 @@ private val appVersion = NucleusApp.version?.takeIf { it.isNotBlank() } ?: "0.0.
 
 // Any 0.0.0.x version is a dev build with no real release behind it.
 private val isDev = appVersion.startsWith("0.0.0")
+
+internal fun displayDpiFromScale(
+    scaleFactor: Float?,
+    osName: String?,
+): Int {
+    val baseDpi = if (normalizeOsName(osName) == "macos") 72 else 96
+    return scaleFactor?.let { (it * baseDpi).roundToInt().takeIf { dpi -> dpi > 0 } } ?: baseDpi
+}
+
+internal fun desktopRendererName(backend: TaoRenderBackend?): String = backend?.name?.lowercase() ?: "unknown"
+
+internal fun recordStartupSession(
+    backend: TaoRenderBackend?,
+    scaleFactor: Float?,
+    activeRenderer: AtomicReference<String>,
+    sessionStartRecorded: AtomicBoolean,
+    client: PostHogTelemetryClient,
+) {
+    if (backend == null) return
+    activeRenderer.set(desktopRendererName(backend))
+    if (sessionStartRecorded.compareAndSet(false, true)) {
+        val runtime = if (System.getProperty("org.graalvm.nativeimage.imagecode") != null) "native" else "jvm"
+        client.recordSessionStart(runtime, displayDpiFromScale(scaleFactor, System.getProperty("os.name")))
+    }
+}
+
+@Composable
+internal fun StartupSessionEffect(
+    activeRenderer: AtomicReference<String>,
+    sessionStartRecorded: AtomicBoolean,
+    client: PostHogTelemetryClient,
+    backendProvider: @Composable () -> TaoRenderBackend? = { rememberTaoGpuRenderContext()?.backend },
+    scaleFactorProvider: @Composable () -> Float? = {
+        LocalNucleusWindow.current.unsafe.taoWindow
+            ?.scaleFactor
+    },
+    onSample: () -> Unit = {},
+) {
+    val sample = rememberUpdatedState(onSample)
+    var sampled by remember { mutableStateOf(false) }
+    // Stop reading the context once sampled so its GPU consumer lease is released immediately.
+    if (!sampled) {
+        val backend = backendProvider()
+        val scaleFactor = scaleFactorProvider()
+        LaunchedEffect(backend, scaleFactor) {
+            if (backend == null) return@LaunchedEffect
+            recordStartupSession(backend, scaleFactor, activeRenderer, sessionStartRecorded, client)
+            sampled = true
+            sample.value()
+        }
+    }
+}
 
 private class WarlockCommand : CliktCommand() {
     val port: Int? by option("-p", "--port", help = "Port to connect to").int()
@@ -140,17 +198,15 @@ private class WarlockCommand : CliktCommand() {
      * then a window for each game the command line or the last session asks for.
      */
     override fun run() {
-        val cleanups = mutableListOf<() -> Unit>()
-        try {
-            runApplication(cleanups)
-        } finally {
-            cleanups.forEach { runCatching { it() } }
-        }
+        runWithDesktopCleanups { cleanups, cleanExit -> runApplication(cleanups, cleanExit) }
         exitProcess(0)
     }
 
     @OptIn(FlowPreview::class, ExperimentalFoundationApi::class)
-    private fun runApplication(cleanups: MutableList<() -> Unit>) {
+    private fun runApplication(
+        cleanups: MutableList<() -> Unit>,
+        cleanExit: () -> Boolean,
+    ) {
         val started = TimeSource.Monotonic.markNow()
         Logger.setLogWriters(platformLogWriter())
         ComposeFoundationFlags.isNewContextMenuEnabled = true
@@ -188,6 +244,9 @@ private class WarlockCommand : CliktCommand() {
 
         val telemetryPreferences = TelemetryPreferencesStore(File(appDirs.getUserConfigDir()))
         val telemetryBatches = TelemetryBatchRingBuffer(File(appDirs.getUserDataDir(), "telemetry-batches"))
+        // Updated from the first window's active Tao render context; read by every system-profile event.
+        val activeRenderer = AtomicReference("unknown")
+        val sessionStartRecorded = AtomicBoolean(false)
         val telemetry =
             TelemetryServices(
                 telemetryPreferences,
@@ -198,11 +257,12 @@ private class WarlockCommand : CliktCommand() {
                     appRelease = appVersion,
                     scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
                     preferenceLock = telemetryPreferences.lock,
+                    renderer = { activeRenderer.get() },
                 ),
             )
         // Filled once the window list exists; telemetry teardown runs on the way out and may see no composition.
         var sessionCounts: () -> Pair<Int, Int> = { 0 to 0 }
-        registerTelemetryCleanups(telemetry, performanceMonitor, { sessionCounts() }, cleanups)
+        registerTelemetryCleanups(telemetry, performanceMonitor, { sessionCounts() }, cleanups, cleanExit)
 
         // Bound the process-wide Coil cache before the first image is loaded.
         configureWarlockImageLoader()
@@ -425,6 +485,7 @@ private class WarlockCommand : CliktCommand() {
                             minimumSize = DpSize(640.dp, 240.dp),
                             onPreviewKeyEvent = group.activeDockHost::cancelDragOnEscape,
                         ) {
+                            StartupSessionEffect(activeRenderer, sessionStartRecorded, telemetry.client)
                             Column(Modifier.fillMaxSize()) {
                                 CompositionLocalProvider(
                                     LocalSkin provides skin,
@@ -680,15 +741,27 @@ fun main(args: Array<String>) =
         // abort startup on an unknown option.
         .main(args.filterNot { it == "--no-sandbox" })
 
+internal fun runWithDesktopCleanups(run: (cleanups: MutableList<() -> Unit>, cleanExit: () -> Boolean) -> Unit) {
+    val cleanExit = AtomicBoolean(false)
+    val cleanups = mutableListOf<() -> Unit>()
+    try {
+        run(cleanups, cleanExit::get)
+        cleanExit.set(true)
+    } finally {
+        cleanups.forEach { runCatching { it() } }
+    }
+}
 internal fun registerTelemetryCleanups(
     telemetry: TelemetryServices,
     monitor: PerformanceMonitor,
     sessionCounts: () -> Pair<Int, Int>,
     cleanups: MutableList<() -> Unit>,
+    cleanExit: () -> Boolean,
 ) {
     cleanups += { sessionCounts().let { (windows, tabs) -> monitor.recordSessionHealth(windows, tabs) } }
     cleanups += {
         applyTelemetryPreferences(TelemetryPreferences(), telemetry.client, monitor)
+        telemetry.client.recordSessionEnd(cleanExit = cleanExit())
         telemetry.client.shutdown()
     }
 }
