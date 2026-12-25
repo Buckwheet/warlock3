@@ -111,18 +111,31 @@ private val isDev = appVersion.startsWith("0.0.0")
 
 private fun desktopRuntimeName(): String = if (System.getProperty("org.graalvm.nativeimage.imagecode") != null) "native" else "jvm"
 
-private fun desktopDisplayDpi(): Int =
-    runCatching { (TaoMonitors.primary().scaleFactor * 160f).roundToInt() }
-        .getOrNull()
-        ?.takeIf { it > 0 }
-        ?: 160
+internal fun displayDpiFromScale(
+    scaleFactor: Float?,
+    osName: String?,
+): Int {
+    val baseDpi = if (normalizeOsName(osName) == "macos") 72 else 96
+    return scaleFactor?.let { (it * baseDpi).roundToInt().takeIf { dpi -> dpi > 0 } } ?: baseDpi
+}
 
-internal fun desktopRendererName(backend: TaoRenderBackend?): String =
-    when (backend) {
-        TaoRenderBackend.METAL -> "metal"
-        TaoRenderBackend.OPENGL -> "opengl"
-        null -> "unknown"
+private fun desktopDisplayDpi(): Int =
+    displayDpiFromScale(runCatching { TaoMonitors.primary().scaleFactor }.getOrNull(), System.getProperty("os.name"))
+
+internal fun desktopRendererName(backend: TaoRenderBackend?): String = backend?.name?.lowercase() ?: "unknown"
+
+internal fun recordStartupSession(
+    backend: TaoRenderBackend?,
+    activeRenderer: AtomicReference<String>,
+    sessionStartRecorded: AtomicBoolean,
+    client: PostHogTelemetryClient,
+) {
+    if (backend == null) return
+    activeRenderer.set(desktopRendererName(backend))
+    if (sessionStartRecorded.compareAndSet(false, true)) {
+        client.recordSessionStart(desktopRuntimeName(), desktopDisplayDpi())
     }
+}
 
 private class WarlockCommand : CliktCommand() {
     val port: Int? by option("-p", "--port", help = "Port to connect to").int()
@@ -480,11 +493,7 @@ private class WarlockCommand : CliktCommand() {
                         ) {
                             val renderContext = rememberTaoGpuRenderContext()
                             LaunchedEffect(renderContext) {
-                                val backend = renderContext?.backend ?: return@LaunchedEffect
-                                activeRenderer.set(desktopRendererName(backend))
-                                if (sessionStartRecorded.compareAndSet(false, true)) {
-                                    telemetry.client.recordSessionStart(runtime = desktopRuntimeName(), displayDpi = desktopDisplayDpi())
-                                }
+                                recordStartupSession(renderContext?.backend, activeRenderer, sessionStartRecorded, telemetry.client)
                             }
                             Column(Modifier.fillMaxSize()) {
                                 CompositionLocalProvider(

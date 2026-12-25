@@ -73,20 +73,36 @@ private fun defaultAppRelease(): String = runCatching { NucleusApp.version }.get
 
 private fun defaultRendererName(): String = System.getProperty("org.jetbrains.skiko.renderer")?.takeIf { it.isNotBlank() } ?: "unknown"
 
-private val APP_RELEASE_PATTERN = Regex("[vV]?[0-9][A-Za-z0-9.+_-]{0,63}")
+private val APP_RELEASE_PATTERN = Regex("\\d+\\.\\d+\\.\\d+(?:-(?:dev|(?:alpha|beta|rc)\\.\\d+))?")
 
 private fun safeAppRelease(raw: String): String = raw.trim().takeIf { APP_RELEASE_PATTERN.matches(it) } ?: FILTERED_TEXT
 
-internal val CONNECTION_MODES = setOf("direct", "local_proxy")
-internal val CONNECTION_ERROR_CATEGORIES = setOf("timeout", "dns", "refused", "tls", "proxy", "auth", "cancelled", "io", "unknown")
-internal val SESSION_RUNTIMES = setOf("jvm", "native")
-internal val DESKTOP_RENDERERS = setOf("metal", "opengl", "direct3d", "vulkan", "software", "angle", "unknown")
+internal fun normalizeOsName(raw: String?): String {
+    val os = raw.orEmpty().trim().lowercase()
+    return when (os.substringBefore(' ')) {
+        "windows" -> "windows"
+        "mac", "darwin" -> "macos"
+        "linux" -> "linux"
+        else -> "unknown"
+    }
+}
 
-private fun normalizeConnectionMode(raw: String): String? = raw.trim().lowercase().takeIf { it in CONNECTION_MODES }
+internal fun normalizeArch(raw: String?): String =
+    when (raw?.trim()?.lowercase()) {
+        "amd64", "x86_64", "x64" -> "x64"
+        "aarch64", "arm64" -> "arm64"
+        "x86", "i386", "i686" -> "x86"
+        else -> "unknown"
+    }
+
+private val CONNECTION_ERROR_CATEGORIES = setOf("timeout", "dns", "refused", "tls", "proxy", "auth", "cancelled", "io")
+private val DESKTOP_RENDERERS = setOf("metal", "opengl", "direct3d", "vulkan", "software", "angle")
+
+private fun normalizeConnectionMode(raw: String): String? = raw.trim().lowercase().takeIf { it == "direct" || it == "local_proxy" }
 
 private fun normalizeErrorCategory(raw: String): String = raw.trim().lowercase().takeIf { it in CONNECTION_ERROR_CATEGORIES } ?: "unknown"
 
-private fun normalizeRuntime(raw: String): String = raw.trim().lowercase().takeIf { it in SESSION_RUNTIMES } ?: "unknown"
+private fun normalizeRuntime(raw: String): String = raw.trim().lowercase().takeIf { it == "jvm" || it == "native" } ?: "unknown"
 
 private fun normalizeRenderer(raw: String): String = raw.trim().lowercase().takeIf { it in DESKTOP_RENDERERS } ?: "unknown"
 
@@ -101,6 +117,8 @@ class PostHogTelemetryClient(
     private val preferenceLock: Any = Any(),
     private val beforeDispatch: () -> Unit = {},
     private val renderer: () -> String = ::defaultRendererName,
+    private val osName: () -> String? = { System.getProperty("os.name") },
+    private val arch: () -> String? = { System.getProperty("os.arch") },
 ) {
     private val distinctId: String = UUID.randomUUID().toString()
     private val lock = Any()
@@ -172,8 +190,8 @@ class PostHogTelemetryClient(
         runtime: String,
         displayDpi: Int,
     ) = enqueueEvent("app_session_start", { it.systemProfile }, includeSystemProfile = false) {
-        put("os_name", System.getProperty("os.name")?.takeIf { it.isNotBlank() } ?: "unknown")
-        put("arch", System.getProperty("os.arch")?.takeIf { it.isNotBlank() } ?: "unknown")
+        put("os_name", normalizeOsName(osName()))
+        put("arch", normalizeArch(arch()))
         put("renderer", normalizeRenderer(renderer()))
         put("runtime", normalizeRuntime(runtime))
         put("display_dpi", displayDpi)
@@ -197,7 +215,7 @@ class PostHogTelemetryClient(
                 put("app_release", safeAppRelease(appRelease))
                 build()
                 if (includeSystemProfile && prefs.systemProfile) {
-                    put("os_name", System.getProperty("os.name")?.takeIf { it.isNotBlank() } ?: "unknown")
+                    put("os_name", normalizeOsName(osName()))
                     put("renderer", normalizeRenderer(renderer()))
                 }
             }.withSafeStrings() as JsonObject
