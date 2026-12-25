@@ -27,6 +27,7 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.zip.GZIPOutputStream
 import kotlin.coroutines.resume
 
@@ -43,6 +44,7 @@ internal suspend fun defaultPostHogTransport(
     url: String,
     body: ByteArray,
     timeoutMs: Long = 15_000L,
+    beforeSend: ((() -> CompletableFuture<HttpResponse<Void>>) -> CompletableFuture<HttpResponse<Void>>?) = { it() },
 ): Boolean {
     val effectiveTimeoutMs = timeoutMs.coerceAtLeast(1L)
     val request =
@@ -54,9 +56,9 @@ internal suspend fun defaultPostHogTransport(
                 .POST(HttpRequest.BodyPublishers.ofByteArray(body))
                 .build()
         }.getOrNull() ?: return false
+    val future = beforeSend { postHogHttpClient.sendAsync(request, HttpResponse.BodyHandlers.discarding()) } ?: return false
     return withTimeoutOrNull(effectiveTimeoutMs) {
         suspendCancellableCoroutine { continuation ->
-            val future = postHogHttpClient.sendAsync(request, HttpResponse.BodyHandlers.discarding())
             continuation.invokeOnCancellation { future.cancel(true) }
             future.whenComplete { response, error ->
                 val ok = error == null && runCatching { response.statusCode() in 200..299 }.getOrDefault(false)
@@ -74,8 +76,10 @@ class PostHogTelemetryClient(
     private val appRelease: String = defaultAppRelease(),
     private val host: String = POSTHOG_HOST,
     private val apiKey: String = POSTHOG_API_KEY,
-    private val transport: suspend (url: String, gzippedBody: ByteArray) -> Boolean = { url, body -> defaultPostHogTransport(url, body) },
+    private val transport: (suspend (url: String, gzippedBody: ByteArray) -> Boolean)? = null,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val preferenceLock: Any = Any(),
+    private val beforeDispatch: () -> Unit = {},
 ) {
     private val distinctId: String = UUID.randomUUID().toString()
     private val lock = Any()
@@ -185,11 +189,38 @@ class PostHogTelemetryClient(
             if (events.isEmpty()) return@withLock
             runCatching { saveLocal(events) }.onFailure { if (it is CancellationException) throw it }
             if (synchronized(lock) { !force && System.currentTimeMillis() < nextAttemptAtMs }) return@withLock
-            val uploadEvents = applyPreferences(events)
-            if (uploadEvents.isEmpty()) return@withLock
-            val body = gzip(batchPayload(uploadEvents).toString())
-            val ok = runCatching { transport(endpoint, body) }.getOrElse { if (it is CancellationException) throw it else false }
-            markResult(ok)
+            while (true) {
+                val uploadEvents = applyPreferences(events)
+                if (uploadEvents.isEmpty()) return@withLock
+                val body = gzip(batchPayload(uploadEvents).toString())
+                beforeDispatch()
+                var admitted = true
+                val ok =
+                    if (transport == null) {
+                        runCatching {
+                            defaultPostHogTransport(endpoint, body) { send ->
+                                synchronized(preferenceLock) {
+                                    if (applyPreferences(uploadEvents) != uploadEvents) {
+                                        admitted = false
+                                        null
+                                    } else {
+                                        send()
+                                    }
+                                }
+                            }
+                        }.getOrElse { if (it is CancellationException) throw it else false }
+                    } else {
+                        admitted = synchronized(preferenceLock) { applyPreferences(uploadEvents) == uploadEvents }
+                        if (admitted) {
+                            runCatching { transport(endpoint, body) }.getOrElse { if (it is CancellationException) throw it else false }
+                        } else {
+                            false
+                        }
+                    }
+                if (!admitted) continue
+                markResult(ok)
+                return@withLock
+            }
         }
     }
 

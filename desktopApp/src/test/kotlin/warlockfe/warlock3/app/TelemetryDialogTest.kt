@@ -36,6 +36,8 @@ import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalTestApi::class)
@@ -65,7 +67,8 @@ class TelemetryDialogTest {
         try {
             val store = TelemetryPreferencesStore(dir)
             val buffer = TelemetryBatchRingBuffer(dir).also(seed)
-            val client = PostHogTelemetryClient(buffer, { store.preferences.value }, "test", transport = transport)
+            val client =
+                PostHogTelemetryClient(buffer, { store.preferences.value }, "test", transport = transport, preferenceLock = store.lock)
             runComposeUiTest {
                 setContent {
                     extra(store, client)
@@ -116,7 +119,7 @@ class TelemetryDialogTest {
         val flushed = CountDownLatch(1)
         val monitor = PerformanceMonitor()
         var closed = false
-        testDialog({ _, _ -> flushed.countDown().let { true } }, metricsJson = { telemetryMetricsJson(monitor, 2, 3, 1) }, onClose = {
+        testDialog({ _, _ -> flushed.countDown().let { false } }, metricsJson = { telemetryMetricsJson(monitor, 2, 3, 1) }, onClose = {
             closed =
                 true
         }) { _, _, buffer, _ ->
@@ -130,6 +133,8 @@ class TelemetryDialogTest {
             waitForIdle()
             onNodeWithText("Send Bug Report").assertIsEnabled().performClick()
             assertTrue(flushed.await(5, TimeUnit.SECONDS))
+            waitForIdle()
+            onNodeWithText("Local Reports: 1").performScrollTo().assertIsDisplayed()
             click("Close")
             assertTrue(closed)
             val batch = Json.parseToJsonElement(buffer.read(buffer.list().single())).jsonObject.getValue("batch") as JsonArray
@@ -148,26 +153,37 @@ class TelemetryDialogTest {
     @Test
     fun `ui interaction timing reaches the preview only after opting in`() {
         val monitor = PerformanceMonitor().apply { setEnabled(true) }
+        val cleanups = mutableListOf<() -> Unit>()
+        registerPerformanceMonitor(monitor, cleanups)
 
         fun rebuildPrefixes() =
             LazyListMeasuredScrollModel(LazyListState(), { 1 }, { it.toLong() }, { true }, mutableStateMapOf(0L to 20)).contentSize
         testDialog(extra = { store, client ->
             LaunchedEffect(store) { store.preferences.collect { applyTelemetryPreferences(it, client, monitor) } }
-        }) { _, store, _, client ->
-            rebuildPrefixes()
-            monitor.flushInteractions()
-            assertTrue(
-                monitor.state.value.interactionSummaries
-                    .containsKey("prefix_sum_rebuild"),
-            )
-            click("Preview Next Payload")
-            onNodeWithText("\"batch\": []", substring = true).assertIsDisplayed()
-            monitor.setEnabled(false)
-            applyTelemetryPreferences(store.preferences.value, client, monitor)
-            click("UI Interaction Timing")
-            rebuildPrefixes()
-            click("Preview Next Payload")
-            onNodeWithText("prefix_sum_rebuild", substring = true).assertIsDisplayed()
+        }) { _, _, _, client ->
+            try {
+                rebuildPrefixes()
+                monitor.flushInteractions()
+                assertTrue(
+                    monitor.state.value.interactionSummaries
+                        .containsKey("prefix_sum_rebuild"),
+                )
+                click("Preview Next Payload")
+                onNodeWithText("\"batch\": []", substring = true).assertIsDisplayed()
+                monitor.setEnabled(false)
+                click("UI Interaction Timing")
+                monitor.setEnabled(true)
+                monitor.setEnabled(false)
+                assertTrue(InteractionProfiling.enabled)
+                rebuildPrefixes()
+                click("Preview Next Payload")
+                onNodeWithText("prefix_sum_rebuild", substring = true).assertIsDisplayed()
+            } finally {
+                cleanups.forEach { it() }
+                applyTelemetryPreferences(TelemetryPreferences(), client, monitor)
+                assertFalse(InteractionProfiling.enabled)
+                assertNull(InteractionProfiling.onInteraction)
+            }
         }
     }
 }

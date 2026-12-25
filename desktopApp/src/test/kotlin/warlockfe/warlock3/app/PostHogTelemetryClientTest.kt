@@ -29,6 +29,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.GZIPInputStream
+import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -367,5 +368,71 @@ class PostHogTelemetryClientTest {
             assertEquals(1, buffer.list().size, "the local copy is saved before the upload starts")
             client.shutdown()
             assertEquals(0L, cancelled.count, "shutdown waits for the in-flight send to be cancelled")
+        }
+
+    @Test
+    fun `flush revalidates prepared batch at dispatch and orders admission with preference updates`() =
+        withDir { dir ->
+            val store =
+                TelemetryPreferencesStore(
+                    dir,
+                ).apply { update { TelemetryPreferences(interactionTiming = true, systemProfile = true) } }
+            val sent = mutableListOf<String>()
+            val pauseNext = AtomicBoolean(false)
+            val prepared = AtomicReference(CountDownLatch(1))
+            val release = AtomicReference(CountDownLatch(1))
+            val c =
+                PostHogTelemetryClient(
+                    TelemetryBatchRingBuffer(dir),
+                    { store.preferences.value },
+                    "test",
+                    transport = { _, body ->
+                        sent += String(GZIPInputStream(ByteArrayInputStream(body)).readAllBytes())
+                        true
+                    },
+                    preferenceLock = store.lock,
+                    beforeDispatch = {
+                        if (pauseNext.compareAndSet(true, false)) {
+                            prepared.get().countDown()
+                            assertTrue(release.get().await(5, TimeUnit.SECONDS))
+                        }
+                    },
+                )
+            prepared.set(CountDownLatch(1))
+            release.set(CountDownLatch(1))
+            pauseNext.set(true)
+            c.recordInteraction("story_page_scroll", 5.0)
+            val job1 = c.flushAsync()
+            assertTrue(prepared.get().await(5, TimeUnit.SECONDS))
+            store.update { it.copy(systemProfile = false) }
+            release.get().countDown()
+            runBlocking { withTimeout(5_000) { job1.join() } }
+            val strippedProps = payload(sent.single()).props()
+            assertFalse(strippedProps.containsKey("os_name") || strippedProps.containsKey("renderer"))
+
+            prepared.set(CountDownLatch(1))
+            release.set(CountDownLatch(1))
+            pauseNext.set(true)
+            c.recordInteraction("story_page_scroll", 6.0)
+            val job2 = c.flushAsync()
+            assertTrue(prepared.get().await(5, TimeUnit.SECONDS))
+            val updateEntered = CountDownLatch(1)
+            val allowUpdate = CountDownLatch(1)
+            val updater =
+                thread {
+                    store.update {
+                        updateEntered.countDown()
+                        assertTrue(allowUpdate.await(5, TimeUnit.SECONDS))
+                        it.copy(interactionTiming = false)
+                    }
+                }
+            assertTrue(updateEntered.await(5, TimeUnit.SECONDS))
+            release.get().countDown()
+            Thread.sleep(20)
+            assertEquals(1, sent.size)
+            allowUpdate.countDown()
+            updater.join(5_000)
+            runBlocking { withTimeout(5_000) { job2.join() } }
+            assertEquals(1, sent.size)
         }
 }

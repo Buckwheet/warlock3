@@ -196,10 +196,11 @@ private class WarlockCommand : CliktCommand() {
                     { telemetryPreferences.preferences.value },
                     appRelease = appVersion,
                     scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+                    preferenceLock = telemetryPreferences.lock,
                 ),
             )
         cleanups += {
-            applyTelemetryPreferences(TelemetryPreferences(), telemetry.client)
+            applyTelemetryPreferences(TelemetryPreferences(), telemetry.client, performanceMonitor)
             telemetry.client.shutdown()
         }
 
@@ -276,7 +277,7 @@ private class WarlockCommand : CliktCommand() {
                 }.collectAsState(performanceMonitor.state.value.let { it.enabled to it.runId })
             val (perfEnabled, perfRun) = perfStatus
             // Interaction samples reach PostHog only while the user has opted in; keep monitor wiring intact.
-            LaunchedEffect(telemetry, perfEnabled) {
+            LaunchedEffect(telemetry) {
                 telemetry.preferences.preferences.collect { applyTelemetryPreferences(it, telemetry.client, performanceMonitor) }
             }
             if (perfEnabled) {
@@ -721,23 +722,17 @@ internal fun applyTelemetryPreferences(
     client: PostHogTelemetryClient,
     monitor: PerformanceMonitor? = null,
 ) {
-    val perfEnabled = monitor?.state?.value?.enabled == true
-    InteractionProfiling.enabled = preferences.interactionTiming || perfEnabled
-    InteractionProfiling.onInteraction =
-        when {
-            preferences.interactionTiming && monitor != null -> { sample ->
-                monitor.recordInteraction(sample)
-                client.recordInteraction(sample.name, sample.durationMs, sample.itemCount)
+    if (monitor != null) {
+        monitor.setTelemetryInteraction(client.takeIf { preferences.interactionTiming })
+    } else {
+        InteractionProfiling.enabled = preferences.interactionTiming
+        InteractionProfiling.onInteraction =
+            if (preferences.interactionTiming) {
+                { sample -> client.recordInteraction(sample.name, sample.durationMs, sample.itemCount) }
+            } else {
+                null
             }
-
-            preferences.interactionTiming -> { sample ->
-                client.recordInteraction(sample.name, sample.durationMs, sample.itemCount)
-            }
-
-            monitor != null -> monitor::recordInteraction
-
-            else -> null
-        }
+    }
 }
 
 @Suppress("ktlint:compose:modifier-missing-check")

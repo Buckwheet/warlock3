@@ -138,14 +138,49 @@ internal class PerformanceMonitor(
     private var gcBaseline: GcTotals? = null
     private var manualGcBaseline: GcTotals? = null
     private var interactionEnabled: Boolean = initialEnabled
+    private var interactionAttached: Boolean = true
+    private var telemetryClient: PostHogTelemetryClient? = null
 
     init {
         StreamProfiling.enabled = initialEnabled
         FeedProfiling.enabled = initialEnabled
-        InteractionProfiling.enabled = initialEnabled
+        synchronized(interactionLock) { syncInteractionLocked() }
         _state.value = _state.value.copy(runId = StreamProfiling.currentSession().runId)
         if (initialEnabled) manualGcBaseline = readGcTotals().also { gcBaseline = it }
         if (initialEnabled) telemetry.runStarted(_state.value.runId)
+    }
+
+    internal fun setInteractionAttached(attached: Boolean) {
+        synchronized(interactionLock) {
+            interactionAttached = attached
+            syncInteractionLocked()
+        }
+    }
+
+    internal fun setTelemetryInteraction(client: PostHogTelemetryClient?) {
+        synchronized(interactionLock) {
+            telemetryClient = client
+            syncInteractionLocked()
+        }
+    }
+
+    private fun syncInteractionLocked() {
+        val m = interactionAttached
+        val c = telemetryClient
+        InteractionProfiling.enabled = (m && interactionEnabled) || c != null
+        InteractionProfiling.onInteraction =
+            when {
+                m && interactionEnabled && c != null -> { s ->
+                    recordInteraction(s)
+                    c.recordInteraction(s.name, s.durationMs, s.itemCount)
+                }
+
+                c != null -> { s -> c.recordInteraction(s.name, s.durationMs, s.itemCount) }
+
+                m -> ::recordInteraction
+
+                else -> null
+            }
     }
 
     fun setEnabled(enabled: Boolean) {
@@ -153,8 +188,8 @@ internal class PerformanceMonitor(
             synchronized(interactionLock) {
                 StreamProfiling.enabled = enabled
                 FeedProfiling.enabled = enabled
-                InteractionProfiling.enabled = enabled
                 interactionEnabled = enabled
+                syncInteractionLocked()
             }
             if (!enabled) _state.value = drainInteractionsLocked(_state.value)
             // Take the run from the profiler itself; every transition starts a new one, so a sampler

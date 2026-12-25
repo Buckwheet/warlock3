@@ -43,7 +43,7 @@ internal fun TelemetryDialog(
     val update = telemetry.preferences::update
     val attachDiagnostics = { on: Boolean -> update { it.copy(attachDiagnostics = on) } }
     var preview by remember { mutableStateOf<String?>(null) }
-    var localReports by remember { mutableStateOf(runCatching { telemetry.batches.list().size }.getOrDefault(0)) }
+    val localReports by telemetry.batches.batchCount.collectAsState()
     var includeMetrics by remember { mutableStateOf(false) }
     val summary = rememberTextFieldState()
     val body: @Composable () -> Unit = {
@@ -59,13 +59,7 @@ internal fun TelemetryDialog(
             Text(preview ?: "Preview to see the JSON that would be sent.", Modifier.height(110.dp).verticalScroll(rememberScrollState()))
             Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp)) {
                 Text("Local Reports: $localReports")
-                WarlockOutlinedButton(
-                    {
-                        runCatching { telemetry.batches.deleteAll() }
-                        localReports = runCatching { telemetry.batches.list().size }.getOrDefault(0)
-                    },
-                    "Delete Local Data",
-                )
+                WarlockOutlinedButton({ runCatching { telemetry.batches.deleteAll() } }, "Delete Local Data")
             }
             Text("Report a Bug")
             Text("Bug reports: summary saved locally and sent as entered (trim 1000 chars); avoid personal info; metrics scrubbed.")
