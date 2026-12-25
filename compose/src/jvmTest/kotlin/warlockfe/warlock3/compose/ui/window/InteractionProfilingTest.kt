@@ -8,7 +8,6 @@ import kotlinx.coroutines.runBlocking
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 class InteractionProfilingTest {
@@ -30,7 +29,6 @@ class InteractionProfilingTest {
         assertEquals("story_page_scroll", sample.name)
         assertTrue(sample.durationMs >= 0.0)
         assertEquals(42, sample.itemCount)
-        assertEquals(InteractionProfiling.currentSession().runId, sample.runId)
     }
 
     @Test
@@ -49,17 +47,15 @@ class InteractionProfilingTest {
                     }
                 }
             entered.await()
-            val stoppedRun = InteractionProfiling.currentSession().runId
             InteractionProfiling.enabled = false
             InteractionProfiling.enabled = true
-            assertNotEquals(stoppedRun, InteractionProfiling.currentSession().runId, "the restart reused the stopped run")
+            assertTrue(InteractionProfiling.enabled)
             release.complete(Unit)
             held.join()
             assertTrue(samples.isEmpty(), "a measurement from the stopped run was reported to the new run")
 
             InteractionProfiling.measure("story_page_scroll", itemCount = 5) {}
-            val fresh = samples.single()
-            assertEquals(InteractionProfiling.currentSession().runId, fresh.runId)
+            assertEquals("story_page_scroll", samples.single().name)
         }
 
     @Test
@@ -102,6 +98,5 @@ class InteractionProfilingTest {
         assertEquals("prefix_sum_rebuild", sample.name)
         assertTrue(sample.durationMs >= 0.0)
         assertEquals(3, sample.itemCount)
-        assertEquals(InteractionProfiling.currentSession().runId, sample.runId)
     }
 }

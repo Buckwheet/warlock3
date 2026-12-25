@@ -1,33 +1,43 @@
 package warlockfe.warlock3.compose.ui.window
 
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.update
 import kotlin.concurrent.Volatile
+import kotlin.concurrent.atomics.AtomicLong
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.concurrent.atomics.incrementAndFetch
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
 /**
  * Lightweight UI interaction latency instrumentation; disabled by default.
  *
- * The switch and the identity of the current run travel as one immutable value, as in
- * [StreamProfiling], so a measurement that suspended can revalidate its run before reporting:
- * work that started under a stopped or replaced run is dropped instead of being charged to the run
- * that took its place.
+ * The switch carries an internal run identity, bumped whenever [enabled] flips, so a measurement
+ * that suspended across a Stop or a restart is dropped instead of being charged to the run that
+ * took its place. That bookkeeping stays out of [InteractionSample], whose schema is just the
+ * measurement itself.
  */
+@OptIn(ExperimentalAtomicApi::class)
 object InteractionProfiling {
-    private val session = MutableStateFlow(ProfilingSession())
-
-    fun currentSession(): ProfilingSession = session.value
-
-    // Written from the desktop UI thread and read from the UI thread that measures interactions.
-    var enabled: Boolean
-        get() = session.value.enabled
+    @Volatile
+    var enabled: Boolean = false
         set(value) {
-            session.update { if (it.enabled == value) it else ProfilingSession(value, it.runId + 1) }
+            if (field == value) return
+            runId.incrementAndFetch()
+            field = value
         }
 
     @Volatile
     var onInteraction: ((InteractionSample) -> Unit)? = null
+
+    private val runId = AtomicLong(0L)
+
+    @PublishedApi
+    internal fun currentRun(): Long = runId.load()
+
+    @PublishedApi
+    internal fun isCurrent(
+        run: Long,
+        callback: (InteractionSample) -> Unit,
+    ): Boolean = enabled && runId.load() == run && onInteraction === callback
 
     /** Times [block] and reports it while profiling is on; otherwise just runs [block]. */
     inline fun <T> measure(
@@ -35,17 +45,15 @@ object InteractionProfiling {
         itemCount: Int = 0,
         block: () -> T,
     ): T {
-        val start = currentSession()
-        if (!start.enabled) return block()
+        if (!enabled || onInteraction == null) return block()
         val callback = onInteraction ?: return block()
+        val run = currentRun()
         val started = TimeSource.Monotonic.markNow()
         return try {
             block()
         } finally {
-            // [block] may have suspended across a Stop or a restart: only the run that started the
-            // measurement may report it, and only to the callback that was installed then.
-            if (currentSession() == start && onInteraction === callback) {
-                callback.invoke(InteractionSample(name, started.elapsedMs(), itemCount, start.runId))
+            if (isCurrent(run, callback)) {
+                callback.invoke(InteractionSample(name, started.elapsedMs(), itemCount))
             }
         }
     }
@@ -54,7 +62,6 @@ object InteractionProfiling {
         val name: String,
         val durationMs: Double,
         val itemCount: Int = 0,
-        val runId: Long = 0L,
     )
 }
 

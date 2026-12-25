@@ -253,8 +253,9 @@ internal class PerformanceMonitor(
     fun recordInteraction(sample: InteractionSample) {
         synchronized(lock) {
             val state = _state.value
-            // Only the run that emitted this sample may add it; a Stop or restart replaces the identity.
-            if (!state.enabled || sample.runId != InteractionProfiling.currentSession().runId) return
+            // InteractionProfiling drops a measurement that crossed a Stop or restart; here anything
+            // arriving while the monitor is off is refused.
+            if (!state.enabled) return
             interactionHistory.addLast(sample)
             while (interactionHistory.size > MAX_INTERACTIONS) interactionHistory.removeFirst()
             val durations = interactionDurations.getOrPut(sample.name) { ArrayDeque() }

@@ -21,7 +21,6 @@ import java.util.concurrent.Executors
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
-import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 class WindowScrollControllerTest {
@@ -96,7 +95,6 @@ class WindowScrollControllerTest {
             assertEquals(listOf("story_page_scroll", "story_page_scroll"), samples.map { it.name })
             assertTrue(samples.all { it.durationMs >= 0.0 })
             assertEquals(listOf(100, 100), samples.map { it.itemCount })
-            assertTrue(samples.all { it.runId == InteractionProfiling.currentSession().runId })
         } finally {
             InteractionProfiling.enabled = false
             InteractionProfiling.onInteraction = null
@@ -113,7 +111,6 @@ class WindowScrollControllerTest {
             InteractionProfiling.onInteraction = { samples += it }
             try {
                 runOnList {
-                    val stoppedRun = InteractionProfiling.currentSession().runId
                     val holding = CompletableDeferred<Unit>()
                     val release = CompletableDeferred<Unit>()
                     val holder =
@@ -128,7 +125,6 @@ class WindowScrollControllerTest {
                     assertFalse(pageScroll.isCompleted, "the page scroll finished before Stop/Start")
                     InteractionProfiling.enabled = false
                     InteractionProfiling.enabled = true
-                    assertNotEquals(stoppedRun, InteractionProfiling.currentSession().runId, "the restart reused the stopped run")
                     release.complete(Unit)
                     holder.join()
                     pageScroll.join()
@@ -139,7 +135,6 @@ class WindowScrollControllerTest {
                 assertEquals("story_page_scroll", fresh.name)
                 assertTrue(fresh.durationMs >= 0.0)
                 assertEquals(100, fresh.itemCount)
-                assertEquals(InteractionProfiling.currentSession().runId, fresh.runId)
             } finally {
                 InteractionProfiling.enabled = false
                 InteractionProfiling.onInteraction = null

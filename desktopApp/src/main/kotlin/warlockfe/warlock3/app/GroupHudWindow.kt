@@ -20,7 +20,6 @@ import org.jetbrains.jewel.ui.component.Text
 import warlockfe.warlock3.compose.desktop.theme.WarlockTitleBar
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.game.GroupHudColumn
-import warlockfe.warlock3.compose.ui.game.GroupHudMember
 import warlockfe.warlock3.compose.ui.game.GroupHudView
 import warlockfe.warlock3.compose.ui.game.extractGroupHudMember
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
@@ -71,36 +70,12 @@ internal fun GroupHudContent(
     controls: GroupHudWindowControls,
 ) {
     var visibleColumns by remember { mutableStateOf(GroupHudColumn.defaultSet) }
-    val (members, tabById) = groupHudMembers(group)
-    GroupHudView(
-        members = members,
-        visibleColumns = visibleColumns,
-        onToggleColumn = { col ->
-            visibleColumns =
-                if (col in visibleColumns) {
-                    visibleColumns - col
-                } else {
-                    visibleColumns + col
-                }
-        },
-        onSelectMember = { id ->
-            tabById[id]?.let { group.selectTab(it) }
-        },
-        alwaysOnTop = controls.alwaysOnTop,
-        onToggleAlwaysOnTop = controls::toggleAlwaysOnTop,
-        onMinimize = controls::minimize,
-        onClose = controls::close,
-    )
-}
-
-/** Extracts the HUD's members and the tab lookup its click handler needs, timing the recomposition. */
-@Composable
-internal fun groupHudMembers(group: GameWindowGroup): Pair<List<GroupHudMember>, Map<String, GameState>> {
     val activeTab = group.activeTab
     val leaderTab = group.leaderTab
     val connectedTabs = group.tabs.mapNotNull { tab -> group.panelSourceOf(tab)?.let { tab to it } }
     val tabById = mutableMapOf<String, GameState>()
 
+    // InteractionProfiling.measure runs the block untouched while profiling is off.
     val members =
         InteractionProfiling.measure("group_hud_recompose", itemCount = connectedTabs.size) {
             connectedTabs.mapIndexed { index, (tab, source) ->
@@ -129,5 +104,23 @@ internal fun groupHudMembers(group: GameWindowGroup): Pair<List<GroupHudMember>,
                 }
             }
         }
-    return members to tabById
+    GroupHudView(
+        members = members,
+        visibleColumns = visibleColumns,
+        onToggleColumn = { col ->
+            visibleColumns =
+                if (col in visibleColumns) {
+                    visibleColumns - col
+                } else {
+                    visibleColumns + col
+                }
+        },
+        onSelectMember = { id ->
+            tabById[id]?.let { group.selectTab(it) }
+        },
+        alwaysOnTop = controls.alwaysOnTop,
+        onToggleAlwaysOnTop = controls::toggleAlwaysOnTop,
+        onMinimize = controls::minimize,
+        onClose = controls::close,
+    )
 }
