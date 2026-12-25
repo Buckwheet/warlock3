@@ -148,7 +148,13 @@ class PostHogTelemetryClientTest {
                 )
             live.recordUiStall(300.0, true, false, listOf("com.example.Frame.tick"))
             live.recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2)
-            assertEquals(2, payload(live.previewNextPayload()).events().size)
+            val profiled = payload(live.previewNextPayload()).events()
+            assertEquals(2, profiled.size)
+            profiled.forEach { event ->
+                val props = event.getValue("properties").jsonObject
+                assertTrue(props.pr("os_name").content.isNotBlank())
+                assertTrue(props.pr("renderer").content.isNotBlank())
+            }
             prefs.set(TelemetryPreferences(performanceMetrics = true))
             payload(live.previewNextPayload()).events().forEach { event ->
                 val props = event.getValue("properties").jsonObject
@@ -173,7 +179,7 @@ class PostHogTelemetryClientTest {
             assertAnonymousBatch(listOf(event))
             val props = event.getValue("properties").jsonObject
             assertEquals("1.2.3", props.pr("app_release").content)
-            assertEquals(350.0, props.pr("gap_ms").content.toDouble())
+            assertEquals(JsonPrimitive(350.0), props["gap_ms"])
             assertEquals(JsonPrimitive(true), props["focused_before"])
             assertEquals(JsonNull, props["focused_after"])
             val frames = (props.getValue("top_frames") as JsonArray).map { it.jsonPrimitive.content }
@@ -191,13 +197,13 @@ class PostHogTelemetryClientTest {
             assertAnonymousBatch(listOf(event))
             val props = event.getValue("properties").jsonObject
             assertEquals("9.9.9", props.pr("app_release").content)
-            assertEquals(59.5, props.pr("fps").content.toDouble())
-            assertEquals(16.7, props.pr("frame_max_ms").content.toDouble())
-            assertEquals(128L, props.pr("heap_used_mb").content.toLong())
-            assertEquals(512L, props.pr("heap_max_mb").content.toLong())
-            assertEquals(7L, props.pr("gc_delta_time_ms").content.toLong())
-            assertEquals(2, props.pr("window_count").content.toInt())
-            assertEquals(3, props.pr("tab_count").content.toInt())
+            assertEquals(JsonPrimitive(59.5), props["fps"])
+            assertEquals(JsonPrimitive(16.7), props["frame_max_ms"])
+            assertEquals(JsonPrimitive(128L), props["heap_used_mb"])
+            assertEquals(JsonPrimitive(512L), props["heap_max_mb"])
+            assertEquals(JsonPrimitive(7L), props["gc_delta_time_ms"])
+            assertEquals(JsonPrimitive(2), props["window_count"])
+            assertEquals(JsonPrimitive(3), props["tab_count"])
             assertFalse(props.containsKey("os_name") || props.containsKey("renderer"))
         }
 

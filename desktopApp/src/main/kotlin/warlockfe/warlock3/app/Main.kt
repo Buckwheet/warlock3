@@ -202,8 +202,8 @@ private class WarlockCommand : CliktCommand() {
             )
         // Filled once the window list exists; telemetry teardown runs on the way out and may see no composition.
         var sessionCounts: () -> Pair<Int, Int> = { 0 to 0 }
+        cleanups += { sessionCounts().let { (windows, tabs) -> performanceMonitor.recordSessionHealth(windows, tabs) } }
         cleanups += {
-            sessionCounts().let { (windows, tabs) -> performanceMonitor.recordSessionHealth(windows, tabs) }
             applyTelemetryPreferences(TelemetryPreferences(), telemetry.client, performanceMonitor)
             telemetry.client.shutdown()
         }
