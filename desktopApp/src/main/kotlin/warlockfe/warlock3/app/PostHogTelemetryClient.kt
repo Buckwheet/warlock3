@@ -9,6 +9,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -35,19 +36,28 @@ private val postHogHttpClient: HttpClient by lazy { HttpClient.newBuilder().conn
 internal suspend fun defaultPostHogTransport(
     url: String,
     body: ByteArray,
+    timeoutMs: Long = 15_000L,
 ): Boolean {
-    val builder = runCatching { HttpRequest.newBuilder(URI.create(url)) }.getOrNull() ?: return false
-    builder.timeout(Duration.ofSeconds(15))
-    builder.headers("Content-Type", "application/json", "Content-Encoding", "gzip")
-    val request = runCatching { builder.POST(HttpRequest.BodyPublishers.ofByteArray(body)).build() }.getOrNull() ?: return false
-    return suspendCancellableCoroutine { continuation ->
-        val future = postHogHttpClient.sendAsync(request, HttpResponse.BodyHandlers.discarding())
-        continuation.invokeOnCancellation { future.cancel(true) }
-        future.whenComplete { response, error ->
-            val ok = error == null && runCatching { response.statusCode() in 200..299 }.getOrDefault(false)
-            if (continuation.isActive) continuation.resume(ok)
+    val effectiveTimeoutMs = timeoutMs.coerceAtLeast(1L)
+    val request =
+        runCatching {
+            HttpRequest
+                .newBuilder(URI.create(url))
+                .timeout(Duration.ofMillis(effectiveTimeoutMs))
+                .headers("Content-Type", "application/json", "Content-Encoding", "gzip")
+                .POST(HttpRequest.BodyPublishers.ofByteArray(body))
+                .build()
+        }.getOrNull() ?: return false
+    return withTimeoutOrNull(effectiveTimeoutMs) {
+        suspendCancellableCoroutine { continuation ->
+            val future = postHogHttpClient.sendAsync(request, HttpResponse.BodyHandlers.discarding())
+            continuation.invokeOnCancellation { future.cancel(true) }
+            future.whenComplete { response, error ->
+                val ok = error == null && runCatching { response.statusCode() in 200..299 }.getOrDefault(false)
+                if (continuation.isActive) continuation.resume(ok)
+            }
         }
-    }
+    } ?: false
 }
 
 private fun defaultAppRelease(): String = runCatching { NucleusApp.version }.getOrNull()?.takeIf { it.isNotBlank() } ?: "0.0.0-dev"
@@ -58,7 +68,7 @@ class PostHogTelemetryClient(
     private val appRelease: String = defaultAppRelease(),
     private val host: String = POSTHOG_HOST,
     private val apiKey: String = POSTHOG_API_KEY,
-    private val transport: suspend (url: String, gzippedBody: ByteArray) -> Boolean = ::defaultPostHogTransport,
+    private val transport: suspend (url: String, gzippedBody: ByteArray) -> Boolean = { url, body -> defaultPostHogTransport(url, body) },
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 ) {
     private val distinctId: String = UUID.randomUUID().toString()
@@ -128,7 +138,7 @@ class PostHogTelemetryClient(
     private fun batchPayload(events: List<JsonObject>) = JsonObject(mapOf("api_key" to JsonPrimitive(apiKey), "batch" to JsonArray(events)))
 
     private fun scheduleFlush(force: Boolean) =
-        scope.launch {
+        scope.launch(Dispatchers.IO) {
             runCatching { flushOnce(force) }.onFailure { if (it is CancellationException) throw it }
         }
 

@@ -1,7 +1,12 @@
 package warlockfe.warlock3.app
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -9,6 +14,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.ByteArrayInputStream
@@ -18,6 +24,7 @@ import java.net.Socket
 import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.GZIPInputStream
@@ -41,7 +48,8 @@ class PostHogTelemetryClientTest {
         appRelease: String = "1.2.3",
         host: String = POSTHOG_HOST,
         buffer: TelemetryBatchRingBuffer = TelemetryBatchRingBuffer(dir),
-    ) = PostHogTelemetryClient(buffer, { prefs }, appRelease, host, POSTHOG_API_KEY, transport, CoroutineScope(Dispatchers.Unconfined))
+        scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    ) = PostHogTelemetryClient(buffer, { prefs }, appRelease, host, POSTHOG_API_KEY, transport, scope)
 
     private fun payload(text: String) = Json.parseToJsonElement(text).jsonObject
 
@@ -50,6 +58,63 @@ class PostHogTelemetryClientTest {
     private fun JsonObject.props() = events().first().getValue("properties").jsonObject
 
     private fun JsonObject.pr(key: String) = getValue(key).jsonPrimitive
+
+    private fun assertAnonymousBatch(events: List<JsonObject>) {
+        assertTrue(events.isNotEmpty())
+        val ids = events.map { it.pr("distinct_id").content }.toSet()
+        assertEquals(1, ids.size)
+        assertTrue(runCatching { UUID.fromString(ids.single()) }.isSuccess)
+        events.forEach { assertEquals(JsonPrimitive(false), it.getValue("properties").jsonObject["\$process_person_profile"]) }
+    }
+
+    private fun withStalledPeer(
+        sendHeaders: Boolean,
+        block: suspend CoroutineScope.(port: Int, accepted: CountDownLatch, closed: CountDownLatch) -> Unit,
+    ) = runBlocking {
+        val accepted = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        val socketRef = AtomicReference<Socket?>(null)
+        val server = ServerSocket(0)
+        val peer =
+            launch(Dispatchers.IO) {
+                runCatching {
+                    server.accept().use { socket ->
+                        socketRef.set(socket)
+                        accepted.countDown()
+                        val input = socket.getInputStream()
+                        if (sendHeaders) {
+                            val tail = ArrayDeque<Int>(4)
+                            while (true) {
+                                val b = input.read()
+                                if (b == -1) break
+                                if (tail.size == 4) tail.removeFirst()
+                                tail.addLast(b)
+                                if (tail.toList() == listOf(13, 10, 13, 10)) break
+                            }
+                            socket.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n".toByteArray())
+                            socket.getOutputStream().flush()
+                        }
+                        while (input.read() != -1) {}
+                    }
+                }.also { closed.countDown() }
+            }
+        try {
+            block(server.localPort, accepted, closed)
+        } finally {
+            try {
+                socketRef.get()?.close()
+            } catch (_: Throwable) {
+            }
+            try {
+                server.close()
+            } catch (_: Throwable) {
+            }
+            try {
+                withTimeout(5_000) { peer.join() }
+            } catch (_: Throwable) {
+            }
+        }
+    }
 
     @Test
     fun `events are anonymous scrubbed and preference gated`() =
@@ -62,26 +127,22 @@ class PostHogTelemetryClientTest {
             c.recordInteraction("group_hud_recompose", 2.0)
             val events = payload(c.previewNextPayload()).events()
             assertEquals(2, events.size)
-            events.forEach {
-                val eventProps = it.getValue("properties").jsonObject
-                assertEquals("false", eventProps.pr("\$process_person_profile").content)
-                assertTrue(runCatching { UUID.fromString(it.pr("distinct_id").content) }.isSuccess)
-            }
-            assertEquals(1, events.map { it.pr("distinct_id").content }.toSet().size)
+            assertAnonymousBatch(events)
             val firstProps = events.first().getValue("properties").jsonObject
             assertFalse(firstProps.containsKey("os_name") || firstProps.containsKey("renderer"))
             assertTrue(c.previewNextPayload().contains("\n"))
             val profiled = client(dir, on.copy(systemProfile = true))
             profiled.recordInteraction("story_page_scroll", 2.0)
             val profileEvent = payload(profiled.previewNextPayload()).events().single()
+            assertAnonymousBatch(listOf(profileEvent))
             val profileProps = profileEvent.getValue("properties").jsonObject
             assertTrue(profileProps.pr("os_name").content.isNotBlank())
             assertTrue(profileProps.pr("renderer").content.isNotBlank())
             assertTrue(profileEvent.pr("distinct_id").content != events.first().pr("distinct_id").content)
             val path = "C:\\Users\\alice\\secret.txt"
-            val captured = mutableListOf<String>()
+            val captured = CompletableDeferred<String>()
             val capture: suspend (String, ByteArray) -> Boolean = { _, body ->
-                captured += String(GZIPInputStream(ByteArrayInputStream(body)).readAllBytes())
+                captured.complete(String(GZIPInputStream(ByteArrayInputStream(body)).readAllBytes()))
                 true
             }
             val scrub = client(dir, on, capture, appRelease = "C:\\Users\\alice\\release")
@@ -92,12 +153,20 @@ class PostHogTelemetryClientTest {
             val summary = "  $path " + "x".repeat(1200) + "  "
             val metricsJson = Json.parseToJsonElement("""{"path":"C:\\Users\\alice\\metrics.txt","count":7}""")
             scrub.submitBugReport(summary, includeMetrics = true, metricsJson = metricsJson)
-            val bug = payload(captured.single()).events().single { it.pr("event").content == POSTHOG_BUG_REPORT_EVENT }
-            val props = bug.getValue("properties").jsonObject
+            val batchEvents = payload(runBlocking { withTimeout(5_000) { captured.await() } }).events()
+            assertEquals(2, batchEvents.size)
+            assertAnonymousBatch(batchEvents)
+            val props = batchEvents.single { it.pr("event").content == POSTHOG_BUG_REPORT_EVENT }.getValue("properties").jsonObject
             assertEquals(summary.trim().take(1000), props.pr("summary").content)
             assertTrue(props.pr("summary").content.contains("alice\\secret.txt"))
-            val metrics = props.getValue("metrics").jsonObject
-            assertEquals(FILTERED_TEXT, metrics.pr("path").content)
+            assertEquals(
+                FILTERED_TEXT,
+                props
+                    .getValue("metrics")
+                    .jsonObject
+                    .pr("path")
+                    .content,
+            )
         }
 
     @Test
@@ -146,37 +215,67 @@ class PostHogTelemetryClientTest {
 
     @Test
     fun `cancelling the default transport closes the connection while the peer withholds its response`() =
-        runBlocking {
-            val accepted = CountDownLatch(1)
-            val closed = CountDownLatch(1)
+        withStalledPeer(sendHeaders = false) { port, accepted, closed ->
             val returned = CountDownLatch(1)
-            val socketRef = AtomicReference<Socket?>(null)
-            val server = ServerSocket(0)
-            val peer =
-                launch(Dispatchers.IO) {
-                    runCatching {
-                        server.accept().use { socket ->
-                            socketRef.set(socket)
-                            accepted.countDown()
-                            runCatching { while (socket.getInputStream().read() != -1) Unit }.also { closed.countDown() }
-                        }
-                    }
+            val job =
+                launch(Dispatchers.Default) {
+                    defaultPostHogTransport("http://127.0.0.1:$port/batch/", byteArrayOf(1, 2, 3))
+                    returned.countDown()
                 }
+            assertTrue(accepted.await(5, TimeUnit.SECONDS))
+            withTimeout(5_000) { job.cancelAndJoin() }
+            assertTrue(job.isCancelled)
+            assertTrue(closed.await(5, TimeUnit.SECONDS))
+            assertEquals(1L, returned.count)
+        }
+
+    @Test
+    fun `default transport times out and closes connection when peer sends headers and withholds body`() =
+        withStalledPeer(sendHeaders = true) { port, _, closed ->
+            val ok = withTimeout(5_000) { defaultPostHogTransport("http://127.0.0.1:$port/batch/", byteArrayOf(1, 2, 3), timeoutMs = 150L) }
+            assertFalse(ok)
+            assertTrue(closed.await(5, TimeUnit.SECONDS))
+        }
+
+    @Test
+    fun `flush runs on IO dispatcher while staying a child of injected scope`() =
+        withDir { dir ->
+            val uiDispatcher = Executors.newSingleThreadExecutor { Thread(it, "fake-ui") }.asCoroutineDispatcher()
+            val uiBlocked = CountDownLatch(1)
+            val releaseUi = CountDownLatch(1)
+            val uiScope = CoroutineScope(SupervisorJob() + uiDispatcher)
             try {
-                val job =
-                    launch(Dispatchers.Default) {
-                        defaultPostHogTransport("http://127.0.0.1:${server.localPort}/batch/", byteArrayOf(1, 2, 3))
-                        returned.countDown()
-                    }
-                assertTrue(accepted.await(5, TimeUnit.SECONDS))
-                withTimeout(5_000) { job.cancelAndJoin() }
+                uiScope.launch {
+                    uiBlocked.countDown()
+                    releaseUi.await(5, TimeUnit.SECONDS)
+                }
+                assertTrue(uiBlocked.await(5, TimeUnit.SECONDS))
+                val transportThread = AtomicReference("")
+                val ioClient =
+                    client(dir, on, { _, _ ->
+                        transportThread.set(Thread.currentThread().name)
+                        true
+                    }, scope = uiScope)
+                ioClient.recordInteraction("story_page_scroll", 1.0)
+                runBlocking { withTimeout(5_000) { ioClient.flushAsync().join() } }
+                assertFalse(transportThread.get().contains("fake-ui"))
+                releaseUi.countDown()
+                val started = CountDownLatch(1)
+                val cancelledClient =
+                    client(dir, on, { _, _ ->
+                        started.countDown()
+                        awaitCancellation()
+                    }, scope = uiScope)
+                cancelledClient.recordInteraction("story_page_scroll", 2.0)
+                val job = cancelledClient.flushAsync()
+                assertTrue(started.await(5, TimeUnit.SECONDS))
+                uiScope.cancel()
+                runBlocking { withTimeout(5_000) { job.join() } }
                 assertTrue(job.isCancelled)
-                assertTrue(closed.await(5, TimeUnit.SECONDS))
-                assertEquals(1L, returned.count)
             } finally {
-                runCatching { socketRef.get()?.close() }
-                runCatching { server.close() }
-                runCatching { withTimeout(5_000) { peer.join() } }
+                releaseUi.countDown()
+                uiScope.cancel()
+                uiDispatcher.close()
             }
         }
 }
