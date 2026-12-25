@@ -15,6 +15,7 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -24,7 +25,6 @@ class InteractionProfilingWiringTest {
     fun reset() {
         InteractionProfiling.enabled = false
         InteractionProfiling.onInteraction = null
-        InteractionProfiling.onSample = null
     }
 
     @Test
@@ -33,6 +33,7 @@ class InteractionProfilingWiringTest {
         monitor.setEnabled(true)
         assertTrue(InteractionProfiling.enabled)
         monitor.recordInteraction(InteractionSample("x", 12.5, itemCount = 4))
+        monitor.flushInteractions()
         val before = monitor.state.value
         assertEquals(1, before.interactionSamples.size)
         assertEquals(1, before.interactionSummaries.getValue("x").count)
@@ -41,6 +42,7 @@ class InteractionProfilingWiringTest {
         monitor.setEnabled(false)
         assertFalse(InteractionProfiling.enabled)
         monitor.recordInteraction(InteractionSample("x", 250.0, itemCount = 4))
+        monitor.flushInteractions()
         val stopped = monitor.state.value
         assertEquals(before.interactionSamples, stopped.interactionSamples)
         assertEquals(before.interactionSummaries, stopped.interactionSummaries)
@@ -50,28 +52,45 @@ class InteractionProfilingWiringTest {
         listOf(32.9, 33.0, 49.9, 50.0, 99.9, 100.0, 249.9, 250.0).forEach {
             monitor.recordInteraction(InteractionSample("x", it, itemCount = 4))
         }
+        monitor.flushInteractions()
         val s =
             monitor.state.value.interactionSummaries
                 .getValue("x")
         assertEquals(listOf(8, 7, 5, 3, 1, 250.0, 250.0), listOf(s.count, s.jank33, s.jank50, s.jank100, s.jank250, s.maxMs, s.p95Ms))
-        repeat(200) { monitor.recordInteraction(InteractionSample("x", 1.0)) }
+        // Pending buffer itself is bounded even before flushing.
+        repeat(250) { monitor.recordInteraction(InteractionSample("x", it.toDouble())) }
+        monitor.flushInteractions()
         assertEquals(200, monitor.state.value.interactionSamples.size)
+        assertEquals(
+            50.0,
+            monitor.state.value.interactionSamples
+                .first()
+                .durationMs,
+        )
+        assertEquals(
+            249.0,
+            monitor.state.value.interactionSamples
+                .last()
+                .durationMs,
+        )
         monitor.setEnabled(false)
         assertFalse(InteractionProfiling.enabled)
     }
 
     @Test
-    fun `registerPerformanceMonitor wires interactions, drops a superseded run, and cleanup disconnects them`() {
+    fun `registerPerformanceMonitor wires onInteraction, stops delivery when cleared, and cleanup disconnects it`() {
         val monitor = PerformanceMonitor()
         val cleanups = mutableListOf<() -> Unit>()
         monitor.setEnabled(true)
         registerPerformanceMonitor(monitor, cleanups)
+        assertNotNull(InteractionProfiling.onInteraction)
 
         // A measurement spanning a Stop/restart belongs to neither run and must not reach the monitor.
         InteractionProfiling.measure("group_hud_recompose", itemCount = 2) {
             monitor.setEnabled(false)
             monitor.setEnabled(true)
         }
+        monitor.flushInteractions()
         assertTrue(
             monitor.state.value.interactionSamples
                 .isEmpty(),
@@ -79,6 +98,7 @@ class InteractionProfilingWiringTest {
         )
 
         InteractionProfiling.measure("group_hud_recompose", itemCount = 2) {}
+        monitor.flushInteractions()
         val sample =
             monitor.state.value.interactionSamples
                 .single()
@@ -86,11 +106,20 @@ class InteractionProfilingWiringTest {
         assertTrue(sample.durationMs >= 0.0)
         assertEquals(2, sample.itemCount)
 
+        // Clearing the hook stops delivery while profiling stays enabled.
+        val installed = InteractionProfiling.onInteraction!!
+        InteractionProfiling.onInteraction = null
+        assertTrue(InteractionProfiling.enabled)
+        InteractionProfiling.measure("group_hud_recompose", itemCount = 2) {}
+        monitor.flushInteractions()
+        assertEquals(1, monitor.state.value.interactionSamples.size, "clearing onInteraction must stop delivery")
+
+        InteractionProfiling.onInteraction = installed
         cleanups.forEach { it() }
         assertNull(InteractionProfiling.onInteraction)
-        assertNull(InteractionProfiling.onSample)
         assertFalse(InteractionProfiling.enabled)
         InteractionProfiling.measure("group_hud_recompose", itemCount = 2) {}
+        monitor.flushInteractions()
         assertEquals(1, monitor.state.value.interactionSamples.size, "a measurement was recorded after cleanup")
     }
 
@@ -101,16 +130,16 @@ class InteractionProfilingWiringTest {
         monitor.setEnabled(true)
         registerPerformanceMonitor(monitor, cleanups)
 
-        val installedSample = InteractionProfiling.onSample!!
+        val installed = InteractionProfiling.onInteraction!!
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val pauseNext = AtomicBoolean(true)
-        InteractionProfiling.onSample = { sample, runId ->
+        InteractionProfiling.onInteraction = { sample ->
             if (pauseNext.compareAndSet(true, false)) {
                 entered.countDown()
                 assertTrue(release.await(5, TimeUnit.SECONDS), "delivery was never released")
             }
-            installedSample(sample, runId)
+            installed(sample)
         }
 
         val worker =
@@ -123,6 +152,7 @@ class InteractionProfilingWiringTest {
             monitor.setEnabled(true)
             release.countDown()
             worker.join(5_000)
+            monitor.flushInteractions()
 
             assertTrue(
                 monitor.state.value.interactionSamples
@@ -135,6 +165,7 @@ class InteractionProfilingWiringTest {
             )
 
             InteractionProfiling.measure("story_page_scroll", itemCount = 12) {}
+            monitor.flushInteractions()
             assertEquals(1, monitor.state.value.interactionSamples.size)
             assertEquals(
                 1,
@@ -145,6 +176,67 @@ class InteractionProfilingWiringTest {
         } finally {
             release.countDown()
             worker.join(5_000)
+            cleanups.forEach { it() }
+        }
+    }
+
+    @Test
+    fun `interaction callback does not wait on monitor lock or compute summaries on UI path`() {
+        val gateArmed = AtomicBoolean(false)
+        val enteredMonitorLock = CountDownLatch(1)
+        val releaseMonitorLock = CountDownLatch(1)
+        val monitor =
+            PerformanceMonitor(
+                initialEnabled = true,
+                gcReader = {
+                    if (gateArmed.compareAndSet(true, false)) {
+                        enteredMonitorLock.countDown()
+                        assertTrue(releaseMonitorLock.await(5, TimeUnit.SECONDS), "monitor lock was never released")
+                    }
+                    GcTotals(0, 0)
+                },
+            )
+        val cleanups = mutableListOf<() -> Unit>()
+        registerPerformanceMonitor(monitor, cleanups)
+
+        gateArmed.set(true)
+        val sampler =
+            thread {
+                monitor.sample(1, 1, 1)
+            }
+        try {
+            assertTrue(enteredMonitorLock.await(5, TimeUnit.SECONDS), "sampler never acquired monitor lock")
+            // Must return immediately without waiting on the monitor lock held by the sampler.
+            InteractionProfiling.measure("story_page_scroll", itemCount = 7) {}
+            // Summaries are computed outside the interaction callback, not eagerly on record.
+            assertTrue(
+                monitor.state.value.interactionSamples
+                    .isEmpty(),
+            )
+            assertTrue(
+                monitor.state.value.interactionSummaries
+                    .isEmpty(),
+            )
+
+            releaseMonitorLock.countDown()
+            sampler.join(5_000)
+
+            assertEquals(1, monitor.state.value.interactionSamples.size)
+            assertEquals(
+                7,
+                monitor.state.value.interactionSamples
+                    .single()
+                    .itemCount,
+            )
+            assertEquals(
+                1,
+                monitor.state.value.interactionSummaries
+                    .getValue("story_page_scroll")
+                    .count,
+            )
+        } finally {
+            releaseMonitorLock.countDown()
+            sampler.join(5_000)
             cleanups.forEach { it() }
         }
     }

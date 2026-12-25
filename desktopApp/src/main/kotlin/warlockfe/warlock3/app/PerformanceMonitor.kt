@@ -124,6 +124,11 @@ internal class PerformanceMonitor(
     private val feedStallEvents = ArrayDeque<FeedStallEvent>()
     private val frameStallEvents = ArrayDeque<FrameStallEvent>()
     private val sampleHistory = ArrayDeque<PerformanceSample>()
+
+    // Protects only the lightweight UI interaction buffer so recordInteraction never waits on [lock].
+    // Lock order when both are taken: always [lock] -> [interactionLock].
+    private val interactionLock = Any()
+    private val pendingInteractions = ArrayDeque<InteractionSample>()
     private val interactionHistory = ArrayDeque<InteractionSample>()
     private val interactionDurations = mutableMapOf<String, ArrayDeque<Double>>()
     private val interactionSummaries = mutableMapOf<String, InteractionSummary>()
@@ -133,7 +138,9 @@ internal class PerformanceMonitor(
     // The CSV sampler owns gcBaseline; manual samples use their own interval.
     private var gcBaseline: GcTotals? = null
     private var manualGcBaseline: GcTotals? = null
+    private var interactionEnabled: Boolean = initialEnabled
     private var interactionRunId: Long = 0L
+    private var interactionHookAttached: Boolean = false
 
     init {
         StreamProfiling.enabled = initialEnabled
@@ -147,14 +154,27 @@ internal class PerformanceMonitor(
 
     fun setEnabled(enabled: Boolean) {
         synchronized(lock) {
-            StreamProfiling.enabled = enabled
-            FeedProfiling.enabled = enabled
-            InteractionProfiling.enabled = enabled
-            interactionRunId = InteractionProfiling.currentRun()
+            val drained =
+                synchronized(interactionLock) {
+                    StreamProfiling.enabled = enabled
+                    FeedProfiling.enabled = enabled
+                    InteractionProfiling.enabled = enabled
+                    interactionEnabled = enabled
+                    interactionRunId = InteractionProfiling.currentRun()
+                    if (interactionHookAttached && InteractionProfiling.onInteraction != null) {
+                        InteractionProfiling.onInteraction = interactionHookFor(interactionRunId)
+                    }
+                    if (!enabled) drainPendingInteractionsLocked() else null
+                }
             // Take the run from the profiler itself; every transition starts a new one, so a sampler
             // or writer left behind by the old run can no longer publish into it.
             val runId = StreamProfiling.currentSession().runId
-            val current = _state.value
+            val current =
+                if (drained != null) {
+                    applyDrainedInteractionsLocked(drained, _state.value)
+                } else {
+                    _state.value
+                }
             if (current.enabled != enabled) {
                 if (enabled) {
                     // Baseline now, not the process's whole GC history.
@@ -167,9 +187,31 @@ internal class PerformanceMonitor(
             } else if (current.runId != runId) {
                 telemetry.runStarted(runId)
                 _state.value = current.copy(runId = runId)
+            } else if (drained != null) {
+                _state.value = current
             }
         }
     }
+
+    fun attachInteractionHook() {
+        synchronized(lock) {
+            synchronized(interactionLock) {
+                interactionHookAttached = true
+                InteractionProfiling.onInteraction = interactionHookFor(interactionRunId)
+            }
+        }
+    }
+
+    fun detachInteractionHook() {
+        synchronized(lock) {
+            synchronized(interactionLock) {
+                interactionHookAttached = false
+                InteractionProfiling.onInteraction = null
+            }
+        }
+    }
+
+    private fun interactionHookFor(runId: Long): (InteractionSample) -> Unit = { sample -> recordInteraction(sample, runId) }
 
     fun recordFrameNanos(
         deltaNanos: Long,
@@ -257,17 +299,46 @@ internal class PerformanceMonitor(
         sample: InteractionSample,
         runId: Long = InteractionProfiling.currentRun(),
     ) {
-        synchronized(lock) {
-            val state = _state.value
-            if (!state.enabled || runId != interactionRunId || runId != InteractionProfiling.currentRun()) return
-            interactionHistory.addLast(sample)
-            while (interactionHistory.size > MAX_INTERACTIONS) interactionHistory.removeFirst()
-            val durations = interactionDurations.getOrPut(sample.name) { ArrayDeque() }
-            durations.addLast(sample.durationMs)
-            while (durations.size > MAX_INTERACTIONS) durations.removeFirst()
-            interactionSummaries[sample.name] = summarizeInteraction(sample.name, durations)
-            _state.value = state.copy(interactionSamples = interactionHistory.toList(), interactionSummaries = interactionSummaries.toMap())
+        synchronized(interactionLock) {
+            if (!interactionEnabled || runId != interactionRunId) return
+            if (pendingInteractions.size >= MAX_INTERACTIONS) pendingInteractions.removeFirst()
+            pendingInteractions.addLast(sample)
         }
+    }
+
+    fun flushInteractions() {
+        synchronized(lock) {
+            val drained = drainPendingInteractionsLocked() ?: return
+            _state.value = applyDrainedInteractionsLocked(drained, _state.value)
+        }
+    }
+
+    private fun drainPendingInteractionsLocked(): List<InteractionSample>? =
+        synchronized(interactionLock) {
+            if (pendingInteractions.isEmpty()) return null
+            pendingInteractions.toList().also { pendingInteractions.clear() }
+        }
+
+    private fun applyDrainedInteractionsLocked(
+        drained: List<InteractionSample>,
+        state: PerformanceUiState,
+    ): PerformanceUiState {
+        val dirtyNames = HashSet<String>()
+        for (sample in drained) {
+            if (interactionHistory.size >= MAX_INTERACTIONS) interactionHistory.removeFirst()
+            interactionHistory.addLast(sample)
+            val durations = interactionDurations.getOrPut(sample.name) { ArrayDeque() }
+            if (durations.size >= MAX_INTERACTIONS) durations.removeFirst()
+            durations.addLast(sample.durationMs)
+            dirtyNames.add(sample.name)
+        }
+        for (name in dirtyNames) {
+            interactionSummaries[name] = summarizeInteraction(name, interactionDurations.getValue(name))
+        }
+        return state.copy(
+            interactionSamples = interactionHistory.toList(),
+            interactionSummaries = interactionSummaries.toMap(),
+        )
     }
 
     // Only the CSV sampler advances [gcBaseline]; a manual sample advances its own interval, so it
@@ -318,13 +389,18 @@ internal class PerformanceMonitor(
                 )
             sampleHistory.addLast(sample)
             while (sampleHistory.size > MAX_SAMPLES) sampleHistory.removeFirst()
-            _state.value = current.copy(samples = sampleHistory.toList())
+            val drained = drainPendingInteractionsLocked()
+            val nextState = current.copy(samples = sampleHistory.toList())
+            _state.value = if (drained != null) applyDrainedInteractionsLocked(drained, nextState) else nextState
             return sample
         }
     }
 
     fun reset() {
         synchronized(lock) {
+            synchronized(interactionLock) {
+                pendingInteractions.clear()
+            }
             frames.clear()
             reports.clear()
             stallEvents.clear()

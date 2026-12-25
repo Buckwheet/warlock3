@@ -4,7 +4,6 @@ import co.touchlab.kermit.Logger
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.ui.window.StreamProfiling
 import warlockfe.warlock3.wrayth.network.FeedProfiling
 import java.io.File
@@ -22,14 +21,14 @@ internal fun registerPerformanceMonitor(
     StreamProfiling.onStall = monitor::recordStall
     FeedProfiling.onReport = monitor::recordFeedReport
     FeedProfiling.onStall = monitor::recordFeedStall
-    InteractionProfiling.onSample = monitor::recordInteraction
+    monitor.attachInteractionHook()
     cleanups += {
         monitor.setEnabled(false)
         StreamProfiling.onReport = null
         StreamProfiling.onStall = null
         FeedProfiling.onReport = null
         FeedProfiling.onStall = null
-        InteractionProfiling.onSample = null
+        monitor.detachInteractionHook()
     }
 }
 

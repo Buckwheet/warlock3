@@ -16,7 +16,6 @@ class InteractionProfilingTest {
     fun reset() {
         InteractionProfiling.enabled = false
         InteractionProfiling.onInteraction = null
-        InteractionProfiling.onSample = null
     }
 
     @Test
@@ -31,6 +30,12 @@ class InteractionProfilingTest {
         assertEquals("story_page_scroll", sample.name)
         assertTrue(sample.durationMs >= 0.0)
         assertEquals(42, sample.itemCount)
+
+        // Clearing the hook stops delivery even while profiling stays enabled.
+        InteractionProfiling.onInteraction = null
+        assertEquals(9, InteractionProfiling.measure("story_page_scroll", itemCount = 5) { 9 })
+        assertTrue(InteractionProfiling.enabled)
+        assertEquals(1, samples.size)
     }
 
     @Test
