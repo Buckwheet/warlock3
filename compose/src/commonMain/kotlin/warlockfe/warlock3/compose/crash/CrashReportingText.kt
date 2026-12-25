@@ -2,7 +2,7 @@ package warlockfe.warlock3.compose.crash
 
 /**
  * What the user is told about crash reporting, shared by the desktop and mobile UIs so the promise
- * reads the same everywhere. If what is sent changes (see SentryCrashReporter.kt and iOSApp.swift),
+ * reads the same everywhere. If what the SDK collects changes (see SentryCrashReporter.kt and iOSApp.swift),
  * this has to change with it.
  */
 object CrashReportingText {

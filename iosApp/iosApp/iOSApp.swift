@@ -17,13 +17,10 @@ struct iOSApp: App {
     }
 }
 
-/// Crash reporting on iOS. Disabled for now: the old upstream Sentry DSN was removed so iOS builds
-/// never send crash reports to the previous developer, and PostHog iOS crash reporting is future
-/// work. `start` and `stop` are safe no-ops so Kotlin's CrashReporting wiring keeps working.
+/// Crash reporting on iOS is disabled for now: the upstream Sentry DSN was removed so no reports
+/// reach the previous developer. PostHog iOS crash reporting is future work; both calls are no-ops.
 class CocoaCrashReporter: NSObject, CrashReporter {
-    func start(onReport: @escaping (String, String) -> Void) {
-        // PostHog iOS crash reporting is future work; nothing is sent.
-    }
+    func start(onReport: @escaping (String, String) -> Void) {}
 
     func stop() {}
 }
