@@ -1,11 +1,13 @@
 package warlockfe.warlock3.app
 
 import dev.nucleusframework.core.runtime.NucleusApp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -23,6 +25,7 @@ import java.net.http.HttpResponse
 import java.time.Duration
 import java.util.UUID
 import java.util.zip.GZIPOutputStream
+import kotlin.coroutines.resume
 
 internal const val POSTHOG_HOST = "https://us.i.posthog.com"
 internal const val POSTHOG_API_KEY = "phc_snMgoDEM3dEDGLNwVw3yACAxjq5kNBcTr5SUSJXGWGS9"
@@ -32,13 +35,13 @@ private val postHogHttpClient: HttpClient by lazy {
     HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build()
 }
 
-private suspend fun defaultPostHogTransport(
+internal suspend fun defaultPostHogTransport(
     url: String,
     gzippedBody: ByteArray,
 ): Boolean =
     withContext(Dispatchers.IO) {
-        runCatching {
-            val request =
+        val request =
+            try {
                 HttpRequest
                     .newBuilder(URI.create(url))
                     .timeout(Duration.ofSeconds(15))
@@ -46,8 +49,19 @@ private suspend fun defaultPostHogTransport(
                     .header("Content-Encoding", "gzip")
                     .POST(HttpRequest.BodyPublishers.ofByteArray(gzippedBody))
                     .build()
-            postHogHttpClient.send(request, HttpResponse.BodyHandlers.discarding()).statusCode() in 200..299
-        }.getOrDefault(false)
+            } catch (_: Exception) {
+                return@withContext false
+            }
+        suspendCancellableCoroutine { continuation ->
+            val future = postHogHttpClient.sendAsync(request, HttpResponse.BodyHandlers.discarding())
+            continuation.invokeOnCancellation { future.cancel(true) }
+            future.whenComplete { response, error ->
+                if (continuation.isActive) {
+                    val ok = error == null && runCatching { response.statusCode() in 200..299 }.getOrDefault(false)
+                    continuation.resume(ok)
+                }
+            }
+        }
     }
 
 private fun defaultAppRelease(): String = runCatching { NucleusApp.version }.getOrNull()?.takeIf { it.isNotBlank() } ?: "0.0.0-dev"
@@ -149,10 +163,25 @@ class PostHogTelemetryClient(
             put("batch", JsonArray(events))
         }
 
-    private fun scheduleFlush(force: Boolean): Job = scope.launch { runCatching { flushOnce(force) } }
+    private fun scheduleFlush(force: Boolean): Job =
+        scope.launch {
+            try {
+                flushOnce(force)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // A flush never propagates failures to callers.
+            }
+        }
 
     private suspend fun flushOnce(force: Boolean) {
         uploadMutex.withLock {
+            val endpoint = "${host.trimEnd('/')}/batch/"
+            if (!isHttpsEndpoint(endpoint)) {
+                val hasPending = synchronized(lock) { pending.isNotEmpty() }
+                if (hasPending) recordFailure()
+                return@withLock
+            }
             val events =
                 synchronized(lock) {
                     if (pending.isEmpty()) return@withLock
@@ -160,9 +189,23 @@ class PostHogTelemetryClient(
                     pending.toList().also { pending.clear() }
                 }
             val payload = batchPayload(events).toString()
-            runCatching { ringBuffer.save("posthog-${System.currentTimeMillis()}", payload) }
+            val localCopy = batchPayload(events.map { JsonObject(it - "distinct_id") }).toString()
+            try {
+                ringBuffer.save("posthog-${System.currentTimeMillis()}", localCopy)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // The local copy is best-effort; upload still proceeds.
+            }
             val gzipped = gzip(payload)
-            val uploaded = runCatching { transport("${host.trimEnd('/')}/batch/", gzipped) }.getOrDefault(false)
+            val uploaded =
+                try {
+                    transport(endpoint, gzipped)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    false
+                }
             if (uploaded) {
                 synchronized(lock) {
                     consecutiveFailures = 0
@@ -173,6 +216,12 @@ class PostHogTelemetryClient(
             }
         }
     }
+
+    private fun isHttpsEndpoint(endpoint: String): Boolean =
+        runCatching {
+            val uri = URI(endpoint)
+            uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()
+        }.getOrDefault(false)
 
     private fun gzip(text: String): ByteArray =
         ByteArrayOutputStream().also { out -> GZIPOutputStream(out).use { it.write(text.toByteArray(Charsets.UTF_8)) } }.toByteArray()

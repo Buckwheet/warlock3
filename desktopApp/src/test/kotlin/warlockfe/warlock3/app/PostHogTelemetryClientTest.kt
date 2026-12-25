@@ -1,8 +1,12 @@
 package warlockfe.warlock3.app
 
+import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -14,8 +18,13 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.GZIPInputStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -140,8 +149,16 @@ class PostHogTelemetryClientTest {
             flush(c)
             assertEquals("https://example.test/batch/", sent.single().first)
             val decoded = gzipText(sent.single().second)
-            assertEquals(decoded, buffer.read(buffer.list().single()))
-            assertEquals("phc_test", payload(decoded).str("api_key"))
+            val uploaded = payload(decoded)
+            val uploadId = uploaded.events().single().str("distinct_id")
+            assertTrue(runCatching { UUID.fromString(uploadId) }.isSuccess)
+            val storedText = buffer.read(buffer.list().single())
+            assertFalse(storedText.contains(uploadId))
+            val stored = payload(storedText)
+            assertEquals(uploaded.str("api_key"), stored.str("api_key"))
+            assertEquals(uploaded.events().map { it - "distinct_id" }, stored.events())
+            assertTrue(stored.events().all { !it.containsKey("distinct_id") })
+            assertEquals("phc_test", uploaded.str("api_key"))
             assertEquals(emptyList(), payload(c.previewNextPayload()).events())
             fail = true
             c.recordInteraction("story_page_scroll", 5.0)
@@ -159,5 +176,69 @@ class PostHogTelemetryClientTest {
             flush(falseClient)
             assertEquals(emptyList(), payload(falseClient.previewNextPayload()).events())
             assertEquals(1, TelemetryBatchRingBuffer(File(dir, "false")).list().size)
+        }
+
+    @Test
+    fun `an http endpoint never reaches the transport`() =
+        withDir { dir ->
+            var called = false
+            val transport: suspend (String, ByteArray) -> Boolean = { _, _ ->
+                called = true
+                true
+            }
+            val buffer = TelemetryBatchRingBuffer(dir)
+            val c =
+                client(
+                    dir,
+                    { TelemetryPreferences(interactionTiming = true) },
+                    transport,
+                    host = "http://insecure.example.test",
+                    buffer = buffer,
+                )
+            c.recordInteraction("story_page_scroll", 4.0)
+            flush(c)
+            assertFalse(called)
+            assertEquals(emptyList(), buffer.list())
+            assertEquals(1, payload(c.previewNextPayload()).events().size)
+        }
+
+    @Test
+    fun `cancelling the default transport releases while the peer withholds its response`() =
+        runBlocking {
+            val requestSeen = CountDownLatch(1)
+            val releasePeer = CountDownLatch(1)
+            val returned = AtomicBoolean(false)
+            val executor =
+                Executors.newCachedThreadPool { runnable ->
+                    Thread(runnable, "posthog-withholding-server").apply { isDaemon = true }
+                }
+            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            server.executor = executor
+            server.createContext("/batch/") { exchange ->
+                requestSeen.countDown()
+                releasePeer.await(10, TimeUnit.SECONDS)
+                exchange.sendResponseHeaders(200, -1)
+                exchange.close()
+            }
+            server.start()
+            try {
+                val job =
+                    launch(Dispatchers.Default) {
+                        defaultPostHogTransport(
+                            "http://127.0.0.1:${server.address.port}/batch/",
+                            byteArrayOf(1, 2, 3),
+                        )
+                        returned.set(true)
+                    }
+                assertTrue(requestSeen.await(5, TimeUnit.SECONDS))
+                withTimeout(5_000) { job.cancelAndJoin() }
+                assertTrue(job.isCancelled)
+                assertFalse(returned.get())
+                assertEquals(1L, releasePeer.count)
+            } finally {
+                releasePeer.countDown()
+                server.stop(0)
+                executor.shutdownNow()
+            }
         }
 }
