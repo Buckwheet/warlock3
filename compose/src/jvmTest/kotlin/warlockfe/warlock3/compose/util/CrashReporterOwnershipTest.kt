@@ -2,125 +2,116 @@ package warlockfe.warlock3.compose.util
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
+import java.io.FileInputStream
 import java.net.ServerSocket
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeUnit.SECONDS
 import java.util.zip.GZIPInputStream
+import kotlin.concurrent.thread
 import kotlin.test.AfterTest
-import kotlin.test.BeforeTest
 import kotlin.test.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class CrashReporterOwnershipTest {
-    private var original: Thread.UncaughtExceptionHandler? = null
+    private val original = Thread.getDefaultUncaughtExceptionHandler()
 
-    @BeforeTest fun saveHandler() {
-        original = Thread.getDefaultUncaughtExceptionHandler()
-    }
+    @AfterTest fun restoreHandler() = Thread.setDefaultUncaughtExceptionHandler(original)
 
-    @AfterTest fun restoreHandler() {
-        Thread.setDefaultUncaughtExceptionHandler(original)
-    }
+    private fun gunzip(bytes: ByteArray) = GZIPInputStream(bytes.inputStream()).bufferedReader().use { it.readText() }
 
     @Test
     fun reportsAnAnonymousExceptionEventToPostHog() {
-        var upload: Triple<String, ByteArray, Thread>? = null
-        var report: Pair<String, String>? = null
-        val order = mutableListOf<String>()
+        val prevDone = CountDownLatch(1)
+        val sentinel = Thread.UncaughtExceptionHandler { _, _ -> prevDone.countDown() }.also(Thread::setDefaultUncaughtExceptionHandler)
+        var got: Pair<ByteArray, Thread>? = null
+        var (id, json) = "" to ""
         val reporter =
-            SentryCrashReporter("desktop", "3.2.0", isRelease = true) { u, b ->
-                order += "upload"
-                upload = Triple(u, b, Thread.currentThread())
+            SentryCrashReporter("desktop", "3.2.0", true) { u, b ->
+                assertTrue(u == POSTHOG_CRASH_ENDPOINT && json.isNotEmpty())
+                got = b to Thread.currentThread()
                 true
             }
-        val message = "cannot read private/秘密.txt or \"/Users/a/Private Folder/secret.txt\" or C:\\Users\\a\\secret.txt " + "x".repeat(700)
-        reporter.report(IllegalStateException(message)) { id, json ->
-            order += "report"
-            report = id to json
+        reporter.start { eid, j ->
+            id = eid
+            json = j
         }
-        val (url, body, uploadThread) = checkNotNull(upload)
-        val (_, json) = checkNotNull(report)
-        assertEquals("https://us.i.posthog.com/batch/", url)
-        assertEquals(listOf("report", "upload"), order)
-        assertTrue(uploadThread !== Thread.currentThread(), "upload must run off the crashing thread")
-        val uploaded = GZIPInputStream(body.inputStream()).bufferedReader().use { it.readText() }
+        val msg = "cannot read \"/Users/a/Private Folder/secret.txt\" and 'C:\\Users\\a\\My Docs\\秘密.txt' " + "x".repeat(700)
+        val crashing = thread { throw IllegalStateException(msg) }.apply { join(5_000) }
+        assertTrue(prevDone.await(5, SECONDS))
+        reporter.stop()
+        assertSame(sentinel, Thread.getDefaultUncaughtExceptionHandler())
+        val (body, uploadThread) = checkNotNull(got)
+        assertTrue(uploadThread !== crashing && json == gunzip(body))
         val payload = Json.parseToJsonElement(json).jsonObject
-        assertEquals(POSTHOG_CRASH_API_KEY, payload.getValue("api_key").jsonPrimitive.content)
-        val event = (payload.getValue("batch") as JsonArray).single().jsonObject
-        assertEquals("\$exception", event.getValue("event").jsonPrimitive.content)
-        UUID.fromString(event.getValue("distinct_id").jsonPrimitive.content)
+        val event = (payload["batch"] as JsonArray).single().jsonObject
         val props = event.getValue("properties").jsonObject
-        assertEquals("false", props.getValue("\$process_person_profile").jsonPrimitive.content)
-        assertEquals("true", props.getValue("\$geoip_disable").jsonPrimitive.content)
-        assertEquals("desktop@3.2.0", props.getValue("app_release").jsonPrimitive.content)
-        assertEquals("java.lang.IllegalStateException", props.getValue("\$exception_type").jsonPrimitive.content)
-        val scrubbed = props.getValue("\$exception_message").jsonPrimitive.content
-        assertTrue(scrubbed.length == 500 && scrubbed.startsWith("cannot read <path> or <path> or <path>"), scrubbed)
-        val secrets = listOf("秘密", "private/", "secret.txt", "Private Folder", "/Users/a", "C:\\Users\\a")
-        for (secret in secrets) assertFalse(json.contains(secret) || uploaded.contains(secret), "$secret leaked")
-        val trace = props.getValue("\$exception_stack_trace").jsonPrimitive.content
-        val frames = trace.lines()
-        assertTrue(frames.size in 1..30 && frames.first().matches(Regex("""[\w.$]+\.\w+\([\w.$-]+:\d+\)""")), frames.first())
+        listOf(id, event["distinct_id"]!!.jsonPrimitive.content).forEach(UUID::fromString)
+        val scrubbed = props["\$exception_message"]!!.jsonPrimitive.content
+        val trace = props["\$exception_stack_trace"]!!.jsonPrimitive.content.lines()
+        assertTrue(
+            payload["api_key"]!!.jsonPrimitive.content == POSTHOG_CRASH_API_KEY &&
+                event["event"]!!.jsonPrimitive.content == "\$exception" &&
+                props["app_release"]!!.jsonPrimitive.content == "desktop@3.2.0" &&
+                props["\$exception_type"]!!.jsonPrimitive.content == "java.lang.IllegalStateException" &&
+                props["\$process_person_profile"] == JsonPrimitive(false) && props["\$geoip_disable"] == JsonPrimitive(true) &&
+                scrubbed.length == 500 && scrubbed.startsWith("cannot read <path> and <path> ") &&
+                trace.size in 1..30 && trace.first().matches(Regex("""[\w.$]+\.[\w$]+\([\w.$-]+:\d+\)""")),
+        )
+        val realErr = runCatching { FileInputStream("/Users/alice/Private Client Folder/secret notes.txt") }.exceptionOrNull()!!
+        val secrets = "alice,Client,Folder,notes.txt,秘密,My Docs,secret.txt,Private,private/,/Users/a,C:\\Users\\a".split(',')
+        for (err in listOf(null, realErr, IllegalStateException("open private/秘密.txt"))) {
+            if (err != null) reporter.report(err) { _, j -> json = j }
+            assertTrue(secrets.none { it in json || it in gunzip(checkNotNull(got).first) })
+        }
     }
 
     @Test
     fun stalledUploadIsCancelledAtTheDeadlineAndReleasesWorkerAndSocket() {
-        ServerSocket(0).use { server ->
-            val closed = CountDownLatch(1)
-            val acceptor =
-                Thread {
-                    runCatching {
-                        server.accept().use { socket ->
-                            socket.getInputStream().readAllBytes()
+        for (scheme in listOf("http", "https")) {
+            ServerSocket(0).use { server ->
+                val (rx, closed) = CountDownLatch(1) to CountDownLatch(1)
+                thread(isDaemon = true) {
+                    try {
+                        server.accept().use { s ->
+                            while (s.getInputStream().read() >= 0) rx.countDown()
                             closed.countDown()
                         }
+                    } catch (_: Throwable) {
                     }
                 }
-            acceptor.isDaemon = true
-            acceptor.start()
-            var upload: Pair<Thread, Boolean>? = null
-            val reporter =
-                SentryCrashReporter("desktop", "3.2.0", isRelease = true) { _, body ->
-                    upload = Thread.currentThread() to postToPostHog("http://127.0.0.1:${server.localPort}/batch/", body)
-                    true
-                }
-            val startedAt = System.nanoTime()
-            reporter.report(IllegalStateException("stalled upload")) { _, _ -> }
-            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
-            val (worker, result) = checkNotNull(upload)
-            assertEquals(false, result)
-            assertFalse(worker.isAlive, "upload worker still running after the deadline")
-            assertTrue(elapsedMs in 3_500..8_000, "report returned after ${elapsedMs}ms")
-            assertTrue(closed.await(5, TimeUnit.SECONDS), "connection was not released at the deadline")
+                var upload: Pair<Thread, Boolean>? = null
+                val url = "$scheme://127.0.0.1:${server.localPort}/batch/"
+                val reporter =
+                    SentryCrashReporter("desktop", "3.2.0", true) { _, b ->
+                        upload = Thread.currentThread() to postToPostHog(url, b)
+                        true
+                    }
+                val startNs = System.nanoTime()
+                reporter.report(IllegalStateException("stalled $scheme")) { _, _ -> }
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                val (worker, result) = checkNotNull(upload)
+                assertTrue(rx.await(2, SECONDS) && !result && !worker.isAlive && elapsedMs in 3_500..5_000 && closed.await(2, SECONDS))
+            }
         }
     }
 
     @Test
     fun negativeControls() {
-        val source = "src/commonJvmAndroidMain/kotlin/warlockfe/warlock3/compose/util/SentryCrashReporter.kt"
-        val sources = listOf(source, "../iosApp/iosApp/iOSApp.swift").map { File(it).readText() }
-        assertFalse(sources.any { it.contains("o4508437273378816.ingest.us.sentry.io") })
-        assertFalse(sources.any { it.contains("io.sentry") || it.contains("SentrySDK") || it.contains("phx_") })
+        val src = "src/commonJvmAndroidMain/kotlin/warlockfe/warlock3/compose/util/SentryCrashReporter.kt"
+        val text = File(src).readText() + File("../iosApp/iosApp/iOSApp.swift").readText()
+        assertTrue(listOf("o4508437273378816.ingest.us.sentry.io", "io.sentry", "SentrySDK", "phx_").none { it in text })
         val handled = CountDownLatch(1)
-        val sentinel = Thread.UncaughtExceptionHandler { _, _ -> handled.countDown() }
-        Thread.setDefaultUncaughtExceptionHandler(sentinel)
+        val sentinel = Thread.UncaughtExceptionHandler { _, _ -> handled.countDown() }.also(Thread::setDefaultUncaughtExceptionHandler)
         var sent = false
-        val reporter =
-            SentryCrashReporter("desktop", "3.2.0", isRelease = false) { _, _ ->
-                sent = true
-                true
-            }
-        reporter.start { _, _ -> sent = true }
+        SentryCrashReporter("desktop", "3.2.0", false) { _, _ -> true.also { sent = true } }.start { _, _ -> sent = true }
         assertSame(sentinel, Thread.getDefaultUncaughtExceptionHandler())
-        Thread { throw IllegalStateException("debug boom") }.start()
-        assertTrue(handled.await(5, TimeUnit.SECONDS))
-        assertFalse(sent)
+        thread { throw IllegalStateException("debug boom") }
+        assertTrue(handled.await(5, SECONDS) && !sent)
     }
 }
