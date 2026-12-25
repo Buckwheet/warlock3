@@ -1,0 +1,28 @@
+name: Perf & Privacy Contract (ci2)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "desktopApp/**"
+      - "compose/**"
+      - ".github/workflows/perf-ci2.yml"
+
+jobs:
+  perf-test:
+    runs-on: [self-hosted, Linux, X64, warlock3]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Run desktopApp perfTest
+        run: ./gradlew :desktopApp:perfTest -PiosSkip=true --no-daemon
