@@ -26,6 +26,7 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.GZIPInputStream
 import kotlin.test.Test
@@ -300,6 +301,49 @@ class PostHogTelemetryClientTest {
             val batch = payload(runBlocking { withTimeout(5_000) { captured.await() } }).events()
             assertEquals(listOf(POSTHOG_BUG_REPORT_EVENT), batch.map { it.pr("event").content })
             assertAnonymousBatch(batch)
+        }
+
+    @Test
+    fun `flush honors opt-outs completed while local save is blocked`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(interactionTiming = true, systemProfile = true))
+            val sent = mutableListOf<String>()
+            val pauseNext = AtomicBoolean(false)
+            val savingStarted = AtomicReference(CountDownLatch(1))
+            val releaseSave = AtomicReference(CountDownLatch(1))
+            val pausedDir =
+                object : File(dir.path) {
+                    override fun listFiles(): Array<File>? {
+                        if (pauseNext.compareAndSet(true, false)) {
+                            savingStarted.get().countDown()
+                            assertTrue(releaseSave.get().await(5, TimeUnit.SECONDS))
+                        }
+                        return super.listFiles()
+                    }
+                }
+            val gatedClient =
+                PostHogTelemetryClient(TelemetryBatchRingBuffer(pausedDir), { prefs.get() }, "test", transport = { _, body ->
+                    sent += String(GZIPInputStream(ByteArrayInputStream(body)).readAllBytes())
+                    true
+                })
+
+            fun flushDuringOptOut(nextPrefs: TelemetryPreferences) {
+                savingStarted.set(CountDownLatch(1))
+                releaseSave.set(CountDownLatch(1))
+                pauseNext.set(true)
+                gatedClient.recordInteraction("story_page_scroll", 5.0)
+                val job = gatedClient.flushAsync()
+                assertTrue(savingStarted.get().await(5, TimeUnit.SECONDS))
+                prefs.set(nextPrefs)
+                releaseSave.get().countDown()
+                runBlocking { withTimeout(5_000) { job.join() } }
+            }
+            flushDuringOptOut(prefs.get().copy(systemProfile = false))
+            val strippedProps = payload(sent.single()).props()
+            assertFalse(strippedProps.containsKey("os_name") || strippedProps.containsKey("renderer"))
+            flushDuringOptOut(TelemetryPreferences())
+            assertEquals(1, sent.size)
+            assertEquals(emptyList(), payload(gatedClient.previewNextPayload()).events())
         }
 
     @Test

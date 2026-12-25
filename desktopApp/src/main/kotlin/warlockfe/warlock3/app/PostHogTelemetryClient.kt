@@ -34,8 +34,8 @@ internal const val POSTHOG_HOST = "https://us.i.posthog.com"
 internal const val POSTHOG_API_KEY = "phc_snMgoDEM3dEDGLNwVw3yACAxjq5kNBcTr5SUSJXGWGS9"
 internal const val POSTHOG_BUG_REPORT_EVENT = "bug_report"
 
-// Every event is anonymous and sets $geoip_disable; the PostHog project must also enable
-// Settings -> Project -> "Discard client IP data" (the client cannot stop PostHog receiving its IP).
+// Every event is anonymous and sets $geoip_disable; PostHog still sees the connection IP on upload
+// unless the receiving project enables Settings -> Project -> "Discard client IP data".
 
 private val postHogHttpClient: HttpClient by lazy { HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build() }
 
@@ -185,7 +185,9 @@ class PostHogTelemetryClient(
             if (events.isEmpty()) return@withLock
             runCatching { saveLocal(events) }.onFailure { if (it is CancellationException) throw it }
             if (synchronized(lock) { !force && System.currentTimeMillis() < nextAttemptAtMs }) return@withLock
-            val body = gzip(batchPayload(events).toString())
+            val uploadEvents = applyPreferences(events)
+            if (uploadEvents.isEmpty()) return@withLock
+            val body = gzip(batchPayload(uploadEvents).toString())
             val ok = runCatching { transport(endpoint, body) }.getOrElse { if (it is CancellationException) throw it else false }
             markResult(ok)
         }

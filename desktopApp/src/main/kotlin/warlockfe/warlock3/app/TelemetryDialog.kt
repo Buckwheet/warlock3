@@ -36,19 +36,20 @@ internal class TelemetryServices(
 internal fun TelemetryDialog(
     telemetry: TelemetryServices,
     onCloseRequest: () -> Unit,
+    host: (@Composable (content: @Composable () -> Unit) -> Unit)? = null,
     metricsJson: () -> JsonElement? = { null },
 ) {
     val prefs by telemetry.preferences.preferences.collectAsState()
     val update = telemetry.preferences::update
     val attachDiagnostics = { on: Boolean -> update { it.copy(attachDiagnostics = on) } }
     var preview by remember { mutableStateOf<String?>(null) }
-    var localReports by remember { mutableStateOf(localTelemetryCount(telemetry.batches)) }
+    var localReports by remember { mutableStateOf(runCatching { telemetry.batches.list().size }.getOrDefault(0)) }
     var includeMetrics by remember { mutableStateOf(false) }
     val summary = rememberTextFieldState()
-    WarlockDialog("Telemetry & Bug Reporting", onCloseRequest, 640.dp, 720.dp) {
+    val body: @Composable () -> Unit = {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
             Text(
-                "Automatic telemetry is anonymous (\$process_person_profile: false, ephemeral per-launch session ID). Event payloads never contain your IP address, hostname, character or account names, game text, or file paths, and each event sets \$geoip_disable: true so PostHog skips location enrichment. PostHog receives your connection's IP address when events are uploaded; the project discards client IP data at ingestion so it is not stored. Categories below are off until you opt in.",
+                "Automatic telemetry is anonymous (\$process_person_profile: false, ephemeral per-launch session ID). Event payloads never include your IP address, hostname, character or account names, game text, or file paths, and each event sets \$geoip_disable: true to skip location enrichment (PostHog still receives your connection's IP during HTTPS upload). Categories below are off until you opt in.",
             )
             WarlockCheckboxRow(prefs.performanceMetrics, { on -> update { it.copy(performanceMetrics = on) } }, "Performance & Lag Metrics")
             WarlockCheckboxRow(prefs.interactionTiming, { on -> update { it.copy(interactionTiming = on) } }, "UI Interaction Timing")
@@ -58,16 +59,30 @@ internal fun TelemetryDialog(
             Text(preview ?: "Preview to see the JSON that would be sent.", Modifier.height(110.dp).verticalScroll(rememberScrollState()))
             Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp)) {
                 Text("Local Reports: $localReports")
-                WarlockOutlinedButton({ localReports = deleteLocalTelemetry(telemetry.batches) }, "Delete Local Data")
+                WarlockOutlinedButton(
+                    {
+                        runCatching { telemetry.batches.deleteAll() }
+                        localReports = runCatching { telemetry.batches.list().size }.getOrDefault(0)
+                    },
+                    "Delete Local Data",
+                )
             }
             Text("Report a Bug")
             Text("Bug reports: summary saved locally and sent as entered (trim 1000 chars); avoid personal info; metrics scrubbed.")
             WarlockTextField(summary, Modifier.fillMaxWidth(), placeholder = "Summary")
             WarlockCheckboxRow(includeMetrics, { includeMetrics = it }, "Attach scrubbed performance metrics")
-            val send: () -> Unit = { submitTelemetryBugReport(telemetry.client, summary.text.toString(), includeMetrics, metricsJson) }
+            val send: () -> Unit = {
+                val text = summary.text.toString()
+                if (text.isNotBlank()) telemetry.client.submitBugReport(text, includeMetrics, if (includeMetrics) metricsJson() else null)
+            }
             WarlockButton(send, "Send Bug Report", enabled = summary.text.isNotBlank())
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) { WarlockOutlinedButton(onCloseRequest, "Close") }
         }
+    }
+    if (host != null) {
+        WarlockDialog("Telemetry & Bug Reporting", onCloseRequest, 640.dp, 720.dp, host = host, content = body)
+    } else {
+        WarlockDialog("Telemetry & Bug Reporting", onCloseRequest, 640.dp, 720.dp, content = body)
     }
 }
 
@@ -81,19 +96,4 @@ internal fun telemetryMetricsJson(
     monitor?.let { m ->
         val samples = m.state.value.samples
         (samples.lastOrNull() ?: m.sample(windowCount, tabCount, connectedTabCount)).toTelemetryBody()
-    }
-
-internal fun localTelemetryCount(b: TelemetryBatchRingBuffer): Int = runCatching { b.list().size }.getOrDefault(0)
-
-internal fun deleteLocalTelemetry(b: TelemetryBatchRingBuffer): Int = runCatching { b.deleteAll() }.let { localTelemetryCount(b) }
-
-/** Submits a bug report unless the summary is blank; metrics are attached only when requested and available. */
-internal fun submitTelemetryBugReport(
-    client: PostHogTelemetryClient,
-    summary: String,
-    includeMetrics: Boolean,
-    metricsJson: () -> JsonElement?,
-): Boolean =
-    summary.isNotBlank().also { ok ->
-        if (ok) client.submitBugReport(summary, includeMetrics, if (includeMetrics) metricsJson() else null)
     }

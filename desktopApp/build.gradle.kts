@@ -92,6 +92,10 @@ tasks.withType<AbstractComposeHotRun>().configureEach {
     javaLauncher = devRuntime
 }
 
+tasks.named<Test>("test") {
+    javaLauncher = devRuntime
+}
+
 nucleus.application {
     mainClass = "warlockfe.warlock3.app.MainKt"
 

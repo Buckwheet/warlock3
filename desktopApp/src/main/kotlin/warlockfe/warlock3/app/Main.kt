@@ -267,8 +267,6 @@ private class WarlockCommand : CliktCommand() {
         // Tao windows: the native event loop owns the main thread and there is no AWT in the process.
         // Multiple Warlock processes are allowed rather than forwarding a second launch to the first.
         nucleusApplication(enableSingleInstance = false, exitProcessOnExit = false) {
-            // Interaction samples reach PostHog only while the user has opted in; otherwise the hook is inert.
-            LaunchedEffect(telemetry) { telemetry.preferences.preferences.collect { applyTelemetryPreferences(it, telemetry.client) } }
             // One sampler for the app, alive only while profiling is on: switching it off cancels the loop.
             // Subscribe to the switch and run only: metric updates belong to the dialog, and letting them
             // recompose the app would add UI work to the frames being measured.
@@ -277,6 +275,10 @@ private class WarlockCommand : CliktCommand() {
                     performanceMonitor.state.map { it.enabled to it.runId }.distinctUntilChanged()
                 }.collectAsState(performanceMonitor.state.value.let { it.enabled to it.runId })
             val (perfEnabled, perfRun) = perfStatus
+            // Interaction samples reach PostHog only while the user has opted in; keep monitor wiring intact.
+            LaunchedEffect(telemetry, perfEnabled) {
+                telemetry.preferences.preferences.collect { applyTelemetryPreferences(it, telemetry.client, performanceMonitor) }
+            }
             if (perfEnabled) {
                 // Keyed on the run, so Stop cancels this sampler and a restart starts a fresh one.
                 LaunchedEffect(perfRun) {
@@ -717,9 +719,25 @@ internal fun shouldExitApplicationOnLastWindowClose(
 internal fun applyTelemetryPreferences(
     preferences: TelemetryPreferences,
     client: PostHogTelemetryClient,
+    monitor: PerformanceMonitor? = null,
 ) {
+    val perfEnabled = monitor?.state?.value?.enabled == true
+    InteractionProfiling.enabled = preferences.interactionTiming || perfEnabled
     InteractionProfiling.onInteraction =
-        if (!preferences.interactionTiming) null else { n, d, c -> client.recordInteraction(n, d, c) }
+        when {
+            preferences.interactionTiming && monitor != null -> { sample ->
+                monitor.recordInteraction(sample)
+                client.recordInteraction(sample.name, sample.durationMs, sample.itemCount)
+            }
+
+            preferences.interactionTiming -> { sample ->
+                client.recordInteraction(sample.name, sample.durationMs, sample.itemCount)
+            }
+
+            monitor != null -> monitor::recordInteraction
+
+            else -> null
+        }
 }
 
 @Suppress("ktlint:compose:modifier-missing-check")
