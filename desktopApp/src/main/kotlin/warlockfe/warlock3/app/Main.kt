@@ -46,6 +46,7 @@ import dev.nucleusframework.core.runtime.NucleusApp
 import io.github.vinceglb.filekit.FileKit
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOf
@@ -74,6 +75,7 @@ import warlockfe.warlock3.compose.model.WindowBounds
 import warlockfe.warlock3.compose.observeSkin
 import warlockfe.warlock3.compose.shim.WarlockAlertDialog
 import warlockfe.warlock3.compose.shim.WarlockButton
+import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.util.LocalSkin
 import warlockfe.warlock3.compose.util.SentryCrashReporter
 import warlockfe.warlock3.compose.util.configureWarlockImageLoader
@@ -180,6 +182,15 @@ private class WarlockCommand : CliktCommand() {
         val perfLogFile = File(appDirs.getUserDataDir(), "perf-${ProcessHandle.current().pid()}.csv")
         val perfLogger = Logger.withTag("Perf")
 
+        val telemetryPreferences = TelemetryPreferencesStore(File(appDirs.getUserConfigDir()))
+        val telemetryBatches = TelemetryBatchRingBuffer(File(appDirs.getUserDataDir(), "telemetry-batches"))
+        val telemetryClient =
+            PostHogTelemetryClient(telemetryBatches, { telemetryPreferences.preferences.value }, appRelease = appVersion)
+        cleanups += {
+            InteractionProfiling.onInteraction = null
+            InteractionProfiling.enabled = false
+        }
+
         // Bound the process-wide Coil cache before the first image is loaded.
         configureWarlockImageLoader()
         val credentials = parseCredentials(logger)
@@ -244,6 +255,18 @@ private class WarlockCommand : CliktCommand() {
         // Tao windows: the native event loop owns the main thread and there is no AWT in the process.
         // Multiple Warlock processes are allowed rather than forwarding a second launch to the first.
         nucleusApplication(enableSingleInstance = false, exitProcessOnExit = false) {
+            // Interaction samples reach PostHog only while the user has opted in; otherwise the hook is inert.
+            LaunchedEffect(telemetryPreferences) {
+                telemetryPreferences.preferences.collect { prefs ->
+                    InteractionProfiling.onInteraction =
+                        if (prefs.interactionTiming) {
+                            { sample -> telemetryClient.recordInteraction(sample.name, sample.durationMs, sample.itemCount) }
+                        } else {
+                            null
+                        }
+                    InteractionProfiling.enabled = prefs.interactionTiming
+                }
+            }
             // One sampler for the app, alive only while profiling is on: switching it off cancels the loop.
             // Subscribe to the switch and run only: metric updates belong to the dialog, and letting them
             // recompose the app would add UI work to the frames being measured.
@@ -484,6 +507,9 @@ private class WarlockCommand : CliktCommand() {
                                             performanceMonitor = performanceMonitor,
                                             performanceLogPath = perfLogFile.absolutePath,
                                             windowCount = windowGroups.size,
+                                            telemetryPreferences = telemetryPreferences,
+                                            telemetryBatches = telemetryBatches,
+                                            telemetryClient = telemetryClient,
                                         )
                                     }
                                 }

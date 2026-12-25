@@ -130,6 +130,10 @@ internal fun DecoratedWindowScope.WarlockApp(
     performanceMonitor: PerformanceMonitor? = null,
     performanceLogPath: String? = null,
     windowCount: Int = 1,
+    // Granular opt-in cloud telemetry; null hides Help -> Telemetry & Bug Reporting.
+    telemetryPreferences: TelemetryPreferencesStore? = null,
+    telemetryBatches: TelemetryBatchRingBuffer? = null,
+    telemetryClient: PostHogTelemetryClient? = null,
     tabStrip: @Composable () -> Unit = {},
     // The tab's navigation stores; they outlive this UI leaving composition for another tab.
     viewModelStoreProvider: ViewModelStoreProvider? = null,
@@ -181,6 +185,7 @@ internal fun DecoratedWindowScope.WarlockApp(
 
     var showAboutDialog by remember { mutableStateOf(false) }
     var showPerformanceDialog by remember { mutableStateOf(false) }
+    var showTelemetryDialog by remember { mutableStateOf(false) }
     var sideBarVisible by remember { mutableStateOf(false) }
     val wraythFileLauncher =
         rememberFilePickerLauncher(
@@ -344,16 +349,16 @@ internal fun DecoratedWindowScope.WarlockApp(
                     items = listOf(AppMenuItem("Group HUD", onClick = toggle)),
                 )
             },
-            AppMenu(
-                title = "Help",
-                items =
-                    listOfNotNull(
-                        AppMenuItem("Updates", onClick = showUpdateDialog),
-                        AppMenuItem("About", onClick = { showAboutDialog = !showAboutDialog }),
-                        performanceMonitor?.let {
-                            AppMenuItem("Performance...", onClick = { showPerformanceDialog = true })
-                        },
-                    ),
+            helpMenu(
+                showUpdates = showUpdateDialog,
+                toggleAbout = { showAboutDialog = !showAboutDialog },
+                showPerformance = performanceMonitor?.let { { showPerformanceDialog = true } },
+                showTelemetry =
+                    if (telemetryPreferences != null && telemetryBatches != null && telemetryClient != null) {
+                        { showTelemetryDialog = true }
+                    } else {
+                        null
+                    },
             ),
         )
     if (titleBarContent != null) {
@@ -448,6 +453,22 @@ internal fun DecoratedWindowScope.WarlockApp(
             connectedTabCount = games.count { it.screen is GameScreen.ConnectedGameState },
             logPath = performanceLogPath,
             onCloseRequest = { showPerformanceDialog = false },
+        )
+    }
+    if (showTelemetryDialog && telemetryPreferences != null && telemetryBatches != null && telemetryClient != null) {
+        TelemetryDialog(
+            preferences = telemetryPreferences,
+            batches = telemetryBatches,
+            client = telemetryClient,
+            onCloseRequest = { showTelemetryDialog = false },
+            metricsJson = {
+                performanceMonitor
+                    ?.state
+                    ?.value
+                    ?.samples
+                    ?.lastOrNull()
+                    ?.toTelemetryBody()
+            },
         )
     }
     if (reconnecting) {

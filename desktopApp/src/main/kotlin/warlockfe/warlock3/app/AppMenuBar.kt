@@ -50,3 +50,21 @@ internal fun fileMenu(
                 AppMenuItem("Disconnect", enabled = isConnected && !disconnected, onClick = disconnect),
             ),
     )
+
+/** The Help menu, defined once so the dialogs open from the same actions the title bar shows. */
+internal fun helpMenu(
+    showUpdates: () -> Unit,
+    toggleAbout: () -> Unit,
+    showPerformance: (() -> Unit)? = null,
+    showTelemetry: (() -> Unit)? = null,
+): AppMenu =
+    AppMenu(
+        title = "Help",
+        items =
+            listOfNotNull(
+                AppMenuItem("Updates", onClick = showUpdates),
+                AppMenuItem("About", onClick = toggleAbout),
+                showPerformance?.let { AppMenuItem("Performance...", onClick = it) },
+                showTelemetry?.let { AppMenuItem("Telemetry & Bug Reporting...", onClick = it) },
+            ),
+    )
