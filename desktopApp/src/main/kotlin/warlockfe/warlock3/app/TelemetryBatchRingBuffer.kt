@@ -1,16 +1,15 @@
 package warlockfe.warlock3.app
 
 import java.io.File
+import java.io.FileFilter
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Stores local telemetry batch copies as JSON files under [dir], capped at [maxBytes] in total.
  * Each file is named `<sequence>-<safeId>.json` with a zero-padded sequence so filename order is
- * age order and repeated ids never overwrite an earlier copy.
- *
- * Sequence allocation and publication are coordinated per directory, so several buffers opened on
- * the same directory cannot hand out the same sequence or overwrite each other's batches.
+ * age order and repeated ids never overwrite an earlier copy. Sequence allocation and publication
+ * are coordinated per directory across buffer instances.
  */
 class TelemetryBatchRingBuffer(
     private val dir: File,
@@ -19,9 +18,8 @@ class TelemetryBatchRingBuffer(
     private val lock: Any = directoryLock(dir)
 
     /**
-     * Writes [json] as the next batch. Rejects a batch whose UTF-8 bytes exceed [maxBytes] before
-     * writing or evicting anything; otherwise prunes older batches until the directory fits, and
-     * fails (removing the new copy) if pruning cannot bring it within [maxBytes].
+     * Writes [json] as the next batch. Rejects batches exceeding [maxBytes] before writing or
+     * evicting, and rolls back the new copy if directory listing or pruning fails.
      */
     fun save(
         id: String,
@@ -44,26 +42,20 @@ class TelemetryBatchRingBuffer(
             target
         }
 
-    fun list(): List<File> =
-        synchronized(lock) {
-            dir.listFiles { f -> f.isFile }?.sortedByDescending { it.name } ?: emptyList()
-        }
+    fun list(): List<File> = synchronized(lock) { dir.listFiles { f -> f.isFile }?.sortedByDescending { it.name } ?: emptyList() }
 
     fun read(file: File): String = file.readText()
 
     /** Deletes everything under [dir]; returns the entries whose deletion failed. */
-    fun deleteAll(): List<File> =
-        synchronized(lock) {
-            dir.listFiles()?.filter { !it.deleteRecursively() } ?: emptyList()
-        }
+    fun deleteAll(): List<File> = synchronized(lock) { dir.listFiles()?.filter { !it.deleteRecursively() } ?: emptyList() }
 
     /** Deletes lowest-sequence files until the directory fits [maxBytes], never deleting [keep]. */
     private fun prune(keep: File) {
-        val files = dir.listFiles { f -> f.isFile }?.sortedBy { it.name } ?: return
+        val files = listDir(FileFilter { it.isFile }).sortedBy { it.name }
         var total = files.sumOf { it.length() }
         for (file in files) {
             if (total <= maxBytes) break
-            if (file.absolutePath == keep.absolutePath) continue
+            if (file.name == keep.name) continue
             val bytes = file.length()
             if (file.delete()) total -= bytes
         }
@@ -71,20 +63,22 @@ class TelemetryBatchRingBuffer(
     }
 
     private fun maxExistingSequence(): Long =
-        dir
-            .listFiles()
-            ?.mapNotNull {
+        listDir()
+            .mapNotNull {
                 SEQUENCE_PREFIX
                     .find(it.name)
                     ?.groupValues
                     ?.get(1)
                     ?.toLongOrNull()
-            }?.maxOrNull()
-            ?: 0L
+            }.maxOrNull() ?: 0L
+
+    private fun listDir(filter: FileFilter? = null): Array<File> =
+        (if (filter == null) dir.listFiles() else dir.listFiles(filter))
+            ?: throw IOException("failed to list telemetry directory: $dir")
 
     private fun safeId(id: String): String =
         id
-            .map { c -> if (c.isLetterOrDigit() || c == '-' || c == '_') c else '_' }
+            .map { if (it.isLetterOrDigit() || it == '-' || it == '_') it else '_' }
             .joinToString("")
             .trim('_')
             .take(80)
@@ -92,10 +86,8 @@ class TelemetryBatchRingBuffer(
 
     private companion object {
         val SEQUENCE_PREFIX = Regex("^(\\d{10})-")
-
         private val directoryLocks = ConcurrentHashMap<String, Any>()
 
-        /** One monitor per normalized directory path, shared by every buffer opened on it. */
         fun directoryLock(dir: File): Any {
             val key = runCatching { dir.canonicalPath }.getOrElse { dir.absolutePath }
             return directoryLocks.computeIfAbsent(key) { Any() }

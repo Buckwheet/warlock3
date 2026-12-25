@@ -16,7 +16,6 @@ class TelemetryStorageTest {
         try {
             block(dir)
         } finally {
-            dir.setWritable(true)
             dir.deleteRecursively()
         }
     }
@@ -24,7 +23,8 @@ class TelemetryStorageTest {
     @Test
     fun `missing or malformed preferences fall back to all off`() =
         withTempDir { dir ->
-            assertEquals(TelemetryPreferences(), TelemetryPreferencesStore(dir).preferences.value)
+            val allOff = TelemetryPreferences(false, false, false, false)
+            assertEquals(allOff, TelemetryPreferencesStore(dir).preferences.value)
 
             val malformed =
                 listOf(
@@ -32,26 +32,27 @@ class TelemetryStorageTest {
                     """{"performanceMetrics":TRUE,"interactionTiming":true,"systemProfile":false,"attachDiagnostics":true}""",
                     """{"performanceMetrics":"true","interactionTiming":true}""",
                     """{"performanceMetrics":true,"interactionTiming":nope}""",
+                    """{"performanceMetrics":nope,"performanceMetrics":true}""",
+                    """{"performanceMetrics":"nope","performanceMetrics":true}""",
+                    """{"performanceMetrics":false,"performanceMetrics":true}""",
                     """{"performanceMetrics":true,"extra":true}""",
                 )
             for (text in malformed) {
                 File(dir, "telemetry-preferences.json").writeText(text)
-                assertEquals(TelemetryPreferences(), TelemetryPreferencesStore(dir).preferences.value, text)
+                assertEquals(allOff, TelemetryPreferencesStore(dir).preferences.value, text)
             }
         }
 
     @Test
     fun `round trip preserves each flag and all flags together`() =
         withTempDir { dir ->
-            val expectedStates =
-                listOf(
-                    TelemetryPreferences(performanceMetrics = true),
-                    TelemetryPreferences(interactionTiming = true),
-                    TelemetryPreferences(systemProfile = true),
-                    TelemetryPreferences(attachDiagnostics = true),
-                    TelemetryPreferences(true, true, true, true),
-                )
-            for (expected in expectedStates) {
+            listOf(
+                TelemetryPreferences(performanceMetrics = true),
+                TelemetryPreferences(interactionTiming = true),
+                TelemetryPreferences(systemProfile = true),
+                TelemetryPreferences(attachDiagnostics = true),
+                TelemetryPreferences(true, true, true, true),
+            ).forEach { expected ->
                 TelemetryPreferencesStore(dir).update { expected }
                 assertEquals(expected, TelemetryPreferencesStore(dir).preferences.value)
             }
@@ -61,17 +62,13 @@ class TelemetryStorageTest {
     fun `ring buffer prunes oldest batches to stay under maxBytes without overwriting repeated ids`() =
         withTempDir { dir ->
             val buffer = TelemetryBatchRingBuffer(dir, maxBytes = 512)
-            val first = buffer.save("same-id", "x".repeat(150))
-            val second = buffer.save("same-id", "y".repeat(150))
-            val third = buffer.save("same-id", "z".repeat(150))
-            val fourth = buffer.save("same-id", "w".repeat(150))
-
-            assertFalse(first.exists(), "oldest batch should have been pruned")
-            assertTrue(second.exists() && third.exists() && fourth.exists())
+            val saved = listOf("x", "y", "z", "w").map { buffer.save("same-id", it.repeat(150)) }
+            assertFalse(saved[0].exists(), "oldest batch should have been pruned")
+            assertTrue(saved.drop(1).all { it.exists() })
             val total = dir.listFiles()!!.sumOf { it.length() }
             assertTrue(total <= 512, "directory bytes $total exceeded cap")
-            assertEquals(listOf(fourth, third, second), buffer.list())
-            assertEquals(listOf("y".repeat(150), "z".repeat(150), "w".repeat(150)), listOf(second, third, fourth).map { buffer.read(it) })
+            assertEquals(saved.drop(1).reversed(), buffer.list())
+            assertEquals(listOf("y", "z", "w").map { it.repeat(150) }, saved.drop(1).map { buffer.read(it) })
         }
 
     @Test
@@ -79,12 +76,14 @@ class TelemetryStorageTest {
         withTempDir { dir ->
             val firstBuffer = TelemetryBatchRingBuffer(dir)
             val secondBuffer = TelemetryBatchRingBuffer(dir)
-            val first = firstBuffer.save("same-id", "one")
-            val second = secondBuffer.save("same-id", "two")
-            val third = firstBuffer.save("same-id", "three")
-
-            assertEquals(listOf(third, second, first), firstBuffer.list())
-            assertEquals(listOf("one", "two", "three"), listOf(first, second, third).map { firstBuffer.read(it) })
+            val saved =
+                listOf(
+                    firstBuffer.save("same-id", "one"),
+                    secondBuffer.save("same-id", "two"),
+                    firstBuffer.save("same-id", "three"),
+                )
+            assertEquals(saved.reversed(), firstBuffer.list())
+            assertEquals(listOf("one", "two", "three"), saved.map { firstBuffer.read(it) })
         }
 
     @Test
@@ -93,9 +92,7 @@ class TelemetryStorageTest {
             val buffer = TelemetryBatchRingBuffer(dir, maxBytes = 300)
             val first = buffer.save("a", "a".repeat(140))
             val second = buffer.save("b", "b".repeat(140))
-
             assertFailsWith<IllegalArgumentException> { buffer.save("big", "z".repeat(400)) }
-
             assertEquals(listOf(second, first), buffer.list())
             assertTrue(dir.listFiles()!!.sumOf { it.length() } <= 300)
             val empty = TelemetryBatchRingBuffer(File(dir, "empty"), maxBytes = 100)
@@ -107,11 +104,9 @@ class TelemetryStorageTest {
     fun `save fails and drops the new copy when pruning cannot free space`() =
         withTempDir { dir ->
             val first = TelemetryBatchRingBuffer(dir, maxBytes = 300).save("a", "a".repeat(140))
-
             assertFailsWith<IOException> {
-                TelemetryBatchRingBuffer(UndeletableFilesDir(dir), maxBytes = 300).save("b", "b".repeat(250))
+                TelemetryBatchRingBuffer(FaultyDir(dir, allowDelete = false), maxBytes = 300).save("b", "b".repeat(250))
             }
-
             assertEquals(listOf(first), dir.listFiles()!!.toList())
         }
 
@@ -123,25 +118,46 @@ class TelemetryStorageTest {
             buffer.save("b", "{}")
             assertTrue(buffer.deleteAll().isEmpty())
             assertTrue(dir.listFiles()!!.isEmpty())
-
             val first = buffer.save("a", "{}")
-            val failed = TelemetryBatchRingBuffer(UndeletableFilesDir(dir)).deleteAll()
+            val failed = TelemetryBatchRingBuffer(FaultyDir(dir, allowDelete = false)).deleteAll()
             assertEquals(listOf(first.name), failed.map { it.name })
             assertTrue(first.exists(), "failed deletion must not be reported as deleted")
         }
 
-    /** A directory view whose entries refuse deletion, for exercising failed-deletion reporting. */
-    private class UndeletableFilesDir(
-        path: File,
-    ) : File(path.path) {
-        private class Stuck(
-            file: File,
-        ) : File(file.path) {
-            override fun delete(): Boolean = false
+    @Test
+    fun `save fails without writing when directory listing fails`() =
+        withTempDir { dir ->
+            val first = TelemetryBatchRingBuffer(dir, maxBytes = 300).save("same-id", "one")
+            for (after in listOf(0, 1)) {
+                assertFailsWith<IOException> {
+                    TelemetryBatchRingBuffer(FaultyDir(dir, failListAfter = after), maxBytes = 300).save("same-id", "two")
+                }
+            }
+            assertEquals(listOf(first), dir.listFiles()!!.toList())
+            assertEquals("one", first.readText())
         }
 
-        override fun listFiles(): Array<File>? = super.listFiles()?.map(::Stuck)?.toTypedArray()
+    private class StuckFile(
+        file: File,
+    ) : File(file.path) {
+        override fun delete() = false
+    }
 
-        override fun listFiles(filter: FileFilter?): Array<File>? = super.listFiles(filter)?.map(::Stuck)?.toTypedArray()
+    /** Directory wrapper that simulates unreadable listings or undeletable entries. */
+    private class FaultyDir(
+        path: File,
+        private val failListAfter: Int = Int.MAX_VALUE,
+        private val allowDelete: Boolean = true,
+    ) : File(path.path) {
+        private var calls = 0
+
+        private fun wrap(files: Array<File>?): Array<File>? {
+            if (calls++ >= failListAfter) return null
+            return if (allowDelete) files else files?.map(::StuckFile)?.toTypedArray()
+        }
+
+        override fun listFiles(): Array<File>? = wrap(super.listFiles())
+
+        override fun listFiles(filter: FileFilter?): Array<File>? = wrap(super.listFiles(filter))
     }
 }
