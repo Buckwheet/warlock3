@@ -12,6 +12,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
@@ -79,10 +80,16 @@ class PerformanceContractTest {
         }
         val average = measuredSum.toDouble() / measuredCount
         val expectedContentSize = measuredSum + (lines.size - measuredCount) * average
+        val firstVisibleIndex = 1235
+        val firstVisibleScrollOffset = 7
+        val expectedScrollOffset =
+            (0 until firstVisibleIndex).sumOf { index ->
+                if (index % 4 == 0 || index % 4 == 1) (18 + (index % 7)).toDouble() else average
+            } + firstVisibleScrollOffset
 
         val model =
             LazyListMeasuredScrollModel(
-                state = LazyListState(),
+                state = LazyListState(firstVisibleIndex, firstVisibleScrollOffset),
                 itemCount = { lines.size },
                 keyAt = { index -> lines.getOrNull(index)?.serialNumber },
                 isRendered = { true },
@@ -97,10 +104,12 @@ class PerformanceContractTest {
         // prefix_sum_rebuild span opens, so that work is part of the user-visible latency too.
         val startedAt = System.nanoTime()
         val contentSize = model.contentSize
+        val scrollOffset = model.scrollOffset
         val coldReadMs = (System.nanoTime() - startedAt) / 1_000_000.0
         InteractionProfiling.onInteraction = null
         InteractionProfiling.enabled = false
         assertEquals(expectedContentSize, contentSize, 1e-6)
+        assertEquals(expectedScrollOffset, scrollOffset, 1e-6)
 
         val sample = samples.single { it.name == "prefix_sum_rebuild" }
         assertEquals(lines.size, sample.itemCount)
@@ -243,8 +252,12 @@ class PerformanceContractTest {
                     assertEquals("windows", props.getValue("os_name").jsonPrimitive.content)
                     assertEquals("metal", props.getValue("renderer").jsonPrimitive.content)
                     assertEquals(JsonPrimitive(3), props["item_count"])
+                    val decodedStrings = payload.collectStrings()
                     listOf(secretPath, "alice", "secret.txt", "C:\\Users").forEach { probe ->
-                        assertFalse(wireText.contains(probe), "wire payload leaked $probe")
+                        assertTrue(
+                            decodedStrings.none { it.contains(probe) },
+                            "decoded wire payload leaked $probe",
+                        )
                     }
                 } finally {
                     // Join the client job before the fixture directory is removed: a flush that
@@ -283,6 +296,26 @@ class PerformanceContractTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    private fun JsonElement.collectStrings(out: MutableList<String> = mutableListOf()): List<String> {
+        when (this) {
+            is JsonObject -> {
+                for ((key, value) in this) {
+                    out += key
+                    value.collectStrings(out)
+                }
+            }
+
+            is JsonArray -> {
+                forEach { it.collectStrings(out) }
+            }
+
+            is JsonPrimitive -> {
+                if (isString) out += content
+            }
+        }
+        return out
     }
 
     private companion object {
