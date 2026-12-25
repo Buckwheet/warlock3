@@ -148,23 +148,23 @@ class PostHogTelemetryClientTest {
                     JsonObject(e + ("properties" to JsonObject(e.getValue("properties").jsonObject - "os_name" - "renderer")))
                 }
             assertEquals(stripped, payload(live.previewNextPayload()).events())
-            prefs.set(TelemetryPreferences())
+            prefs.set(TelemetryPreferences(systemProfile = true))
             assertEquals(emptyList(), payload(live.previewNextPayload()).events())
         }
 
     @Test
     fun `ui stall caps top frames at three and scrubs them`() =
         withDir { dir ->
-            val c = client(dir, TelemetryPreferences(performanceMetrics = true))
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
             val frames = listOf("C:\\Users\\alice\\Frame.kt", " -x", "com.example.Frame.tick", "com.example.Frame.extra")
             c.recordUiStall(350.0, true, null, frames)
+            prefs.set(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
             val event = payload(c.previewNextPayload()).events().single()
-            assertEquals("ui_stall", event.pr("event").content)
             assertAnonymousBatch(listOf(event))
             val props = event.getValue("properties").jsonObject
-            assertEquals("1.2.3", props.pr("app_release").content)
-            assertEquals(JsonPrimitive(350.0), props["gap_ms"])
-            assertEquals(JsonPrimitive(true), props["focused_before"])
+            assertEquals("ui_stall" to "1.2.3", event.pr("event").content to props.pr("app_release").content)
+            assertEquals(JsonPrimitive(350.0) to JsonPrimitive(true), props["gap_ms"] to props["focused_before"])
             assertEquals(JsonNull, props["focused_after"])
             val expectedFrames = listOf(FILTERED_TEXT, FILTERED_TEXT, "com.example.Frame.tick")
             assertEquals(expectedFrames, (props.getValue("top_frames") as JsonArray).map { it.jsonPrimitive.content })
@@ -174,20 +174,18 @@ class PostHogTelemetryClientTest {
     @Test
     fun `session health carries numeric fields and omits system profile when off`() =
         withDir { dir ->
-            val c = client(dir, TelemetryPreferences(performanceMetrics = true), appRelease = "9.9.9")
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "9.9.9")
             c.recordSessionHealth(59.5, 16.7, 128, 512, 7, 2, 3)
+            prefs.set(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
             val event = payload(c.previewNextPayload()).events().single()
-            assertEquals("session_health", event.pr("event").content)
             assertAnonymousBatch(listOf(event))
             val props = event.getValue("properties").jsonObject
-            assertEquals("9.9.9", props.pr("app_release").content)
-            assertEquals(JsonPrimitive(59.5), props["fps"])
-            assertEquals(JsonPrimitive(16.7), props["frame_max_ms"])
-            assertEquals(JsonPrimitive(128L), props["heap_used_mb"])
-            assertEquals(JsonPrimitive(512L), props["heap_max_mb"])
+            assertEquals("session_health" to "9.9.9", event.pr("event").content to props.pr("app_release").content)
+            assertEquals(JsonPrimitive(59.5) to JsonPrimitive(16.7), props["fps"] to props["frame_max_ms"])
+            assertEquals(JsonPrimitive(128L) to JsonPrimitive(512L), props["heap_used_mb"] to props["heap_max_mb"])
             assertEquals(JsonPrimitive(7L), props["gc_delta_time_ms"])
-            assertEquals(JsonPrimitive(2), props["window_count"])
-            assertEquals(JsonPrimitive(3), props["tab_count"])
+            assertEquals(JsonPrimitive(2) to JsonPrimitive(3), props["window_count"] to props["tab_count"])
             assertFalse(props.containsKey("os_name") || props.containsKey("renderer"))
         }
 

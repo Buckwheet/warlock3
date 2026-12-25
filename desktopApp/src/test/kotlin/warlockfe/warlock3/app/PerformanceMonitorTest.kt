@@ -119,8 +119,7 @@ class PerformanceMonitorTest {
 
     private fun frameStall(gapMs: Double = 300.0) = FrameStallEvent(gapMs = gapMs, focusedBefore = true, focusedAfter = false)
 
-    private fun batchEvents(payloadJson: String): List<JsonObject> =
-        (Json.parseToJsonElement(payloadJson).jsonObject.getValue("batch") as JsonArray).map { it.jsonObject }
+    private fun batchEvents(s: String) = (Json.parseToJsonElement(s).jsonObject["batch"] as JsonArray).map { it.jsonObject }
 
     private fun JsonObject.eventName() = getValue("event").jsonPrimitive.content
 
@@ -1065,6 +1064,12 @@ class PerformanceMonitorTest {
             val sessionCounts = { windowGroups.size to windowGroups.sumOf { it.tabs.size } }
             registerTelemetryCleanups(telemetry, monitor, sessionCounts, cleanups)
             val stallNanos = AtomicLong(0L)
+
+            fun queued() = batchEvents(client.previewNextPayload()).map { it.eventName() }
+
+            fun advance(ms: Long) = mainClock.advanceTimeBy(ms, ignoreFrameDuration = true).also { waitForIdle() }
+
+            fun frames(n: Int) = repeat(n) { mainClock.advanceTimeByFrame() }.also { waitForIdle() }
             try {
                 setContent {
                     TelemetrySessionEffects(telemetry, monitor, sessionCounts)
@@ -1080,36 +1085,37 @@ class PerformanceMonitorTest {
                 assertFalse(monitor.state.value.frameTimingEnabled)
                 prefsStore.update { it.copy(performanceMetrics = true) }
                 waitForIdle()
-                assertFalse(monitor.state.value.enabled)
-                assertTrue(monitor.state.value.frameTimingEnabled)
-                repeat(3) { mainClock.advanceTimeByFrame() }
-                waitForIdle()
+                assertEquals(false to true, monitor.state.value.enabled to monitor.state.value.frameTimingEnabled)
+                frames(3)
                 stallNanos.set(300_000_000L)
-                mainClock.advanceTimeByFrame()
-                waitForIdle()
+                frames(1)
                 assertEquals(0, monitor.state.value.frameStalls.size)
-                assertEquals(listOf("ui_stall"), batchEvents(client.previewNextPayload()).map { it.eventName() })
+                assertEquals(listOf("ui_stall"), queued())
                 gc.set(GcTotals(2, 130))
                 monitor.reset()
                 gc.set(GcTotals(3, 170))
-                repeat(3) { mainClock.advanceTimeByFrame() }
-                mainClock.advanceTimeBy(15.minutes.inWholeMilliseconds, ignoreFrameDuration = true)
-                waitForIdle()
+                frames(3)
+                val intervalMs = 15.minutes.inWholeMilliseconds
+                advance(intervalMs - mainClock.currentTime - 1L)
+                assertEquals(listOf("ui_stall"), queued())
+                advance(1L)
                 val periodic = batchEvents(client.previewNextPayload())
                 assertEquals(listOf("ui_stall", "session_health"), periodic.map { it.eventName() })
                 assertTrue(periodic[1].prop("fps").toDouble() > 0)
                 assertEquals(
-                    Triple(70L, 1, 2),
-                    Triple(
-                        periodic[1].prop("gc_delta_time_ms").toLong(),
-                        periodic[1].prop("window_count").toInt(),
-                        periodic[1].prop("tab_count").toInt(),
-                    ),
+                    Triple("70", "1", "2"),
+                    periodic[1].let { Triple(it.prop("gc_delta_time_ms"), it.prop("window_count"), it.prop("tab_count")) },
                 )
+                advance(intervalMs - 1L)
+                assertEquals(listOf("ui_stall", "session_health"), queued())
                 gc.set(GcTotals(4, 195))
+                advance(1L)
+                val twoHealth = listOf("ui_stall", "session_health", "session_health")
+                assertEquals(twoHealth, queued())
+                gc.set(GcTotals(5, 220))
                 cleanups.forEach { it() }
-                assertEquals(listOf("ui_stall", "session_health", "session_health"), uploaded.map { it.eventName() })
-                assertEquals(25L to 2, uploaded.last().prop("gc_delta_time_ms").toLong() to uploaded.last().prop("tab_count").toInt())
+                assertEquals(twoHealth + "session_health", uploaded.map { it.eventName() })
+                assertEquals("25" to "2", uploaded.last().prop("gc_delta_time_ms") to uploaded.last().prop("tab_count"))
             } finally {
                 applyTelemetryPreferences(TelemetryPreferences(), client, monitor)
                 runCatching { client.shutdown() }
