@@ -1062,7 +1062,7 @@ class PerformanceMonitorTest {
             val group = GameWindowGroup(1L, GameState()).apply { addTab(GameState(), select = false) }
             val windowGroups = mutableStateListOf(group)
             val sessionCounts = { windowGroups.size to windowGroups.sumOf { it.tabs.size } }
-            registerTelemetryCleanups(telemetry, monitor, sessionCounts, cleanups)
+            registerTelemetryCleanups(telemetry, monitor, sessionCounts, cleanups) { true }
             val stallNanos = AtomicLong(0L)
 
             fun queued() = batchEvents(client.previewNextPayload()).map { it.eventName() }

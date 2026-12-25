@@ -71,6 +71,41 @@ internal suspend fun defaultPostHogTransport(
 
 private fun defaultAppRelease(): String = runCatching { NucleusApp.version }.getOrNull()?.takeIf { it.isNotBlank() } ?: "0.0.0-dev"
 
+private fun defaultRendererName(): String = System.getProperty("org.jetbrains.skiko.renderer")?.takeIf { it.isNotBlank() } ?: "unknown"
+
+private val APP_RELEASE_PATTERN = Regex("\\d+\\.\\d+\\.\\d+(?:-(?:dev|(?:alpha|beta|rc)\\.\\d+))?")
+
+private fun safeAppRelease(raw: String): String = raw.trim().takeIf { APP_RELEASE_PATTERN.matches(it) } ?: FILTERED_TEXT
+
+internal fun normalizeOsName(raw: String?): String {
+    val os = raw.orEmpty().trim().lowercase()
+    return when (os.substringBefore(' ')) {
+        "windows" -> "windows"
+        "mac", "darwin" -> "macos"
+        "linux" -> "linux"
+        else -> "unknown"
+    }
+}
+
+internal fun normalizeArch(raw: String?): String =
+    when (raw?.trim()?.lowercase()) {
+        "amd64", "x86_64", "x64" -> "x64"
+        "aarch64", "arm64" -> "arm64"
+        "x86", "i386", "i686" -> "x86"
+        else -> "unknown"
+    }
+
+private val CONNECTION_ERROR_CATEGORIES = setOf("timeout", "dns", "refused", "tls", "proxy", "auth", "cancelled", "io")
+private val DESKTOP_RENDERERS = setOf("metal", "opengl", "direct3d", "vulkan", "software", "angle")
+
+private fun normalizeConnectionMode(raw: String): String? = raw.trim().lowercase().takeIf { it == "direct" || it == "local_proxy" }
+
+private fun normalizeErrorCategory(raw: String): String = raw.trim().lowercase().takeIf { it in CONNECTION_ERROR_CATEGORIES } ?: "unknown"
+
+private fun normalizeRuntime(raw: String): String = raw.trim().lowercase().takeIf { it == "jvm" || it == "native" } ?: "unknown"
+
+private fun normalizeRenderer(raw: String): String = raw.trim().lowercase().takeIf { it in DESKTOP_RENDERERS } ?: "unknown"
+
 class PostHogTelemetryClient(
     private val ringBuffer: TelemetryBatchRingBuffer,
     private val preferences: () -> TelemetryPreferences,
@@ -81,6 +116,9 @@ class PostHogTelemetryClient(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val preferenceLock: Any = Any(),
     private val beforeDispatch: () -> Unit = {},
+    private val renderer: () -> String = ::defaultRendererName,
+    private val osName: () -> String? = { System.getProperty("os.name") },
+    private val arch: () -> String? = { System.getProperty("os.arch") },
 ) {
     private val distinctId: String = UUID.randomUUID().toString()
     private val lock = Any()
@@ -130,20 +168,55 @@ class PostHogTelemetryClient(
         put("tab_count", tabCount)
     }
 
+    fun recordConnectionOutcome(
+        mode: String,
+        sgeSecure: Boolean,
+        success: Boolean,
+        errorCategory: String?,
+        connectMs: Double,
+    ) {
+        val normalizedMode = normalizeConnectionMode(mode) ?: return
+        val normalizedErrorCategory = errorCategory?.let(::normalizeErrorCategory)
+        enqueueEvent("connection_outcome", { it.performanceMetrics }, includeSystemProfile = false) {
+            put("mode", normalizedMode)
+            put("sge_secure", sgeSecure)
+            put("success", success)
+            if (normalizedErrorCategory != null) put("error_category", normalizedErrorCategory)
+            put("connect_ms", connectMs.toTelemetryJson())
+        }
+    }
+
+    fun recordSessionStart(
+        runtime: String,
+        displayDpi: Int,
+    ) = enqueueEvent("app_session_start", { it.systemProfile }, includeSystemProfile = false) {
+        put("os_name", normalizeOsName(osName()))
+        put("arch", normalizeArch(arch()))
+        put("renderer", normalizeRenderer(renderer()))
+        put("runtime", normalizeRuntime(runtime))
+        put("display_dpi", displayDpi)
+    }
+
+    fun recordSessionEnd(cleanExit: Boolean) =
+        enqueueEvent("app_session_end", { it.systemProfile }, includeSystemProfile = false) {
+            put("clean_exit", cleanExit)
+        }
+
     private fun enqueueEvent(
         eventName: String,
         enabled: (TelemetryPreferences) -> Boolean,
+        includeSystemProfile: Boolean = true,
         build: JsonObjectBuilder.() -> Unit,
     ) {
         val prefs = preferences().also { if (!enabled(it)) return }
         val properties =
             buildJsonObject {
                 put("\$process_person_profile", false)
-                put("app_release", appRelease)
+                put("app_release", safeAppRelease(appRelease))
                 build()
-                if (prefs.systemProfile) {
-                    put("os_name", System.getProperty("os.name")?.takeIf { it.isNotBlank() } ?: "unknown")
-                    put("renderer", System.getProperty("org.jetbrains.skiko.renderer")?.takeIf { it.isNotBlank() } ?: "compose")
+                if (includeSystemProfile && prefs.systemProfile) {
+                    put("os_name", normalizeOsName(osName()))
+                    put("renderer", normalizeRenderer(renderer()))
                 }
             }.withSafeStrings() as JsonObject
         enqueue(eventName, properties)
@@ -157,7 +230,7 @@ class PostHogTelemetryClient(
         val properties =
             buildJsonObject {
                 put("\$process_person_profile", false)
-                put("app_release", safeName(appRelease))
+                put("app_release", safeAppRelease(appRelease))
                 put("summary", summary.trim().take(1000))
                 if (includeMetrics && metricsJson != null) put("metrics", metricsJson.withSafeStrings())
             }
@@ -184,7 +257,8 @@ class PostHogTelemetryClient(
             val props = event["properties"] as? JsonObject
             when ((event["event"] as? JsonPrimitive)?.content) {
                 "interaction_timing" -> if (!prefs.interactionTiming) return@mapNotNull null
-                "ui_stall", "session_health" -> if (!prefs.performanceMetrics) return@mapNotNull null
+                "ui_stall", "session_health", "connection_outcome" -> if (!prefs.performanceMetrics) return@mapNotNull null
+                "app_session_start", "app_session_end" -> if (!prefs.systemProfile) return@mapNotNull null
             }
             if (prefs.systemProfile ||
                 props == null
