@@ -130,9 +130,40 @@ class PostHogTelemetryClient(
         put("tab_count", tabCount)
     }
 
+    fun recordConnectionOutcome(
+        mode: String,
+        sgeSecure: Boolean,
+        success: Boolean,
+        errorCategory: String?,
+        connectMs: Double,
+    ) = enqueueEvent("connection_outcome", { it.performanceMetrics }, includeSystemProfile = false) {
+        put("mode", mode)
+        put("sge_secure", sgeSecure)
+        put("success", success)
+        if (errorCategory != null) put("error_category", errorCategory)
+        put("connect_ms", connectMs.toTelemetryJson())
+    }
+
+    fun recordSessionStart(
+        runtime: String,
+        displayDpi: Int,
+    ) = enqueueEvent("app_session_start", { it.systemProfile }, includeSystemProfile = false) {
+        put("os_name", System.getProperty("os.name")?.takeIf { it.isNotBlank() } ?: "unknown")
+        put("arch", System.getProperty("os.arch")?.takeIf { it.isNotBlank() } ?: "unknown")
+        put("renderer", System.getProperty("org.jetbrains.skiko.renderer")?.takeIf { it.isNotBlank() } ?: "compose")
+        put("runtime", runtime)
+        put("display_dpi", displayDpi)
+    }
+
+    fun recordSessionEnd(cleanExit: Boolean) =
+        enqueueEvent("app_session_end", { it.systemProfile }, includeSystemProfile = false) {
+            put("clean_exit", cleanExit)
+        }
+
     private fun enqueueEvent(
         eventName: String,
         enabled: (TelemetryPreferences) -> Boolean,
+        includeSystemProfile: Boolean = true,
         build: JsonObjectBuilder.() -> Unit,
     ) {
         val prefs = preferences().also { if (!enabled(it)) return }
@@ -141,7 +172,7 @@ class PostHogTelemetryClient(
                 put("\$process_person_profile", false)
                 put("app_release", appRelease)
                 build()
-                if (prefs.systemProfile) {
+                if (includeSystemProfile && prefs.systemProfile) {
                     put("os_name", System.getProperty("os.name")?.takeIf { it.isNotBlank() } ?: "unknown")
                     put("renderer", System.getProperty("org.jetbrains.skiko.renderer")?.takeIf { it.isNotBlank() } ?: "compose")
                 }
@@ -184,7 +215,8 @@ class PostHogTelemetryClient(
             val props = event["properties"] as? JsonObject
             when ((event["event"] as? JsonPrimitive)?.content) {
                 "interaction_timing" -> if (!prefs.interactionTiming) return@mapNotNull null
-                "ui_stall", "session_health" -> if (!prefs.performanceMetrics) return@mapNotNull null
+                "ui_stall", "session_health", "connection_outcome" -> if (!prefs.performanceMetrics) return@mapNotNull null
+                "app_session_start", "app_session_end" -> if (!prefs.systemProfile) return@mapNotNull null
             }
             if (prefs.systemProfile ||
                 props == null

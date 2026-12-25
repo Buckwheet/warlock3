@@ -20,6 +20,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Files
@@ -504,5 +505,128 @@ class PostHogTelemetryClientTest {
             updater.join(5_000)
             runBlocking { withTimeout(5_000) { job2.join() } }
             assertEquals(1, sent.size)
+        }
+
+    @Test
+    fun `connection outcome and session lifecycle events are dropped unless their opt-ins are on`() =
+        withDir { dir ->
+            val perfOff = AtomicReference(TelemetryPreferences(systemProfile = true))
+            val noPerf = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "perf")), { perfOff.get() }, "1.2.3")
+            noPerf.recordConnectionOutcome("direct", true, false, "timeout", 25.0)
+            assertEquals(emptyList(), payload(noPerf.previewNextPayload()).events())
+            perfOff.set(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
+            assertEquals(emptyList(), payload(noPerf.previewNextPayload()).events())
+
+            val sysOff = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val noSys = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "sys")), { sysOff.get() }, "1.2.3")
+            noSys.recordSessionStart("jvm", 192)
+            noSys.recordSessionEnd(cleanExit = true)
+            assertEquals(emptyList(), payload(noSys.previewNextPayload()).events())
+            sysOff.set(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
+            assertEquals(emptyList(), payload(noSys.previewNextPayload()).events())
+
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
+            val live = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "live")), { prefs.get() }, "1.2.3")
+            live.recordConnectionOutcome("local_proxy", false, true, null, 12.5)
+            live.recordSessionStart("native", 288)
+            live.recordSessionEnd(cleanExit = true)
+            assertEquals(
+                listOf("connection_outcome", "app_session_start", "app_session_end"),
+                payload(live.previewNextPayload()).events().map { it.pr("event").content },
+            )
+            val outcome =
+                payload(live.previewNextPayload())
+                    .events()
+                    .first()
+                    .getValue("properties")
+                    .jsonObject
+            assertEquals("local_proxy", outcome.pr("mode").content)
+            assertEquals(JsonPrimitive(false) to JsonPrimitive(true), outcome["sge_secure"] to outcome["success"])
+            assertEquals(JsonPrimitive(12.5), outcome["connect_ms"])
+            assertFalse(outcome.containsKey("error_category"))
+            prefs.set(TelemetryPreferences(performanceMetrics = true, systemProfile = false))
+            assertEquals(
+                listOf("connection_outcome"),
+                payload(live.previewNextPayload()).events().map { it.pr("event").content },
+            )
+            prefs.set(TelemetryPreferences(performanceMetrics = false, systemProfile = true))
+            assertEquals(
+                listOf("app_session_start", "app_session_end"),
+                payload(live.previewNextPayload()).events().map { it.pr("event").content },
+            )
+            prefs.set(TelemetryPreferences())
+            assertEquals(emptyList(), payload(live.previewNextPayload()).events())
+        }
+
+    @Test
+    fun `connection outcome and session lifecycle carry scrubbed fields with no PII`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
+            val hostname = runCatching { InetAddress.getLocalHost().hostName }.getOrNull().orEmpty()
+            val character = "CharNameProbe"
+            val path = "C:\\Users\\alice\\$character\\session.log"
+            val runtime = "/Users/alice/$character/jvm"
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, path)
+            c.recordConnectionOutcome(
+                mode = "direct",
+                sgeSecure = true,
+                success = false,
+                errorCategory = path,
+                connectMs = 42.5,
+            )
+            c.recordSessionStart(runtime = runtime, displayDpi = 192)
+            c.recordSessionEnd(cleanExit = false)
+            val payloadText = c.previewNextPayload()
+            val events = payload(payloadText).events()
+            assertEquals(
+                listOf("connection_outcome", "app_session_start", "app_session_end"),
+                events.map { it.pr("event").content },
+            )
+            assertAnonymousBatch(events)
+            val outcome = events[0].getValue("properties").jsonObject
+            assertEquals(
+                setOf(
+                    "\$process_person_profile",
+                    "app_release",
+                    "mode",
+                    "sge_secure",
+                    "success",
+                    "error_category",
+                    "connect_ms",
+                    "\$geoip_disable",
+                ),
+                outcome.keys,
+            )
+            assertEquals("direct" to FILTERED_TEXT, outcome.pr("mode").content to outcome.pr("error_category").content)
+            assertEquals(FILTERED_TEXT, outcome.pr("app_release").content)
+            assertEquals(JsonPrimitive(true) to JsonPrimitive(false), outcome["sge_secure"] to outcome["success"])
+            assertEquals(JsonPrimitive(42.5), outcome["connect_ms"])
+            val start = events[1].getValue("properties").jsonObject
+            assertEquals(
+                setOf(
+                    "\$process_person_profile",
+                    "app_release",
+                    "os_name",
+                    "arch",
+                    "renderer",
+                    "runtime",
+                    "display_dpi",
+                    "\$geoip_disable",
+                ),
+                start.keys,
+            )
+            listOf("os_name", "arch", "renderer").forEach { assertTrue(start.pr(it).content.isNotBlank()) }
+            assertEquals(FILTERED_TEXT to FILTERED_TEXT, start.pr("app_release").content to start.pr("runtime").content)
+            assertEquals(JsonPrimitive(192), start["display_dpi"])
+            val end = events[2].getValue("properties").jsonObject
+            assertEquals(
+                setOf("\$process_person_profile", "app_release", "clean_exit", "\$geoip_disable"),
+                end.keys,
+            )
+            assertEquals(FILTERED_TEXT, end.pr("app_release").content)
+            assertEquals(JsonPrimitive(false), end["clean_exit"])
+            listOf(hostname, character, "alice", "session.log", "C:\\Users").filter { it.isNotBlank() }.forEach { secret ->
+                assertFalse(payloadText.contains(secret), "payload leaked $secret")
+            }
         }
 }

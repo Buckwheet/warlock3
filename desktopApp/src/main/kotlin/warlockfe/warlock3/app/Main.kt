@@ -44,6 +44,7 @@ import com.github.ajalt.clikt.parameters.types.int
 import dev.nucleusframework.application.DecoratedWindow
 import dev.nucleusframework.application.nucleusApplication
 import dev.nucleusframework.core.runtime.NucleusApp
+import dev.nucleusframework.window.tao.TaoMonitors
 import io.github.vinceglb.filekit.FileKit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -90,6 +91,7 @@ import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.sge.SimuGameCredentials
 import warlockfe.warlock3.core.sge.parseSalCredentials
 import java.io.File
+import kotlin.math.roundToInt
 import kotlin.system.exitProcess
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
@@ -102,6 +104,14 @@ private val appVersion = NucleusApp.version?.takeIf { it.isNotBlank() } ?: "0.0.
 
 // Any 0.0.0.x version is a dev build with no real release behind it.
 private val isDev = appVersion.startsWith("0.0.0")
+
+private fun desktopRuntimeName(): String = if (System.getProperty("org.graalvm.nativeimage.imagecode") != null) "native" else "jvm"
+
+private fun desktopDisplayDpi(): Int =
+    runCatching { (TaoMonitors.primary().scaleFactor * 160f).roundToInt() }
+        .getOrNull()
+        ?.takeIf { it > 0 }
+        ?: 160
 
 private class WarlockCommand : CliktCommand() {
     val port: Int? by option("-p", "--port", help = "Port to connect to").int()
@@ -201,6 +211,7 @@ private class WarlockCommand : CliktCommand() {
                     preferenceLock = telemetryPreferences.lock,
                 ),
             )
+        telemetry.client.recordSessionStart(runtime = desktopRuntimeName(), displayDpi = desktopDisplayDpi())
         // Filled once the window list exists; telemetry teardown runs on the way out and may see no composition.
         var sessionCounts: () -> Pair<Int, Int> = { 0 to 0 }
         registerTelemetryCleanups(telemetry, performanceMonitor, { sessionCounts() }, cleanups)
@@ -724,6 +735,7 @@ internal fun registerTelemetryCleanups(
     cleanups += { sessionCounts().let { (windows, tabs) -> monitor.recordSessionHealth(windows, tabs) } }
     cleanups += {
         applyTelemetryPreferences(TelemetryPreferences(), telemetry.client, monitor)
+        telemetry.client.recordSessionEnd(cleanExit = true)
         telemetry.client.shutdown()
     }
 }
