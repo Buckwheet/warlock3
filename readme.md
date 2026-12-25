@@ -13,6 +13,7 @@ Installed copies update themselves automatically against published releases. The
 ## Documentation
 
 - [Lich MicroVM mode](docs/lich-microvm.md) — Run Lich 5 in an ephemeral remote microVM. Includes setup, privacy, connection behavior, and troubleshooting.
+- [Telemetry and bug reporting](docs/telemetry.md) — What Warlock sends when you opt in, what is never sent, example scrubbed payloads, and how to preview, inspect, delete, or disable it.
 
 ## Contributing
 
