@@ -34,6 +34,9 @@ internal const val POSTHOG_HOST = "https://us.i.posthog.com"
 internal const val POSTHOG_API_KEY = "phc_snMgoDEM3dEDGLNwVw3yACAxjq5kNBcTr5SUSJXGWGS9"
 internal const val POSTHOG_BUG_REPORT_EVENT = "bug_report"
 
+// Every event is anonymous and sets $geoip_disable; the PostHog project must also enable
+// Settings -> Project -> "Discard client IP data" (the client cannot stop PostHog receiving its IP).
+
 private val postHogHttpClient: HttpClient by lazy { HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build() }
 
 internal suspend fun defaultPostHogTransport(
@@ -120,14 +123,27 @@ class PostHogTelemetryClient(
     }
 
     fun previewNextPayload(): String =
-        synchronized(lock) { prettyJson.encodeToString(JsonElement.serializer(), batchPayload(pending.toList())) }
+        synchronized(lock) { prettyJson.encodeToString(JsonElement.serializer(), batchPayload(applyPreferences(pending.toList()))) }
 
     fun flushAsync() = scheduleFlush(force = false)
 
     fun shutdown() {
         scope.coroutineContext[Job]?.let { runBlocking { it.cancelAndJoin() } }
-        val remaining = synchronized(lock) { pending.toList().also { pending.clear() } }
+        val remaining = synchronized(lock) { pending.toList().also { pending.clear() } }.let(::applyPreferences)
         if (remaining.isNotEmpty()) runCatching { saveLocal(remaining) }
+    }
+
+    /** Re-applies current opt-ins to queued events, since preferences can change after recording. */
+    private fun applyPreferences(events: List<JsonObject>): List<JsonObject> {
+        val prefs = preferences()
+        return events.mapNotNull { event ->
+            val props = event["properties"] as? JsonObject
+            when {
+                (event["event"] as? JsonPrimitive)?.content == "interaction_timing" && !prefs.interactionTiming -> null
+                prefs.systemProfile || props == null -> event
+                else -> JsonObject(event + ("properties" to JsonObject(props - "os_name" - "renderer")))
+            }
+        }
     }
 
     private fun enqueue(
@@ -136,7 +152,11 @@ class PostHogTelemetryClient(
     ) {
         val event =
             JsonObject(
-                mapOf("event" to JsonPrimitive(eventName), "distinct_id" to JsonPrimitive(distinctId), "properties" to properties),
+                mapOf(
+                    "event" to JsonPrimitive(eventName),
+                    "distinct_id" to JsonPrimitive(distinctId),
+                    "properties" to JsonObject(properties + ("\$geoip_disable" to JsonPrimitive(true))),
+                ),
             )
         synchronized(lock) {
             if (pending.size >= 1024) pending.removeFirst()
@@ -158,7 +178,11 @@ class PostHogTelemetryClient(
                 if (synchronized(lock) { pending.isNotEmpty() }) markResult(false)
                 return@withLock
             }
-            val events = synchronized(lock) { if (pending.isEmpty()) return@withLock else pending.toList().also { pending.clear() } }
+            val events =
+                synchronized(
+                    lock,
+                ) { if (pending.isEmpty()) return@withLock else pending.toList().also { pending.clear() } }.let(::applyPreferences)
+            if (events.isEmpty()) return@withLock
             runCatching { saveLocal(events) }.onFailure { if (it is CancellationException) throw it }
             if (synchronized(lock) { !force && System.currentTimeMillis() < nextAttemptAtMs }) return@withLock
             val body = gzip(batchPayload(events).toString())

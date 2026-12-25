@@ -719,7 +719,7 @@ internal fun applyTelemetryPreferences(
     client: PostHogTelemetryClient,
 ) {
     InteractionProfiling.onInteraction =
-        if (!preferences.interactionTiming) null else { s -> client.recordInteraction(s.first, s.second, s.third) }
+        if (!preferences.interactionTiming) null else { n, d, c -> client.recordInteraction(n, d, c) }
 }
 
 @Suppress("ktlint:compose:modifier-missing-check")

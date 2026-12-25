@@ -455,8 +455,7 @@ internal fun DecoratedWindowScope.WarlockApp(
     }
     if (showTelemetryDialog && telemetry != null) {
         TelemetryDialog(telemetry, { showTelemetryDialog = false }) {
-            val state = performanceMonitor?.state?.value
-            state?.samples?.lastOrNull()?.toTelemetryBody()
+            telemetryMetricsJson(performanceMonitor, windowCount, games.size, games.count { it.screen is GameScreen.ConnectedGameState })
         }
     }
     if (reconnecting) {

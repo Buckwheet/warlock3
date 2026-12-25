@@ -63,25 +63,17 @@ suspend fun LazyListState.applyScrollEvent(
     val viewportHeight = layoutInfo.viewportSize.height.toFloat()
     val itemCount = layoutInfo.totalItemsCount
     val lastIndex = itemCount - 1
+    val timed = windowName == MAIN_WINDOW_NAME && (event == ScrollEvent.PAGE_UP || event == ScrollEvent.PAGE_DOWN)
+    val start = if (timed) InteractionProfiling.begin() else -1L
     when (event) {
-        ScrollEvent.PAGE_UP -> pageScroll(windowName, itemCount) { scrollBy(-viewportHeight) }
-        ScrollEvent.PAGE_DOWN -> pageScroll(windowName, itemCount) { scrollBy(viewportHeight) }
+        ScrollEvent.PAGE_UP -> scrollBy(-viewportHeight)
+        ScrollEvent.PAGE_DOWN -> scrollBy(viewportHeight)
         ScrollEvent.LINE_UP -> scrollBy(-LINE_SCROLL_PX)
         ScrollEvent.LINE_DOWN -> scrollBy(LINE_SCROLL_PX)
         ScrollEvent.BUFFER_BOTTOM -> if (lastIndex >= 0) scrollToItem(lastIndex)
         ScrollEvent.BUFFER_TOP -> if (lastIndex >= 0) scrollToItem(0)
     }
-}
-
-private suspend fun pageScroll(
-    windowName: String,
-    itemCount: Int,
-    block: suspend () -> Unit,
-) {
-    if (windowName != MAIN_WINDOW_NAME) return block()
-    val start = InteractionProfiling.begin()
-    block()
-    InteractionProfiling.end("story_page_scroll", start, itemCount)
+    if (timed) InteractionProfiling.end("story_page_scroll", start, itemCount)
 }
 
 private const val LINE_SCROLL_PX = 20f

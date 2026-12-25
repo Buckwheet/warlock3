@@ -65,6 +65,7 @@ class PostHogTelemetryClientTest {
         assertEquals(1, ids.size)
         assertTrue(runCatching { UUID.fromString(ids.single()) }.isSuccess)
         events.forEach { assertEquals(JsonPrimitive(false), it.getValue("properties").jsonObject["\$process_person_profile"]) }
+        events.forEach { assertEquals(JsonPrimitive(true), it.getValue("properties").jsonObject["\$geoip_disable"]) }
     }
 
     private fun withStalledPeer(
@@ -277,6 +278,28 @@ class PostHogTelemetryClientTest {
                 uiScope.cancel()
                 uiDispatcher.close()
             }
+        }
+
+    @Test
+    fun `queued telemetry honors later opt-outs before preview and upload`() =
+        withDir { dir ->
+            var prefs = TelemetryPreferences(interactionTiming = true, systemProfile = true)
+            val buffer = TelemetryBatchRingBuffer(dir)
+            val captured = CompletableDeferred<String>()
+            val capture: suspend (String, ByteArray) -> Boolean = { _, body ->
+                captured.complete(String(GZIPInputStream(ByteArrayInputStream(body)).readAllBytes()))
+            }
+            val c = PostHogTelemetryClient(buffer, { prefs }, "test", transport = capture)
+            c.recordInteraction("story_page_scroll", 5.0)
+            prefs = prefs.copy(systemProfile = false)
+            val stripped = payload(c.previewNextPayload()).props()
+            assertFalse(stripped.containsKey("os_name") || stripped.containsKey("renderer"))
+            prefs = TelemetryPreferences()
+            assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+            c.submitBugReport("froze")
+            val batch = payload(runBlocking { withTimeout(5_000) { captured.await() } }).events()
+            assertEquals(listOf(POSTHOG_BUG_REPORT_EVENT), batch.map { it.pr("event").content })
+            assertAnonymousBatch(batch)
         }
 
     @Test

@@ -39,65 +39,61 @@ internal fun TelemetryDialog(
     metricsJson: () -> JsonElement? = { null },
 ) {
     val prefs by telemetry.preferences.preferences.collectAsState()
-    val actions = remember(telemetry) { TelemetryDialogActions(telemetry.preferences, telemetry.batches, telemetry.client, metricsJson) }
+    val update = telemetry.preferences::update
+    val attachDiagnostics = { on: Boolean -> update { it.copy(attachDiagnostics = on) } }
     var preview by remember { mutableStateOf<String?>(null) }
-    var localReports by remember { mutableStateOf(actions.localReportCount()) }
+    var localReports by remember { mutableStateOf(localTelemetryCount(telemetry.batches)) }
     var includeMetrics by remember { mutableStateOf(false) }
     val summary = rememberTextFieldState()
     WarlockDialog("Telemetry & Bug Reporting", onCloseRequest, 640.dp, 720.dp) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
             Text(
-                "Automatic telemetry is anonymous (\$process_person_profile: false, ephemeral per-launch session ID) and never collects your IP address, hostname, character or account names, game text, or file paths. Categories below are off until you opt in.",
+                "Automatic telemetry is anonymous (\$process_person_profile: false, ephemeral per-launch session ID). Event payloads never contain your IP address, hostname, character or account names, game text, or file paths, and each event sets \$geoip_disable: true so PostHog skips location enrichment. PostHog receives your connection's IP address when events are uploaded; the project discards client IP data at ingestion so it is not stored. Categories below are off until you opt in.",
             )
-            WarlockCheckboxRow(prefs.performanceMetrics, actions::setPerformanceMetrics, "Performance & Lag Metrics")
-            WarlockCheckboxRow(prefs.interactionTiming, actions::setInteractionTiming, "UI Interaction Timing")
-            WarlockCheckboxRow(prefs.systemProfile, actions::setSystemProfile, "System & Hardware Profile")
-            WarlockCheckboxRow(prefs.attachDiagnostics, actions::setAttachDiagnostics, "Auto-Attach Diagnostic Bundles")
-            WarlockButton({ preview = actions.preview() }, "Preview Next Payload")
+            WarlockCheckboxRow(prefs.performanceMetrics, { on -> update { it.copy(performanceMetrics = on) } }, "Performance & Lag Metrics")
+            WarlockCheckboxRow(prefs.interactionTiming, { on -> update { it.copy(interactionTiming = on) } }, "UI Interaction Timing")
+            WarlockCheckboxRow(prefs.systemProfile, { on -> update { it.copy(systemProfile = on) } }, "System & Hardware Profile")
+            WarlockCheckboxRow(prefs.attachDiagnostics, attachDiagnostics, "Auto-Attach Diagnostic Bundles")
+            WarlockButton({ preview = telemetry.client.previewNextPayload() }, "Preview Next Payload")
             Text(preview ?: "Preview to see the JSON that would be sent.", Modifier.height(110.dp).verticalScroll(rememberScrollState()))
             Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp)) {
                 Text("Local Reports: $localReports")
-                WarlockOutlinedButton({ localReports = actions.deleteLocalData() }, "Delete Local Data")
+                WarlockOutlinedButton({ localReports = deleteLocalTelemetry(telemetry.batches) }, "Delete Local Data")
             }
             Text("Report a Bug")
             Text("Bug reports: summary saved locally and sent as entered (trim 1000 chars); avoid personal info; metrics scrubbed.")
             WarlockTextField(summary, Modifier.fillMaxWidth(), placeholder = "Summary")
             WarlockCheckboxRow(includeMetrics, { includeMetrics = it }, "Attach scrubbed performance metrics")
-            val send: () -> Unit = { actions.submit(summary.text.toString(), includeMetrics) }
-            WarlockButton(send, "Send Bug Report", enabled = actions.canSubmit(summary.text))
+            val send: () -> Unit = { submitTelemetryBugReport(telemetry.client, summary.text.toString(), includeMetrics, metricsJson) }
+            WarlockButton(send, "Send Bug Report", enabled = summary.text.isNotBlank())
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) { WarlockOutlinedButton(onCloseRequest, "Close") }
         }
     }
 }
 
-/** Drives the dialog's state without Compose so the desktop test JVM can exercise the same production paths. */
-internal class TelemetryDialogActions(
-    private val preferences: TelemetryPreferencesStore,
-    private val batches: TelemetryBatchRingBuffer,
-    private val client: PostHogTelemetryClient,
-    private val metricsJson: () -> JsonElement?,
-) {
-    fun setPerformanceMetrics(enabled: Boolean) = preferences.update { it.copy(performanceMetrics = enabled) }
+/** Production metrics provider: latest sample, or one scrubbed sample on a fresh launch. */
+internal fun telemetryMetricsJson(
+    monitor: PerformanceMonitor?,
+    windowCount: Int,
+    tabCount: Int,
+    connectedTabCount: Int,
+): JsonElement? =
+    monitor?.let { m ->
+        val samples = m.state.value.samples
+        (samples.lastOrNull() ?: m.sample(windowCount, tabCount, connectedTabCount)).toTelemetryBody()
+    }
 
-    fun setInteractionTiming(enabled: Boolean) = preferences.update { it.copy(interactionTiming = enabled) }
+internal fun localTelemetryCount(b: TelemetryBatchRingBuffer): Int = runCatching { b.list().size }.getOrDefault(0)
 
-    fun setSystemProfile(enabled: Boolean) = preferences.update { it.copy(systemProfile = enabled) }
+internal fun deleteLocalTelemetry(b: TelemetryBatchRingBuffer): Int = runCatching { b.deleteAll() }.let { localTelemetryCount(b) }
 
-    fun setAttachDiagnostics(enabled: Boolean) = preferences.update { it.copy(attachDiagnostics = enabled) }
-
-    fun preview(): String = client.previewNextPayload()
-
-    fun localReportCount(): Int = runCatching { batches.list().size }.getOrDefault(0)
-
-    fun deleteLocalData(): Int = runCatching { batches.deleteAll() }.let { localReportCount() }
-
-    fun canSubmit(summary: CharSequence): Boolean = summary.isNotBlank()
-
-    fun submit(
-        summary: String,
-        includeMetrics: Boolean,
-    ): Boolean =
-        canSubmit(summary).also { ok ->
-            if (ok) client.submitBugReport(summary, includeMetrics, if (includeMetrics) metricsJson() else null)
-        }
-}
+/** Submits a bug report unless the summary is blank; metrics are attached only when requested and available. */
+internal fun submitTelemetryBugReport(
+    client: PostHogTelemetryClient,
+    summary: String,
+    includeMetrics: Boolean,
+    metricsJson: () -> JsonElement?,
+): Boolean =
+    summary.isNotBlank().also { ok ->
+        if (ok) client.submitBugReport(summary, includeMetrics, if (includeMetrics) metricsJson() else null)
+    }
