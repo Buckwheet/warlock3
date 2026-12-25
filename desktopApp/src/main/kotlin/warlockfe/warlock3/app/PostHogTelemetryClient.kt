@@ -4,8 +4,11 @@ import dev.nucleusframework.core.runtime.NucleusApp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -24,6 +27,7 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.zip.GZIPOutputStream
 import kotlin.coroutines.resume
 
@@ -31,12 +35,16 @@ internal const val POSTHOG_HOST = "https://us.i.posthog.com"
 internal const val POSTHOG_API_KEY = "phc_snMgoDEM3dEDGLNwVw3yACAxjq5kNBcTr5SUSJXGWGS9"
 internal const val POSTHOG_BUG_REPORT_EVENT = "bug_report"
 
+// Every event is anonymous and sets $geoip_disable; PostHog still sees the connection IP on upload
+// unless the receiving project enables Settings -> Project -> "Discard client IP data".
+
 private val postHogHttpClient: HttpClient by lazy { HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build() }
 
 internal suspend fun defaultPostHogTransport(
     url: String,
     body: ByteArray,
     timeoutMs: Long = 15_000L,
+    beforeSend: ((() -> CompletableFuture<HttpResponse<Void>>) -> CompletableFuture<HttpResponse<Void>>?) = { it() },
 ): Boolean {
     val effectiveTimeoutMs = timeoutMs.coerceAtLeast(1L)
     val request =
@@ -48,9 +56,9 @@ internal suspend fun defaultPostHogTransport(
                 .POST(HttpRequest.BodyPublishers.ofByteArray(body))
                 .build()
         }.getOrNull() ?: return false
+    val future = beforeSend { postHogHttpClient.sendAsync(request, HttpResponse.BodyHandlers.discarding()) } ?: return false
     return withTimeoutOrNull(effectiveTimeoutMs) {
         suspendCancellableCoroutine { continuation ->
-            val future = postHogHttpClient.sendAsync(request, HttpResponse.BodyHandlers.discarding())
             continuation.invokeOnCancellation { future.cancel(true) }
             future.whenComplete { response, error ->
                 val ok = error == null && runCatching { response.statusCode() in 200..299 }.getOrDefault(false)
@@ -68,8 +76,10 @@ class PostHogTelemetryClient(
     private val appRelease: String = defaultAppRelease(),
     private val host: String = POSTHOG_HOST,
     private val apiKey: String = POSTHOG_API_KEY,
-    private val transport: suspend (url: String, gzippedBody: ByteArray) -> Boolean = { url, body -> defaultPostHogTransport(url, body) },
+    private val transport: (suspend (url: String, gzippedBody: ByteArray) -> Boolean)? = null,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val preferenceLock: Any = Any(),
+    private val beforeDispatch: () -> Unit = {},
 ) {
     private val distinctId: String = UUID.randomUUID().toString()
     private val lock = Any()
@@ -117,9 +127,28 @@ class PostHogTelemetryClient(
     }
 
     fun previewNextPayload(): String =
-        synchronized(lock) { prettyJson.encodeToString(JsonElement.serializer(), batchPayload(pending.toList())) }
+        synchronized(lock) { prettyJson.encodeToString(JsonElement.serializer(), batchPayload(applyPreferences(pending.toList()))) }
 
     fun flushAsync() = scheduleFlush(force = false)
+
+    fun shutdown() {
+        scope.coroutineContext[Job]?.let { runBlocking { it.cancelAndJoin() } }
+        val remaining = synchronized(lock) { pending.toList().also { pending.clear() } }.let(::applyPreferences)
+        if (remaining.isNotEmpty()) runCatching { saveLocal(remaining) }
+    }
+
+    /** Re-applies current opt-ins to queued events, since preferences can change after recording. */
+    private fun applyPreferences(events: List<JsonObject>): List<JsonObject> {
+        val prefs = preferences()
+        return events.mapNotNull { event ->
+            val props = event["properties"] as? JsonObject
+            when {
+                (event["event"] as? JsonPrimitive)?.content == "interaction_timing" && !prefs.interactionTiming -> null
+                prefs.systemProfile || props == null -> event
+                else -> JsonObject(event + ("properties" to JsonObject(props - "os_name" - "renderer")))
+            }
+        }
+    }
 
     private fun enqueue(
         eventName: String,
@@ -127,7 +156,11 @@ class PostHogTelemetryClient(
     ) {
         val event =
             JsonObject(
-                mapOf("event" to JsonPrimitive(eventName), "distinct_id" to JsonPrimitive(distinctId), "properties" to properties),
+                mapOf(
+                    "event" to JsonPrimitive(eventName),
+                    "distinct_id" to JsonPrimitive(distinctId),
+                    "properties" to JsonObject(properties + ("\$geoip_disable" to JsonPrimitive(true))),
+                ),
             )
         synchronized(lock) {
             if (pending.size >= 1024) pending.removeFirst()
@@ -149,16 +182,50 @@ class PostHogTelemetryClient(
                 if (synchronized(lock) { pending.isNotEmpty() }) markResult(false)
                 return@withLock
             }
-            val events = synchronized(lock) { if (pending.isEmpty()) return@withLock else pending.toList().also { pending.clear() } }
-            val localCopy = batchPayload(events.map { JsonObject(it - "distinct_id") }).toString()
-            val id = "posthog-${System.currentTimeMillis()}"
-            runCatching { ringBuffer.save(id, localCopy) }.onFailure { if (it is CancellationException) throw it }
+            val events =
+                synchronized(
+                    lock,
+                ) { if (pending.isEmpty()) return@withLock else pending.toList().also { pending.clear() } }.let(::applyPreferences)
+            if (events.isEmpty()) return@withLock
+            runCatching { saveLocal(events) }.onFailure { if (it is CancellationException) throw it }
             if (synchronized(lock) { !force && System.currentTimeMillis() < nextAttemptAtMs }) return@withLock
-            val body = gzip(batchPayload(events).toString())
-            val ok = runCatching { transport(endpoint, body) }.getOrElse { if (it is CancellationException) throw it else false }
-            markResult(ok)
+            while (true) {
+                val uploadEvents = applyPreferences(events)
+                if (uploadEvents.isEmpty()) return@withLock
+                val body = gzip(batchPayload(uploadEvents).toString())
+                beforeDispatch()
+                var admitted = true
+                val ok =
+                    if (transport == null) {
+                        runCatching {
+                            defaultPostHogTransport(endpoint, body) { send ->
+                                synchronized(preferenceLock) {
+                                    if (applyPreferences(uploadEvents) != uploadEvents) {
+                                        admitted = false
+                                        null
+                                    } else {
+                                        send()
+                                    }
+                                }
+                            }
+                        }.getOrElse { if (it is CancellationException) throw it else false }
+                    } else {
+                        admitted = synchronized(preferenceLock) { applyPreferences(uploadEvents) == uploadEvents }
+                        if (admitted) {
+                            runCatching { transport(endpoint, body) }.getOrElse { if (it is CancellationException) throw it else false }
+                        } else {
+                            false
+                        }
+                    }
+                if (!admitted) continue
+                markResult(ok)
+                return@withLock
+            }
         }
     }
+
+    private fun saveLocal(events: List<JsonObject>) =
+        ringBuffer.save("posthog-${System.currentTimeMillis()}", batchPayload(events.map { JsonObject(it - "distinct_id") }).toString())
 
     private fun isHttpsEndpoint(endpoint: String) =
         runCatching { URI(endpoint).let { it.scheme.equals("https", ignoreCase = true) && !it.host.isNullOrBlank() } }.getOrDefault(false)

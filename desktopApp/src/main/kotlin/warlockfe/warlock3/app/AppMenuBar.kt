@@ -50,3 +50,7 @@ internal fun fileMenu(
                 AppMenuItem("Disconnect", enabled = isConnected && !disconnected, onClick = disconnect),
             ),
     )
+
+/** The Help menu's telemetry entry, or null when telemetry is not configured. */
+internal fun helpTelemetryItem(showTelemetry: (() -> Unit)?): AppMenuItem? =
+    showTelemetry?.let { AppMenuItem("Telemetry & Bug Reporting...", onClick = it) }

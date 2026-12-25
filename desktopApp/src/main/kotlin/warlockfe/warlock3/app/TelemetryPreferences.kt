@@ -36,7 +36,7 @@ class TelemetryPreferencesStore(
     configDir: File,
 ) {
     private val file = File(configDir, "telemetry-preferences.json")
-    private val lock = Any()
+    internal val lock = Any()
     private val state = MutableStateFlow(load())
 
     val preferences: StateFlow<TelemetryPreferences> = state.asStateFlow()

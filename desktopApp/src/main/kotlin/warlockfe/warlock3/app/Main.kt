@@ -43,8 +43,12 @@ import dev.nucleusframework.application.DecoratedWindow
 import dev.nucleusframework.application.nucleusApplication
 import dev.nucleusframework.core.runtime.NucleusApp
 import io.github.vinceglb.filekit.FileKit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOf
@@ -73,6 +77,7 @@ import warlockfe.warlock3.compose.model.WindowBounds
 import warlockfe.warlock3.compose.observeSkin
 import warlockfe.warlock3.compose.shim.WarlockAlertDialog
 import warlockfe.warlock3.compose.shim.WarlockButton
+import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.util.LocalSkin
 import warlockfe.warlock3.compose.util.SentryCrashReporter
 import warlockfe.warlock3.compose.util.configureWarlockImageLoader
@@ -179,6 +184,25 @@ private class WarlockCommand : CliktCommand() {
         val perfLogFile = File(appDirs.getUserDataDir(), "perf-${ProcessHandle.current().pid()}.csv")
         val perfLogger = Logger.withTag("Perf")
 
+        val telemetryPreferences = TelemetryPreferencesStore(File(appDirs.getUserConfigDir()))
+        val telemetryBatches = TelemetryBatchRingBuffer(File(appDirs.getUserDataDir(), "telemetry-batches"))
+        val telemetry =
+            TelemetryServices(
+                telemetryPreferences,
+                telemetryBatches,
+                PostHogTelemetryClient(
+                    telemetryBatches,
+                    { telemetryPreferences.preferences.value },
+                    appRelease = appVersion,
+                    scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+                    preferenceLock = telemetryPreferences.lock,
+                ),
+            )
+        cleanups += {
+            applyTelemetryPreferences(TelemetryPreferences(), telemetry.client, performanceMonitor)
+            telemetry.client.shutdown()
+        }
+
         // Bound the process-wide Coil cache before the first image is loaded.
         configureWarlockImageLoader()
         val credentials = parseCredentials(logger)
@@ -251,6 +275,10 @@ private class WarlockCommand : CliktCommand() {
                     performanceMonitor.state.map { it.enabled to it.runId }.distinctUntilChanged()
                 }.collectAsState(performanceMonitor.state.value.let { it.enabled to it.runId })
             val (perfEnabled, perfRun) = perfStatus
+            // Interaction samples reach PostHog only while the user has opted in; keep monitor wiring intact.
+            LaunchedEffect(telemetry) {
+                telemetry.preferences.preferences.collect { applyTelemetryPreferences(it, telemetry.client, performanceMonitor) }
+            }
             if (perfEnabled) {
                 // Keyed on the run, so Stop cancels this sampler and a restart starts a fresh one.
                 LaunchedEffect(perfRun) {
@@ -454,6 +482,7 @@ private class WarlockCommand : CliktCommand() {
                                             performanceMonitor = performanceMonitor,
                                             performanceLogPath = perfLogFile.absolutePath,
                                             windowCount = windowGroups.size,
+                                            telemetry = telemetry,
                                         )
                                     }
                                 }
@@ -651,3 +680,22 @@ fun main(args: Array<String>) =
         // Electron binary. We're a JVM app with no sandbox to disable, so drop the flag rather than
         // abort startup on an unknown option.
         .main(args.filterNot { it == "--no-sandbox" })
+
+/** Routes UI interaction samples into telemetry only while the user has opted in. */
+internal fun applyTelemetryPreferences(
+    preferences: TelemetryPreferences,
+    client: PostHogTelemetryClient,
+    monitor: PerformanceMonitor? = null,
+) {
+    if (monitor != null) {
+        monitor.setTelemetryInteraction(client.takeIf { preferences.interactionTiming })
+    } else {
+        InteractionProfiling.enabled = preferences.interactionTiming
+        InteractionProfiling.onInteraction =
+            if (preferences.interactionTiming) {
+                { sample -> client.recordInteraction(sample.name, sample.durationMs, sample.itemCount) }
+            } else {
+                null
+            }
+    }
+}

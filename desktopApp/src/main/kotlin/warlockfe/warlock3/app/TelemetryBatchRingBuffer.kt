@@ -1,5 +1,8 @@
 package warlockfe.warlock3.app
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import java.io.FileFilter
 import java.io.IOException
@@ -16,6 +19,8 @@ class TelemetryBatchRingBuffer(
     private val maxBytes: Long = 5L * 1024L * 1024L,
 ) {
     private val lock: Any = directoryLock(dir)
+    private val _batchCount = MutableStateFlow(runCatching { dir.listFiles { f -> f.isFile }?.size ?: 0 }.getOrDefault(0))
+    val batchCount: StateFlow<Int> = _batchCount.asStateFlow()
 
     /**
      * Writes [json] as the next batch. Rejects batches exceeding [maxBytes] before writing or
@@ -39,6 +44,7 @@ class TelemetryBatchRingBuffer(
             writeAtomically(target, json)
             try {
                 prune(keep = target)
+                _batchCount.value = dir.listFiles { f -> f.isFile }?.size ?: 0
             } catch (e: IOException) {
                 target.delete()
                 throw e
@@ -57,9 +63,14 @@ class TelemetryBatchRingBuffer(
      */
     fun deleteAll(): List<File> =
         synchronized(lock) {
-            if (!dir.exists()) return emptyList()
+            if (!dir.exists()) {
+                _batchCount.value = 0
+                return emptyList()
+            }
             val entries = dir.listFiles() ?: throw IOException("failed to list telemetry directory: $dir")
-            entries.filter { !it.deleteRecursively() }
+            entries.filter { !it.deleteRecursively() }.also {
+                _batchCount.value = dir.listFiles { f -> f.isFile }?.size ?: 0
+            }
         }
 
     /** Deletes lowest-sequence files until the directory fits [maxBytes], never deleting [keep]. */
