@@ -1,6 +1,7 @@
 package warlockfe.warlock3.app
 
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -18,6 +19,11 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.window.StreamProfileSnapshot
 import warlockfe.warlock3.compose.ui.window.StreamProfiling
@@ -26,6 +32,7 @@ import warlockfe.warlock3.compose.ui.window.StreamWorkQueue
 import warlockfe.warlock3.wrayth.network.FeedProfileSnapshot
 import warlockfe.warlock3.wrayth.network.FeedProfiling
 import warlockfe.warlock3.wrayth.network.FeedStallEvent
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
@@ -35,6 +42,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.zip.GZIPInputStream
 import kotlin.concurrent.thread
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.AfterTest
@@ -44,6 +52,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.minutes
 
 class PerformanceMonitorTest {
     @AfterTest
@@ -109,6 +118,12 @@ class PerformanceMonitorTest {
     )
 
     private fun frameStall(gapMs: Double = 300.0) = FrameStallEvent(gapMs = gapMs, focusedBefore = true, focusedAfter = false)
+
+    private fun batchEvents(s: String) = (Json.parseToJsonElement(s).jsonObject["batch"] as JsonArray).map { it.jsonObject }
+
+    private fun JsonObject.eventName() = getValue("event").jsonPrimitive.content
+
+    private fun JsonObject.prop(name: String) = getValue("properties").jsonObject[name]!!.jsonPrimitive.content
 
     private class FakeMainThread(
         private val onSample: () -> Unit,
@@ -1023,6 +1038,88 @@ class PerformanceMonitorTest {
             } finally {
                 release.countDown()
                 scope.cancel()
+            }
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `production telemetry wiring records stall, periodic snapshot, and shutdown snapshot with local profiling off`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            val dir = Files.createTempDirectory("perf-monitor-test").toFile()
+            val prefsStore = TelemetryPreferencesStore(dir)
+            val batches = TelemetryBatchRingBuffer(File(dir, "batches"))
+            val uploaded = mutableListOf<JsonObject>()
+            val client =
+                PostHogTelemetryClient(batches, { prefsStore.preferences.value }, "1.2.3", transport = { _, body ->
+                    uploaded += batchEvents(String(GZIPInputStream(ByteArrayInputStream(body)).readAllBytes()))
+                    true
+                })
+            val telemetry = TelemetryServices(prefsStore, batches, client)
+            val gc = AtomicReference(GcTotals(1, 100))
+            val monitor = PerformanceMonitor(initialEnabled = false, gcReader = { gc.get() })
+            val cleanups = mutableListOf<() -> Unit>()
+            val group = GameWindowGroup(1L, GameState()).apply { addTab(GameState(), select = false) }
+            val windowGroups = mutableStateListOf(group)
+            val sessionCounts = { windowGroups.size to windowGroups.sumOf { it.tabs.size } }
+            registerTelemetryCleanups(telemetry, monitor, sessionCounts, cleanups)
+            val stallNanos = AtomicLong(0L)
+
+            fun queued() = batchEvents(client.previewNextPayload()).map { it.eventName() }
+
+            fun advance(ms: Long) = mainClock.advanceTimeBy(ms, ignoreFrameDuration = true).also { waitForIdle() }
+
+            fun frames(n: Int) = repeat(n) { mainClock.advanceTimeByFrame() }.also { waitForIdle() }
+            try {
+                setContent {
+                    TelemetrySessionEffects(telemetry, monitor, sessionCounts)
+                    TabbedContent(
+                        group.activeTab,
+                        group::viewModelStoreOwner,
+                        performanceMonitor = monitor,
+                        frameTimingEnabled = rememberFrameTimingEnabled(monitor, windowGroups, group),
+                        stallClockNanos = { stallNanos.get() },
+                    ) { BasicText("tab") }
+                }
+                waitForIdle()
+                assertFalse(monitor.state.value.frameTimingEnabled)
+                prefsStore.update { it.copy(performanceMetrics = true) }
+                waitForIdle()
+                assertEquals(false to true, monitor.state.value.enabled to monitor.state.value.frameTimingEnabled)
+                frames(3)
+                stallNanos.set(300_000_000L)
+                frames(1)
+                assertEquals(0, monitor.state.value.frameStalls.size)
+                assertEquals(listOf("ui_stall"), queued())
+                gc.set(GcTotals(2, 130))
+                monitor.reset()
+                gc.set(GcTotals(3, 170))
+                frames(3)
+                val intervalMs = 15.minutes.inWholeMilliseconds
+                advance(intervalMs - mainClock.currentTime - 1L)
+                assertEquals(listOf("ui_stall"), queued())
+                advance(1L)
+                val periodic = batchEvents(client.previewNextPayload())
+                assertEquals(listOf("ui_stall", "session_health"), periodic.map { it.eventName() })
+                assertTrue(periodic[1].prop("fps").toDouble() > 0)
+                assertEquals(
+                    Triple("70", "1", "2"),
+                    periodic[1].let { Triple(it.prop("gc_delta_time_ms"), it.prop("window_count"), it.prop("tab_count")) },
+                )
+                advance(intervalMs - 1L)
+                assertEquals(listOf("ui_stall", "session_health"), queued())
+                gc.set(GcTotals(4, 195))
+                advance(1L)
+                val twoHealth = listOf("ui_stall", "session_health", "session_health")
+                assertEquals(twoHealth, queued())
+                gc.set(GcTotals(5, 220))
+                cleanups.forEach { it() }
+                assertEquals(twoHealth + "session_health", uploaded.map { it.eventName() })
+                assertEquals("25" to "2", uploaded.last().prop("gc_delta_time_ms") to uploaded.last().prop("tab_count"))
+            } finally {
+                applyTelemetryPreferences(TelemetryPreferences(), client, monitor)
+                runCatching { client.shutdown() }
+                dir.deleteRecursively()
             }
         }
 

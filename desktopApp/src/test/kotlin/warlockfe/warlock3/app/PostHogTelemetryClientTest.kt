@@ -13,6 +13,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
@@ -118,6 +119,75 @@ class PostHogTelemetryClientTest {
             }
         }
     }
+
+    @Test
+    fun `ui stall and session health are dropped unless performance metrics is on`() =
+        withDir { dir ->
+            val offPrefs = AtomicReference(TelemetryPreferences(interactionTiming = true, systemProfile = true))
+            val off = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "off")), { offPrefs.get() }, "1.2.3")
+            off.recordUiStall(300.0, true, false, listOf("com.example.Frame.tick"))
+            off.recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2)
+            assertEquals(emptyList(), payload(off.previewNextPayload()).events())
+            // Events recorded without consent must not appear in the queue after a later opt-in.
+            offPrefs.set(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
+            assertEquals(emptyList(), payload(off.previewNextPayload()).events())
+
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
+            val live = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "live")), { prefs.get() }, "1.2.3")
+            live.recordUiStall(300.0, true, false, listOf("com.example.Frame.tick"))
+            live.recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2)
+            val profiled = payload(live.previewNextPayload()).events()
+            assertEquals(listOf("ui_stall", "session_health"), profiled.map { it.pr("event").content })
+            profiled.forEach { e ->
+                val props = e.getValue("properties").jsonObject
+                assertTrue(props.pr("os_name").content.isNotBlank() && props.pr("renderer").content.isNotBlank())
+            }
+            prefs.set(TelemetryPreferences(performanceMetrics = true))
+            val stripped =
+                profiled.map { e ->
+                    JsonObject(e + ("properties" to JsonObject(e.getValue("properties").jsonObject - "os_name" - "renderer")))
+                }
+            assertEquals(stripped, payload(live.previewNextPayload()).events())
+            prefs.set(TelemetryPreferences(systemProfile = true))
+            assertEquals(emptyList(), payload(live.previewNextPayload()).events())
+        }
+
+    @Test
+    fun `ui stall caps top frames at three and scrubs them`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
+            val frames = listOf("C:\\Users\\alice\\Frame.kt", " -x", "com.example.Frame.tick", "com.example.Frame.extra")
+            c.recordUiStall(350.0, true, null, frames)
+            prefs.set(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
+            val event = payload(c.previewNextPayload()).events().single()
+            assertAnonymousBatch(listOf(event))
+            val props = event.getValue("properties").jsonObject
+            assertEquals("ui_stall" to "1.2.3", event.pr("event").content to props.pr("app_release").content)
+            assertEquals(JsonPrimitive(350.0) to JsonPrimitive(true), props["gap_ms"] to props["focused_before"])
+            assertEquals(JsonNull, props["focused_after"])
+            val expectedFrames = listOf(FILTERED_TEXT, FILTERED_TEXT, "com.example.Frame.tick")
+            assertEquals(expectedFrames, (props.getValue("top_frames") as JsonArray).map { it.jsonPrimitive.content })
+            assertFalse(props.containsKey("os_name") || props.containsKey("renderer"))
+        }
+
+    @Test
+    fun `session health carries numeric fields and omits system profile when off`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "9.9.9")
+            c.recordSessionHealth(59.5, 16.7, 128, 512, 7, 2, 3)
+            prefs.set(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
+            val event = payload(c.previewNextPayload()).events().single()
+            assertAnonymousBatch(listOf(event))
+            val props = event.getValue("properties").jsonObject
+            assertEquals("session_health" to "9.9.9", event.pr("event").content to props.pr("app_release").content)
+            assertEquals(JsonPrimitive(59.5) to JsonPrimitive(16.7), props["fps"] to props["frame_max_ms"])
+            assertEquals(JsonPrimitive(128L) to JsonPrimitive(512L), props["heap_used_mb"] to props["heap_max_mb"])
+            assertEquals(JsonPrimitive(7L), props["gc_delta_time_ms"])
+            assertEquals(JsonPrimitive(2) to JsonPrimitive(3), props["window_count"] to props["tab_count"])
+            assertFalse(props.containsKey("os_name") || props.containsKey("renderer"))
+        }
 
     @Test
     fun `events are anonymous scrubbed and preference gated`() =

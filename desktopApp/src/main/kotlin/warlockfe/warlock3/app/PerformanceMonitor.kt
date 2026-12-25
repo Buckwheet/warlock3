@@ -48,6 +48,7 @@ internal data class PerformanceSample(
 internal data class PerformanceUiState(
     val enabled: Boolean = false,
     val runId: Long = 0L,
+    val frameTimingEnabled: Boolean = false,
     val fps: Double = 0.0,
     val frameMaxMs: Double = 0.0,
     val streamReports: List<StreamProfileSnapshot> = emptyList(),
@@ -131,15 +132,17 @@ internal class PerformanceMonitor(
     private val pendingInteractions = ArrayDeque<InteractionSample>()
     private val interactionHistory = ArrayDeque<InteractionSample>()
     private val interactionSummaries = mutableMapOf<String, InteractionSummary>()
-    private val _state = MutableStateFlow(PerformanceUiState(enabled = initialEnabled))
+    private val _state = MutableStateFlow(PerformanceUiState(enabled = initialEnabled, frameTimingEnabled = initialEnabled))
     val state: StateFlow<PerformanceUiState> = _state.asStateFlow()
 
     // The CSV sampler owns gcBaseline; manual samples use their own interval.
     private var gcBaseline: GcTotals? = null
     private var manualGcBaseline: GcTotals? = null
+    private var healthGcBaseline: GcTotals? = null
     private var interactionEnabled: Boolean = initialEnabled
     private var interactionAttached: Boolean = true
     private var telemetryClient: PostHogTelemetryClient? = null
+    private var performanceTelemetryClient: PostHogTelemetryClient? = null
 
     init {
         StreamProfiling.enabled = initialEnabled
@@ -163,6 +166,14 @@ internal class PerformanceMonitor(
             syncInteractionLocked()
         }
     }
+
+    internal fun setPerformanceTelemetry(client: PostHogTelemetryClient?) =
+        synchronized(lock) {
+            if (client != null && performanceTelemetryClient == null) healthGcBaseline = readGcTotals()
+            performanceTelemetryClient = client
+            val frameTiming = _state.value.enabled || client != null
+            if (_state.value.frameTimingEnabled != frameTiming) _state.value = _state.value.copy(frameTimingEnabled = frameTiming)
+        }
 
     private fun syncInteractionLocked() {
         val m = interactionAttached
@@ -196,6 +207,7 @@ internal class PerformanceMonitor(
             // or writer left behind by the old run can no longer publish into it.
             val runId = StreamProfiling.currentSession().runId
             val current = _state.value
+            val frameTiming = enabled || performanceTelemetryClient != null
             if (current.enabled != enabled) {
                 if (enabled) {
                     // Baseline now, not the process's whole GC history.
@@ -204,10 +216,10 @@ internal class PerformanceMonitor(
                 } else {
                     telemetry.runStopped()
                 }
-                _state.value = current.copy(enabled = enabled, runId = runId)
-            } else if (current.runId != runId) {
-                telemetry.runStarted(runId)
-                _state.value = current.copy(runId = runId)
+                _state.value = current.copy(enabled = enabled, runId = runId, frameTimingEnabled = frameTiming)
+            } else if (current.runId != runId || current.frameTimingEnabled != frameTiming) {
+                if (current.runId != runId) telemetry.runStarted(runId)
+                _state.value = current.copy(runId = runId, frameTimingEnabled = frameTiming)
             }
         }
     }
@@ -221,7 +233,7 @@ internal class PerformanceMonitor(
             val state = _state.value
             // A frame awaiting when profiling stopped or restarted belongs to neither run; check the
             // switch under this lock too, so a caller still holding its previous flag cannot collect.
-            if (!state.enabled || runId != state.runId) return
+            if (!state.frameTimingEnabled || runId != state.runId) return
             frames.addLast(deltaNanos)
             while (frames.size > MAX_FRAMES) frames.removeFirst()
             val average = frames.sum() / frames.size
@@ -277,11 +289,28 @@ internal class PerformanceMonitor(
     ) {
         synchronized(lock) {
             val state = _state.value
-            if (!state.enabled || runId != state.runId) return
+            if (!state.frameTimingEnabled || runId != state.runId) return
+            performanceTelemetryClient?.recordUiStall(event.gapMs, event.focusedBefore, event.focusedAfter, event.stack)
+            if (!state.enabled) return
             frameStallEvents.addLast(event)
             while (frameStallEvents.size > MAX_FRAME_STALLS) frameStallEvents.removeFirst()
             _state.value = state.copy(frameStalls = frameStallEvents.toList())
             telemetry.frameStall(event)
+        }
+    }
+
+    /** Publishes one session health snapshot to PostHog; the client enforces the performanceMetrics opt-in. */
+    fun recordSessionHealth(
+        windowCount: Int,
+        tabCount: Int,
+    ) {
+        val heap = ManagementFactory.getMemoryMXBean().heapMemoryUsage
+        synchronized(lock) {
+            val client = performanceTelemetryClient ?: return
+            val state = _state.value
+            val totals = readGcTotals()
+            val delta = gcDelta(healthGcBaseline ?: totals, totals).also { healthGcBaseline = totals }
+            client.recordSessionHealth(state.fps, state.frameMaxMs, heap.used / MB, heap.max / MB, delta.timeMs, windowCount, tabCount)
         }
     }
 
@@ -398,9 +427,11 @@ internal class PerformanceMonitor(
             interactionHistory.clear()
             interactionSummaries.clear()
             val current = _state.value
+            // Reset clears local buffers only; the production GC baseline must keep accruing for session health.
             manualGcBaseline = readGcTotals().also { gcBaseline = it }
             // Keep the run identity: resetting buffers must not admit a stale sampler.
-            _state.value = PerformanceUiState(enabled = current.enabled, runId = current.runId)
+            _state.value =
+                PerformanceUiState(enabled = current.enabled, runId = current.runId, frameTimingEnabled = current.frameTimingEnabled)
         }
     }
 
