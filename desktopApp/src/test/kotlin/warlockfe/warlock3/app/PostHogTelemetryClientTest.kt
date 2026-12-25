@@ -26,8 +26,10 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.GZIPInputStream
+import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -65,6 +67,7 @@ class PostHogTelemetryClientTest {
         assertEquals(1, ids.size)
         assertTrue(runCatching { UUID.fromString(ids.single()) }.isSuccess)
         events.forEach { assertEquals(JsonPrimitive(false), it.getValue("properties").jsonObject["\$process_person_profile"]) }
+        events.forEach { assertEquals(JsonPrimitive(true), it.getValue("properties").jsonObject["\$geoip_disable"]) }
     }
 
     private fun withStalledPeer(
@@ -277,5 +280,159 @@ class PostHogTelemetryClientTest {
                 uiScope.cancel()
                 uiDispatcher.close()
             }
+        }
+
+    @Test
+    fun `queued telemetry honors later opt-outs before preview and upload`() =
+        withDir { dir ->
+            var prefs = TelemetryPreferences(interactionTiming = true, systemProfile = true)
+            val buffer = TelemetryBatchRingBuffer(dir)
+            val captured = CompletableDeferred<String>()
+            val capture: suspend (String, ByteArray) -> Boolean = { _, body ->
+                captured.complete(String(GZIPInputStream(ByteArrayInputStream(body)).readAllBytes()))
+            }
+            val c = PostHogTelemetryClient(buffer, { prefs }, "test", transport = capture)
+            c.recordInteraction("story_page_scroll", 5.0)
+            prefs = prefs.copy(systemProfile = false)
+            val stripped = payload(c.previewNextPayload()).props()
+            assertFalse(stripped.containsKey("os_name") || stripped.containsKey("renderer"))
+            prefs = TelemetryPreferences()
+            assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+            c.submitBugReport("froze")
+            val batch = payload(runBlocking { withTimeout(5_000) { captured.await() } }).events()
+            assertEquals(listOf(POSTHOG_BUG_REPORT_EVENT), batch.map { it.pr("event").content })
+            assertAnonymousBatch(batch)
+        }
+
+    @Test
+    fun `flush honors opt-outs completed while local save is blocked`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(interactionTiming = true, systemProfile = true))
+            val sent = mutableListOf<String>()
+            val pauseNext = AtomicBoolean(false)
+            val savingStarted = AtomicReference(CountDownLatch(1))
+            val releaseSave = AtomicReference(CountDownLatch(1))
+            val pausedDir =
+                object : File(dir.path) {
+                    override fun listFiles(): Array<File>? {
+                        if (pauseNext.compareAndSet(true, false)) {
+                            savingStarted.get().countDown()
+                            assertTrue(releaseSave.get().await(5, TimeUnit.SECONDS))
+                        }
+                        return super.listFiles()
+                    }
+                }
+            val gatedClient =
+                PostHogTelemetryClient(TelemetryBatchRingBuffer(pausedDir), { prefs.get() }, "test", transport = { _, body ->
+                    sent += String(GZIPInputStream(ByteArrayInputStream(body)).readAllBytes())
+                    true
+                })
+
+            fun flushDuringOptOut(nextPrefs: TelemetryPreferences) {
+                savingStarted.set(CountDownLatch(1))
+                releaseSave.set(CountDownLatch(1))
+                pauseNext.set(true)
+                gatedClient.recordInteraction("story_page_scroll", 5.0)
+                val job = gatedClient.flushAsync()
+                assertTrue(savingStarted.get().await(5, TimeUnit.SECONDS))
+                prefs.set(nextPrefs)
+                releaseSave.get().countDown()
+                runBlocking { withTimeout(5_000) { job.join() } }
+            }
+            flushDuringOptOut(prefs.get().copy(systemProfile = false))
+            val strippedProps = payload(sent.single()).props()
+            assertFalse(strippedProps.containsKey("os_name") || strippedProps.containsKey("renderer"))
+            flushDuringOptOut(TelemetryPreferences())
+            assertEquals(1, sent.size)
+            assertEquals(emptyList(), payload(gatedClient.previewNextPayload()).events())
+        }
+
+    @Test
+    fun `shutdown settles a send held in flight and keeps its local copy`() =
+        withDir { dir ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val started = CountDownLatch(1)
+            val cancelled = CountDownLatch(1)
+            val buffer = TelemetryBatchRingBuffer(dir)
+            val client =
+                client(dir, on, { _, _ ->
+                    started.countDown()
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        cancelled.countDown()
+                    }
+                }, buffer = buffer, scope = scope)
+            client.submitBugReport("game froze")
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            assertEquals(1, buffer.list().size, "the local copy is saved before the upload starts")
+            client.shutdown()
+            assertEquals(0L, cancelled.count, "shutdown waits for the in-flight send to be cancelled")
+        }
+
+    @Test
+    fun `flush revalidates prepared batch at dispatch and orders admission with preference updates`() =
+        withDir { dir ->
+            val store =
+                TelemetryPreferencesStore(
+                    dir,
+                ).apply { update { TelemetryPreferences(interactionTiming = true, systemProfile = true) } }
+            val sent = mutableListOf<String>()
+            val pauseNext = AtomicBoolean(false)
+            val prepared = AtomicReference(CountDownLatch(1))
+            val release = AtomicReference(CountDownLatch(1))
+            val c =
+                PostHogTelemetryClient(
+                    TelemetryBatchRingBuffer(dir),
+                    { store.preferences.value },
+                    "test",
+                    transport = { _, body ->
+                        sent += String(GZIPInputStream(ByteArrayInputStream(body)).readAllBytes())
+                        true
+                    },
+                    preferenceLock = store.lock,
+                    beforeDispatch = {
+                        if (pauseNext.compareAndSet(true, false)) {
+                            prepared.get().countDown()
+                            assertTrue(release.get().await(5, TimeUnit.SECONDS))
+                        }
+                    },
+                )
+            prepared.set(CountDownLatch(1))
+            release.set(CountDownLatch(1))
+            pauseNext.set(true)
+            c.recordInteraction("story_page_scroll", 5.0)
+            val job1 = c.flushAsync()
+            assertTrue(prepared.get().await(5, TimeUnit.SECONDS))
+            store.update { it.copy(systemProfile = false) }
+            release.get().countDown()
+            runBlocking { withTimeout(5_000) { job1.join() } }
+            val strippedProps = payload(sent.single()).props()
+            assertFalse(strippedProps.containsKey("os_name") || strippedProps.containsKey("renderer"))
+
+            prepared.set(CountDownLatch(1))
+            release.set(CountDownLatch(1))
+            pauseNext.set(true)
+            c.recordInteraction("story_page_scroll", 6.0)
+            val job2 = c.flushAsync()
+            assertTrue(prepared.get().await(5, TimeUnit.SECONDS))
+            val updateEntered = CountDownLatch(1)
+            val allowUpdate = CountDownLatch(1)
+            val updater =
+                thread {
+                    store.update {
+                        updateEntered.countDown()
+                        assertTrue(allowUpdate.await(5, TimeUnit.SECONDS))
+                        it.copy(interactionTiming = false)
+                    }
+                }
+            assertTrue(updateEntered.await(5, TimeUnit.SECONDS))
+            release.get().countDown()
+            Thread.sleep(20)
+            assertEquals(1, sent.size)
+            allowUpdate.countDown()
+            updater.join(5_000)
+            runBlocking { withTimeout(5_000) { job2.join() } }
+            assertEquals(1, sent.size)
         }
 }

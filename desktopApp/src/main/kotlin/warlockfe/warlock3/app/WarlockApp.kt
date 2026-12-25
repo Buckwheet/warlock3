@@ -130,6 +130,7 @@ internal fun DecoratedWindowScope.WarlockApp(
     performanceMonitor: PerformanceMonitor? = null,
     performanceLogPath: String? = null,
     windowCount: Int = 1,
+    telemetry: TelemetryServices? = null,
     tabStrip: @Composable () -> Unit = {},
     // The tab's navigation stores; they outlive this UI leaving composition for another tab.
     viewModelStoreProvider: ViewModelStoreProvider? = null,
@@ -181,6 +182,7 @@ internal fun DecoratedWindowScope.WarlockApp(
 
     var showAboutDialog by remember { mutableStateOf(false) }
     var showPerformanceDialog by remember { mutableStateOf(false) }
+    var showTelemetryDialog by remember { mutableStateOf(false) }
     var sideBarVisible by remember { mutableStateOf(false) }
     val wraythFileLauncher =
         rememberFilePickerLauncher(
@@ -353,6 +355,7 @@ internal fun DecoratedWindowScope.WarlockApp(
                         performanceMonitor?.let {
                             AppMenuItem("Performance...", onClick = { showPerformanceDialog = true })
                         },
+                        helpTelemetryItem(telemetry?.let { { showTelemetryDialog = true } }),
                     ),
             ),
         )
@@ -449,6 +452,11 @@ internal fun DecoratedWindowScope.WarlockApp(
             logPath = performanceLogPath,
             onCloseRequest = { showPerformanceDialog = false },
         )
+    }
+    if (showTelemetryDialog && telemetry != null) {
+        TelemetryDialog(telemetry, { showTelemetryDialog = false }) {
+            telemetryMetricsJson(performanceMonitor, windowCount, games.size, games.count { it.screen is GameScreen.ConnectedGameState })
+        }
     }
     if (reconnecting) {
         DesktopReconnectingDialog(onGoToDashboard = goToDashboard)
