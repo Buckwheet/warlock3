@@ -9,6 +9,10 @@ import kotlin.time.TimeSource
 /** Lightweight UI interaction latency instrumentation; disabled by default. */
 @OptIn(ExperimentalAtomicApi::class)
 object InteractionProfiling {
+    const val TAB_SWITCH = "tab_switch"
+    const val WINDOW_DRAG_GAP = "window_drag_gap"
+    const val FIND_IN_WINDOW_MS = "find_in_window_ms"
+
     @PublishedApi
     internal val runId = AtomicLong(0L)
 

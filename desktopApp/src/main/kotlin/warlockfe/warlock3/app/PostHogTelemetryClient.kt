@@ -21,6 +21,7 @@ import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import java.io.ByteArrayOutputStream
 import java.net.URI
 import java.net.http.HttpClient
@@ -157,6 +158,18 @@ class PostHogTelemetryClient(
         put("duration_ms", durationMs.toTelemetryJson())
         put("item_count", itemCount)
     }
+
+    fun recordTabSwitch(
+        durationMs: Double,
+        tabCount: Int,
+    ) = recordInteraction(InteractionProfiling.TAB_SWITCH, durationMs, tabCount)
+
+    fun recordWindowDragGap(gapMs: Double) = recordInteraction(InteractionProfiling.WINDOW_DRAG_GAP, gapMs)
+
+    fun recordFindInWindow(
+        durationMs: Double,
+        lineCount: Int,
+    ) = recordInteraction(InteractionProfiling.FIND_IN_WINDOW_MS, durationMs, lineCount)
 
     fun recordUiStall(
         gapMs: Double,
