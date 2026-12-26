@@ -184,10 +184,10 @@ internal class PerformanceMonitor(
         }
     }
 
-    internal fun setPerformanceTelemetry(client: PostHogTelemetryClient?) =
+    internal fun setPerformanceTelemetry(client: PostHogTelemetryClient?) {
+        val storeRevision = client?.performanceConsentRevision()
         synchronized(lock) {
             if (client != performanceTelemetryClient) performanceConsentRevision++
-            val storeRevision = if (client != null && performanceTelemetryClient == null) client.performanceConsentRevision() else null
             if (client == null || (performanceTelemetryClient == null && storeRevision == null)) {
                 resetHealthBaselinesLocked()
             } else if (performanceTelemetryClient == null && storeRevision != null) {
@@ -199,6 +199,7 @@ internal class PerformanceMonitor(
             val frameTiming = _state.value.enabled || client != null
             if (_state.value.frameTimingEnabled != frameTiming) _state.value = _state.value.copy(frameTimingEnabled = frameTiming)
         }
+    }
 
     private fun syncInteractionLocked() {
         val m = interactionAttached
@@ -312,16 +313,19 @@ internal class PerformanceMonitor(
         event: FrameStallEvent,
         runId: Long = _state.value.runId,
     ) {
-        synchronized(lock) {
-            val state = _state.value
-            if (!state.frameTimingEnabled || runId != state.runId) return
-            performanceTelemetryClient?.recordUiStall(event.gapMs, event.focusedBefore, event.focusedAfter, event.stack)
-            if (!state.enabled) return
-            frameStallEvents.addLast(event)
-            while (frameStallEvents.size > MAX_FRAME_STALLS) frameStallEvents.removeFirst()
-            _state.value = state.copy(frameStalls = frameStallEvents.toList())
-            telemetry.frameStall(event)
-        }
+        val client =
+            synchronized(lock) {
+                val state = _state.value
+                if (!state.frameTimingEnabled || runId != state.runId) return
+                if (state.enabled) {
+                    frameStallEvents.addLast(event)
+                    while (frameStallEvents.size > MAX_FRAME_STALLS) frameStallEvents.removeFirst()
+                    _state.value = state.copy(frameStalls = frameStallEvents.toList())
+                    telemetry.frameStall(event)
+                }
+                performanceTelemetryClient
+            }
+        client?.recordUiStall(event.gapMs, event.focusedBefore, event.focusedAfter, event.stack)
     }
 
     /** Publishes one session health snapshot to PostHog; the client enforces the performanceMetrics opt-in. */
@@ -329,13 +333,14 @@ internal class PerformanceMonitor(
         windowCount: Int,
         tabCount: Int,
     ) {
-        val (client, consentRevision, startStoreRevision) =
-            synchronized(lock) {
-                val attached = performanceTelemetryClient ?: return
-                val storeRevision = attached.performanceConsentRevision() ?: return resetHealthBaselinesLocked()
-                if (healthBaselineStoreRevision != storeRevision) resetHealthBaselinesLocked()
-                Triple(attached, performanceConsentRevision, storeRevision)
-            }
+        val (client, consentRevision) =
+            synchronized(lock) { (performanceTelemetryClient ?: return) to performanceConsentRevision }
+        val startStoreRevision = client.performanceConsentRevision()
+        synchronized(lock) {
+            if (performanceTelemetryClient !== client || performanceConsentRevision != consentRevision) return
+            if (startStoreRevision == null) return resetHealthBaselinesLocked()
+            if (healthBaselineStoreRevision != startStoreRevision) resetHealthBaselinesLocked()
+        }
         // Sample deep memory off the UI dispatcher and outside [lock] (Linux /proc reads can block).
         val (postGcLiveMb, offHeapMb, directBufferMb) =
             withContext(memoryDispatcher) {
@@ -345,39 +350,43 @@ internal class PerformanceMonitor(
                     runCatching { directBufferReader() }.getOrNull(),
                 )
             }
-        synchronized(lock) {
-            // Return before touching baselines when a reattach already established new ones.
-            if (performanceTelemetryClient !== client || performanceConsentRevision != consentRevision) return
-            val currentStoreRevision = client.performanceConsentRevision() ?: return resetHealthBaselinesLocked()
-            if (currentStoreRevision != startStoreRevision) {
-                if (healthBaselineStoreRevision != currentStoreRevision) resetHealthBaselinesLocked()
-                return
+        val currentStoreRevision = client.performanceConsentRevision()
+        val emit =
+            synchronized(lock) {
+                // Return before touching baselines when a reattach already established new ones.
+                if (performanceTelemetryClient !== client || performanceConsentRevision != consentRevision) return
+                if (currentStoreRevision == null || currentStoreRevision != startStoreRevision) {
+                    if (healthBaselineStoreRevision != currentStoreRevision) resetHealthBaselinesLocked()
+                    return
+                }
+                val heap = ManagementFactory.getMemoryMXBean().heapMemoryUsage
+                val state = _state.value
+                val totals = readGcTotals()
+                val delta = gcDelta(healthGcBaseline ?: totals, totals).also { healthGcBaseline = totals }
+                val processCpu = runCatching { processCpuReader() }.getOrNull()
+                val threadCpu = threadGroupCpu.sample()
+                healthBaselineStoreRevision = currentStoreRevision
+                {
+                    client.recordSessionHealth(
+                        state.fps,
+                        state.frameMaxMs,
+                        heap.used / MB,
+                        heap.max / MB,
+                        delta.timeMs,
+                        windowCount,
+                        tabCount,
+                        processCpu,
+                        threadCpu?.uiPct,
+                        threadCpu?.gcPct,
+                        threadCpu?.networkPct,
+                        postGcLiveMb,
+                        offHeapMb,
+                        directBufferMb,
+                        expectedConsentRevision = startStoreRevision,
+                    )
+                }
             }
-            val heap = ManagementFactory.getMemoryMXBean().heapMemoryUsage
-            val state = _state.value
-            val totals = readGcTotals()
-            val delta = gcDelta(healthGcBaseline ?: totals, totals).also { healthGcBaseline = totals }
-            val processCpu = runCatching { processCpuReader() }.getOrNull()
-            val threadCpu = threadGroupCpu.sample()
-            healthBaselineStoreRevision = currentStoreRevision
-            client.recordSessionHealth(
-                state.fps,
-                state.frameMaxMs,
-                heap.used / MB,
-                heap.max / MB,
-                delta.timeMs,
-                windowCount,
-                tabCount,
-                processCpu,
-                threadCpu?.uiPct,
-                threadCpu?.gcPct,
-                threadCpu?.networkPct,
-                postGcLiveMb,
-                offHeapMb,
-                directBufferMb,
-                expectedConsentRevision = startStoreRevision,
-            )
-        }
+        emit()
     }
 
     private fun resetHealthBaselinesLocked() {

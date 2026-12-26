@@ -337,10 +337,13 @@ class PostHogTelemetryClientTest {
         setup(m)
         val beforeCount = payload(client.previewNextPayload()).events().size
         val caller = AtomicReference<Thread?>()
+        var frameWorker: Thread? = null
         val worker = thread { caller.set(Thread.currentThread()).also { runBlocking { m.recordSessionHealth(1, 2) } } }
         try {
             assertTrue(started.await(5, TimeUnit.SECONDS) && readerThread.get() !== caller.get())
-            thread { m.recordFrameNanos(1_000_000L) }.join(5_000)
+            val frameDone = CountDownLatch(1)
+            frameWorker = thread { m.recordFrameNanos(1_000_000L).also { frameDone.countDown() } }
+            assertTrue(frameDone.await(5, TimeUnit.SECONDS))
             onOffHeap(m)
             offGate.countDown()
             if (onDirect != null) {
@@ -354,8 +357,10 @@ class PostHogTelemetryClientTest {
         } finally {
             offGate.countDown()
             directGate.countDown()
+            frameWorker?.join(5_000)
             worker.join(5_000)
         }
+        assertFalse(frameWorker.isAlive)
         assertFalse(worker.isAlive)
         assertEquals(beforeCount, payload(client.previewNextPayload()).events().size)
         beforeRetry()
@@ -404,6 +409,115 @@ class PostHogTelemetryClientTest {
                 assertEquals(JsonPrimitive(21.5) to JsonPrimitive(0L), props["off_heap_mb"] to props["gc_delta_time_ms"])
                 assertFalse(props.containsKey("ui_thread_cpu_pct"))
             }
+        }
+
+    @Test
+    fun `health event opted out and re-enabled during property construction is rejected`() =
+        withDir { dir ->
+            val store =
+                TelemetryPreferencesStore(dir).apply {
+                    update { TelemetryPreferences(performanceMetrics = true, systemProfile = true) }
+                }
+            val started = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val pause = AtomicBoolean(true)
+            val c =
+                PostHogTelemetryClient(
+                    TelemetryBatchRingBuffer(File(dir, "b")),
+                    { store.preferences.value },
+                    "9.9.9",
+                    preferenceLock = store.lock,
+                    preferenceRevision = store::performanceConsentRevision,
+                    renderer = {
+                        if (pause.compareAndSet(true, false)) {
+                            started.countDown()
+                            assertTrue(release.await(30, TimeUnit.SECONDS))
+                        }
+                        "metal"
+                    },
+                )
+            val rev = c.performanceConsentRevision()!!
+            val worker = thread { c.recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, postGcLiveMb = 42.5, expectedConsentRevision = rev) }
+            try {
+                assertTrue(started.await(5, TimeUnit.SECONDS))
+                store.update { it.copy(performanceMetrics = false) }
+                store.update { it.copy(performanceMetrics = true) }
+            } finally {
+                release.countDown()
+                worker.join(5_000)
+            }
+            assertFalse(worker.isAlive)
+            assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+            c.recordSessionHealth(
+                60.0,
+                16.0,
+                100,
+                256,
+                5,
+                1,
+                2,
+                postGcLiveMb = 55.0,
+                expectedConsentRevision = c.performanceConsentRevision(),
+            )
+            assertEquals(JsonPrimitive(55.0), payload(c.previewNextPayload()).props()["post_gc_live_mb"])
+        }
+
+    @Test
+    fun `frame recording does not block on preference lock or health admission`() =
+        withDir { dir ->
+            val store =
+                TelemetryPreferencesStore(dir).apply {
+                    update { TelemetryPreferences(performanceMetrics = true, systemProfile = true) }
+                }
+            val prefLocked = CountDownLatch(1)
+            val releasePref = CountDownLatch(1)
+            val building = CountDownLatch(1)
+            val releaseBuild = CountDownLatch(1)
+            val pauseBuild = AtomicBoolean(true)
+            val c =
+                PostHogTelemetryClient(
+                    TelemetryBatchRingBuffer(File(dir, "b")),
+                    { store.preferences.value },
+                    "9.9.9",
+                    preferenceLock = store.lock,
+                    preferenceRevision = store::performanceConsentRevision,
+                    renderer = {
+                        if (pauseBuild.compareAndSet(true, false)) {
+                            building.countDown()
+                            assertTrue(releaseBuild.await(30, TimeUnit.SECONDS))
+                        }
+                        "metal"
+                    },
+                )
+            val m = PerformanceMonitor(offHeapReader = { 10.0 }, directBufferReader = { 2.0 }).apply { setPerformanceTelemetry(c) }
+            val holder = thread { store.update { prefLocked.countDown().also { releasePref.await(30, TimeUnit.SECONDS) }.let { _ -> it } } }
+            var healthWorker: Thread? = null
+            var frame1: Thread? = null
+            var frame2: Thread? = null
+            try {
+                assertTrue(prefLocked.await(5, TimeUnit.SECONDS))
+                healthWorker = thread { runBlocking { m.recordSessionHealth(1, 2) } }
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (healthWorker.state != Thread.State.BLOCKED && System.nanoTime() < deadline) Thread.sleep(5)
+                assertEquals(Thread.State.BLOCKED, healthWorker.state)
+                val f1Done = CountDownLatch(1)
+                frame1 = thread { m.recordFrameNanos(1_000_000L).also { f1Done.countDown() } }
+                assertTrue(f1Done.await(5, TimeUnit.SECONDS))
+                releasePref.countDown()
+                assertTrue(building.await(5, TimeUnit.SECONDS))
+                val f2Done = CountDownLatch(1)
+                frame2 = thread { m.recordFrameNanos(1_000_000L).also { f2Done.countDown() } }
+                assertTrue(f2Done.await(5, TimeUnit.SECONDS))
+            } finally {
+                releasePref.countDown()
+                releaseBuild.countDown()
+                frame1?.join(5_000)
+                frame2?.join(5_000)
+                healthWorker?.join(5_000)
+                holder.join(5_000)
+            }
+            assertFalse(holder.isAlive || healthWorker.isAlive || frame1.isAlive || frame2.isAlive)
+            assertEquals(1, payload(c.previewNextPayload()).events().size)
         }
 
     @Test

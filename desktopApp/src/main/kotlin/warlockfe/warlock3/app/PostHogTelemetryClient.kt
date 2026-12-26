@@ -235,11 +235,9 @@ class PostHogTelemetryClient(
         expectedConsentRevision: Long? = null,
         build: JsonObjectBuilder.() -> Unit,
     ) {
-        val prefs =
-            synchronized(preferenceLock) {
-                if (expectedConsentRevision != null && preferenceRevision() != expectedConsentRevision) return
-                preferences().also { if (!enabled(it)) return }
-            }
+        fun consentOk(): TelemetryPreferences? =
+            preferences().takeIf { enabled(it) && (expectedConsentRevision == null || preferenceRevision() == expectedConsentRevision) }
+        val prefs = synchronized(preferenceLock) { consentOk() } ?: return
         val properties =
             buildJsonObject {
                 put("\$process_person_profile", false)
@@ -250,7 +248,7 @@ class PostHogTelemetryClient(
                     put("renderer", normalizeRenderer(renderer()))
                 }
             }.withSafeStrings() as JsonObject
-        enqueue(eventName, properties)
+        enqueue(eventName, properties) { consentOk() != null }
     }
 
     fun submitBugReport(
@@ -304,6 +302,7 @@ class PostHogTelemetryClient(
     private fun enqueue(
         eventName: String,
         properties: JsonObject,
+        admit: (() -> Boolean)? = null,
     ) {
         val event =
             JsonObject(
@@ -313,11 +312,21 @@ class PostHogTelemetryClient(
                     "properties" to JsonObject(properties + ("\$geoip_disable" to JsonPrimitive(true))),
                 ),
             )
-        val shouldFlush =
+
+        fun append(): Boolean =
             synchronized(lock) {
                 if (pending.size >= 1024) pending.removeFirst()
                 pending.addLast(event)
                 pending.size >= 50
+            }
+        val shouldFlush =
+            if (admit == null) {
+                append()
+            } else {
+                synchronized(preferenceLock) {
+                    if (!admit()) return
+                    append()
+                }
             }
         if (shouldFlush) scheduleFlush(force = false)
     }
