@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CoroutineScope
@@ -47,6 +48,7 @@ class WindowSelectionRestoreTest {
                     style = StyleDefinition(),
                     data = StreamWindowData(stream(scope)),
                 )
+            WindowFrameTelemetry.setEnabled(true)
             scene.setContent {
                 CompositionLocalProvider(LocalSaveableStateRegistry provides registry) {
                     WindowViewScaffold(
@@ -62,7 +64,9 @@ class WindowSelectionRestoreTest {
                         onOpenWindowSettings = {},
                         clearStream = {},
                         defaultFontSize = 14.sp,
-                        surface = { modifier, content -> Box(modifier) { content() } },
+                        surface = { modifier, content ->
+                            Box(modifier.drawWithContent { Thread.sleep(25).run { drawContent() } }) { content() }
+                        },
                         header = { _, _ -> },
                         listContainer = { _, _, content -> content() },
                         actionContextMenu = { _, _, _ -> },
@@ -76,7 +80,15 @@ class WindowSelectionRestoreTest {
                 registry.savedSelections(),
                 "the window view registered its selection for saving",
             )
+            WindowFrameTelemetry.drain { name, _, max, rec, _, _ -> if (name == "main") check(rec >= 1 && max >= 0.0) }
+            repeat(3) { scene.render() }
+            WindowFrameTelemetry.drain { name, _, _, rec, _, _ -> if (name == "main") assertEquals(0, rec) }
+            val timing = WindowFrameTiming("compressed")
+            WindowFrameTelemetry.record(timing, 500.0)
+            repeat(300) { WindowFrameTelemetry.record(timing, 1.0) }
+            WindowFrameTelemetry.drain { _, p95, max, _, _, _ -> assertEquals("1.0/500.0", "$p95/$max") }
         } finally {
+            WindowFrameTelemetry.setEnabled(false)
             scene.close()
             scope.cancel()
         }

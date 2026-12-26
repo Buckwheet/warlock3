@@ -3,9 +3,11 @@ package warlockfe.warlock3.compose.ui.window
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.input.pointer.PointerEventType
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import warlockfe.warlock3.compose.desktop.ui.game.WindowManagerDragGap
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -74,5 +76,28 @@ class InteractionProfilingTest {
         Snapshot.sendApplyNotifications()
         assertEquals(105.0, model.contentSize)
         assertEquals(2, samples.size, "an incremental height update must not emit a rebuild sample")
+    }
+
+    @Test
+    fun nativeDragGapsFollowTheGestureThroughARestoreAndRelease() {
+        val samples = mutableListOf<InteractionSample>()
+        InteractionProfiling.enabled = true
+        InteractionProfiling.onInteraction = { samples += it }
+        val listeners = mutableListOf<(Int, Int) -> Unit>()
+        var maximized = true
+        val gap = WindowManagerDragGap({ l -> listeners.add(l).let { { listeners.remove(l) } } }) { maximized }
+        gap.attach()
+        listeners.forEach { it(0, 0) }
+        gap.tracker.onPointerEvent(PointerEventType.Press)
+        listeners.forEach { it(1, 1) }
+        Thread.sleep(5)
+        maximized = false
+        listeners.forEach { it(2, 2) }
+        assertEquals(1, samples.size, "a mid-drag restore must not end the gesture")
+        assertTrue(samples.single().durationMs >= 5.0)
+        gap.tracker.onPointerEvent(PointerEventType.Release)
+        listeners.forEach { it(3, 3) }
+        gap.close()
+        assertTrue(listeners.isEmpty(), "closing releases the move listener")
     }
 }

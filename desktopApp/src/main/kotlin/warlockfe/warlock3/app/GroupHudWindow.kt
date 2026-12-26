@@ -2,6 +2,7 @@ package warlockfe.warlock3.app
 
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.NonRestartableComposable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -10,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.painter.Painter
@@ -25,6 +27,7 @@ import warlockfe.warlock3.compose.ui.game.GroupHudColumn
 import warlockfe.warlock3.compose.ui.game.GroupHudView
 import warlockfe.warlock3.compose.ui.game.extractGroupHudMember
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
+import warlockfe.warlock3.compose.ui.window.WindowDragGapTracker
 
 /**
  * Floating single-window Group HUD for [group]: shows one compact row per connected tab with
@@ -38,13 +41,15 @@ internal fun GroupHudWindow(
     // Test renderers for the native window chrome, which needs a Tao window: the host supplies the
     // window scope, while the chrome/body wiring below is production's own.
     windowHost: (@Composable (content: @Composable DecoratedWindowScope.() -> Unit) -> Unit)? = null,
-    titleBarContent: @Composable DecoratedWindowScope.() -> Unit = {
-        WarlockTitleBar { Text("Group HUD", modifier = Modifier.align(Alignment.Start).padding(start = 12.dp)) }
+    titleBarContent: @Composable DecoratedWindowScope.(Modifier) -> Unit = { dragModifier ->
+        WarlockTitleBar(modifier = dragModifier) { Text("Group HUD", modifier = Modifier.align(Alignment.Start).padding(start = 12.dp)) }
     },
+    windowState: WindowState = remember { WindowState(width = 980.dp, height = 260.dp) },
+    dragGap: WindowDragGapTracker = remember { WindowDragGapTracker() },
     onWindowContentCompose: () -> Unit = {},
     inlineBody: Boolean = false,
 ) {
-    val windowState = remember { WindowState(width = 980.dp, height = 260.dp) }
+    LaunchedEffect(windowState, dragGap) { snapshotFlow { windowState.position }.collect { dragGap.onDragUpdate() } }
     val currentOnCloseRequest = rememberUpdatedState(onCloseRequest)
     val controls =
         remember {
@@ -56,7 +61,7 @@ internal fun GroupHudWindow(
 
     val windowContent: @Composable DecoratedWindowScope.() -> Unit = {
         onWindowContentCompose()
-        titleBarContent()
+        titleBarContent(dragGap.pointerModifier())
         if (inlineBody) GroupHudBodyContent(group, controls) else GroupHudBody(group, controls)
     }
 

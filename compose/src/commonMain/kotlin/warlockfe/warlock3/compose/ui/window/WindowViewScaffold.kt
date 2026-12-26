@@ -25,6 +25,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -230,6 +231,8 @@ private fun WindowViewContent(
     actionContextMenu: @Composable (offset: Offset?, menuData: WarlockMenuData, onDismiss: () -> Unit) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val frameStart = remember(windowName) { WindowFrameTiming(windowName) }
+    frameStart.start()
     val backgroundColor = flashedBackground(windowName, style.backgroundColor.toColor())
     val textColor = style.textColor.toColor()
     // The window's base (normal) font: its per-window override if set, otherwise the character default.
@@ -254,6 +257,11 @@ private fun WindowViewContent(
         }
 
     val lines = stream.lines.collectAsState(emptyList()).value
+
+    val measuredHeights = remember { mutableStateMapOf<Long, Int>() }
+    frameStart.lineCount = lines.size
+    frameStart.heights = measuredHeights
+    SideEffect { WindowFrameTelemetry.record(frameStart, null) }
 
     val findController = LocalWindowFindController.current
     val findUiState by findController.state.collectAsState()
@@ -299,7 +307,7 @@ private fun WindowViewContent(
     savedKeyModulus = keyModulus
 
     Box(
-        modifier.fillMaxSize().onPress(PointerEventPass.Initial) { event ->
+        modifier.fillMaxSize().frameTiming(frameStart).onPress(PointerEventPass.Initial) { event ->
             Logger.d { "Click: $event" }
             clickOffset = event.changes.firstOrNull()?.position
         },
@@ -355,9 +363,6 @@ private fun WindowViewContent(
                         modifier = Modifier.align(image.backgroundAlignment()),
                     )
                 }
-                // Kept across width and style changes: a stale height is approximately right and
-                // self-corrects when the line renders again, which beats having no estimate.
-                val measuredHeights = remember { mutableStateMapOf<Long, Int>() }
                 val currentLines = rememberUpdatedState(lines)
                 val currentOpenWindows = rememberUpdatedState(openWindows)
                 val heightModel =

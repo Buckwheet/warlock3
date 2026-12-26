@@ -25,10 +25,13 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import warlockfe.warlock3.compose.model.GameState
+import warlockfe.warlock3.compose.ui.window.InteractionProfiling
+import warlockfe.warlock3.compose.ui.window.InteractionSample
 import warlockfe.warlock3.compose.ui.window.StreamProfileSnapshot
 import warlockfe.warlock3.compose.ui.window.StreamProfiling
 import warlockfe.warlock3.compose.ui.window.StreamStallEvent
 import warlockfe.warlock3.compose.ui.window.StreamWorkQueue
+import warlockfe.warlock3.compose.ui.window.WindowFrameTelemetry
 import warlockfe.warlock3.wrayth.network.FeedProfileSnapshot
 import warlockfe.warlock3.wrayth.network.FeedProfiling
 import warlockfe.warlock3.wrayth.network.FeedStallEvent
@@ -63,6 +66,9 @@ class PerformanceMonitorTest {
         FeedProfiling.enabled = false
         FeedProfiling.onReport = null
         FeedProfiling.onStall = null
+        WindowFrameTelemetry.setEnabled(false)
+        InteractionProfiling.enabled = false
+        InteractionProfiling.onInteraction = null
     }
 
     private fun snapshot(
@@ -1136,6 +1142,9 @@ class PerformanceMonitorTest {
             val second = GameState()
             val group = GameWindowGroup(1L, first).apply { addTab(second, select = false) }
             val profiling = mutableStateOf(true)
+            val samples = mutableListOf<InteractionSample>()
+            InteractionProfiling.enabled = true
+            InteractionProfiling.onInteraction = { samples += it }
             setContent {
                 // Production's own window content: frame timing beside the keyed tab host.
                 TabbedContent(
@@ -1146,6 +1155,7 @@ class PerformanceMonitorTest {
                     group::tabUnmount,
                     performanceMonitor = monitor,
                     frameTimingEnabled = profiling.value,
+                    tabCount = group.tabs.size,
                 ) { tab -> BasicText("tab ${tab === first}") }
             }
             repeat(3) { mainClock.advanceTimeByFrame() }
@@ -1159,6 +1169,7 @@ class PerformanceMonitorTest {
             mainClock.advanceTimeByFrame()
             waitForIdle()
             assertTrue(monitor.state.value.fps > 0, "frame timing restarted with the selected tab")
+            assertEquals(listOf(InteractionProfiling.TAB_SWITCH to 2), samples.map { it.name to it.itemCount })
 
             // Leave no collector running: the test's coroutine scope must still drain.
             profiling.value = false
