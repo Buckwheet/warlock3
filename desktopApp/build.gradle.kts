@@ -1,3 +1,4 @@
+import dev.nucleusframework.desktop.application.dsl.NativeImageGarbageCollector
 import dev.nucleusframework.desktop.application.dsl.ReleaseChannel
 import dev.nucleusframework.desktop.application.dsl.ReleaseType
 import dev.nucleusframework.desktop.application.dsl.TargetFormat
@@ -92,8 +93,67 @@ tasks.withType<AbstractComposeHotRun>().configureEach {
     javaLauncher = devRuntime
 }
 
+// #210: verify the *resolved* native-image GC and heap settings, not script text, so a later
+// buildArgs.set(...) that drops a flag fails verification. Nucleus appends buildArgs after the
+// --gc and -R:MaxHeapSize flags it generates, and GraalVM evaluates repeated -R:/--gc= options in
+// order with the last one winning, so resolve the effective values in that same order. Otherwise a
+// trailing `-R:MaxHeapSize=0` in buildArgs would leave the maxHeapSize property at 256m while
+// restoring GraalVM's automatic heap sizing.
+val graalvmSettings = nucleus.application.graalvm
+val verifyNativeImageGcConfig =
+    tasks.register("verifyNativeImageGcConfig") {
+        val maxHeapSize = graalvmSettings.maxHeapSize
+        val garbageCollector = graalvmSettings.garbageCollector
+        val buildArgs = graalvmSettings.buildArgs
+        doLast {
+            val args = buildArgs.get()
+            val gc = garbageCollector.orNull
+            // Same order as Nucleus' native-image command line: generated GC/heap flags first,
+            // then buildArgs last.
+            val generatedArgs =
+                listOfNotNull(
+                    gc?.let { "--gc=${it.name.lowercase()}" },
+                    maxHeapSize.orNull?.let { "-R:MaxHeapSize=$it" },
+                )
+            val effectiveArgs = generatedArgs + args
+
+            fun problemsFor(candidate: List<String>): List<String> =
+                buildList {
+                    if (candidate.lastOrNull { it.startsWith("--gc=") } != "--gc=serial") {
+                        add("effective GC must be --gc=serial")
+                    }
+                    if (candidate.lastOrNull { it.startsWith("-R:MaxHeapSize=") } != "-R:MaxHeapSize=256m") {
+                        add("effective MaxHeapSize must be 256m")
+                    }
+                    if (candidate.any { it.startsWith("-R:MaximumHeapSizePercent=") }) {
+                        add("MaximumHeapSizePercent must not be set")
+                    }
+                    if (candidate.lastOrNull { it.startsWith("-R:MinHeapSize=") } != "-R:MinHeapSize=64m") {
+                        add("effective MinHeapSize must be 64m")
+                    }
+                    if (candidate.lastOrNull { it.startsWith("-R:MaxNewSize=") } != "-R:MaxNewSize=64m") {
+                        add("effective MaxNewSize must be 64m")
+                    }
+                    if (candidate.any { it.contains("MaximumYoungGenerationSize") || it.contains("G1") }) {
+                        add("unsupported young-gen or G1 flag")
+                    }
+                }
+            val problems = problemsFor(effectiveArgs)
+            if (problems.isNotEmpty()) {
+                throw GradleException("Native-image GC config (#210) invalid: ${problems.joinToString("; ")}")
+            }
+            // Negative control: a trailing override must fail the same check instead of slipping
+            // past because the maxHeapSize property still reads 256m.
+            val overrideProblems = problemsFor(effectiveArgs + "-R:MaxHeapSize=0")
+            if (overrideProblems.none { it.contains("MaxHeapSize") }) {
+                throw GradleException("Native-image GC config (#210) check fails to reject -R:MaxHeapSize=0")
+            }
+        }
+    }
+
 tasks.named<Test>("test") {
     javaLauncher = devRuntime
+    dependsOn(verifyNativeImageGcConfig)
 }
 
 // External CI/CD entry point for the performance and telemetry-privacy contracts. Self-contained:
@@ -150,9 +210,21 @@ nucleus.application {
         isEnabled = true
         javaLanguageVersion = 25
         imageName = "warlock"
-        // Same bound as the JVM target. Set as an absolute size through maxHeapSize so it applies on
-        // any distribution; the GC stays whatever the toolchain defaults to (Serial in Community).
+        // Bound the heap and young generation to keep GC stop-the-world pauses short under
+        // multi-tab load (#210: 837 ms SafepointSlowpath.freezeAtSafepoint stalls). Keep the Serial
+        // GC, the default on GraalVM CE (Windows/Linux); G1 is Oracle-GraalVM only. Absolute sizes
+        // apply on any distribution, and MaxHeapSize matches the JVM target above. Cap the young
+        // generation at 64m, below CE's heap/3 default (~85m at this heap), so it does not take
+        // old-generation headroom and trigger full GCs earlier. MaxNewSize is GraalVM 25's
+        // young-generation option; MaximumYoungGenerationSize is rejected by CE.
         maxHeapSize = "256m"
+        garbageCollector = NativeImageGarbageCollector.SERIAL
+        buildArgs.addAll(
+            listOf(
+                "-R:MinHeapSize=64m",
+                "-R:MaxNewSize=64m",
+            ),
+        )
         // The game protocol is decoded as windows-1252, which native-image leaves out by default.
         allCharsets = true
         nativeImageConfigBaseDir.set(layout.projectDirectory.dir("src/main/resources/META-INF/native-image/warlock"))
