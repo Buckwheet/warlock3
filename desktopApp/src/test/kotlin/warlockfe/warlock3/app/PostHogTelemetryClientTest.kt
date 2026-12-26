@@ -32,6 +32,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.GZIPInputStream
 import kotlin.concurrent.thread
@@ -351,7 +352,7 @@ class PostHogTelemetryClientTest {
                     offHeapReader = {
                         readerThread.set(Thread.currentThread())
                         entered.countDown()
-                        release.await(5, TimeUnit.SECONDS)
+                        release.await(30, TimeUnit.SECONDS)
                         12.5
                     },
                     directBufferReader = { null },
@@ -359,6 +360,7 @@ class PostHogTelemetryClientTest {
             monitor.setPerformanceTelemetry(c)
             val callerThread = AtomicReference<Thread?>()
             val finished = CountDownLatch(1)
+            var frameWorker: Thread? = null
             val worker =
                 thread {
                     callerThread.set(Thread.currentThread())
@@ -370,10 +372,11 @@ class PostHogTelemetryClientTest {
                 assertTrue(readerThread.get() !== callerThread.get(), "memory reader ran on the calling thread")
                 // Frame callbacks share the monitor's lock; they must not wait for the slow reader.
                 val frameReturned = CountDownLatch(1)
-                thread {
-                    monitor.recordFrameNanos(1_000_000L)
-                    frameReturned.countDown()
-                }
+                frameWorker =
+                    thread {
+                        monitor.recordFrameNanos(1_000_000L)
+                        frameReturned.countDown()
+                    }
                 assertTrue(frameReturned.await(5, TimeUnit.SECONDS), "a frame callback waited on the memory reader")
 
                 // Revoke consent while the slow reader is still running: the sample must be dropped.
@@ -389,6 +392,71 @@ class PostHogTelemetryClientTest {
                 assertEquals(JsonPrimitive(12.5), props["off_heap_mb"])
             } finally {
                 release.countDown()
+                frameWorker?.join(5_000)
+                worker.join(5_000)
+            }
+        }
+
+    @Test
+    fun `a sample spanning an opt-out is rejected after consent is restored`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "9.9.9")
+            val firstReaderStarted = CountDownLatch(1)
+            val consentRevoked = CountDownLatch(1)
+            val readingTaken = CountDownLatch(1)
+            val consentRestored = CountDownLatch(1)
+            val offHeapReads = AtomicInteger(0)
+            val directBufferReads = AtomicInteger(0)
+            val monitor =
+                PerformanceMonitor(
+                    offHeapReader = {
+                        if (offHeapReads.incrementAndGet() == 1) {
+                            firstReaderStarted.countDown()
+                            consentRevoked.await(30, TimeUnit.SECONDS)
+                            12.5
+                        } else {
+                            21.5
+                        }
+                    },
+                    directBufferReader = {
+                        if (directBufferReads.incrementAndGet() == 1) {
+                            // The first off-heap reading happened while consent was off; hold the
+                            // sample just before publication so the test can restore consent.
+                            readingTaken.countDown()
+                            consentRestored.await(30, TimeUnit.SECONDS)
+                        }
+                        null
+                    },
+                )
+            monitor.setPerformanceTelemetry(c)
+            val finished = CountDownLatch(1)
+            val worker =
+                thread {
+                    runBlocking { monitor.recordSessionHealth(windowCount = 1, tabCount = 2) }
+                    finished.countDown()
+                }
+            try {
+                assertTrue(firstReaderStarted.await(5, TimeUnit.SECONDS), "the memory reader never started")
+                // Opt out through the production observer path while the sample is in flight.
+                prefs.set(TelemetryPreferences(performanceMetrics = false))
+                monitor.setPerformanceTelemetry(null)
+                consentRevoked.countDown()
+                assertTrue(readingTaken.await(5, TimeUnit.SECONDS), "the reading did not run while consent was off")
+                // Reattach the same client before the stale sample can publish.
+                prefs.set(TelemetryPreferences(performanceMetrics = true))
+                monitor.setPerformanceTelemetry(c)
+                consentRestored.countDown()
+                assertTrue(finished.await(5, TimeUnit.SECONDS), "the stale health sample did not finish")
+                assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+
+                // Only a fresh sample is queued, carrying the fresh reading rather than the stale one.
+                runBlocking { monitor.recordSessionHealth(windowCount = 1, tabCount = 2) }
+                val props = payload(c.previewNextPayload()).props()
+                assertEquals(JsonPrimitive(21.5), props["off_heap_mb"])
+            } finally {
+                consentRevoked.countDown()
+                consentRestored.countDown()
                 worker.join(5_000)
             }
         }

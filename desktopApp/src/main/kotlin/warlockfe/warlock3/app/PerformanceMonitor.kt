@@ -163,6 +163,10 @@ internal class PerformanceMonitor(
     private var telemetryClient: PostHogTelemetryClient? = null
     private var performanceTelemetryClient: PostHogTelemetryClient? = null
 
+    // Advances on every attach/detach of performance telemetry, so a sample taken across an opt-out
+    // cannot publish after consent is restored on the same client instance.
+    private var performanceConsentRevision: Long = 0L
+
     init {
         StreamProfiling.enabled = initialEnabled
         FeedProfiling.enabled = initialEnabled
@@ -188,6 +192,7 @@ internal class PerformanceMonitor(
 
     internal fun setPerformanceTelemetry(client: PostHogTelemetryClient?) =
         synchronized(lock) {
+            if (client != performanceTelemetryClient) performanceConsentRevision++
             if (client != null && performanceTelemetryClient == null) {
                 // The observer can still hold a client whose live opt-out has already been written;
                 // do not read thread CPU for a preference the client will refuse to record.
@@ -333,6 +338,7 @@ internal class PerformanceMonitor(
         windowCount: Int,
         tabCount: Int,
     ) {
+        var consentRevision = 0L
         val client =
             synchronized(lock) {
                 val attached = performanceTelemetryClient ?: return
@@ -343,6 +349,7 @@ internal class PerformanceMonitor(
                     resetHealthBaselinesLocked()
                     return
                 }
+                consentRevision = performanceConsentRevision
                 attached
             }
         // The memory readers can hit the filesystem (off-heap committed memory is /proc/self/stat on
@@ -357,9 +364,9 @@ internal class PerformanceMonitor(
             }
         synchronized(lock) {
             // The client or its consent can change while the slow readers run; publish only if this
-            // sample is still authorized.
+            // sample is still authorized. A consent off/on cycle on the same client bumps the revision.
             if (performanceTelemetryClient !== client) return
-            if (!client.isPerformanceMetricsEnabled()) {
+            if (performanceConsentRevision != consentRevision || !client.isPerformanceMetricsEnabled()) {
                 resetHealthBaselinesLocked()
                 return
             }
