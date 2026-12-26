@@ -52,6 +52,8 @@ internal fun scrollbackDepthBucket(totalLines: Int): String =
     }
 
 private const val GC_PAUSE_SPIKE_THRESHOLD_MS = 100L
+private const val STREAM_PARSE_SPIKE_THRESHOLD_MS = 25.0
+private const val STREAM_QUEUE_BACKLOG_THRESHOLD = 100
 
 // Every event is anonymous and sets $geoip_disable; PostHog still sees the connection IP on upload
 // unless the receiving project enables Settings -> Project -> "Discard client IP data".
@@ -248,6 +250,26 @@ class PostHogTelemetryClient(
         put("measured_heights_count", measuredHeightsCount)
     }
 
+    fun recordStreamParseSpike(
+        durationMs: Double,
+        highlightRuleCount: Int,
+        alterationRuleCount: Int,
+    ) {
+        if (!durationMs.isFinite() || durationMs < STREAM_PARSE_SPIKE_THRESHOLD_MS) return
+        enqueueEvent("stream_parse_spike", { it.performanceMetrics }) {
+            put("duration_ms", durationMs.toTelemetryJson())
+            put("highlight_rule_count", highlightRuleCount)
+            put("alteration_rule_count", alterationRuleCount)
+        }
+    }
+
+    fun recordStreamQueueBacklog(maxQueueDepth: Int) {
+        if (maxQueueDepth <= STREAM_QUEUE_BACKLOG_THRESHOLD) return
+        enqueueEvent("stream_queue_backlog", { it.performanceMetrics }) {
+            put("max_queue_depth", maxQueueDepth)
+        }
+    }
+
     private fun JsonObjectBuilder.putFinite(
         key: String,
         value: Double?,
@@ -358,7 +380,14 @@ class PostHogTelemetryClient(
                     if (!prefs.interactionTiming) return@mapNotNull null
                 }
 
-                "ui_stall", "session_health", "connection_outcome", "window_frame_metrics", "gc_pause_spike" -> {
+                "ui_stall",
+                "session_health",
+                "connection_outcome",
+                "window_frame_metrics",
+                "gc_pause_spike",
+                "stream_parse_spike",
+                "stream_queue_backlog",
+                -> {
                     if (!prefs.performanceMetrics) return@mapNotNull null
                 }
 

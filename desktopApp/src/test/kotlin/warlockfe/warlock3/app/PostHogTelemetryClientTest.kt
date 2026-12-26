@@ -404,6 +404,90 @@ class PostHogTelemetryClientTest {
         }
 
     @Test
+    fun `stream parse spike emits only at threshold and serializes every field`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
+            c.recordStreamParseSpike(24.9, 12, 4)
+            c.recordStreamParseSpike(Double.NaN, 12, 4)
+            c.recordStreamParseSpike(Double.POSITIVE_INFINITY, 12, 4)
+            assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+
+            c.recordStreamParseSpike(25.0, 12, 4)
+            c.recordStreamParseSpike(38.5, 0, 7)
+            val batch = payload(c.previewNextPayload())
+            assertEquals(2, batch.events().size)
+            assertAnonymousBatch(batch.events())
+            val event = batch.events().first()
+            val props = event.getValue("properties").jsonObject
+            assertEquals("stream_parse_spike" to "1.2.3", event.pr("event").content to props.pr("app_release").content)
+            assertEquals(JsonPrimitive(25.0) to JsonPrimitive(12), props["duration_ms"] to props["highlight_rule_count"])
+            assertEquals(JsonPrimitive(4), props["alteration_rule_count"])
+            assertEquals(
+                setOf(
+                    "\$process_person_profile",
+                    "app_release",
+                    "duration_ms",
+                    "highlight_rule_count",
+                    "alteration_rule_count",
+                    "\$geoip_disable",
+                ),
+                props.keys,
+            )
+            val second = batch.eventProps(1)
+            assertEquals(JsonPrimitive(38.5) to JsonPrimitive(0), second["duration_ms"] to second["highlight_rule_count"])
+            assertEquals(JsonPrimitive(7), second["alteration_rule_count"])
+        }
+
+    @Test
+    fun `stream queue backlog emits only above threshold and serializes depth`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
+            c.recordStreamQueueBacklog(100)
+            assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+
+            c.recordStreamQueueBacklog(101)
+            c.recordStreamQueueBacklog(250)
+            val batch = payload(c.previewNextPayload())
+            assertEquals(listOf("101", "250"), listOf(0, 1).map { batch.eventProps(it).pr("max_queue_depth").content })
+            assertAnonymousBatch(batch.events())
+            val event = batch.events().first()
+            val props = event.getValue("properties").jsonObject
+            assertEquals("stream_queue_backlog" to "1.2.3", event.pr("event").content to props.pr("app_release").content)
+            assertEquals(JsonPrimitive(101), props["max_queue_depth"])
+            assertFalse(props.containsKey("os_name") || props.containsKey("renderer"))
+        }
+
+    @Test
+    fun `stream diagnostics are dropped unless performance metrics is on and strip system profile when off`() =
+        withDir { dir ->
+            val offPrefs = AtomicReference(TelemetryPreferences(interactionTiming = true, systemProfile = true))
+            val off = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "off")), { offPrefs.get() }, "1.2.3")
+            off.recordStreamParseSpike(150.0, 12, 4)
+            off.recordStreamQueueBacklog(500)
+            assertEquals(emptyList(), payload(off.previewNextPayload()).events())
+
+            val livePrefs = AtomicReference(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
+            val live = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "live")), { livePrefs.get() }, "1.2.3")
+            live.recordStreamParseSpike(150.0, 12, 4)
+            live.recordStreamQueueBacklog(500)
+            val profiled = payload(live.previewNextPayload()).events()
+            assertEquals(2, profiled.size)
+            profiled.forEach { event ->
+                val props = event.getValue("properties").jsonObject
+                assertTrue(props.pr("os_name").content.isNotBlank() && props.pr("renderer").content.isNotBlank())
+            }
+            livePrefs.set(TelemetryPreferences(performanceMetrics = true, systemProfile = false))
+            payload(live.previewNextPayload()).events().forEach { event ->
+                val props = event.getValue("properties").jsonObject
+                assertFalse(props.containsKey("os_name") || props.containsKey("renderer"))
+            }
+            livePrefs.set(TelemetryPreferences(performanceMetrics = false, systemProfile = true))
+            assertEquals(emptyList(), payload(live.previewNextPayload()).events())
+        }
+
+    @Test
     fun `session health includes scrollback depth bucket only when supplied`() =
         withDir { dir ->
             val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
