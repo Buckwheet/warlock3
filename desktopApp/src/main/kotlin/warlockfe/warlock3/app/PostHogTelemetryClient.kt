@@ -36,15 +36,12 @@ internal const val POSTHOG_HOST = "https://us.i.posthog.com"
 internal const val POSTHOG_API_KEY = "phc_snMgoDEM3dEDGLNwVw3yACAxjq5kNBcTr5SUSJXGWGS9"
 internal const val POSTHOG_BUG_REPORT_EVENT = "bug_report"
 
-private val KNOWN_WINDOW_KINDS = setOf("main", "thoughts", "room", "group_hud", "panel")
-
-internal fun anonymizeWindowKind(rawName: String?): String {
-    val normalized = rawName?.trim()?.lowercase() ?: return "other"
-    return when (normalized) {
+internal fun anonymizeWindowKind(rawName: String?): String =
+    when (rawName) {
         "main", "story" -> "main"
-        else -> normalized.takeIf { it in KNOWN_WINDOW_KINDS } ?: "other"
+        "thoughts", "room", "group_hud", "panel" -> rawName
+        else -> "other"
     }
-}
 
 // Every event is anonymous and sets $geoip_disable; PostHog still sees the connection IP on upload
 // unless the receiving project enables Settings -> Project -> "Discard client IP data".

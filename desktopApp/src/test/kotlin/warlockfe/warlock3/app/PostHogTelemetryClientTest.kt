@@ -249,12 +249,33 @@ class PostHogTelemetryClientTest {
             assertEquals("group_hud", anonymizeWindowKind("group_hud"))
             assertEquals("panel", anonymizeWindowKind("panel"))
             assertEquals("other", anonymizeWindowKind("SecretCharacterChat"))
+            assertEquals("other", anonymizeWindowKind("Room"))
+            assertEquals("other", anonymizeWindowKind(" room"))
+            assertEquals("other", anonymizeWindowKind("room "))
+            assertEquals("other", anonymizeWindowKind("MAIN"))
             assertEquals("other", anonymizeWindowKind(""))
             assertEquals("other", anonymizeWindowKind(null))
 
-            val title = "SecretCharacterChat"
             val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
-            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
+            for ((index, variant) in listOf("SecretCharacterChat", "Room", " room ", "MAIN").withIndex()) {
+                val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "variant-$index")), { prefs.get() }, "1.2.3")
+                c.recordWindowFrameMetrics(variant, 12.5, 30.0, 4, 100, 3)
+                val payloadText = c.previewNextPayload()
+                val event = payload(payloadText).events().single()
+                assertEquals("window_frame_metrics", event.pr("event").content)
+                assertEquals(
+                    "other",
+                    event
+                        .getValue("properties")
+                        .jsonObject
+                        .pr("window_kind")
+                        .content,
+                )
+                assertFalse(payloadText.contains(variant), "payload leaked custom window title")
+            }
+
+            val title = "SecretCharacterChat"
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "single")), { prefs.get() }, "1.2.3")
             c.recordWindowFrameMetrics(title, 12.5, 30.0, 4, 100, 3)
             val payloadText = c.previewNextPayload()
             val props = payload(payloadText).props()
@@ -316,10 +337,9 @@ class PostHogTelemetryClientTest {
             assertEquals("window_frame_metrics" to "1.2.3", event.pr("event").content to props.pr("app_release").content)
             assertEquals("group_hud", props.pr("window_kind").content)
             assertEquals(JsonPrimitive(16.75) to JsonPrimitive(42.5), props["frame_p95_ms"] to props["frame_max_ms"])
-            assertEquals(
-                listOf(7, 1234, 9),
-                listOf("recompose_count", "line_count", "measured_heights_count").map { props.pr(it).content.toInt() },
-            )
+            assertEquals(JsonPrimitive(7), props["recompose_count"])
+            assertEquals(JsonPrimitive(1234), props["line_count"])
+            assertEquals(JsonPrimitive(9), props["measured_heights_count"])
             assertFalse(props.containsKey("os_name") || props.containsKey("renderer"))
         }
 
