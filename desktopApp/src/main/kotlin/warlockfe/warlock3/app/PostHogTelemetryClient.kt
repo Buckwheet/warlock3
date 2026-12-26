@@ -116,11 +116,26 @@ internal fun normalizeArch(raw: String?): String =
     }
 
 private val CONNECTION_ERROR_CATEGORIES = setOf("timeout", "dns", "refused", "tls", "proxy", "auth", "cancelled", "io")
+private val UPDATER_ERROR_CATEGORIES =
+    setOf(
+        "check_failed",
+        "download_failed",
+        "install_failed",
+        "verification_failed",
+        "network",
+        "timeout",
+        "cancelled",
+        "io",
+        "unsupported",
+    )
 private val DESKTOP_RENDERERS = setOf("metal", "opengl", "direct3d", "vulkan", "software", "angle")
 
 private fun normalizeConnectionMode(raw: String): String? = raw.trim().lowercase().takeIf { it == "direct" || it == "local_proxy" }
 
 private fun normalizeErrorCategory(raw: String): String = raw.trim().lowercase().takeIf { it in CONNECTION_ERROR_CATEGORIES } ?: "unknown"
+
+private fun normalizeUpdaterErrorCategory(raw: String): String =
+    raw.trim().lowercase().takeIf { it in UPDATER_ERROR_CATEGORIES } ?: FILTERED_TEXT
 
 private fun normalizeRuntime(raw: String): String = raw.trim().lowercase().takeIf { it == "jvm" || it == "native" } ?: "unknown"
 
@@ -283,6 +298,32 @@ class PostHogTelemetryClient(
         }
     }
 
+    fun recordProxyHandoff(
+        durationMs: Double,
+        retryCount: Int,
+        success: Boolean,
+    ) = enqueueEvent("proxy_handoff", { it.performanceMetrics }) {
+        put("duration_ms", durationMs.toTelemetryJson())
+        put("retry_count", retryCount)
+        put("success", success)
+    }
+
+    fun recordAppStartup(
+        totalMs: Double,
+        dbOpenMs: Double,
+    ) = enqueueEvent("app_startup", { it.performanceMetrics }) {
+        put("total_ms", totalMs.toTelemetryJson())
+        put("db_open_ms", dbOpenMs.toTelemetryJson())
+    }
+
+    fun recordUpdaterOutcome(
+        success: Boolean,
+        errorCategory: String? = null,
+    ) = enqueueEvent("updater_outcome", { it.performanceMetrics }) {
+        put("success", success)
+        if (errorCategory != null) put("error_category", normalizeUpdaterErrorCategory(errorCategory))
+    }
+
     private fun JsonObjectBuilder.putFinite(
         key: String,
         value: Double?,
@@ -400,6 +441,9 @@ class PostHogTelemetryClient(
                 "gc_pause_spike",
                 "stream_parse_spike",
                 "stream_queue_backlog",
+                "proxy_handoff",
+                "app_startup",
+                "updater_outcome",
                 -> {
                     if (!prefs.performanceMetrics) return@mapNotNull null
                 }
