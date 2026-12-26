@@ -45,6 +45,27 @@ object InteractionProfiling {
             }
         }
     }
+
+    /** Like [measure], but only reports when the block's result satisfies [report]. */
+    inline fun <T> measure(
+        name: String,
+        itemCount: Int = 0,
+        block: () -> T,
+        report: (T) -> Boolean,
+    ): T {
+        if (!enabled) return block()
+        val callback = onInteraction ?: return block()
+        val run = runId.load()
+        val started = TimeSource.Monotonic.markNow()
+        var shouldReport = false
+        return try {
+            block().also { shouldReport = report(it) }
+        } finally {
+            if (shouldReport && enabled && runId.load() == run && onInteraction === callback) {
+                callback(InteractionSample(name, started.elapsedNow().inWholeNanoseconds / 1_000_000.0, itemCount))
+            }
+        }
+    }
 }
 
 data class InteractionSample(

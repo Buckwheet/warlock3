@@ -70,5 +70,9 @@ class InteractionProfilingTest {
         assertEquals(120.0, model.contentSize)
         assertEquals(2, samples.size)
         assertEquals("prefix_sum_rebuild" to 3, samples.last().let { it.name to it.itemCount })
+        model.recordHeight(2L, 25)
+        Snapshot.sendApplyNotifications()
+        assertEquals(105.0, model.contentSize)
+        assertEquals(2, samples.size, "an incremental height update must not emit a rebuild sample")
     }
 }
