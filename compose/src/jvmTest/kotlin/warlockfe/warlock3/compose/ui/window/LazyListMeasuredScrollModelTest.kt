@@ -3,6 +3,7 @@ package warlockfe.warlock3.compose.ui.window
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.runtime.snapshots.SnapshotStateObserver
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -41,10 +42,13 @@ class LazyListMeasuredScrollModelTest {
     fun geometryStaysEquivalentAcrossIncrementalAndExternalHeightUpdates() {
         val model = LazyListMeasuredScrollModel(state, { count }, { keys.getOrNull(it) }, { rendered[it] }, heights)
         assertEquivalent(model)
+        val initialRebuilds = model.geometryRebuilds
+        assertEquals(1, initialRebuilds)
 
         model.recordHeight(100L, 28)
         Snapshot.sendApplyNotifications()
         assertEquivalent(model)
+        assertEquals(initialRebuilds, model.geometryRebuilds)
         // Fractional average: sequential accumulation lands just above 242, so row 11 wins.
         assertEquals(SnapTarget(11, 25), model.snapTarget(242.0))
 
@@ -57,6 +61,7 @@ class LazyListMeasuredScrollModelTest {
         heights[108L] = 22 // direct map write takes the external-resync path
         Snapshot.sendApplyNotifications()
         assertEquivalent(model)
+        assertEquals(initialRebuilds + 1, model.geometryRebuilds)
 
         model.removeHeightsBefore(104L)
         Snapshot.sendApplyNotifications()
@@ -64,17 +69,53 @@ class LazyListMeasuredScrollModelTest {
     }
 
     @Test
-    fun discardedSnapshotDoesNotLeaveHeightDelta() {
+    fun discardedSnapshotDoesNotLeaveHeightDeltaOrSpeculativeGeometry() {
         val heights = mutableStateMapOf(0L to 10, 1L to 20)
         val model = LazyListMeasuredScrollModel(LazyListState(), { 2 }, { it.toLong() }, { true }, heights)
         assertEquals(30.0, model.contentSize)
         val discarded = Snapshot.takeMutableSnapshot()
-        discarded.enter { model.recordHeight(0L, 30) }
+        val speculative =
+            discarded.enter {
+                model.recordHeight(0L, 30)
+                model.contentSize
+            }
         discarded.dispose()
         assertEquals(10, heights[0L])
+        assertEquals(50.0, speculative)
+        assertEquals(30.0, model.contentSize)
         model.recordHeight(1L, 40)
         Snapshot.sendApplyNotifications()
         assertEquals(50.0, model.contentSize)
+    }
+
+    @Test
+    fun geometryObserverIsNotifiedWhenOnlyAHeightChanges() {
+        val heights = mutableStateMapOf(0L to 10, 1L to 20)
+        var layoutCalls = 0
+        val model =
+            LazyListMeasuredScrollModel(
+                LazyListState(),
+                { 2 },
+                { it.toLong().also { layoutCalls++ } },
+                { true.also { layoutCalls++ } },
+                heights,
+            )
+        val observer = SnapshotStateObserver { it() }
+        observer.start()
+        try {
+            var notifications = 0
+            var contentSize = 0.0
+            observer.observeReads(Unit, { _ -> notifications++ }) { contentSize = model.contentSize }
+            assertEquals(30.0, contentSize)
+            val layoutCallsBefore = layoutCalls
+            model.recordHeight(0L, 25)
+            Snapshot.sendApplyNotifications()
+            assertEquals(1, notifications)
+            assertEquals(layoutCallsBefore, layoutCalls, "height-only change must not invalidate layout")
+            assertEquals(45.0, model.contentSize)
+        } finally {
+            observer.stop()
+        }
     }
 
     @Test
@@ -87,6 +128,8 @@ class LazyListMeasuredScrollModelTest {
         val model = LazyListMeasuredScrollModel(LazyListState(), { lineCount }, keyAt, isRendered, heights)
         assertEquals(0.0, model.contentSize)
         assertEquals(2 * lineCount, calls)
+        val warmUpRebuilds = model.geometryRebuilds
+        assertEquals(1, warmUpRebuilds)
         val startedAt = System.nanoTime()
         for (i in 0 until 50) {
             model.recordHeight((i * 6 + 1).toLong(), 12 + i % 9) // always a rendered row
@@ -95,6 +138,7 @@ class LazyListMeasuredScrollModelTest {
         }
         val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000.0
         assertEquals(2 * lineCount, calls, "height updates must not rescan lines")
+        assertEquals(warmUpRebuilds, model.geometryRebuilds, "height updates must not rebuild geometry")
         assertTrue(elapsedMs < 250.0, "50 incremental height updates took $elapsedMs ms")
         val average = heights.values.sum().toDouble() / heights.size
         val expected = (0 until lineCount).sumOf { if (it % 10 == 0) 0.0 else heights[it.toLong()]?.toDouble() ?: average }
