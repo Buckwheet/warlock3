@@ -120,6 +120,9 @@ internal class PerformanceMonitor(
     private val afterCsvSample: () -> Unit = {},
     private val telemetry: TelemetrySink = TelemetrySink.Off,
     private val groupMirror: () -> GroupMirrorReport? = { null },
+    // Read on the health sample's caller thread; null when unavailable.
+    private val totalScrollbackLines: () -> Int? = { null },
+    private val connectedTabs: () -> Int? = { null },
     // Injectable so tests can supply deterministic CPU readings without real collectors.
     private val processCpuReader: () -> Double? = ::readProcessCpuPct,
     private val threadGroupCpu: ThreadGroupCpu = ThreadGroupCpu(),
@@ -343,6 +346,8 @@ internal class PerformanceMonitor(
             if (startStoreRevision == null) return resetHealthBaselinesLocked()
             if (healthBaselineStoreRevision != startStoreRevision) resetHealthBaselinesLocked()
         }
+        val scrollbackLines = runCatching { totalScrollbackLines() }.getOrNull()
+        val connectedTabCount = runCatching { connectedTabs() }.getOrNull() ?: tabCount
         // Sample deep memory off the UI dispatcher and outside [lock] (Linux /proc reads can block).
         val (postGcLiveMb, offHeapMb, directBufferMb) =
             withContext(memoryDispatcher) {
@@ -384,7 +389,15 @@ internal class PerformanceMonitor(
                         postGcLiveMb,
                         offHeapMb,
                         directBufferMb,
+                        totalScrollbackLines = scrollbackLines,
                         expectedConsentRevision = startStoreRevision,
+                    )
+                    client.recordGcPauseSpike(
+                        delta.timeMs,
+                        heap.used / MB,
+                        heap.max / MB,
+                        connectedTabCount,
+                        scrollbackLines ?: 0,
                     )
                     WindowFrameTelemetry.drain(client::recordWindowFrameMetrics)
                 }

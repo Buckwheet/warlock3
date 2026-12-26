@@ -54,10 +54,16 @@ class StreamWorkQueue(
             onBufferOverflow = BufferOverflow.SUSPEND,
         )
 
-    // Submitted-but-not-yet-started op count, maintained only while profiling is enabled (it feeds the
-    // queue-depth metric). It is an upper bound during backpressure: a producer increments before its
-    // channel.send() may suspend, so a blocked producer is counted before its op is actually enqueued.
+    // Submitted-but-not-yet-started op count, maintained while profiling or backlog telemetry needs it.
+    // It is an upper bound during backpressure: a producer increments before its channel.send() may
+    // suspend, so a blocked producer is counted before its op is actually enqueued.
     private val pending = AtomicInt(0)
+
+    // Highest pending depth since the last report, for the backlog telemetry high-water mark.
+    private val backlogPeak = AtomicInt(0)
+
+    // Last peak reported during the current overload; reset when the queue drains to empty.
+    private var lastReportedBacklog = 0
 
     // Streams that produced output during the current drain batch and barriers waiting for it to be
     // published. Both are only touched from the single consumer coroutine, so need no synchronization.
@@ -139,11 +145,13 @@ class StreamWorkQueue(
                         runOp(next)
                         if (++sinceFlush >= MAX_OPS_BETWEEN_FLUSHES) {
                             flushAll()
+                            reportQueueBacklog()
                             sinceFlush = 0
                         }
                     }
                     // Channel drained: publish the coalesced output, then release anyone awaiting it.
                     flushAll()
+                    reportQueueBacklog()
                     completeBarriers()
                 }
             }
@@ -206,24 +214,50 @@ class StreamWorkQueue(
         }
     }
 
+    private fun noteQueueDepth(depth: Int) {
+        while (true) {
+            val current = backlogPeak.load()
+            if (depth <= current || backlogPeak.compareAndSet(current, depth)) return
+        }
+    }
+
+    // Reports the overload peak once, again only on a new high-water mark; consumer-only.
+    private fun reportQueueBacklog() {
+        val peak = backlogPeak.exchange(0)
+        if (!StreamDiagnostics.queueBacklogActive) {
+            lastReportedBacklog = 0
+        } else if (peak > StreamDiagnostics.QUEUE_BACKLOG_THRESHOLD && peak > lastReportedBacklog) {
+            lastReportedBacklog = peak
+            StreamDiagnostics.recordStreamQueueBacklog(peak)
+        }
+    }
+
     suspend fun submit(
         label: String = "?",
         op: suspend () -> Unit,
     ) {
         // The switch and this op's run are read together, so it cannot publish into a later run.
         val session = StreamProfiling.currentSession()
-        // Default path (profiling disabled): enqueue the op directly. No clock read, no atomic, and no
-        // wrapper allocation, so the work queue adds nothing measurable to the per-op hot path.
-        if (!session.enabled) {
+        val watchBacklog = StreamDiagnostics.queueBacklogActive
+        // Default path (profiling and backlog telemetry disabled): enqueue the op directly. No clock
+        // read, no atomic, and no wrapper allocation, so the work queue adds nothing measurable to the
+        // per-op hot path.
+        if (!session.enabled && !watchBacklog) {
             channel.send(op)
             return
         }
         // Profiling enabled: wrap the op so the consumer records its queue-wait, exec time, and depth.
-        val submittedAt = TimeSource.Monotonic.markNow()
-        pending.incrementAndFetch()
+        val submittedAt = if (session.enabled) TimeSource.Monotonic.markNow() else null
+        val queuedDepth = pending.incrementAndFetch()
+        if (watchBacklog) noteQueueDepth(queuedDepth)
         beforeSend?.invoke()
         channel.send {
             val depth = pending.decrementAndFetch()
+            if (depth == 0) lastReportedBacklog = 0
+            if (submittedAt == null) {
+                op()
+                return@send
+            }
             val waited = submittedAt.elapsedNow()
             // A Stop or restart may land while this op waits; only the run that admitted it may
             // log or publish a stall after that.

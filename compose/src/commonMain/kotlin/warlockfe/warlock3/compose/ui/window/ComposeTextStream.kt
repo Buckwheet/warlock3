@@ -1048,6 +1048,11 @@ internal fun StyledString.renderStreamLineContent(
                 alterations = alterations,
                 highlightIndex = highlightIndex,
             )
+            StreamDiagnostics.recordStreamParseSpike(
+                retry.total.inWholeMicroseconds / 1000.0,
+                highlightIndex.highlights.size,
+                alterations.size,
+            )
         }
     }
     return rendered.content

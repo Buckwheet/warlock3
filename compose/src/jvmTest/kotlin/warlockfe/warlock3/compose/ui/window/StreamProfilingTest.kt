@@ -60,6 +60,9 @@ class StreamProfilingTest {
         StreamProfiling.enabled = false
         StreamProfiling.onReport = null
         StreamProfiling.onStall = null
+        StreamDiagnostics.enabled = false
+        StreamDiagnostics.onStreamParseSpike = null
+        StreamDiagnostics.onStreamQueueBacklog = null
     }
 
     @Test
@@ -1311,6 +1314,74 @@ class StreamProfilingTest {
                 assertEquals(1, closesWindow.flushCount, "the surviving summary lost its window's flush")
             } finally {
                 release.complete(Unit)
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `stream diagnostics hooks enforce opt-in and thresholds`() {
+        val spikes = mutableListOf<Triple<Double, Int, Int>>()
+        val backlogs = mutableListOf<Int>()
+        StreamDiagnostics.onStreamParseSpike = { d, h, a -> spikes += Triple(d, h, a) }
+        StreamDiagnostics.onStreamQueueBacklog = { backlogs += it }
+        StreamDiagnostics.recordStreamParseSpike(40.0, 1, 2)
+        StreamDiagnostics.recordStreamQueueBacklog(500)
+        assertTrue(spikes.isEmpty() && backlogs.isEmpty())
+        StreamDiagnostics.enabled = true
+        StreamDiagnostics.recordStreamParseSpike(24.99, 1, 2)
+        StreamDiagnostics.recordStreamParseSpike(Double.NaN, 1, 2)
+        StreamDiagnostics.recordStreamQueueBacklog(100)
+        assertTrue(spikes.isEmpty() && backlogs.isEmpty())
+        StreamDiagnostics.recordStreamParseSpike(25.0, 12, 4)
+        StreamDiagnostics.recordStreamQueueBacklog(101)
+        assertEquals(listOf(Triple(25.0, 12, 4)), spikes)
+        assertEquals(listOf(101), backlogs)
+        StreamDiagnostics.enabled = false
+        StreamDiagnostics.recordStreamParseSpike(30.0, 12, 4)
+        assertEquals(1, spikes.size)
+        StreamDiagnostics.enabled = true
+        StreamDiagnostics.onStreamParseSpike = { _, _, _ -> error("must not interrupt") }
+        StreamDiagnostics.recordStreamParseSpike(30.0, 1, 1)
+    }
+
+    @Test
+    fun `queue backlog reports one high water mark per overload`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val queue = StreamWorkQueue(scope)
+            val calls = mutableListOf<Int>()
+            StreamDiagnostics.enabled = true
+            try {
+                suspend fun overload(
+                    count: Int,
+                    reported: CompletableDeferred<Int>,
+                ) {
+                    val started = CompletableDeferred<Unit>()
+                    val release = CompletableDeferred<Unit>()
+                    queue.submit("blocker") {
+                        started.complete(Unit)
+                        release.await()
+                    }
+                    started.await()
+                    repeat(count) { queue.submit("op$it") {} }
+                    release.complete(Unit)
+                    assertEquals(count, withTimeout(5_000) { reported.await() })
+                    queue.awaitFlushed()
+                }
+                val first = CompletableDeferred<Int>()
+                StreamDiagnostics.onStreamQueueBacklog = { d ->
+                    calls += d
+                    first.complete(d)
+                }
+                overload(StreamDiagnostics.QUEUE_BACKLOG_THRESHOLD + 1, first)
+                val second = CompletableDeferred<Int>()
+                StreamDiagnostics.onStreamQueueBacklog = { d ->
+                    calls += d
+                    second.complete(d)
+                }
+                overload(StreamDiagnostics.QUEUE_BACKLOG_THRESHOLD + 5, second)
+                assertEquals(listOf(101, 105), calls, "each overload reports its peak once")
+            } finally {
                 scope.cancel()
             }
         }
