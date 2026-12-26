@@ -79,6 +79,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -119,6 +120,7 @@ import warlockfe.warlock3.compose.ui.sge.SgeViewModel
 import warlockfe.warlock3.compose.ui.sge.SgeViewState
 import warlockfe.warlock3.compose.ui.window.ComposePanelState
 import warlockfe.warlock3.compose.ui.window.PanelWindowData
+import warlockfe.warlock3.compose.ui.window.StreamWindowData
 import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.core.client.ClientEvent
 import warlockfe.warlock3.core.client.ClientOpenWindowEvent
@@ -139,6 +141,7 @@ import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.sge.SimuGameCredentials
 import warlockfe.warlock3.core.sge.StoredConnection
 import warlockfe.warlock3.core.text.StyleDefinition
+import warlockfe.warlock3.core.text.StyledString
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.util.WarlockDirs
 import warlockfe.warlock3.core.webui.LichWebUiClient
@@ -2107,6 +2110,36 @@ class WindowGroupTabsTest {
                 runBlocking { container.gameViewModelFactory.start(GameConnection(client, registry, "key", null), tab) }
                 val model = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
                 assertFalse(model.connectionLost)
+            }
+        }
+
+    @Test
+    fun `a lost tab leaves the connected count but keeps its retained scrollback`() =
+        runComposeUiTest {
+            Dispatchers.setMain(Edt)
+            withGameApp("warlock-telemetry-scrollback") { container ->
+                val registry = container.windowRegistryFactory.create()
+                val client = LossyClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
+                val tab = GameState()
+                val model = connectTab(container, tab, registry, client)
+                try {
+                    val stream = assertIs<StreamWindowData>(model.mainWindowUiState.value.data).stream
+                    runBlocking {
+                        stream.appendLine(StyledString("one"), ignoreWhenBlank = false, showWhenClosed = null)
+                        stream.appendLine(StyledString("two"), ignoreWhenBlank = false, showWhenClosed = null)
+                        withTimeout(5_000) { stream.lines.first { it.size == 2 } }
+                    }
+                    assertEquals(2, totalScrollbackLines(listOf(tab)) ?: -1)
+                    assertEquals(1, connectedTabCount(listOf(tab)))
+                    client.lost.value = true
+                    assertTrue(model.connectionLost)
+                    assertIs<GameScreen.ConnectedGameState>(tab.screen)
+                    assertEquals(0, connectedTabCount(listOf(tab)))
+                    assertEquals(2, totalScrollbackLines(listOf(tab)) ?: -1)
+                } finally {
+                    runCatching { model.close() }
+                    runCatching { client.close() }
+                }
             }
         }
 

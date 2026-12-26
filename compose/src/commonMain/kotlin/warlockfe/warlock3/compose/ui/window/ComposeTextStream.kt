@@ -952,12 +952,13 @@ internal fun StyledString.renderStreamLineContent(
     markLinks: Boolean,
     applyStyling: Boolean,
     onHighlighted: ((AnnotatedString) -> Unit)? = null,
+    now: () -> Duration = monotonicClock(),
 ): StreamLineContent {
     val source = this
 
     // Runs the full per-line transform once and returns the content plus a per-stage timing breakdown.
     fun render(observer: ((AnnotatedString) -> Unit)?): RenderedLine {
-        val t0 = TimeSource.Monotonic.markNow()
+        val t0 = now()
         val text =
             if (showTimestamp) {
                 source + StyledString(" [${timestamp.toTimeString()}]")
@@ -971,7 +972,7 @@ internal fun StyledString.renderStreamLineContent(
                 actionHandler = actionHandler,
                 monoFont = monoFont,
             )
-        val tAnnotated = TimeSource.Monotonic.markNow()
+        val tAnnotated = now()
         val textWithComponents =
             if (applyStyling) {
                 annotated
@@ -980,7 +981,7 @@ internal fun StyledString.renderStreamLineContent(
             } else {
                 annotated.takeIf { !ignoreWhenBlank || it.text.isNotBlank() }
             }
-        val tAltered = TimeSource.Monotonic.markNow()
+        val tAltered = now()
         val textWithLinks =
             textWithComponents?.let { content ->
                 if (applyStyling && markLinks) {
@@ -992,7 +993,7 @@ internal fun StyledString.renderStreamLineContent(
                     content
                 }
             }
-        val tLinked = TimeSource.Monotonic.markNow()
+        val tLinked = now()
         val highlightedResult =
             textWithLinks?.let { content ->
                 if (applyStyling && content.text.isNotEmpty()) {
@@ -1002,7 +1003,7 @@ internal fun StyledString.renderStreamLineContent(
                 }
             }
         if (observer != null) highlightedResult?.text?.let(observer)
-        val tHighlighted = TimeSource.Monotonic.markNow()
+        val tHighlighted = now()
         val highlightedLineStyles = highlightedResult?.entireLineStyles ?: emptyList()
         val componentLineStyles = getEntireLineStyles(variables = components, styleMap = presets)
         val hasEntireLineStyles = highlightedLineStyles.isNotEmpty() || componentLineStyles.isNotEmpty()
@@ -1020,7 +1021,7 @@ internal fun StyledString.renderStreamLineContent(
                     },
                 entireLineStyle = lineStyle,
             )
-        val tEnd = TimeSource.Monotonic.markNow()
+        val tEnd = now()
         return RenderedLine(
             content = content,
             total = tEnd - t0,
@@ -1034,6 +1035,13 @@ internal fun StyledString.renderStreamLineContent(
 
     val rendered = render(onHighlighted)
     if (rendered.total >= SLOW_LINE_THRESHOLD) {
+        // The live transform's own duration is what the user waited for: report it even if the
+        // diagnostic retry comes back fast.
+        StreamDiagnostics.recordStreamParseSpike(
+            rendered.total.inWholeMicroseconds / 1000.0,
+            highlightIndex.highlights.size,
+            alterations.size,
+        )
         // The first pass can be inflated by a one-off GC/JIT pause that has nothing to do with this
         // line's real cost, so re-run it and only warn if it is reproducibly slow. The retry breakdown
         // reflects steady-state cost; the first-pass total is reported for reference.
@@ -1048,14 +1056,14 @@ internal fun StyledString.renderStreamLineContent(
                 alterations = alterations,
                 highlightIndex = highlightIndex,
             )
-            StreamDiagnostics.recordStreamParseSpike(
-                retry.total.inWholeMicroseconds / 1000.0,
-                highlightIndex.highlights.size,
-                alterations.size,
-            )
         }
     }
     return rendered.content
+}
+
+private fun monotonicClock(): () -> Duration {
+    val origin = TimeSource.Monotonic.markNow()
+    return { origin.elapsedNow() }
 }
 
 // Warn about a reproducibly slow line with a per-stage timing breakdown and the inputs that drive the

@@ -250,13 +250,19 @@ class StreamWorkQueue(
         val submittedAt = if (session.enabled) TimeSource.Monotonic.markNow() else null
         val queuedDepth = pending.incrementAndFetch()
         if (watchBacklog) noteQueueDepth(queuedDepth)
-        beforeSend?.invoke()
-        channel.send {
-            val depth = pending.decrementAndFetch()
-            if (depth == 0) lastReportedBacklog = 0
+        // 0: still counted in pending, 1: consumer will decrement, 2: producer abandoned the send.
+        // Exactly one side decrements, even if cancellation races the channel delivering the op.
+        val accounting = AtomicInt(0)
+        val wrapped: suspend () -> Unit = wrapped@{
+            val depth =
+                if (accounting.compareAndSet(0, 1)) {
+                    pending.decrementAndFetch().also { if (it == 0) lastReportedBacklog = 0 }
+                } else {
+                    pending.load()
+                }
             if (submittedAt == null) {
                 op()
-                return@send
+                return@wrapped
             }
             val waited = submittedAt.elapsedNow()
             // A Stop or restart may land while this op waits; only the run that admitted it may
@@ -275,10 +281,17 @@ class StreamWorkQueue(
             val execMark = TimeSource.Monotonic.markNow()
             op()
             // The op always runs, but a run that was replaced must not reset a newer run's window.
-            if (StreamProfiling.currentSession() != session) return@send
+            if (StreamProfiling.currentSession() != session) return@wrapped
             stats.record(label = label, waited = waited, exec = execMark.elapsedNow(), depth = depth, runId = session.runId)
             // An op that leaves output to flush must not close the window before that flush runs: the post-drain flushAll() records it then.
             if (pendingFlushes.isEmpty()) stats.maybeReport(tag, ::enqueueTelemetry)
+        }
+        try {
+            beforeSend?.invoke()
+            channel.send(wrapped)
+        } catch (e: Throwable) {
+            if (accounting.compareAndSet(0, 2)) pending.decrementAndFetch()
+            throw e
         }
     }
 

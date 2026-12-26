@@ -29,6 +29,7 @@ import warlockfe.warlock3.compose.ui.window.StreamTextLine
 import warlockfe.warlock3.compose.ui.window.StreamWorkQueue
 import warlockfe.warlock3.compose.ui.window.effectiveMaxLines
 import warlockfe.warlock3.compose.ui.window.initialBufferCapacity
+import warlockfe.warlock3.compose.ui.window.renderStreamLineContent
 import warlockfe.warlock3.compose.ui.window.toStreamLineWithObserver
 import warlockfe.warlock3.compose.util.HighlightIndex
 import warlockfe.warlock3.compose.util.getEntireLineStyles
@@ -51,6 +52,8 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlin.uuid.ExperimentalUuidApi
@@ -1350,19 +1353,50 @@ class ComposeTextStreamTest {
     }
 
     @Test
-    fun slowLineTransformReportsParseSpikeWithRuleCounts() {
+    fun slowLineTransformReportsParseSpikeFromTheLivePass() {
         val spikes = mutableListOf<Triple<Double, Int, Int>>()
         StreamDiagnostics.enabled = true
         StreamDiagnostics.onStreamParseSpike = { d, h, a -> spikes += Triple(d, h, a) }
         try {
-            val regex = Regex("a+")
-            val highlights = HighlightIndex(List(3000) { RegexHighlight(regex, emptyMap(), null) })
+            val highlights = HighlightIndex(List(2) { RegexHighlight(Regex("a+"), emptyMap(), null) })
             val alterations = List(3) { replaceAlteration("z$it", "x") }
-            StyledString("a".repeat(10000))
-                .renderLine(highlightIndex = highlights, alterations = alterations, applyStyling = true)
-            val spike = spikes.single()
-            assertTrue(spike.first >= StreamDiagnostics.PARSE_SPIKE_THRESHOLD_MS, "duration was ${spike.first}ms")
-            assertEquals(3000 to 3, spike.second to spike.third)
+            // Controlled clock: the live transform takes 30 ms, the diagnostic retry only 5 ms.
+            val deltas =
+                listOf(
+                    0.milliseconds,
+                    6.milliseconds,
+                    6.milliseconds,
+                    6.milliseconds,
+                    6.milliseconds,
+                    6.milliseconds,
+                    0.milliseconds,
+                    1.milliseconds,
+                    1.milliseconds,
+                    1.milliseconds,
+                    1.milliseconds,
+                    1.milliseconds,
+                ).iterator()
+            var elapsed = Duration.ZERO
+            StyledString("a".repeat(1000)).renderStreamLineContent(
+                streamName = "main",
+                showTimestamp = false,
+                ignoreWhenBlank = false,
+                serialNumber = 1,
+                timestamp = Instant.fromEpochSeconds(0),
+                highlightIndex = highlights,
+                alterations = alterations,
+                presets = emptyMap(),
+                monoFont = null,
+                components = emptyMap(),
+                actionHandler = {},
+                markLinks = false,
+                applyStyling = true,
+                now = {
+                    elapsed += deltas.next()
+                    elapsed
+                },
+            )
+            assertEquals(Triple(30.0, 2, 3), spikes.single())
         } finally {
             StreamDiagnostics.enabled = false
             StreamDiagnostics.onStreamParseSpike = null

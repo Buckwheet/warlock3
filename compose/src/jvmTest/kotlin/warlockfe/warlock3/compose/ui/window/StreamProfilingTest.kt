@@ -11,6 +11,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -1381,6 +1382,72 @@ class StreamProfilingTest {
                 }
                 overload(StreamDiagnostics.QUEUE_BACKLOG_THRESHOLD + 5, second)
                 assertEquals(listOf(101, 105), calls, "each overload reports its peak once")
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `a cancelled blocked submit does not leave a phantom queue depth`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val arrived = AtomicInteger(0)
+            val queue = StreamWorkQueue(scope, capacity = 1, beforeSend = { arrived.incrementAndGet() })
+            val calls = mutableListOf<Int>()
+            StreamDiagnostics.enabled = true
+            StreamDiagnostics.onStreamQueueBacklog = { calls += it }
+
+            suspend fun awaitArrivals(target: Int) =
+                withTimeout(5_000) {
+                    while (arrived.get() < target) delay(1)
+                }
+            try {
+                // First overload reports and leaves a baseline.
+                val started = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                queue.submit("first-blocker") {
+                    started.complete(Unit)
+                    release.await()
+                }
+                started.await()
+                val first = List(StreamDiagnostics.QUEUE_BACKLOG_THRESHOLD + 1) { launch { queue.submit("first") {} } }
+                awaitArrivals(1 + first.size)
+                release.complete(Unit)
+                first.forEach { it.join() }
+                withTimeout(5_000) { queue.awaitFlushed() }
+
+                // Hold the consumer, fill the channel, then cancel a submission blocked on send.
+                val base = arrived.get()
+                val startedAgain = CompletableDeferred<Unit>()
+                val releaseAgain = CompletableDeferred<Unit>()
+                queue.submit("second-blocker") {
+                    startedAgain.complete(Unit)
+                    releaseAgain.await()
+                }
+                startedAgain.await()
+                val queued = launch { queue.submit("queued") {} }
+                val abandoned = launch { queue.submit("abandoned") {} }
+                awaitArrivals(base + 3)
+                abandoned.cancelAndJoin()
+                releaseAgain.complete(Unit)
+                queued.join()
+                withTimeout(5_000) { queue.awaitFlushed() }
+
+                // Reuse: the queue is empty, so the next overload must report its own depth alone.
+                val restart = arrived.get()
+                val startedLast = CompletableDeferred<Unit>()
+                val releaseLast = CompletableDeferred<Unit>()
+                queue.submit("last-blocker") {
+                    startedLast.complete(Unit)
+                    releaseLast.await()
+                }
+                startedLast.await()
+                val second = List(StreamDiagnostics.QUEUE_BACKLOG_THRESHOLD + 2) { launch { queue.submit("second") {} } }
+                awaitArrivals(restart + 1 + second.size)
+                releaseLast.complete(Unit)
+                second.forEach { it.join() }
+                withTimeout(5_000) { queue.awaitFlushed() }
+                assertEquals(listOf(101, 102), calls)
             } finally {
                 scope.cancel()
             }

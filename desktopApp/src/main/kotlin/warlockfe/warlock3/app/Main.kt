@@ -157,6 +157,12 @@ internal fun totalScrollbackLines(tabs: List<GameState>): Int? =
         }
     }.getOrNull()
 
+internal fun connectedTabCount(tabs: List<GameState>): Int =
+    tabs.count { tab ->
+        val vm = (tab.screen as? GameScreen.ConnectedGameState)?.viewModel ?: return@count false
+        !vm.connectionLost
+    }
+
 @Composable
 internal fun StartupSessionEffect(
     activeRenderer: AtomicReference<String>,
@@ -358,7 +364,7 @@ private class WarlockCommand(
         val allGames by derivedStateOf { windowGroups.flatMap { it.tabs } }
         sessionCounts = { windowGroups.size to allGames.size }
         scrollbackProvider = { totalScrollbackLines(allGames) }
-        connectedTabsProvider = { allGames.count { it.screen is GameScreen.ConnectedGameState } }
+        connectedTabsProvider = { connectedTabCount(allGames) }
 
         val updater = buildUpdater(appVersion = appVersion, clientSettings = clientSettings)
         val updateSupported = updater.isUpdateSupported()
@@ -397,7 +403,7 @@ private class WarlockCommand(
                         )
                         groupMirror.update(windowGroups.map { it.mirrorStat() })
                         val tabs = tabsSnapshot.size
-                        val connected = tabsSnapshot.count { it.screen is GameScreen.ConnectedGameState }
+                        val connected = connectedTabCount(tabsSnapshot)
                         val probeStart = uiLag.started()
                         launch { uiLag.ranOnUi(probeStart) }
                         // Sample and append under the CSV lock so rows stay in sampling order.
