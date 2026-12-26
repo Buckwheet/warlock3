@@ -35,6 +35,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -175,24 +176,6 @@ fun GroupHudView(
 
         val hScroll = rememberScrollState()
         val vScroll = rememberScrollState()
-        val deadPulseAlpha =
-            if (members.any { it.isDead }) {
-                val transition = rememberInfiniteTransition(label = "deadPulse")
-                val alpha by
-                    transition.animateFloat(
-                        initialValue = 0.12f,
-                        targetValue = 0.38f,
-                        animationSpec =
-                            infiniteRepeatable(
-                                animation = tween(durationMillis = 1400, easing = FastOutSlowInEasing),
-                                repeatMode = RepeatMode.Reverse,
-                            ),
-                        label = "deadPulseAlpha",
-                    )
-                alpha
-            } else {
-                0.12f
-            }
 
         Column(
             modifier =
@@ -214,17 +197,16 @@ fun GroupHudView(
 
             members.forEach { member ->
                 key(member.id) {
-                    val rowBg =
+                    val rowModifier =
                         when {
-                            member.isDead -> DeadRed.copy(alpha = deadPulseAlpha)
-                            member.isActive -> HudAccent.copy(alpha = 0.12f)
-                            else -> Color.Transparent
+                            member.isDead -> Modifier.deadPulseBackground()
+                            member.isActive -> Modifier.background(HudAccent.copy(alpha = 0.12f))
+                            else -> Modifier
                         }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier =
-                            Modifier
-                                .background(rowBg)
+                            rowModifier
                                 .clickable { onSelectMember(member.id) }
                                 .padding(vertical = 4.dp),
                     ) {
@@ -271,6 +253,30 @@ fun GroupHudView(
                 }
             }
         }
+    }
+}
+
+/**
+ * Pulsing background for a dead member row. The animation alpha is read only inside [drawBehind],
+ * so animation frames invalidate drawing of this row and never recompose it, its siblings or the
+ * enclosing column.
+ */
+@Composable
+private fun Modifier.deadPulseBackground(): Modifier {
+    val transition = rememberInfiniteTransition(label = "deadPulse")
+    val alpha =
+        transition.animateFloat(
+            initialValue = 0.12f,
+            targetValue = 0.38f,
+            animationSpec =
+                infiniteRepeatable(
+                    animation = tween(durationMillis = 1400, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse,
+                ),
+            label = "deadPulseAlpha",
+        )
+    return drawBehind {
+        drawRect(color = DeadRed.copy(alpha = alpha.value))
     }
 }
 
