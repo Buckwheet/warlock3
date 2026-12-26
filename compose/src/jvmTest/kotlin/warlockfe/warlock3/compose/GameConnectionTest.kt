@@ -300,6 +300,22 @@ class GameConnectionTest {
         }
 
     @Test
+    fun aPreparationFailureReportsOneFailedHandoffWithNoRetriesAndPropagates() =
+        runBlocking {
+            withHandoffs { container, handoffs ->
+                val credentials = SimuGameCredentials(host = "bad host", port = 1, key = "KEY")
+                val error =
+                    assertFailsWith<IllegalArgumentException> {
+                        connectThroughProxy(container, 1, launch = "proxy", credentials = credentials)
+                    }
+                assertTrue("host" in error.message.orEmpty(), error.message)
+                val handoff = handoffs.single()
+                assertTrue(handoff.first >= 0.0, "duration was ${handoff.first}")
+                assertEquals(0 to false, handoff.second to handoff.third)
+            }
+        }
+
+    @Test
     fun aGameThatFailsToStartIsNotADialFailureAndIsNotRetried() =
         runBlocking {
             val proxyFactory = FakeProxyFactory()

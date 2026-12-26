@@ -1498,6 +1498,29 @@ class PostHogTelemetryClientTest {
             val props = events.single().getValue("properties").jsonObject
             assertEquals(JsonPrimitive(250.0), props["total_ms"])
             assertEquals(JsonPrimitive(42.5), props["db_open_ms"])
+
+            val optedOutPrefs = AtomicReference(TelemetryPreferences())
+            val optedOut =
+                PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "opted-out")), { optedOutPrefs.get() }, "1.2.3")
+            val optedOutRecorded = AtomicBoolean(false)
+            val optedOutBackend = mutableStateOf<TaoRenderBackend?>(null)
+            runComposeUiTest {
+                setContent {
+                    AppStartupEffect(
+                        startedNanos,
+                        dbOpenMs = 42.5,
+                        recorded = optedOutRecorded,
+                        client = optedOut,
+                        backendProvider = { optedOutBackend.value },
+                        nowNanos = { startedNanos + 250_000_000L },
+                    )
+                }
+                runOnIdle { optedOutBackend.value = TaoRenderBackend.METAL }
+                waitForIdle()
+            }
+            // Consent granted after startup must not resurrect the event recorded without it.
+            optedOutPrefs.set(TelemetryPreferences(performanceMetrics = true))
+            assertEquals(emptyList(), payload(optedOut.previewNextPayload()).events())
         }
 
     @Test
@@ -1517,7 +1540,10 @@ class PostHogTelemetryClientTest {
                 )
             val onOutcome: (Boolean, String?) -> Unit = { success, errorCategory -> c.recordUpdaterOutcome(success, errorCategory) }
             reportUpdaterCheckOutcome(UpdateResult.NotAvailable, onOutcome)
-            reportUpdaterCheckOutcome(UpdateResult.Error(NetworkException("HTTP 503 for https://example.invalid", null)), onOutcome)
+            reportUpdaterCheckOutcome(
+                UpdateResult.Error(NetworkException("GitHub latest release lookup failed for Buckwheet/warlock3: HTTP 503", null)),
+                onOutcome,
+            )
             runBlocking { c.flushBeforeRestart() }
             val events = payload(checkNotNull(uploaded.get())).events()
             assertEquals(listOf("updater_outcome", "updater_outcome"), events.map { it.pr("event").content })
@@ -1525,6 +1551,45 @@ class PostHogTelemetryClientTest {
             val failed = events[1].getValue("properties").jsonObject
             assertEquals(JsonPrimitive(false), failed["success"])
             assertEquals("http", failed.pr("error_category").content)
+
+            val optedOutPrefs = AtomicReference(TelemetryPreferences())
+            val optedOut =
+                PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "opted-out")), { optedOutPrefs.get() }, "1.2.3")
+            val optedOutOnOutcome: (Boolean, String?) -> Unit = { success, errorCategory ->
+                optedOut.recordUpdaterOutcome(success, errorCategory)
+            }
+            reportUpdaterCheckOutcome(UpdateResult.NotAvailable, optedOutOnOutcome)
+            reportUpdaterCheckOutcome(
+                UpdateResult.Error(NetworkException("GitHub latest release lookup failed for Buckwheet/warlock3: HTTP 503", null)),
+                optedOutOnOutcome,
+            )
+            optedOutPrefs.set(TelemetryPreferences(performanceMetrics = true))
+            assertEquals(emptyList(), payload(optedOut.previewNextPayload()).events())
+        }
+
+    @Test
+    fun `proxy handoff callback records events only while opted in`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
+            val callback = proxyHandoffCallback(c)
+            callback(123.5, 2, true)
+            callback(250.75, 3, false)
+            val events = payload(c.previewNextPayload()).events()
+            assertEquals(listOf("proxy_handoff", "proxy_handoff"), events.map { it.pr("event").content })
+            assertEquals(
+                listOf(true, false),
+                events.map { it.getValue("properties").jsonObject["success"] == JsonPrimitive(true) },
+            )
+
+            val optedOutPrefs = AtomicReference(TelemetryPreferences())
+            val optedOut =
+                PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "opted-out")), { optedOutPrefs.get() }, "1.2.3")
+            val optedOutCallback = proxyHandoffCallback(optedOut)
+            optedOutCallback(123.5, 2, true)
+            optedOutCallback(250.75, 3, false)
+            optedOutPrefs.set(TelemetryPreferences(performanceMetrics = true))
+            assertEquals(emptyList(), payload(optedOut.previewNextPayload()).events())
         }
 
     @Test

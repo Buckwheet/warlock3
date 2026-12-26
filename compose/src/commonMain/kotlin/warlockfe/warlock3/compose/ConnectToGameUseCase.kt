@@ -59,6 +59,8 @@ class ConnectToGameUseCase(
         withContext(ioDispatcher) {
             val handoffStart = TimeSource.Monotonic.markNow()
             var retryAttempt = 0
+            var result: GameConnectResult? = null
+            var launchedProxy: WarlockProxy? = null
 
             fun reportHandoff(success: Boolean) {
                 if (proxySettings.enabled) {
@@ -69,48 +71,43 @@ class ConnectToGameUseCase(
                     )
                 }
             }
-            val target: SimuGameCredentials
-            val proxy: WarlockProxy?
-            if (proxySettings.enabled) {
-                val substitutions =
-                    mapOf(
-                        "{home}" to dirs.homeDir,
-                        "{host}" to credentials.host,
-                        "{port}" to credentials.port.toString(),
-                    )
-                val proxyCommand =
-                    proxySettings.launchCommand?.let {
-                        formatProxyLaunchCommand(
-                            template = it,
-                            home = dirs.homeDir,
-                            host = credentials.host,
-                            port = credentials.port,
-                            disableGtk = proxySettings.disableGtk,
-                        )
-                    }
-                target =
-                    credentials.copy(
-                        host = proxySettings.host?.substitute(substitutions) ?: "localhost",
-                        port = proxySettings.port?.substitute(substitutions)?.toIntOrNull() ?: credentials.port,
-                    )
-                proxy =
-                    proxyCommand?.let {
-                        logger.d { "Launching proxy command: ${it.joinToString(" ")}" }
-                        try {
-                            warlockProxyFactory.create(it)
-                        } catch (e: Throwable) {
-                            reportHandoff(false)
-                            throw e
-                        }
-                    }
-            } else {
-                target = credentials
-                proxy = null
-            }
-            val address = "${target.host}:${target.port}"
-            val deadline = TimeSource.Monotonic.markNow() + 30.seconds
-            var result: GameConnectResult? = null
             try {
+                val target: SimuGameCredentials
+                val proxy: WarlockProxy?
+                if (proxySettings.enabled) {
+                    val substitutions =
+                        mapOf(
+                            "{home}" to dirs.homeDir,
+                            "{host}" to credentials.host,
+                            "{port}" to credentials.port.toString(),
+                        )
+                    val proxyCommand =
+                        proxySettings.launchCommand?.let {
+                            formatProxyLaunchCommand(
+                                template = it,
+                                home = dirs.homeDir,
+                                host = credentials.host,
+                                port = credentials.port,
+                                disableGtk = proxySettings.disableGtk,
+                            )
+                        }
+                    target =
+                        credentials.copy(
+                            host = proxySettings.host?.substitute(substitutions) ?: "localhost",
+                            port = proxySettings.port?.substitute(substitutions)?.toIntOrNull() ?: credentials.port,
+                        )
+                    proxy =
+                        proxyCommand?.let {
+                            logger.d { "Launching proxy command: ${it.joinToString(" ")}" }
+                            warlockProxyFactory.create(it)
+                        }
+                } else {
+                    target = credentials
+                    proxy = null
+                }
+                launchedProxy = proxy
+                val address = "${target.host}:${target.port}"
+                val deadline = TimeSource.Monotonic.markNow() + 30.seconds
                 while (result == null) {
                     val socket = NetworkSocket(ioDispatcher, selectorManager)
                     val attempt =
@@ -160,7 +157,7 @@ class ConnectToGameUseCase(
             } finally {
                 // A started game's client owns the proxy, and closes it with itself. Otherwise (a
                 // failure, or the user gave up waiting) nothing else ever will.
-                if (result != GameConnectResult.Started) proxy?.close()
+                if (result != GameConnectResult.Started) launchedProxy?.close()
                 reportHandoff(result == GameConnectResult.Started)
             }
         }

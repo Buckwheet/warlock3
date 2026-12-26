@@ -24,6 +24,9 @@ class UpdaterOutcomeTest {
     fun `updater failures classify into normalized categories`() {
         listOf(
             NetworkException("HTTP 404", null) to "http",
+            NetworkException("HTTP 503 for https://example.invalid", null) to "http",
+            NetworkException("GitHub latest release lookup failed for Buckwheet/warlock3: HTTP 503", null) to "http",
+            NetworkException("GitHub releases feed failed for Buckwheet/warlock3: HTTP 503", null) to "http",
             NetworkException("Download failed", ConnectException("refused")) to "network",
             UnknownHostException("updates.invalid") to "network",
             NetworkException("Download failed", null) to "network",

@@ -146,6 +146,12 @@ internal fun recordAppStartup(
     client.recordAppStartup((nowNanos() - startedNanos).coerceAtLeast(0L) / 1_000_000.0, dbOpenMs)
 }
 
+/** Telemetry callback for a connection through a local proxy completing or failing. */
+internal fun proxyHandoffCallback(client: PostHogTelemetryClient): (durationMs: Double, retryCount: Int, success: Boolean) -> Unit =
+    { durationMs, retryCount, success ->
+        client.recordProxyHandoff(durationMs, retryCount, success)
+    }
+
 /** Records `app_startup` once the first window's render context is ready. */
 @Composable
 internal fun AppStartupEffect(
@@ -316,9 +322,7 @@ private class WarlockCommand(
                     appDirs = appDirs,
                     crashReporting = crashReporting,
                     logger = logger,
-                    onProxyHandoff = { durationMs, retryCount, success ->
-                        telemetry.client.recordProxyHandoff(durationMs, retryCount, success)
-                    },
+                    onProxyHandoff = proxyHandoffCallback(telemetry.client),
                     onDatabaseOpened = { dbOpenMs = it },
                 ).also { container ->
                     container.observeSkin(logger) { path ->

@@ -8,6 +8,10 @@ import java.net.SocketException
 import java.net.UnknownHostException
 import java.net.http.HttpTimeoutException
 
+// Nucleus builds HTTP failures with prefixes such as
+// "GitHub latest release lookup failed for owner/repo: HTTP 503" and "HTTP 503 for <url>".
+private val HTTP_STATUS_CODE = Regex("""\bHTTP [1-5]\d\d\b""")
+
 /** How an updater failure reads in telemetry: a fixed category, never the exception's text. */
 internal fun updaterErrorCategory(error: Throwable?): String {
     val causes = generateSequence(error) { it.cause }.toList()
@@ -16,7 +20,10 @@ internal fun updaterErrorCategory(error: Throwable?): String {
             it is HttpTimeoutException || it is ConnectException || it is UnknownHostException || it is SocketException
         } -> "network"
 
-        causes.any { it is NetworkException && it.message?.startsWith("HTTP ") == true } -> "http"
+        causes.any {
+            it is NetworkException &&
+                it.message?.let(HTTP_STATUS_CODE::containsMatchIn) == true
+        } -> "http"
 
         causes.any { it is IOException } -> "io"
 
