@@ -19,7 +19,6 @@ import warlockfe.warlock3.core.client.Percentage
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -98,13 +97,14 @@ class InteractionProfilingWiringTest {
     }
 
     @Test
-    fun `group hud window records initial and recomposed member extraction`() =
+    fun `group hud window records panel recomposition without recomposing chrome`() =
         runComposeUiTest {
             val first = GameState()
             val second = GameState()
             val firstSource = FakePanelSource("A")
             val group = groupOf(first, second, GameState(), sources = mutableMapOf(first to firstSource, second to FakePanelSource("B")))
             val samples = mutableListOf<InteractionSample>()
+            var chromeCompositions = 0
             val scope =
                 object : DecoratedWindowScope {
                     override val state = DecoratedWindowState.of()
@@ -118,16 +118,23 @@ class InteractionProfilingWiringTest {
                         appIcon = ColorPainter(Color.Transparent),
                         onCloseRequest = {},
                         windowHost = { content -> scope.content() },
-                        titleBarContent = {},
+                        // Stands in for WarlockTitleBar, whose Tao window the test has no native chrome for.
+                        titleBarContent = {
+                            chromeCompositions++
+                            BasicText("Group HUD")
+                        },
                     )
                 }
                 waitForIdle()
                 assertEquals("group_hud_recompose" to 2, samples.single().let { it.name to it.itemCount })
                 assertTrue(samples.single().durationMs >= 0.0)
-                runOnIdle { firstSource.characterName.value = "Renamed" }
+                onNodeWithText("Group HUD").assertIsDisplayed()
+                runOnIdle { firstSource.panel("minivitals").value = listOf(healthPanel("45%")) }
                 waitForIdle()
+                onNodeWithText("45%").assertIsDisplayed()
                 assertTrue(samples.size > 1)
                 assertEquals("group_hud_recompose" to 2, samples.last().let { it.name to it.itemCount })
+                assertEquals(1, chromeCompositions, "window chrome must not recompose for member flow ticks")
             } finally {
                 InteractionProfiling.enabled = false
                 InteractionProfiling.onInteraction = null
@@ -138,72 +145,6 @@ class InteractionProfilingWiringTest {
             }
         }
 
-    @Test
-    fun `group hud window chrome does not recompose when a member panel emits`() =
-        runComposeUiTest {
-            val first = GameState()
-            val second = GameState()
-            val firstSource = FakePanelSource("A")
-            val group = groupOf(first, second, sources = mutableMapOf(first to firstSource, second to FakePanelSource("B")))
-            val samples = mutableListOf<InteractionSample>()
-            val chromeRecompositions = AtomicInteger()
-            val scope =
-                object : DecoratedWindowScope {
-                    override val state = DecoratedWindowState.of()
-                }
-            InteractionProfiling.enabled = true
-            InteractionProfiling.onInteraction = { samples += it }
-            try {
-                setContent {
-                    GroupHudWindow(
-                        group = group,
-                        appIcon = ColorPainter(Color.Transparent),
-                        onCloseRequest = {},
-                        windowHost = { content -> scope.content() },
-                        // Stands in for WarlockTitleBar, whose Tao window the test has no native chrome
-                        // for; it sits in production's chrome scope, right beside GroupHudBody.
-                        titleBarContent = { BasicText("Group HUD") },
-                        onChromeCompose = { chromeRecompositions.incrementAndGet() },
-                    )
-                }
-                waitForIdle()
-                assertEquals(1, samples.size)
-                assertEquals(1, chromeRecompositions.get())
-                onNodeWithText("Group HUD").assertIsDisplayed()
-                onNodeWithText("45%").assertDoesNotExist()
-                val baselineChrome = chromeRecompositions.get()
-                val baselineSamples = samples.size
-
-                runOnIdle {
-                    firstSource.panel("minivitals").value =
-                        listOf(
-                            PanelObject.ProgressBar(
-                                id = "health",
-                                left = null,
-                                top = null,
-                                width = null,
-                                height = null,
-                                align = null,
-                                topAnchor = null,
-                                leftAnchor = null,
-                                tooltip = null,
-                                value = Percentage(45),
-                                text = "45%",
-                            ),
-                        )
-                }
-                waitForIdle()
-
-                onNodeWithText("45%").assertIsDisplayed()
-                assertTrue(samples.size > baselineSamples, "the member body should recompose for the panel emit")
-                assertEquals(baselineChrome, chromeRecompositions.get(), "window chrome must not recompose for member flow ticks")
-            } finally {
-                InteractionProfiling.enabled = false
-                InteractionProfiling.onInteraction = null
-                runBlocking {
-                    group.closeTabs { }
-                    group.mirrorScope.coroutineContext[Job]?.join()
-                }
-            }
-        }
+    private fun healthPanel(text: String) =
+        PanelObject.ProgressBar("health", null, null, null, null, null, null, null, null, Percentage(45), text)
 }

@@ -2,7 +2,6 @@ package warlockfe.warlock3.app
 
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -36,10 +35,11 @@ internal fun GroupHudWindow(
     appIcon: Painter,
     onCloseRequest: () -> Unit,
     // Test renderers for the native window chrome, which needs a Tao window: the host supplies the
-    // window scope and title bar, while the chrome/body wiring below is production's own.
+    // window scope, while the chrome/body wiring below is production's own.
     windowHost: (@Composable (content: @Composable DecoratedWindowScope.() -> Unit) -> Unit)? = null,
-    titleBarContent: (@Composable () -> Unit)? = null,
-    onChromeCompose: (() -> Unit)? = null,
+    titleBarContent: @Composable DecoratedWindowScope.() -> Unit = {
+        WarlockTitleBar { Text("Group HUD", modifier = Modifier.align(Alignment.Start).padding(start = 12.dp)) }
+    },
 ) {
     val windowState = remember { WindowState(width = 980.dp, height = 260.dp) }
     val currentOnCloseRequest = rememberUpdatedState(onCloseRequest)
@@ -52,14 +52,7 @@ internal fun GroupHudWindow(
         }
 
     val windowContent: @Composable DecoratedWindowScope.() -> Unit = {
-        if (onChromeCompose != null) {
-            SideEffect { onChromeCompose() }
-        }
-        if (titleBarContent != null) {
-            titleBarContent()
-        } else {
-            WarlockTitleBar { Text("Group HUD", modifier = Modifier.align(Alignment.Start).padding(start = 12.dp)) }
-        }
+        titleBarContent()
         GroupHudBody(group = group, controls = controls)
     }
 
