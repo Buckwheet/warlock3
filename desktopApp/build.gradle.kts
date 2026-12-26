@@ -1,3 +1,4 @@
+import dev.nucleusframework.desktop.application.dsl.NativeImageGarbageCollector
 import dev.nucleusframework.desktop.application.dsl.ReleaseChannel
 import dev.nucleusframework.desktop.application.dsl.ReleaseType
 import dev.nucleusframework.desktop.application.dsl.TargetFormat
@@ -150,9 +151,18 @@ nucleus.application {
         isEnabled = true
         javaLanguageVersion = 25
         imageName = "warlock"
-        // Same bound as the JVM target. Set as an absolute size through maxHeapSize so it applies on
-        // any distribution; the GC stays whatever the toolchain defaults to (Serial in Community).
+        // Bound the heap and young generation to keep GC stop-the-world pauses short under
+        // multi-tab load (#210: 837 ms SafepointSlowpath.freezeAtSafepoint stalls). Keep the Serial
+        // GC, the default on GraalVM CE (Windows/Linux); G1 is Oracle-GraalVM only. Absolute sizes
+        // apply on any distribution, and MaxHeapSize matches the JVM target above.
         maxHeapSize = "256m"
+        garbageCollector = NativeImageGarbageCollector.SERIAL
+        buildArgs.addAll(
+            listOf(
+                "-R:MinHeapSize=64m",
+                "-R:MaximumYoungGenerationSize=128m",
+            ),
+        )
         // The game protocol is decoded as windows-1252, which native-image leaves out by default.
         allCharsets = true
         nativeImageConfigBaseDir.set(layout.projectDirectory.dir("src/main/resources/META-INF/native-image/warlock"))
