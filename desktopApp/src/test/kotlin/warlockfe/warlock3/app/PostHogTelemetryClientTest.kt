@@ -200,7 +200,7 @@ class PostHogTelemetryClientTest {
     @Test
     fun `session health includes finite CPU fields and omits missing or non-finite ones`() =
         withDir { dir ->
-            val prefs = TelemetryPreferences(performanceMetrics = true)
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
             val cpuKeys = listOf("process_cpu_pct", "ui_thread_cpu_pct", "gc_thread_cpu_pct", "network_thread_cpu_pct")
 
             fun PostHogTelemetryClient.health(
@@ -210,18 +210,38 @@ class PostHogTelemetryClientTest {
                 network: Double? = null,
             ) = recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, process, ui, gc, network)
 
-            fun clientAt(
-                name: String,
-                p: TelemetryPreferences = prefs,
-            ) = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, name)), { p }, "9.9.9")
+            fun clientAt(name: String) = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, name)), { prefs.get() }, "9.9.9")
             val live = clientAt("live").also { it.health(12.5, 3.25, 1.75, 0.5) }
             val props = payload(live.previewNextPayload()).props()
             assertEquals(listOf("12.5", "3.25", "1.75", "0.5"), cpuKeys.map { props.getValue(it).jsonPrimitive.content })
             val omitted = clientAt("omitted").also { it.health(ui = Double.NaN, gc = Double.POSITIVE_INFINITY) }
             val omittedProps = payload(omitted.previewNextPayload()).props()
             cpuKeys.forEach { assertFalse(omittedProps.containsKey(it), "expected $it to be omitted") }
-            val off = clientAt("off", TelemetryPreferences()).also { it.health(12.5, 3.25, 1.75, 0.5) }
+            prefs.set(TelemetryPreferences())
+            val off = clientAt("off").also { it.health(12.5, 3.25, 1.75, 0.5) }
+            prefs.set(TelemetryPreferences(performanceMetrics = true))
             assertEquals(emptyList(), payload(off.previewNextPayload()).events())
+        }
+
+    @Test
+    fun `disabled performance telemetry performs zero CPU reads on construction or health recording`() =
+        withDir { dir ->
+            var sourceCalls = 0
+            var cpuReads = 0
+            var processReads = 0
+            val source = FakeThreadCpuSource(longArrayOf(1), mapOf(1L to 100L), mapOf(1L to "AWT-EventQueue-0")) { cpuReads++ }
+            val monitor =
+                PerformanceMonitor(
+                    processCpuReader = { 10.0.also { processReads++ } },
+                    threadGroupCpu = ThreadGroupCpu({ source.also { sourceCalls++ } }),
+                )
+            monitor.setPerformanceTelemetry(null)
+            monitor.recordSessionHealth(windowCount = 1, tabCount = 2)
+            assertEquals(Triple(0, 0, 0), Triple(sourceCalls, cpuReads, processReads))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { TelemetryPreferences(performanceMetrics = true) }, "9.9.9")
+            monitor.setPerformanceTelemetry(c)
+            assertEquals(1 to 0, sourceCalls to processReads)
+            assertTrue(cpuReads > 0)
         }
 
     @Test
@@ -231,7 +251,7 @@ class PostHogTelemetryClientTest {
             val cpu = mutableMapOf(1L to 100_000_000L, 2L to 50_000_000L, 3L to 10_000_000L)
             val names = mapOf(1L to "AWT-EventQueue-0", 2L to "GC Thread#0", 3L to "HttpClient-1-Worker-0")
             var nanos = 1_000_000_000L
-            val sampler = ThreadGroupCpu(FakeThreadCpuSource(longArrayOf(1, 2, 3), cpu, names), now = { nanos })
+            val sampler = ThreadGroupCpu({ FakeThreadCpuSource(longArrayOf(1, 2, 3), cpu, names) }, now = { nanos })
             val monitor = PerformanceMonitor(processCpuReader = { 37.5 }, threadGroupCpu = sampler)
             monitor.setPerformanceTelemetry(c)
             nanos += 2_000_000_000L

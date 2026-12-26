@@ -325,10 +325,10 @@ internal class PerformanceMonitor(
                 delta.timeMs,
                 windowCount,
                 tabCount,
-                processCpuPct = processCpuReader(),
-                uiThreadCpuPct = threadCpu?.uiPct,
-                gcThreadCpuPct = threadCpu?.gcPct,
-                networkThreadCpuPct = threadCpu?.networkPct,
+                processCpuReader(),
+                threadCpu?.uiPct,
+                threadCpu?.gcPct,
+                threadCpu?.networkPct,
             )
         }
     }

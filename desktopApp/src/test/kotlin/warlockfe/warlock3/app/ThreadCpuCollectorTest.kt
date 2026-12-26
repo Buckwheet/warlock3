@@ -13,10 +13,11 @@ internal class FakeThreadCpuSource(
     private val ids: LongArray,
     private val cpu: Map<Long, Long>,
     private val names: Map<Long, String?>,
+    private val onCpuRead: () -> Unit = {},
 ) : ThreadCpuSource {
     override fun threadIds(): LongArray = ids
 
-    override fun cpuNanos(id: Long): Long = cpu[id] ?: -1L
+    override fun cpuNanos(id: Long): Long = (cpu[id] ?: -1L).also { onCpuRead() }
 
     override fun name(id: Long): String? = names[id]
 }
@@ -130,28 +131,17 @@ class ThreadCpuCollectorTest {
     fun `group CPU percent is the group delta over elapsed time and absent groups stay null`() {
         val cpu = mutableMapOf(1L to 100_000_000L, 2L to 50_000_000L, 3L to 10_000_000L)
         val names = mapOf(1L to "AWT-EventQueue-0", 2L to "GC Thread#0", 3L to "unrelated-thread")
-        val source =
-            object : ThreadCpuSource {
-                override fun threadIds(): LongArray = longArrayOf(1, 2, 3)
-
-                override fun cpuNanos(id: Long): Long = cpu[id] ?: -1L
-
-                override fun name(id: Long): String? = names[id]
-            }
         var nanos = 1_000_000_000L
-        val sampler = ThreadGroupCpu(source, now = { nanos })
+        val sampler = ThreadGroupCpu({ FakeThreadCpuSource(longArrayOf(1, 2, 3), cpu, names) }, now = { nanos }).apply { reset() }
         nanos += 2_000_000_000L
-        cpu[1L] = 100_000_000L + 500_000_000L
-        cpu[2L] = 50_000_000L + 250_000_000L
-        val pct = sampler.sample()!!
-        assertEquals(25.0, pct.uiPct)
-        assertEquals(12.5, pct.gcPct)
-        assertEquals(null, pct.networkPct)
+        cpu[1L] = 600_000_000L
+        cpu[2L] = 300_000_000L
+        assertEquals(ThreadGroupCpuPct(25.0, 12.5, null), sampler.sample())
     }
 
     @Test
     fun `group CPU is null without a thread CPU source`() {
-        assertEquals(null, ThreadGroupCpu(source = null).sample())
+        assertEquals(null, ThreadGroupCpu({ null }).sample())
     }
 
     @Test
@@ -160,44 +150,31 @@ class ThreadCpuCollectorTest {
         val cpu = mutableMapOf(1L to 100_000_000L, 2L to 10_000_000L)
         val names = mapOf(1L to "DefaultDispatcher-worker-1", 2L to "HttpClient-1-Worker-0")
         var nanos = 1_000_000_000L
-        val sampler = ThreadGroupCpu(FakeThreadCpuSource(longArrayOf(1, 2), cpu, names), now = { nanos })
+        val sampler = ThreadGroupCpu({ FakeThreadCpuSource(longArrayOf(1, 2), cpu, names) }, now = { nanos }).apply { reset() }
         nanos += 2_000_000_000L
-        cpu[1L] = cpu.getValue(1L) + 900_000_000L
-        cpu[2L] = cpu.getValue(2L) + 100_000_000L
+        cpu[1L] = 1_000_000_000L
+        cpu[2L] = 110_000_000L
         assertEquals(5.0, sampler.sample()!!.networkPct)
     }
 
     @Test
     fun `a failed reset clears the previous baseline`() {
         val cpu = mutableMapOf(1L to 100_000_000L)
-        val names = mapOf(1L to "AWT-EventQueue-0")
         var fail = false
-        val source =
-            object : ThreadCpuSource {
-                override fun threadIds(): LongArray {
-                    if (fail) throw IllegalStateException("JMX unavailable")
-                    return longArrayOf(1)
-                }
-
-                override fun cpuNanos(id: Long): Long = cpu[id] ?: -1L
-
-                override fun name(id: Long): String? = names[id]
-            }
+        val source = FakeThreadCpuSource(longArrayOf(1), cpu, mapOf(1L to "AWT-EventQueue-0")) { if (fail) error("JMX unavailable") }
         var nanos = 1_000_000_000L
-        val sampler = ThreadGroupCpu(source, now = { nanos })
+        val sampler = ThreadGroupCpu({ source }, now = { nanos }).apply { reset() }
         nanos += 1_000_000_000L
-        cpu[1L] = cpu.getValue(1L) + 500_000_000L
+        cpu[1L] = 600_000_000L
         assertEquals(50.0, sampler.sample()!!.uiPct)
-
         fail = true
         sampler.reset()
         fail = false
         nanos += 1_000_000_000L
-        cpu[1L] = cpu.getValue(1L) + 500_000_000L
+        cpu[1L] = 1_100_000_000L
         assertEquals(null, sampler.sample())
-
         nanos += 1_000_000_000L
-        cpu[1L] = cpu.getValue(1L) + 250_000_000L
+        cpu[1L] = 1_350_000_000L
         assertEquals(25.0, sampler.sample()!!.uiPct)
     }
 
@@ -206,14 +183,27 @@ class ThreadCpuCollectorTest {
         val cpu = mutableMapOf(1L to 100_000_000L, 2L to -1L)
         val names = mapOf(1L to "AWT-EventQueue-0", 2L to "GC Thread#0")
         var nanos = 1_000_000_000L
-        val sampler = ThreadGroupCpu(FakeThreadCpuSource(longArrayOf(1, 2), cpu, names), now = { nanos })
+        val sampler = ThreadGroupCpu({ FakeThreadCpuSource(longArrayOf(1, 2), cpu, names) }, now = { nanos }).apply { reset() }
         nanos += 1_000_000_000L
         cpu[2L] = 500_000_000L
-        val first = sampler.sample()!!
-        assertEquals(0.0, first.uiPct)
-        assertEquals(null, first.gcPct)
+        assertEquals(ThreadGroupCpuPct(0.0, null, null), sampler.sample())
         nanos += 1_000_000_000L
-        cpu[2L] = cpu.getValue(2L) + 250_000_000L
+        cpu[2L] = 750_000_000L
         assertEquals(25.0, sampler.sample()!!.gcPct)
+    }
+
+    @Test
+    fun `baseline and sample timestamps align when the clock advances during collection`() {
+        var nanos = 1_000_000_000L
+        val cpu = mutableMapOf(1L to 100_000_000L)
+        val source =
+            FakeThreadCpuSource(longArrayOf(1), cpu, mapOf(1L to "AWT-EventQueue-0")) {
+                nanos += 900_000_000L
+                cpu[1L] = cpu.getValue(1L) + 450_000_000L
+            }
+        val sampler = ThreadGroupCpu({ source }, now = { nanos }).apply { reset() }
+        nanos += 100_000_000L
+        cpu[1L] = cpu.getValue(1L) + 50_000_000L
+        assertEquals(50.0, sampler.sample()!!.uiPct)
     }
 }
