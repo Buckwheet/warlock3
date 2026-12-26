@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import warlockfe.warlock3.compose.ui.window.ComposeTextStream
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
+import warlockfe.warlock3.compose.ui.window.StreamLine
 import warlockfe.warlock3.compose.ui.window.StreamTextLine
 import warlockfe.warlock3.compose.ui.window.WindowFindController
 import warlockfe.warlock3.compose.ui.window.WindowFindUiState
@@ -45,10 +46,12 @@ internal class WindowFinder(
         this.query = query
         index = 0
         if (query.isNotEmpty()) {
-            val searchedLines = streamFor(windowName)?.lines?.value?.size ?: 0
-            InteractionProfiling.measure(InteractionProfiling.FIND_IN_WINDOW_MS, itemCount = searchedLines) { recomputeMatches() }
+            val lines = streamFor(windowName)?.lines?.value.orEmpty()
+            InteractionProfiling.measure(InteractionProfiling.FIND_IN_WINDOW_MS, itemCount = lines.size) {
+                recomputeMatches(lines)
+            }
         } else {
-            recomputeMatches()
+            recomputeMatches(emptyList())
         }
     }
 
@@ -75,7 +78,7 @@ internal class WindowFinder(
         windowName = target
         query = ""
         index = 0
-        recomputeMatches()
+        recomputeMatches(emptyList())
     }
 
     // Step to another match, wrapping around. +1 is "next" (further up/older), -1 is "previous".
@@ -89,11 +92,10 @@ internal class WindowFinder(
 
     // Re-scan the target window's lines for the current query, ordering matches newest-first so the
     // bottom-most occurrence is selected first.
-    private fun recomputeMatches() {
-        val stream = streamFor(windowName)
+    private fun recomputeMatches(lines: List<StreamLine>) {
         val docOrder = mutableListOf<FindMatch>()
-        if (query.isNotEmpty() && stream != null) {
-            stream.lines.value.forEach { line ->
+        if (query.isNotEmpty()) {
+            lines.forEach { line ->
                 val text = (line as? StreamTextLine)?.text?.text
                 if (text != null) {
                     var i = text.indexOf(query, ignoreCase = true)

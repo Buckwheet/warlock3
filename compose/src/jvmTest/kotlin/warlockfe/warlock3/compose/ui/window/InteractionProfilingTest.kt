@@ -3,10 +3,13 @@ package warlockfe.warlock3.compose.ui.window
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.input.pointer.PointerEventType
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import warlockfe.warlock3.compose.desktop.ui.game.DockDragGap
+import warlockfe.warlock3.compose.desktop.ui.game.WindowManagerDragGap
+import warlockfe.warlock3.compose.desktop.ui.game.WindowMoveSource
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -93,5 +96,43 @@ class InteractionProfilingTest {
             Thread.sleep(20)
         }
         assertEquals(2, samples.size, "a short pause between gestures must not report a gap")
+    }
+
+    @Test
+    fun windowManagerDragGapSamplesNativeMovesOnlyInsideTitleBarGesture() {
+        var listener: ((Int, Int) -> Unit)? = null
+        val gap = WindowManagerDragGap(WindowMoveSource { listener = it })
+        gap.attach()
+        val moved = checkNotNull(listener)
+        val samples = mutableListOf<InteractionSample>()
+        InteractionProfiling.enabled = true
+        InteractionProfiling.onInteraction = { samples += it }
+
+        // Window-manager moves outside a pointer gesture are not drag samples.
+        moved(0, 0)
+        moved(1, 1)
+        assertTrue(samples.isEmpty())
+
+        gap.onPointerEvent(PointerEventType.Press)
+        moved(2, 2)
+        Thread.sleep(5)
+        moved(3, 3)
+        assertEquals(1, samples.size)
+        assertEquals(InteractionProfiling.WINDOW_DRAG_GAP, samples.single().name)
+        assertTrue(samples.single().durationMs >= 5.0)
+
+        gap.onPointerEvent(PointerEventType.Release)
+        Thread.sleep(5)
+        moved(4, 4)
+        moved(5, 5)
+        assertEquals(1, samples.size, "moves after release must not report")
+
+        // A later gesture samples again.
+        gap.onPointerEvent(PointerEventType.Press)
+        moved(6, 6)
+        Thread.sleep(5)
+        moved(7, 7)
+        assertEquals(2, samples.size)
+        gap.close()
     }
 }

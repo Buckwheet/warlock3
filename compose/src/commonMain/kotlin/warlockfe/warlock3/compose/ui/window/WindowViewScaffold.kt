@@ -29,7 +29,6 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -232,7 +231,7 @@ private fun WindowViewContent(
     actionContextMenu: @Composable (offset: Offset?, menuData: WarlockMenuData, onDismiss: () -> Unit) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val frameStart = remember(windowName) { mutableLongStateOf(0L) }
+    val frameStart = remember(windowName) { WindowFrameTiming() }
     startWindowFrame(frameStart)
     val backgroundColor = flashedBackground(windowName, style.backgroundColor.toColor())
     val textColor = style.textColor.toColor()

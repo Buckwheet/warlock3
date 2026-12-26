@@ -108,6 +108,50 @@ internal class DockDragGap(
     }
 }
 
+/** The window manager's reports of a native window move, as a title bar drag area receives them. */
+internal fun interface WindowMoveSource {
+    fun onMoved(listener: (Int, Int) -> Unit)
+}
+
+/**
+ * Samples gaps between native moves while a pointer gesture on a title-bar drag area is active.
+ * A maximized window's bar hands its move to the window manager, so neither [DockHostWindow.moveContentTo]
+ * nor the drag preview sees the updates.
+ */
+internal class WindowManagerDragGap(
+    private val moves: WindowMoveSource,
+    private val tracker: WindowDragGapTracker = WindowDragGapTracker(),
+) {
+    fun attach() {
+        moves.onMoved { _, _ -> tracker.onDragUpdate() }
+    }
+
+    fun onPointerEvent(type: PointerEventType) = tracker.onPointerEvent(type)
+
+    fun close() = tracker.setActive(false)
+
+    val modifier: Modifier =
+        Modifier.pointerInput(this) {
+            try {
+                awaitPointerEventScope {
+                    while (true) onPointerEvent(awaitPointerEvent(PointerEventPass.Initial).type)
+                }
+            } finally {
+                close()
+            }
+        }
+}
+
+@Composable
+internal fun rememberWindowManagerDragGap(moves: WindowMoveSource): Modifier {
+    val gap = remember(moves) { WindowManagerDragGap(moves) }
+    DisposableEffect(gap) {
+        gap.attach()
+        onDispose { gap.close() }
+    }
+    return gap.modifier
+}
+
 /**
  * Whether this window's screen position can be read and set. False on native Wayland, where the
  * compositor alone places windows and reports every one at (0, 0).
@@ -184,9 +228,11 @@ internal fun rememberDetachedWindowDrag(
     val tao = window.unsafe.taoWindow
     if (window.isPlaceable) {
         val maximized by window.maximizedFlow.collectAsState()
+        val moveSource = remember(tao) { tao?.let { window -> WindowMoveSource { listener -> window.onMoved(listener) } } }
+        val managerDrag = if (moveSource != null) rememberWindowManagerDragGap(moveSource) else null
         val bar =
-            if (maximized && tao != null) {
-                Modifier.windowDragArea(tao)
+            if (maximized && tao != null && managerDrag != null) {
+                Modifier.windowDragArea(tao).then(managerDrag)
             } else {
                 Modifier.dockWindowDragArea(state, windowId).doubleClickToMaximize(window)
             }

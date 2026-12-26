@@ -90,6 +90,66 @@ class WindowSelectionRestoreTest {
         }
     }
 
+    @Test
+    fun anIdleWindowSettlesWhileFrameCollectionIsEnabled() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val scene = ImageComposeScene(width = 300, height = 200, density = Density(1f))
+        try {
+            val uiState =
+                WindowUiState(
+                    name = "main",
+                    windowInfo = mutableStateOf(null),
+                    style = StyleDefinition(),
+                    data = StreamWindowData(stream(scope)),
+                )
+            var draws = 0
+            WindowFrameTelemetry.setEnabled(true)
+            scene.setContent {
+                WindowViewScaffold(
+                    uiState = uiState,
+                    canHide = false,
+                    defaultStyle = StyleDefinition(),
+                    isSelected = true,
+                    openWindows = listOf("main"),
+                    menuData = null,
+                    onActionClick = { null },
+                    onCloseClick = {},
+                    onSelect = {},
+                    onOpenWindowSettings = {},
+                    clearStream = {},
+                    defaultFontSize = 14.sp,
+                    surface = { modifier, content ->
+                        Box(
+                            modifier.drawWithContent {
+                                draws++
+                                drawContent()
+                            },
+                        ) { content() }
+                    },
+                    header = { _, _ -> },
+                    listContainer = { _, _, content -> content() },
+                    actionContextMenu = { _, _, _ -> },
+                    panelContent = { _, _, _, _, _ -> },
+                )
+            }
+            scene.render()
+            val initial = mutableListOf<Pair<Int, Int>>()
+            WindowFrameTelemetry.drain { name, _, _, rec, lines, _ -> if (name == "main") initial += rec to lines }
+            check(initial.single().first >= 1)
+
+            val settledDraws = draws
+            repeat(3) { scene.render() }
+            val afterIdle = mutableListOf<Int>()
+            WindowFrameTelemetry.drain { name, _, _, rec, _, _ -> if (name == "main") afterIdle += rec }
+            assertEquals(emptyList(), afterIdle, "an idle window must not keep recomposing")
+            assertEquals(settledDraws, draws, "an idle window must not keep drawing")
+        } finally {
+            WindowFrameTelemetry.setEnabled(false)
+            scene.close()
+            scope.cancel()
+        }
+    }
+
     private fun stream(scope: CoroutineScope) =
         ComposeTextStream(
             id = "main",

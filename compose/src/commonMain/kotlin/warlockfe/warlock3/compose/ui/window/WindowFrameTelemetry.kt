@@ -1,6 +1,5 @@
 package warlockfe.warlock3.compose.ui.window
 
-import androidx.compose.runtime.MutableLongState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.layout.layout
@@ -51,12 +50,17 @@ object WindowFrameTelemetry {
 
 private val frameClockOrigin = TimeSource.Monotonic.markNow()
 
-internal fun startWindowFrame(s: MutableLongState) {
-    if (WindowFrameTelemetry.collecting && s.longValue == 0L) s.longValue = frameClockOrigin.elapsedNow().inWholeNanoseconds
+/** One pane's in-flight frame timestamp; plain state so timing never invalidates Compose. */
+internal class WindowFrameTiming {
+    @Volatile var startedNanos: Long = 0L
+}
+
+internal fun startWindowFrame(s: WindowFrameTiming) {
+    if (WindowFrameTelemetry.collecting && s.startedNanos == 0L) s.startedNanos = frameClockOrigin.elapsedNow().inWholeNanoseconds
 }
 
 internal fun Modifier.windowFrameTiming(
-    s: MutableLongState,
+    s: WindowFrameTiming,
     n: String,
     l: Int,
     h: () -> Int,
@@ -68,8 +72,8 @@ internal fun Modifier.windowFrameTiming(
     }.drawWithContent {
         startWindowFrame(s)
         drawContent()
-        val began = s.longValue
-        s.longValue = 0L
+        val began = s.startedNanos
+        s.startedNanos = 0L
         if (began != 0L && WindowFrameTelemetry.collecting) {
             val ms = (frameClockOrigin.elapsedNow().inWholeNanoseconds - began) / 1_000_000.0
             WindowFrameTelemetry.record(s, n, l, h(), ms)
