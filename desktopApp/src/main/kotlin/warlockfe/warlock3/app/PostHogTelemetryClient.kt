@@ -150,6 +150,8 @@ class PostHogTelemetryClient(
         put("top_frames", JsonArray(topFrames.take(3).map { JsonPrimitive(it) }))
     }
 
+    internal fun isPerformanceMetricsEnabled(): Boolean = preferences().performanceMetrics
+
     fun recordSessionHealth(
         fps: Double,
         frameMaxMs: Double,

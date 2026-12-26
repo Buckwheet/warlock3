@@ -173,8 +173,15 @@ internal class PerformanceMonitor(
     internal fun setPerformanceTelemetry(client: PostHogTelemetryClient?) =
         synchronized(lock) {
             if (client != null && performanceTelemetryClient == null) {
-                healthGcBaseline = readGcTotals()
-                threadGroupCpu.reset()
+                // The observer can still hold a client whose live opt-out has already been written;
+                // do not read thread CPU for a preference the client will refuse to record.
+                if (client.isPerformanceMetricsEnabled()) {
+                    healthGcBaseline = readGcTotals()
+                    threadGroupCpu.reset()
+                } else {
+                    healthGcBaseline = null
+                    threadGroupCpu.invalidate()
+                }
             }
             performanceTelemetryClient = client
             val frameTiming = _state.value.enabled || client != null
@@ -310,12 +317,21 @@ internal class PerformanceMonitor(
         windowCount: Int,
         tabCount: Int,
     ) {
-        val heap = ManagementFactory.getMemoryMXBean().heapMemoryUsage
         synchronized(lock) {
             val client = performanceTelemetryClient ?: return
+            // The Compose observer may not yet have detached the client after an opt-out. Check the
+            // live preference before sampling CPU (or priming a baseline), and drop the old interval
+            // so re-enabling cannot report work done while opted out.
+            if (!client.isPerformanceMetricsEnabled()) {
+                healthGcBaseline = null
+                threadGroupCpu.invalidate()
+                return
+            }
+            val heap = ManagementFactory.getMemoryMXBean().heapMemoryUsage
             val state = _state.value
             val totals = readGcTotals()
             val delta = gcDelta(healthGcBaseline ?: totals, totals).also { healthGcBaseline = totals }
+            val processCpu = runCatching { processCpuReader() }.getOrNull()
             val threadCpu = threadGroupCpu.sample()
             client.recordSessionHealth(
                 state.fps,
@@ -325,7 +341,7 @@ internal class PerformanceMonitor(
                 delta.timeMs,
                 windowCount,
                 tabCount,
-                processCpuReader(),
+                processCpu,
                 threadCpu?.uiPct,
                 threadCpu?.gcPct,
                 threadCpu?.networkPct,

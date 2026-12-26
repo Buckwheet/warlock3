@@ -267,6 +267,43 @@ class PostHogTelemetryClientTest {
         }
 
     @Test
+    fun `revoking performance metrics stops CPU reads while the monitor still holds the client`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "9.9.9")
+            var sourceCalls = 0
+            var cpuReads = 0
+            var processReads = 0
+            val cpu = mutableMapOf(1L to 100_000_000L)
+            val source = FakeThreadCpuSource(longArrayOf(1), cpu, mapOf(1L to "AWT-EventQueue-0")) { cpuReads++ }
+            var nanos = 1_000_000_000L
+            val monitor =
+                PerformanceMonitor(
+                    processCpuReader = { 37.5.also { processReads++ } },
+                    threadGroupCpu = ThreadGroupCpu({ source.also { sourceCalls++ } }, now = { nanos }),
+                )
+            monitor.setPerformanceTelemetry(c)
+            val primed = Triple(sourceCalls, cpuReads, processReads)
+            assertTrue(cpuReads > 0, "attaching the client should prime the CPU baseline")
+
+            // Opt out without detaching the client, as between the store write and the Compose observer.
+            prefs.set(TelemetryPreferences(performanceMetrics = false))
+            monitor.recordSessionHealth(windowCount = 1, tabCount = 2)
+            assertEquals(primed, Triple(sourceCalls, cpuReads, processReads), "CPU was read after revoking the preference")
+            assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+
+            // Re-enabling records fresh intervals without reporting CPU used while opted out.
+            prefs.set(TelemetryPreferences(performanceMetrics = true))
+            monitor.recordSessionHealth(windowCount = 1, tabCount = 2) // primes again after invalidation
+            nanos += 2_000_000_000L
+            cpu[1L] = cpu.getValue(1L) + 500_000_000L
+            monitor.recordSessionHealth(windowCount = 1, tabCount = 2)
+            val last = payload(c.previewNextPayload()).events().last().let { it.getValue("properties").jsonObject }
+            assertEquals(JsonPrimitive(37.5), last["process_cpu_pct"])
+            assertEquals(JsonPrimitive(25.0), last["ui_thread_cpu_pct"])
+        }
+
+    @Test
     fun `events are anonymous scrubbed and preference gated`() =
         withDir { dir ->
             val off = client(dir)
