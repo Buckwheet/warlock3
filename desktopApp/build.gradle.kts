@@ -95,6 +95,9 @@ tasks.withType<AbstractComposeHotRun>().configureEach {
 
 tasks.named<Test>("test") {
     javaLauncher = devRuntime
+    // NativeImageGcConfigTest reads this script, so removing or changing a native-image flag must
+    // rerun the test instead of leaving the task up to date or restoring a cached pass.
+    inputs.file(layout.projectDirectory.file("build.gradle.kts"))
 }
 
 // External CI/CD entry point for the performance and telemetry-privacy contracts. Self-contained:
@@ -154,13 +157,14 @@ nucleus.application {
         // Bound the heap and young generation to keep GC stop-the-world pauses short under
         // multi-tab load (#210: 837 ms SafepointSlowpath.freezeAtSafepoint stalls). Keep the Serial
         // GC, the default on GraalVM CE (Windows/Linux); G1 is Oracle-GraalVM only. Absolute sizes
-        // apply on any distribution, and MaxHeapSize matches the JVM target above.
+        // apply on any distribution, and MaxHeapSize matches the JVM target above. MaxNewSize is
+        // GraalVM 25's young-generation option; MaximumYoungGenerationSize is rejected by CE.
         maxHeapSize = "256m"
         garbageCollector = NativeImageGarbageCollector.SERIAL
         buildArgs.addAll(
             listOf(
                 "-R:MinHeapSize=64m",
-                "-R:MaximumYoungGenerationSize=128m",
+                "-R:MaxNewSize=128m",
             ),
         )
         // The game protocol is decoded as windows-1252, which native-image leaves out by default.
