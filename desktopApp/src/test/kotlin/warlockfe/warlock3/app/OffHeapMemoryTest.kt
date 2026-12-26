@@ -76,10 +76,22 @@ class OffHeapMemoryTest {
         assertEquals(null, readPrivateBytesMb("Windows 11", linuxStatus = { null }, windowsCommittedBytes = { -1L }))
         assertEquals(2.0, readPrivateBytesMb("Linux", linuxStatus = { "VmData:\t 2048 kB\n" }, windowsCommittedBytes = { null }))
         assertEquals(null, readPrivateBytesMb("Linux", linuxStatus = { null }, windowsCommittedBytes = { null }))
-        assertEquals(
-            null,
-            readPrivateBytesMb("Mac OS X", linuxStatus = { "VmData:\t 2048 kB\n" }, windowsCommittedBytes = { (512 * mb).toLong() }),
-        )
+    }
+
+    @Test
+    fun `macos private memory parses phys_footprint and returns null when unavailable`() {
+        assertEquals(1.0, parseMacosPrivateBytesMb("Footprint: 8 MB\nphys_footprint: 1024 KB\nphys_footprint_peak: 9 GB\n"))
+        assertEquals(64.0, parseMacosPrivateBytesMb("reasonix [1]: 64-bit Footprint: 64 MB (16384 bytes per page)\n"))
+        assertEquals(1.5, parseMacosPrivateBytesMb("phys_footprint: 1572864 B\n"))
+        assertEquals(null, parseMacosPrivateBytesMb("phys_footprint: 512 parsecs\nFootprint: none\n"))
+        assertEquals(null, parseMacosPrivateBytesMb(""))
+        val mac = { f: () -> String? ->
+            readPrivateBytesMb("Mac OS X", linuxStatus = { null }, windowsCommittedBytes = { null }, macosFootprint = f)
+        }
+        assertEquals(2.0, mac { "Footprint: 1 MB\nphys_footprint: 2048 KB\n" })
+        assertEquals(null, mac { null })
+        assertEquals(null, mac { "Footprint: ???\n" })
+        assertEquals(null, mac { error("footprint unavailable") })
     }
 
     @Test

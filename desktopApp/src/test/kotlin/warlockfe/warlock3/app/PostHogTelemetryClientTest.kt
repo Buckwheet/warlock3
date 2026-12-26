@@ -217,7 +217,7 @@ class PostHogTelemetryClientTest {
                 ui: Double? = null,
                 gc: Double? = null,
                 network: Double? = null,
-            ) = recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, process, ui, gc, network)
+            ) = recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, process, ui, gc, network, threadCount = 12, privateBytesMb = 64.5)
 
             fun clientAt(name: String) = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, name)), { prefs.get() }, "9.9.9")
             val live = clientAt("live").also { it.health(12.5, 3.25, 1.75, 0.5) }
@@ -249,7 +249,7 @@ class PostHogTelemetryClientTest {
         }
 
     @Test
-    fun `session health carries thread count and private bytes, filtering non-finite values and opt-outs`() =
+    fun `session health carries thread count and private bytes and filters non-finite values`() =
         withDir { dir ->
             val live =
                 client(File(dir, "on"), TelemetryPreferences(performanceMetrics = true)).apply {
@@ -274,11 +274,6 @@ class PostHogTelemetryClientTest {
             assertFalse(batch.eventProps(1).containsKey("private_bytes_mb"))
             assertFalse(batch.eventProps(2).containsKey("thread_count"))
             assertFalse(batch.eventProps(2).containsKey("private_bytes_mb"))
-            val off =
-                client(File(dir, "off")).apply {
-                    recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, threadCount = 42, privateBytesMb = 123.5)
-                }
-            assertEquals(emptyList(), payload(off.previewNextPayload()).events())
         }
 
     @Test

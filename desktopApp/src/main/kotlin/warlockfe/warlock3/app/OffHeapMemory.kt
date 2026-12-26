@@ -2,9 +2,14 @@ package warlockfe.warlock3.app
 
 import java.io.File
 import java.lang.management.ManagementFactory
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 private const val MB_BYTES = 1024.0 * 1024.0
+private const val FOOTPRINT_TIMEOUT_SECONDS = 5L
 private val STATUS_FIELD_SPLIT = Regex("\\s+")
+private val MACOS_FOOTPRINT = Regex("""\b(phys_footprint|Footprint):\s*([0-9]+(?:\.[0-9]+)?)\s*(B|KB|MB|GB|TB)\b""")
 
 /** Process committed virtual memory in bytes, or null. Meaning differs per OS; see docs (P6). */
 internal fun readProcessCommittedBytes(): Long? =
@@ -38,20 +43,67 @@ private fun parseStatusKb(raw: String?): Double? {
     return mb.takeIf { it.isFinite() && it >= 0.0 }
 }
 
+/** Private memory in MB from macOS `footprint -p` output: phys_footprint, else the header Footprint line. */
+internal fun parseMacosPrivateBytesMb(output: String): Double? {
+    var header: Double? = null
+    for (match in MACOS_FOOTPRINT.findAll(output)) {
+        val amount = match.groupValues[2].toDoubleOrNull() ?: continue
+        val mb =
+            when (match.groupValues[3].uppercase()) {
+                "B" -> amount / MB_BYTES
+                "KB" -> amount / 1024.0
+                "MB" -> amount
+                "GB" -> amount * 1024.0
+                else -> amount * 1024.0 * 1024.0
+            }
+        if (!mb.isFinite() || mb < 0.0) continue
+        if (match.groupValues[1] == "phys_footprint") return mb
+        header = mb
+    }
+    return header
+}
+
+/** Raw `footprint -p <pid>` output, or null on timeout or a failed launch. */
+internal fun readMacosFootprintOutput(): String? =
+    runCatching {
+        val process = ProcessBuilder("/usr/bin/footprint", "-p", ProcessHandle.current().pid().toString()).redirectErrorStream(true).start()
+        try {
+            val read = FutureTask { process.inputStream.bufferedReader().use { it.readText() } }
+            thread(isDaemon = true, name = "macos-footprint-reader") { read.run() }
+            if (!process.waitFor(FOOTPRINT_TIMEOUT_SECONDS, TimeUnit.SECONDS)) return@runCatching null
+            read.get(FOOTPRINT_TIMEOUT_SECONDS, TimeUnit.SECONDS).takeIf { process.exitValue() == 0 }
+        } finally {
+            process.destroyForcibly()
+        }
+    }.getOrNull()
+
 /**
- * Process private memory in MB: Windows private commit (the JDK's committed virtual memory is
- * GetProcessMemoryInfo's PrivateUsage there), Linux anonymous RSS/data; null elsewhere or when unreadable.
+ * Process private memory in MB: Windows private commit, Linux anonymous RSS/data, macOS phys_footprint;
+ * null when the platform has no reader or the read fails.
  */
 internal fun readPrivateBytesMb(
     osName: String = System.getProperty("os.name").orEmpty(),
     linuxStatus: () -> String? = { runCatching { File("/proc/self/status").readText() }.getOrNull() },
     windowsCommittedBytes: () -> Long? = ::readProcessCommittedBytes,
+    macosFootprint: () -> String? = ::readMacosFootprintOutput,
 ): Double? =
     runCatching {
         when {
-            osName.startsWith("Windows", ignoreCase = true) -> windowsCommittedBytes()?.takeIf { it >= 0 }?.let { it / MB_BYTES }
-            osName.startsWith("Linux", ignoreCase = true) -> linuxStatus()?.let(::parseLinuxPrivateBytesMb)
-            else -> null
+            osName.startsWith("Windows", ignoreCase = true) -> {
+                windowsCommittedBytes()?.takeIf { it >= 0 }?.let { it / MB_BYTES }
+            }
+
+            osName.startsWith("Linux", ignoreCase = true) -> {
+                linuxStatus()?.let(::parseLinuxPrivateBytesMb)
+            }
+
+            osName.startsWith("Mac", ignoreCase = true) || osName.equals("Darwin", ignoreCase = true) -> {
+                macosFootprint()?.let(::parseMacosPrivateBytesMb)
+            }
+
+            else -> {
+                null
+            }
         }
     }.getOrNull()
 
