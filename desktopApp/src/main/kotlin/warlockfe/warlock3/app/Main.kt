@@ -221,7 +221,7 @@ private class WarlockCommand : CliktCommand() {
 
         // Live telemetry: `--profile` starts it, Help -> Performance toggles it, cleanups stops it.
         val metricRegistry = MetricRegistry()
-        registerDefaultCollectors(metricRegistry)
+        val postGcLive = registerDefaultCollectors(metricRegistry)
         val uiLag = UiLagProbe(metricRegistry)
         val tabGauges = TabGauges(metricRegistry)
         val groupMirror = GroupMirrorGauges(metricRegistry)
@@ -238,6 +238,7 @@ private class WarlockCommand : CliktCommand() {
                         selectionStats = ::liveSelectionStats,
                     ),
                 groupMirror = groupMirror::report,
+                postGcLiveReader = postGcLive::latestMb,
             )
         registerPerformanceMonitor(performanceMonitor, cleanups)
         val perfLogFile = File(appDirs.getUserDataDir(), "perf-${ProcessHandle.current().pid()}.csv")
@@ -259,6 +260,7 @@ private class WarlockCommand : CliktCommand() {
                     scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
                     preferenceLock = telemetryPreferences.lock,
                     renderer = { activeRenderer.get() },
+                    preferenceRevision = telemetryPreferences::performanceConsentRevision,
                 ),
             )
         // Filled once the window list exists; telemetry teardown runs on the way out and may see no composition.
@@ -759,7 +761,12 @@ internal fun registerTelemetryCleanups(
     cleanups: MutableList<() -> Unit>,
     cleanExit: () -> Boolean,
 ) {
-    cleanups += { sessionCounts().let { (windows, tabs) -> monitor.recordSessionHealth(windows, tabs) } }
+    cleanups += {
+        sessionCounts().let { (windows, tabs) ->
+            // Suspends while the memory readers run; keep the final sample ahead of telemetry shutdown.
+            runBlocking { monitor.recordSessionHealth(windows, tabs) }
+        }
+    }
     cleanups += {
         applyTelemetryPreferences(TelemetryPreferences(), telemetry.client, monitor)
         telemetry.client.recordSessionEnd(cleanExit = cleanExit())

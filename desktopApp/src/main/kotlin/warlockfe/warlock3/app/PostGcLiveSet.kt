@@ -71,9 +71,10 @@ internal fun attachGcNotifications(live: PostGcLiveSet): Boolean {
 internal fun registerPostGcLiveSet(
     registry: MetricRegistry,
     attach: (PostGcLiveSet) -> Boolean = ::attachGcNotifications,
-) {
+): PostGcLiveSet {
     val live = PostGcLiveSet(registry)
     registry.declareCapability("postGcLiveSet", attach(live))
     registry.gauge("heap.postGcLiveMb") { live.latestMb() }
     registry.jsonGauge("heap.postGcLiveHistoryMb") { live.historyMb() }
+    return live
 }
