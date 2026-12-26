@@ -467,19 +467,24 @@ class PostHogTelemetryClientTest {
             off.recordStreamParseSpike(150.0, 12, 4)
             off.recordStreamQueueBacklog(500)
             assertEquals(emptyList(), payload(off.previewNextPayload()).events())
+            // Events recorded without consent must not resurface in the queue after a later opt-in.
+            offPrefs.set(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
+            assertEquals(emptyList(), payload(off.previewNextPayload()).events())
 
             val livePrefs = AtomicReference(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
             val live = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "live")), { livePrefs.get() }, "1.2.3")
             live.recordStreamParseSpike(150.0, 12, 4)
             live.recordStreamQueueBacklog(500)
             val profiled = payload(live.previewNextPayload()).events()
-            assertEquals(2, profiled.size)
+            assertEquals(listOf("stream_parse_spike", "stream_queue_backlog"), profiled.map { it.pr("event").content })
             profiled.forEach { event ->
                 val props = event.getValue("properties").jsonObject
                 assertTrue(props.pr("os_name").content.isNotBlank() && props.pr("renderer").content.isNotBlank())
             }
             livePrefs.set(TelemetryPreferences(performanceMetrics = true, systemProfile = false))
-            payload(live.previewNextPayload()).events().forEach { event ->
+            val stripped = payload(live.previewNextPayload()).events()
+            assertEquals(listOf("stream_parse_spike", "stream_queue_backlog"), stripped.map { it.pr("event").content })
+            stripped.forEach { event ->
                 val props = event.getValue("properties").jsonObject
                 assertFalse(props.containsKey("os_name") || props.containsKey("renderer"))
             }
