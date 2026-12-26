@@ -35,6 +35,8 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       # cache-provider: basic is required, not a tuning knob. v6 extracted caching into
       # gradle-actions-caching, a proprietary component outside the action's MIT license whose
