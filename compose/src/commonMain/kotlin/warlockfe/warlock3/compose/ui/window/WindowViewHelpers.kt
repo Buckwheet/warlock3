@@ -244,9 +244,7 @@ internal fun List<StreamLine>.isPreviousPrompt(
  *
  * Every row that [rendersContent] reports as rendering must carry this. A row that does not never
  * gets a height and is estimated by the running average forever - which is what happened to image
- * rows, four times the height of a text row, once the off-screen measure pass was removed. Routing
- * the measurement through the model lets a single row's height update its scroll geometry
- * incrementally instead of forcing a full-buffer rebuild.
+ * rows, four times the height of a text row, once the off-screen measure pass was removed.
  */
 internal fun Modifier.recordRowHeight(
     serialNumber: Long,
