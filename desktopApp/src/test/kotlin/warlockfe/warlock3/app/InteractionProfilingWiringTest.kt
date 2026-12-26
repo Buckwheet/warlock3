@@ -1,5 +1,6 @@
 package warlockfe.warlock3.app
 
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -9,6 +10,8 @@ import kotlinx.coroutines.runBlocking
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.ui.window.InteractionSample
+import warlockfe.warlock3.core.client.PanelJustify
+import warlockfe.warlock3.core.client.PanelObject
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -108,6 +111,67 @@ class InteractionProfilingWiringTest {
                 waitForIdle()
                 assertTrue(samples.size > 1)
                 assertEquals("group_hud_recompose" to 2, samples.last().let { it.name to it.itemCount })
+            } finally {
+                InteractionProfiling.enabled = false
+                InteractionProfiling.onInteraction = null
+                runBlocking {
+                    group.closeTabs { }
+                    group.mirrorScope.coroutineContext[Job]?.join()
+                }
+            }
+        }
+
+    @Test
+    fun `group hud window chrome does not recompose when a member panel emits`() =
+        runComposeUiTest {
+            val first = GameState()
+            val second = GameState()
+            val firstSource = FakePanelSource("A")
+            val group = groupOf(first, second, sources = mutableMapOf(first to firstSource, second to FakePanelSource("B")))
+            val samples = mutableListOf<InteractionSample>()
+            var chromeRecompositions = 0
+            InteractionProfiling.enabled = true
+            InteractionProfiling.onInteraction = { samples += it }
+            try {
+                setContent {
+                    GroupHudWindow(
+                        group = group,
+                        appIcon = ColorPainter(Color.Transparent),
+                        onCloseRequest = {},
+                        windowHost = { content ->
+                            // Styled to stand in for WarlockTitleBar, which lives in this scope.
+                            SideEffect { chromeRecompositions++ }
+                            content()
+                        },
+                    )
+                }
+                waitForIdle()
+                assertEquals(1, samples.size)
+                val baselineChrome = chromeRecompositions
+                val baselineSamples = samples.size
+
+                runOnIdle {
+                    firstSource.panel("minivitals").value =
+                        listOf(
+                            PanelObject.Label(
+                                id = "health",
+                                left = null,
+                                top = null,
+                                width = null,
+                                height = null,
+                                align = null,
+                                topAnchor = null,
+                                leftAnchor = null,
+                                tooltip = null,
+                                value = "100%",
+                                justify = PanelJustify.Left,
+                            ),
+                        )
+                }
+                waitForIdle()
+
+                assertTrue(samples.size > baselineSamples, "the member body should recompose for the panel emit")
+                assertEquals(baselineChrome, chromeRecompositions, "window chrome must not recompose for member flow ticks")
             } finally {
                 InteractionProfiling.enabled = false
                 InteractionProfiling.onInteraction = null

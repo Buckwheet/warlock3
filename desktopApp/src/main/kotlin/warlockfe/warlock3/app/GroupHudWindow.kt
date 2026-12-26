@@ -36,7 +36,6 @@ internal fun GroupHudWindow(
     windowHost: (@Composable (@Composable () -> Unit) -> Unit)? = null,
 ) {
     val windowState = remember { WindowState(width = 980.dp, height = 260.dp) }
-    var visibleColumns by remember { mutableStateOf(GroupHudColumn.defaultSet) }
     val currentOnCloseRequest = rememberUpdatedState(onCloseRequest)
     val controls =
         remember {
@@ -46,64 +45,8 @@ internal fun GroupHudWindow(
             )
         }
 
-    val content: @Composable () -> Unit = {
-        val activeTab = group.activeTab
-        val leaderTab = group.leaderTab
-        val connectedTabs = group.tabs.mapNotNull { tab -> group.panelSourceOf(tab)?.let { tab to it } }
-        val tabById = mutableMapOf<String, GameState>()
-
-        val members =
-            InteractionProfiling.measure("group_hud_recompose", itemCount = connectedTabs.size) {
-                connectedTabs.mapIndexed { index, (tab, source) ->
-                    key(tab) {
-                        val id = "tab-${group.tabIdOf(tab)}"
-                        tabById[id] = tab
-                        val name by source.characterName.collectAsState()
-                        val uberBar by remember(source) { source.panelObjects("UberBar") }.collectAsState()
-                        val miniVitals by remember(source) { source.panelObjects("minivitals") }.collectAsState()
-                        val injuriesPanel by remember(source) { source.panelObjects("injuries") }.collectAsState()
-                        val exprPanel by remember(source) { source.panelObjects("expr") }.collectAsState()
-                        val nativeRoomId by source.roomId.collectAsState()
-                        val indicators by source.indicators.collectAsState()
-                        extractGroupHudMember(
-                            id = id,
-                            name = name?.takeIf { it.isNotBlank() } ?: "Tab ${index + 1}",
-                            uberBar = uberBar,
-                            miniVitals = miniVitals,
-                            injuriesPanel = injuriesPanel,
-                            exprPanel = exprPanel,
-                            nativeRoomId = nativeRoomId,
-                            isLeader = tab === leaderTab,
-                            isActive = tab === activeTab,
-                            isDead = "dead" in indicators,
-                        )
-                    }
-                }
-            }
-
-        GroupHudView(
-            members = members,
-            visibleColumns = visibleColumns,
-            onToggleColumn = { col ->
-                visibleColumns =
-                    if (col in visibleColumns) {
-                        visibleColumns - col
-                    } else {
-                        visibleColumns + col
-                    }
-            },
-            onSelectMember = { id ->
-                tabById[id]?.let { group.selectTab(it) }
-            },
-            alwaysOnTop = controls.alwaysOnTop,
-            onToggleAlwaysOnTop = controls::toggleAlwaysOnTop,
-            onMinimize = controls::minimize,
-            onClose = controls::close,
-        )
-    }
-
     if (windowHost != null) {
-        windowHost(content)
+        windowHost { GroupHudBody(group = group, controls = controls) }
     } else {
         DecoratedWindow(
             title = "Warlock - Group HUD",
@@ -114,7 +57,72 @@ internal fun GroupHudWindow(
             alwaysOnTop = controls.alwaysOnTop,
         ) {
             WarlockTitleBar { Text("Group HUD", modifier = Modifier.align(Alignment.Start).padding(start = 12.dp)) }
-            content()
+            GroupHudBody(group = group, controls = controls)
         }
     }
+}
+
+/**
+ * Collects the per-tab member state and renders [GroupHudView]. Kept as its own composable so
+ * vital/panel ticks only recompose this subtree, never the enclosing window chrome or title bar.
+ */
+@Composable
+private fun GroupHudBody(
+    group: GameWindowGroup,
+    controls: GroupHudWindowControls,
+) {
+    val activeTab = group.activeTab
+    val leaderTab = group.leaderTab
+    val connectedTabs = group.tabs.mapNotNull { tab -> group.panelSourceOf(tab)?.let { tab to it } }
+    val tabById = mutableMapOf<String, GameState>()
+    var visibleColumns by remember { mutableStateOf(GroupHudColumn.defaultSet) }
+
+    val members =
+        InteractionProfiling.measure("group_hud_recompose", itemCount = connectedTabs.size) {
+            connectedTabs.mapIndexed { index, (tab, source) ->
+                key(tab) {
+                    val id = "tab-${group.tabIdOf(tab)}"
+                    tabById[id] = tab
+                    val name by source.characterName.collectAsState()
+                    val uberBar by remember(source) { source.panelObjects("UberBar") }.collectAsState()
+                    val miniVitals by remember(source) { source.panelObjects("minivitals") }.collectAsState()
+                    val injuriesPanel by remember(source) { source.panelObjects("injuries") }.collectAsState()
+                    val exprPanel by remember(source) { source.panelObjects("expr") }.collectAsState()
+                    val nativeRoomId by source.roomId.collectAsState()
+                    val indicators by source.indicators.collectAsState()
+                    extractGroupHudMember(
+                        id = id,
+                        name = name?.takeIf { it.isNotBlank() } ?: "Tab ${index + 1}",
+                        uberBar = uberBar,
+                        miniVitals = miniVitals,
+                        injuriesPanel = injuriesPanel,
+                        exprPanel = exprPanel,
+                        nativeRoomId = nativeRoomId,
+                        isLeader = tab === leaderTab,
+                        isActive = tab === activeTab,
+                        isDead = "dead" in indicators,
+                    )
+                }
+            }
+        }
+
+    GroupHudView(
+        members = members,
+        visibleColumns = visibleColumns,
+        onToggleColumn = { col ->
+            visibleColumns =
+                if (col in visibleColumns) {
+                    visibleColumns - col
+                } else {
+                    visibleColumns + col
+                }
+        },
+        onSelectMember = { id ->
+            tabById[id]?.let { group.selectTab(it) }
+        },
+        alwaysOnTop = controls.alwaysOnTop,
+        onToggleAlwaysOnTop = controls::toggleAlwaysOnTop,
+        onMinimize = controls::minimize,
+        onClose = controls::close,
+    )
 }
