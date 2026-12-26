@@ -31,6 +31,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -215,6 +216,59 @@ class GameConnectionTest {
 
             assertTrue(proxyFactory.proxies.single().closed, "the proxy outlived the connect")
             assertTrue(starter.started.isEmpty())
+        }
+
+    @Test
+    fun aProxyHandoffReportsOutcomesRetriesAndIgnoresDirectConnections() =
+        runBlocking {
+            val creds = SimuGameCredentials(host = "game.example", port = 1, key = "KEY")
+            val handoffs = CopyOnWriteArrayList<Triple<Double, Int, Boolean>>()
+            var proxyFactory = WarlockProxy.Factory { throw UnsupportedOperationException() }
+            val container = testAppContainer(dir, Dispatchers.IO, { proxyFactory.create(it) }) { d, r, ok -> handoffs += Triple(d, r, ok) }
+
+            suspend fun dial(
+                p: Int,
+                launch: String? = null,
+                host: String = "game.example",
+                s: GameStarter = RecordingStarter(),
+            ) = container.connectToGameUseCase(creds.copy(host = host, port = p), proxyTo(p).copy(launchCommand = launch), s)
+            try {
+                ServerSocket(0).use { s ->
+                    assertEquals(GameConnectResult.Started, dial(s.localPort))
+                    var calls = 0
+                    val refused =
+                        dial(s.localPort) { g ->
+                            calls++
+                            g.client.close()
+                            g.windowRegistry.close()
+                            false
+                        }
+                    assertIs<GameConnectResult.Failure>(refused)
+                    assertEquals(1, calls)
+                }
+                val closed = ServerSocket(0).use { it.localPort }
+                assertIs<GameConnectResult.Failure>(dial(closed))
+                val direct = creds.copy(host = "127.0.0.1", port = closed)
+                assertIs<GameConnectResult.Failure>(
+                    container.connectToGameUseCase(direct, ConnectionProxySettings.NONE, RecordingStarter()),
+                )
+                assertFailsWith<IllegalArgumentException> { dial(1, "proxy", host = "bad host") }
+                proxyFactory = FakeProxyFactory()
+                val port = ServerSocket(0).use { it.localPort }
+                val s = async(Dispatchers.IO) { delay(300).let { ServerSocket(port) } }
+                try {
+                    assertEquals(GameConnectResult.Started, dial(port, "proxy"))
+                } finally {
+                    s.await().close()
+                }
+                proxyFactory = WarlockProxy.Factory { error("missing") }
+                assertFailsWith<IllegalStateException> { dial(1, "proxy") }
+            } finally {
+                container.close()
+            }
+            assertEquals(listOf(true, false, false, false, true, false), handoffs.map { it.third })
+            assertTrue(handoffs.all { it.first >= 0.0 } && handoffs.take(4).all { it.second == 0 })
+            assertTrue(handoffs[4].second >= 1 && handoffs[5].second == 0)
         }
 
     @Test

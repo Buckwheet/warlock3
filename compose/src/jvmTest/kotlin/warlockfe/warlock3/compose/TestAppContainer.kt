@@ -52,6 +52,7 @@ suspend fun testAppContainer(
     lichVmUploadPreparer: LichVmUploadPreparer = LichVmUploadPreparer.NONE,
     lichVmDb3SyncHandler: LichVmDb3SyncHandler = LichVmDb3SyncHandler.NONE,
     lichVmLogFileHandler: LichVmLogFileHandler = LichVmLogFileHandler.NONE,
+    onProxyHandoff: ((durationMs: Double, retryCount: Int, success: Boolean) -> Unit)? = null,
 ): AppContainer {
     val ownJob = if (parentJob == null) Job() else null
     val job = parentJob ?: ownJob!!
@@ -90,6 +91,7 @@ suspend fun testAppContainer(
                     lichVmDb3SyncHandler = lichVmDb3SyncHandler,
                     lichVmLogFileHandler = lichVmLogFileHandler,
                     parentJob = job,
+                    onProxyHandoff = onProxyHandoff,
                 ),
             databaseDirectory = Path(dir.toString()),
             databaseBuilder = { filename -> Room.databaseBuilder<PrefsDatabase>(name = filename) },

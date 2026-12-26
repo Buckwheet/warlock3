@@ -5,7 +5,10 @@ import dev.nucleusframework.updater.UpdateInfo
 import dev.nucleusframework.updater.UpdateLevel
 import dev.nucleusframework.updater.UpdateResult
 import dev.nucleusframework.updater.exception.NetworkException
+import dev.nucleusframework.updater.exception.ParseException
 import warlockfe.warlock3.core.prefs.ReleaseChannelSetting
+import java.io.IOException
+import java.net.ConnectException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -103,5 +106,28 @@ class ChannelUpdaterTest {
             info = UpdateInfo(version = version, releaseDate = "", files = listOf(file), currentFile = file),
             level = UpdateLevel.MINOR,
         )
+    }
+
+    @Test
+    fun `updater error categories normalize and skipped checks emit no event`() {
+        listOf(
+            NetworkException("HTTP 503", null) to "http",
+            NetworkException("Download failed", ConnectException("refused")) to "network",
+            NetworkException("Download failed", null) to "network",
+            IOException("disk full") to "io",
+            ParseException("bad yaml") to "other",
+            null to "other",
+        ).forEach { (err, cat) -> assertEquals(cat, updaterErrorCategory(err)) }
+
+        val outcomes = mutableListOf<Pair<Boolean, String?>>()
+        val record: (Boolean, String?) -> Unit = { ok, cat -> outcomes += ok to cat }
+        val httpErr = UpdateResult.Error(NetworkException("HTTP 503", null))
+        reportUpdaterCheckOutcome(UpdateResult.NotAvailable, false, record)
+        reportUpdaterCheckOutcome(httpErr, false, record)
+        assertEquals(emptyList(), outcomes)
+        reportUpdaterCheckOutcome(UpdateResult.NotAvailable, true, record)
+        reportUpdaterCheckOutcome(available("3.2.0"), true, record)
+        reportUpdaterCheckOutcome(httpErr, true, record)
+        assertEquals(listOf(true to null, true to null, false to "http"), outcomes)
     }
 }

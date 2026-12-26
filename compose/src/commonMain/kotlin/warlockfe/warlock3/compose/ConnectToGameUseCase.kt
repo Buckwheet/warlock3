@@ -32,6 +32,7 @@ class ConnectToGameUseCase(
     private val dirs: WarlockDirs,
     private val ioDispatcher: CoroutineDispatcher,
     private val selectorManager: SelectorManager,
+    private val onProxyHandoff: ((durationMs: Double, retryCount: Int, success: Boolean) -> Unit)? = null,
 ) {
     private val logger = Logger.withTag("ConnectToGameUseCase")
 
@@ -54,6 +55,28 @@ class ConnectToGameUseCase(
         credentials: SimuGameCredentials,
         proxySettings: ConnectionProxySettings,
         starter: GameStarter,
+    ): GameConnectResult {
+        val handoffStart = TimeSource.Monotonic.markNow()
+        var retryAttempt = 0
+        var result: GameConnectResult? = null
+        try {
+            return connectAttempt(credentials, proxySettings, starter) { retryAttempt = it }.also { result = it }
+        } finally {
+            if (proxySettings.enabled) {
+                onProxyHandoff?.invoke(
+                    handoffStart.elapsedNow().inWholeMicroseconds / 1000.0,
+                    retryAttempt,
+                    result == GameConnectResult.Started,
+                )
+            }
+        }
+    }
+
+    private suspend fun connectAttempt(
+        credentials: SimuGameCredentials,
+        proxySettings: ConnectionProxySettings,
+        starter: GameStarter,
+        onRetry: (Int) -> Unit,
     ): GameConnectResult =
         withContext(ioDispatcher) {
             val target: SimuGameCredentials
@@ -135,6 +158,7 @@ class ConnectToGameUseCase(
                             else -> {
                                 delay(nextProxyRetryDelayMs(retryAttempt).milliseconds)
                                 retryAttempt += 1
+                                onRetry(retryAttempt)
                                 null
                             }
                         }

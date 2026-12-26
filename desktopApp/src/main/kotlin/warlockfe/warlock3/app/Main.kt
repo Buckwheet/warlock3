@@ -134,6 +134,16 @@ internal fun recordStartupSession(
     }
 }
 
+internal fun recordAppStartup(
+    startedNanos: Long,
+    dbOpenMs: Double,
+    recorded: AtomicBoolean,
+    client: PostHogTelemetryClient,
+    nowNanos: () -> Long = System::nanoTime,
+) {
+    if (recorded.compareAndSet(false, true)) client.recordAppStartup((nowNanos() - startedNanos).coerceAtLeast(0L) / 1_000_000.0, dbOpenMs)
+}
+
 @Composable
 internal fun StartupSessionEffect(
     activeRenderer: AtomicReference<String>,
@@ -161,7 +171,9 @@ internal fun StartupSessionEffect(
     }
 }
 
-private class WarlockCommand : CliktCommand() {
+private class WarlockCommand(
+    private val startupNanos: Long = System.nanoTime(),
+) : CliktCommand() {
     val port: Int? by option("-p", "--port", help = "Port to connect to").int()
     val host: String? by option("-H", "--host", help = "Host to connect to")
     val key: String? by option("-k", "--key", help = "Character key to connect with")
@@ -249,6 +261,7 @@ private class WarlockCommand : CliktCommand() {
         // Updated from the first window's active Tao render context; read by every system-profile event.
         val activeRenderer = AtomicReference("unknown")
         val sessionStartRecorded = AtomicBoolean(false)
+        val appStartupRecorded = AtomicBoolean(false)
         val telemetry =
             TelemetryServices(
                 telemetryPreferences,
@@ -275,11 +288,17 @@ private class WarlockCommand : CliktCommand() {
         // Every store treats missing data as "nothing saved yet", so starting anyway would mean
         // coming up with empty settings and then saving them over settings that were only
         // unreachable, not gone.
+        var dbOpenMs = 0.0
         val appContainer =
             try {
                 // Loads the config files, runs the DB->TOML migration and seeds default macros before
                 // any startup reads below (window size, release channel, auto-connect) touch them.
-                openDesktopAppContainer(appDirs, crashReporting, logger).also { container ->
+                openDesktopAppContainer(
+                    appDirs,
+                    crashReporting,
+                    logger,
+                    telemetry.client::recordProxyHandoff,
+                ) { dbOpenMs = it }.also { container ->
                     container.observeSkin(logger) { path ->
                         File(path).takeIf { it.exists() }?.readBytes()
                     }
@@ -404,6 +423,8 @@ private class WarlockCommand : CliktCommand() {
                     logger = logger,
                     showDialog = showUpdateDialog,
                     onShowDialogChange = { showUpdateDialog = it },
+                    onOutcome = telemetry.client::recordUpdaterOutcome,
+                    onBeforeRestart = { telemetry.client.flushBeforeRestart() },
                 )
 
                 // App-wide, and rendered once out here rather than per game window: the failure is
@@ -517,7 +538,9 @@ private class WarlockCommand : CliktCommand() {
                             minimumSize = DpSize(640.dp, 240.dp),
                             onPreviewKeyEvent = group.activeDockHost::cancelDragOnEscape,
                         ) {
-                            StartupSessionEffect(activeRenderer, sessionStartRecorded, telemetry.client)
+                            StartupSessionEffect(activeRenderer, sessionStartRecorded, telemetry.client) {
+                                recordAppStartup(startupNanos, dbOpenMs, appStartupRecorded, telemetry.client)
+                            }
                             Column(Modifier.fillMaxSize()) {
                                 CompositionLocalProvider(
                                     LocalSkin provides skin,

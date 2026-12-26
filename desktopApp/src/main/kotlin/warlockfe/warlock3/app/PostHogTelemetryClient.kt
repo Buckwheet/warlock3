@@ -123,9 +123,11 @@ private val UPDATER_ERROR_CATEGORIES =
         "install_failed",
         "verification_failed",
         "network",
+        "http",
         "timeout",
         "cancelled",
         "io",
+        "other",
         "unsupported",
     )
 private val DESKTOP_RENDERERS = setOf("metal", "opengl", "direct3d", "vulkan", "software", "angle")
@@ -416,6 +418,12 @@ class PostHogTelemetryClient(
         synchronized(lock) { prettyJson.encodeToString(JsonElement.serializer(), batchPayload(applyPreferences(pending.toList()))) }
 
     fun flushAsync() = scheduleFlush(force = false)
+
+    /** Gives just-recorded events a bounded chance to upload before an update restarts the app. */
+    suspend fun flushBeforeRestart(timeoutMs: Long = 2_000L) {
+        val job = scheduleFlush(force = true)
+        withTimeoutOrNull(timeoutMs) { job.join() }
+    }
 
     fun shutdown() {
         runBlocking { withTimeoutOrNull(5_000L) { flushOnce(force = true) } }

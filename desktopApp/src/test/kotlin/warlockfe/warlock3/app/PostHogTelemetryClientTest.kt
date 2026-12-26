@@ -1,8 +1,11 @@
 package warlockfe.warlock3.app
 
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.runComposeUiTest
+import dev.nucleusframework.updater.UpdateResult
+import dev.nucleusframework.updater.exception.NetworkException
 import dev.nucleusframework.window.tao.TaoRenderBackend
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -14,6 +17,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -22,6 +26,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import warlockfe.warlock3.app.updater.reportUpdaterCheckOutcome
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.ui.window.WindowFrameTelemetry
 import warlockfe.warlock3.compose.ui.window.WindowFrameTiming
@@ -1459,6 +1464,88 @@ class PostHogTelemetryClientTest {
             val start = events.single().getValue("properties").jsonObject
             assertEquals("metal", start.pr("renderer").content)
             assertEquals(JsonPrimitive(expectedDpi), start["display_dpi"])
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `app startup, callbacks, and restart flush respect readiness and opt-out`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val uploaded = AtomicReference<String?>(null)
+            val live =
+                PostHogTelemetryClient(
+                    TelemetryBatchRingBuffer(dir),
+                    { prefs.get() },
+                    "1.2.3",
+                    transport = { _, b -> uploaded.set(String(GZIPInputStream(ByteArrayInputStream(b)).readAllBytes())).let { true } },
+                )
+            val backend = mutableStateOf<TaoRenderBackend?>(null)
+            val recorded = AtomicBoolean(false)
+            val sessionRecorded = AtomicBoolean(false)
+            runComposeUiTest {
+                setContent {
+                    repeat(2) {
+                        StartupSessionEffect(AtomicReference("unknown"), sessionRecorded, live, { backend.value }, { 1f }) {
+                            recordAppStartup(1_000_000_000L, 42.5, recorded, live) { 1_250_000_000L }
+                        }
+                    }
+                }
+                waitForIdle()
+                assertEquals(emptyList(), eventNames(live))
+                runOnIdle { backend.value = TaoRenderBackend.METAL }
+                waitForIdle()
+            }
+            reportUpdaterCheckOutcome(UpdateResult.NotAvailable, true, live::recordUpdaterOutcome)
+            reportUpdaterCheckOutcome(UpdateResult.Error(NetworkException("HTTP 503", null)), true, live::recordUpdaterOutcome)
+            live.recordProxyHandoff(123.5, 2, true)
+            live.recordProxyHandoff(250.75, 3, false)
+            runBlocking { live.flushBeforeRestart() }
+            val events = payload(checkNotNull(uploaded.get())).events()
+            val expectedNames = listOf("app_startup", "updater_outcome", "updater_outcome", "proxy_handoff", "proxy_handoff")
+            assertEquals(expectedNames, events.map { it.pr("event").content })
+            val props = events.map { it.getValue("properties").jsonObject }
+            assertEquals(JsonPrimitive(250.0) to JsonPrimitive(42.5), props[0]["total_ms"] to props[0]["db_open_ms"])
+            assertEquals(listOf(true, false, true, false).map(::JsonPrimitive), props.drop(1).map { it["success"] })
+            assertEquals("http", props[2].pr("error_category").content)
+
+            prefs.set(TelemetryPreferences())
+            recordAppStartup(1_000_000_000L, 42.5, AtomicBoolean(false), live) { 1_250_000_000L }
+            reportUpdaterCheckOutcome(UpdateResult.NotAvailable, true, live::recordUpdaterOutcome)
+            live.recordProxyHandoff(123.5, 2, true)
+            prefs.set(TelemetryPreferences(performanceMetrics = true))
+            assertEquals(emptyList(), eventNames(live))
+        }
+
+    @Test
+    fun `flushBeforeRestart runs off the UI dispatcher and bounds wait when local save blocks`() =
+        withDir { dir ->
+            val uiDispatcher = Executors.newSingleThreadExecutor { Thread(it, "fake-ui") }.asCoroutineDispatcher()
+            val uiScope = CoroutineScope(uiDispatcher)
+            val savingStarted = CountDownLatch(1)
+            val releaseSave = CountDownLatch(1)
+            val saveThread = AtomicReference("")
+            val pausedDir =
+                object : File(dir.path) {
+                    override fun listFiles(): Array<File>? {
+                        saveThread.set(Thread.currentThread().name)
+                        savingStarted.countDown()
+                        releaseSave.await(10, TimeUnit.SECONDS)
+                        return super.listFiles()
+                    }
+                }
+            val c = client(pausedDir, TelemetryPreferences(performanceMetrics = true))
+            try {
+                c.recordUpdaterOutcome(true)
+                val flushJob = uiScope.launch { c.flushBeforeRestart(timeoutMs = 100L) }
+                assertTrue(savingStarted.await(5, TimeUnit.SECONDS) && !saveThread.get().contains("fake-ui"))
+                runBlocking { withTimeout(2_000) { withContext(uiDispatcher) {}.also { flushJob.join() } } }
+                assertEquals(1L, releaseSave.count)
+            } finally {
+                releaseSave.countDown()
+                c.shutdown()
+                uiScope.cancel()
+                uiDispatcher.close()
+            }
         }
 
     @Test
