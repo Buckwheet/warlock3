@@ -2,6 +2,7 @@ package warlockfe.warlock3.app
 
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.NonRestartableComposable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -10,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.painter.Painter
@@ -25,6 +27,7 @@ import warlockfe.warlock3.compose.ui.game.GroupHudColumn
 import warlockfe.warlock3.compose.ui.game.GroupHudView
 import warlockfe.warlock3.compose.ui.game.extractGroupHudMember
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
+import warlockfe.warlock3.compose.ui.window.WindowDragGapTracker
 
 /**
  * Floating single-window Group HUD for [group]: shows one compact row per connected tab with
@@ -45,6 +48,10 @@ internal fun GroupHudWindow(
     inlineBody: Boolean = false,
 ) {
     val windowState = remember { WindowState(width = 980.dp, height = 260.dp) }
+    val dragGap = remember { WindowDragGapTracker() }
+    LaunchedEffect(windowState) {
+        snapshotFlow { windowState.position }.collect { dragGap.onDragUpdate() }
+    }
     val currentOnCloseRequest = rememberUpdatedState(onCloseRequest)
     val controls =
         remember {

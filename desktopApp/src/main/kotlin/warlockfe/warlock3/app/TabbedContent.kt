@@ -4,7 +4,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -16,6 +18,8 @@ import warlockfe.warlock3.compose.desktop.ui.game.LocalDesktopDockHost
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.game.GameViewModel
+import warlockfe.warlock3.compose.ui.window.InteractionProfiling
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Draws only the selected tab; its stores, connection and dock host stay with the owning group. */
 @Composable
@@ -29,6 +33,7 @@ internal fun TabbedContent(
     frameTimingEnabled: Boolean = false,
     awaitFrameNanos: suspend () -> Long = { withFrameNanos { it } },
     stallClockNanos: () -> Long = System::nanoTime,
+    tabCount: Int = 1,
     content: @Composable (GameState) -> Unit,
 ) {
     // Frame timing belongs to the window, outside the keyed tab: a collector inside the tab would
@@ -43,10 +48,19 @@ internal fun TabbedContent(
             mount.value(activeTab)
             onDispose { unmount.value(activeTab) }
         }
-        CompositionLocalProvider(
-            LocalViewModelStoreOwner provides storeOf(activeTab),
-            LocalDesktopDockHost provides dockHostOf(activeTab),
-        ) { content(activeTab) }
+        val body: @Composable () -> Unit = {
+            CompositionLocalProvider(
+                LocalViewModelStoreOwner provides storeOf(activeTab),
+                LocalDesktopDockHost provides dockHostOf(activeTab),
+            ) { content(activeTab) }
+        }
+        val switched = remember { AtomicBoolean(false) }
+        if (!switched.get()) {
+            InteractionProfiling.measure(InteractionProfiling.TAB_SWITCH, tabCount) { body() }
+            SideEffect { switched.set(true) }
+        } else {
+            body()
+        }
     }
 }
 

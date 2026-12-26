@@ -151,6 +151,28 @@ class InteractionProfilingWiringTest {
         return windowContentCompositions
     }
 
+    @Test
+    fun `tab switch reports composition timing and the group tab count`() =
+        runComposeUiTest {
+            val group = GameWindowGroup(1L, GameState()).apply { addTab(GameState(), select = false) }
+            val samples = mutableListOf<InteractionSample>()
+            InteractionProfiling.enabled = true
+            InteractionProfiling.onInteraction = { samples += it }
+            setContent {
+                TabbedContent(
+                    group.activeTab,
+                    group::viewModelStoreOwner,
+                    tabCount = group.tabs.size,
+                ) { BasicText("tab") }
+            }
+            waitForIdle()
+            assertEquals(listOf(InteractionProfiling.TAB_SWITCH to 2), samples.map { it.name to it.itemCount })
+            samples.clear()
+            group.selectTab(group.tabs[1])
+            waitForIdle()
+            assertEquals(listOf(InteractionProfiling.TAB_SWITCH to 2), samples.map { it.name to it.itemCount })
+        }
+
     private fun healthPanel(text: String) =
         PanelObject.ProgressBar("health", null, null, null, null, null, null, null, null, Percentage(45), text)
 }

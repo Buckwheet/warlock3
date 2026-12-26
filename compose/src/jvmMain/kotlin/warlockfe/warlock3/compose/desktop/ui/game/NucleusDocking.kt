@@ -56,6 +56,7 @@ import dev.nucleusframework.window.tao.workspace.TransferGhostSource
 import dev.nucleusframework.window.tao.workspace.positionInWindowPx
 import dev.nucleusframework.window.tao.workspace.transferDragHandle
 import dev.nucleusframework.window.windowDragArea
+import warlockfe.warlock3.compose.ui.window.WindowDragGapTracker
 import kotlin.math.roundToInt
 
 // The docking library's window API, answered by Nucleus's Tao windows. Adapted from the Tao demo in
@@ -390,8 +391,14 @@ internal fun NucleusApplicationScope.GameDragPreviewWindow(state: DockState) {
             size = DragPreviewSize,
         )
     LaunchedEffect(host, windowState) {
+        val dragGap = WindowDragGapTracker()
         snapshotFlow { host.dragPreview?.screenPosition }.collect { position ->
-            if (position != null) windowState.position = previewPosition(position)
+            if (position != null) {
+                windowState.position = previewPosition(position)
+                dragGap.onDragUpdate()
+            } else {
+                dragGap.reset()
+            }
         }
     }
     DecoratedWindow(

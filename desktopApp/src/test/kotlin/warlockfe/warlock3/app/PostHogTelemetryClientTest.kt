@@ -23,6 +23,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
+import warlockfe.warlock3.compose.ui.window.WindowFrameTelemetry
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.net.ServerSocket
@@ -36,12 +37,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.GZIPInputStream
 import kotlin.concurrent.thread
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class PostHogTelemetryClientTest {
+    @AfterTest
+    fun detachWindowMetrics() = WindowFrameTelemetry.setEnabled(false)
+
     private val on = TelemetryPreferences(interactionTiming = true)
 
     private fun withDir(block: (File) -> Unit) {
@@ -698,6 +703,33 @@ class PostHogTelemetryClientTest {
             val batch = payload(c.previewNextPayload())
             assertEquals("20k+", batch.eventProps(0).pr("scrollback_depth_bucket").content)
             assertFalse(batch.eventProps(1).containsKey("scrollback_depth_bucket"))
+        }
+
+    @Test
+    fun `session health flushes per-window frame metrics only on the health cadence`() =
+        withDir { dir ->
+            val c = client(dir, TelemetryPreferences(performanceMetrics = true))
+            val monitor = PerformanceMonitor(offHeapReader = { null }, directBufferReader = { null }).apply { setPerformanceTelemetry(c) }
+            try {
+                repeat(19) { WindowFrameTelemetry.recordRecompose("main", 100, 5, (it + 1).toDouble()) }
+                WindowFrameTelemetry.recordRecompose("main", 200, 8, 100.0)
+                WindowFrameTelemetry.recordRecompose("secret", 10, 1, 2.0)
+                assertEquals(emptyList(), eventNames(c))
+                runBlocking { monitor.recordSessionHealth(windowCount = 1, tabCount = 2) }
+                val batch = payload(c.previewNextPayload())
+                assertEquals(
+                    listOf("session_health", "window_frame_metrics", "window_frame_metrics"),
+                    batch.events().map { it.pr("event").content },
+                )
+                val main = batch.eventProps(1)
+                val keys = listOf("window_kind", "frame_p95_ms", "frame_max_ms", "recompose_count", "line_count", "measured_heights_count")
+                assertEquals(listOf("main", "19.0", "100.0", "20", "200", "8"), keys.map { main.pr(it).content })
+                assertEquals("other", batch.eventProps(2).pr("window_kind").content)
+                runBlocking { monitor.recordSessionHealth(windowCount = 1, tabCount = 2) }
+                assertEquals(listOf("session_health", "window_frame_metrics", "window_frame_metrics", "session_health"), eventNames(c))
+            } finally {
+                monitor.setPerformanceTelemetry(null)
+            }
         }
 
     @Test

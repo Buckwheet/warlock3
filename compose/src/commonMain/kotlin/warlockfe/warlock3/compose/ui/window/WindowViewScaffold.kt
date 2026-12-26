@@ -25,6 +25,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -88,6 +89,7 @@ import warlockfe.warlock3.core.text.FontConfig
 import warlockfe.warlock3.core.text.StyleDefinition
 import warlockfe.warlock3.core.text.toFontConfig
 import warlockfe.warlock3.core.window.ClientBackgroundImage
+import kotlin.time.TimeSource
 
 /**
  * Platform-agnostic window view: the frame, header, stream/panel dispatch, render loop and scroll
@@ -255,6 +257,18 @@ private fun WindowViewContent(
 
     val lines = stream.lines.collectAsState(emptyList()).value
 
+    // Kept across width and style changes so a stale height self-corrects when the line renders again.
+    val measuredHeights = remember { mutableStateMapOf<Long, Int>() }
+    val frameStart = TimeSource.Monotonic.markNow()
+    SideEffect {
+        WindowFrameTelemetry.recordRecompose(
+            windowName = windowName,
+            lineCount = lines.size,
+            measuredHeightsCount = measuredHeights.size,
+            frameMs = frameStart.elapsedNow().inWholeNanoseconds / 1_000_000.0,
+        )
+    }
+
     val findController = LocalWindowFindController.current
     val findUiState by findController.state.collectAsState()
     val activeFind = findUiState?.takeIf { it.windowName == windowName }
@@ -355,9 +369,6 @@ private fun WindowViewContent(
                         modifier = Modifier.align(image.backgroundAlignment()),
                     )
                 }
-                // Kept across width and style changes: a stale height is approximately right and
-                // self-corrects when the line renders again, which beats having no estimate.
-                val measuredHeights = remember { mutableStateMapOf<Long, Int>() }
                 val currentLines = rememberUpdatedState(lines)
                 val currentOpenWindows = rememberUpdatedState(openWindows)
                 val heightModel =

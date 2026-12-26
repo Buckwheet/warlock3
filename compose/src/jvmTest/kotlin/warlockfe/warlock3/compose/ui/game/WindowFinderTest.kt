@@ -7,6 +7,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import warlockfe.warlock3.compose.ui.window.ComposeTextStream
+import warlockfe.warlock3.compose.ui.window.InteractionProfiling
+import warlockfe.warlock3.compose.ui.window.InteractionSample
 import warlockfe.warlock3.compose.ui.window.StreamWorkQueue
 import warlockfe.warlock3.compose.util.HighlightIndex
 import warlockfe.warlock3.core.text.StyledString
@@ -15,6 +17,7 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class WindowFinderTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -48,6 +51,8 @@ class WindowFinderTest {
     @AfterTest
     fun tearDown() {
         scope.cancel()
+        InteractionProfiling.enabled = false
+        InteractionProfiling.onInteraction = null
     }
 
     private fun lines(vararg texts: String) =
@@ -138,5 +143,17 @@ class WindowFinderTest {
         finder.setQuery("orc")
 
         assertNull(finder.state.value)
+    }
+
+    @Test
+    fun typingAQueryReportsTheSearchedLineCount() {
+        lines("an orc", "nothing", "Orc and orc")
+        finder.nextOrOpen(MAIN_WINDOW_NAME)
+        val samples = mutableListOf<InteractionSample>()
+        InteractionProfiling.onInteraction = { samples += it }
+        InteractionProfiling.enabled = true
+        assertTrue(samples.isEmpty(), "opening with an empty query searches nothing")
+        finder.setQuery("orc")
+        assertEquals(listOf(InteractionProfiling.FIND_IN_WINDOW_MS to 3), samples.map { it.name to it.itemCount })
     }
 }

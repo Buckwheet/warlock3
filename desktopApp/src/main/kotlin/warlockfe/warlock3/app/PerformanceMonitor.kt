@@ -11,6 +11,7 @@ import warlockfe.warlock3.compose.ui.window.InteractionSample
 import warlockfe.warlock3.compose.ui.window.StreamProfileSnapshot
 import warlockfe.warlock3.compose.ui.window.StreamProfiling
 import warlockfe.warlock3.compose.ui.window.StreamStallEvent
+import warlockfe.warlock3.compose.ui.window.WindowFrameTelemetry
 import warlockfe.warlock3.wrayth.network.FeedProfileSnapshot
 import warlockfe.warlock3.wrayth.network.FeedProfiling
 import warlockfe.warlock3.wrayth.network.FeedStallEvent
@@ -196,6 +197,9 @@ internal class PerformanceMonitor(
                 healthBaselineStoreRevision = storeRevision
             }
             performanceTelemetryClient = client
+            // Per-window UI metrics are collected only while performance telemetry is attached, and
+            // detaching discards whatever had not been flushed yet.
+            WindowFrameTelemetry.setEnabled(client != null)
             val frameTiming = _state.value.enabled || client != null
             if (_state.value.frameTimingEnabled != frameTiming) _state.value = _state.value.copy(frameTimingEnabled = frameTiming)
         }
@@ -365,6 +369,7 @@ internal class PerformanceMonitor(
                 val delta = gcDelta(healthGcBaseline ?: totals, totals).also { healthGcBaseline = totals }
                 val processCpu = runCatching { processCpuReader() }.getOrNull()
                 val threadCpu = threadGroupCpu.sample()
+                val windowMetrics = WindowFrameTelemetry.drain()
                 healthBaselineStoreRevision = currentStoreRevision
                 {
                     client.recordSessionHealth(
@@ -384,6 +389,17 @@ internal class PerformanceMonitor(
                         directBufferMb,
                         expectedConsentRevision = startStoreRevision,
                     )
+                    // Per-window metrics share the health snapshot's cadence, never the frame path.
+                    windowMetrics.forEach {
+                        client.recordWindowFrameMetrics(
+                            it.windowName,
+                            it.frameP95Ms,
+                            it.frameMaxMs,
+                            it.recomposeCount,
+                            it.lineCount,
+                            it.measuredHeightsCount,
+                        )
+                    }
                 }
             }
         emit()

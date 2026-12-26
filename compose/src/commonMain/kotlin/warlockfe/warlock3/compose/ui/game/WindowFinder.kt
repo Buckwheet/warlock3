@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import warlockfe.warlock3.compose.ui.window.ComposeTextStream
+import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.ui.window.StreamTextLine
 import warlockfe.warlock3.compose.ui.window.WindowFindController
 import warlockfe.warlock3.compose.ui.window.WindowFindUiState
@@ -43,7 +44,12 @@ internal class WindowFinder(
         if (stateFlow.value == null) return
         this.query = query
         index = 0
-        recomputeMatches()
+        if (query.isNotEmpty()) {
+            val searchedLines = streamFor(windowName)?.lines?.value?.size ?: 0
+            InteractionProfiling.measure(InteractionProfiling.FIND_IN_WINDOW_MS, itemCount = searchedLines) { recomputeMatches() }
+        } else {
+            recomputeMatches()
+        }
     }
 
     override fun next() = step(1)

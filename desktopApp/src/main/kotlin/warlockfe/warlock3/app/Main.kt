@@ -532,6 +532,7 @@ private class WarlockCommand : CliktCommand() {
                                         group::tabUnmount,
                                         performanceMonitor,
                                         rememberFrameTimingEnabled(performanceMonitor, windowGroups, group),
+                                        tabCount = group.tabs.size,
                                     ) { tab ->
                                         if (crashReportingConsent == null && !crashNoticeClosed &&
                                             tab === allGames.firstOrNull()

@@ -46,6 +46,17 @@ object InteractionProfiling {
         }
     }
 
+    /** Reports an already-measured duration while profiling is on. */
+    fun record(
+        name: String,
+        durationMs: Double,
+        itemCount: Int = 0,
+    ) {
+        if (!enabled) return
+        val callback = onInteraction ?: return
+        callback(InteractionSample(name, durationMs, itemCount))
+    }
+
     /** Like [measure], but only reports when the block's result satisfies [report]. */
     inline fun <T> measure(
         name: String,
@@ -73,3 +84,24 @@ data class InteractionSample(
     val durationMs: Double,
     val itemCount: Int = 0,
 )
+
+private val monotonicOrigin = TimeSource.Monotonic.markNow()
+
+/** Reports the gap between drag updates as [InteractionProfiling.WINDOW_DRAG_GAP]; a pause over [maxGapMs] re-baselines. */
+class WindowDragGapTracker(
+    private val nowNanos: () -> Long = { monotonicOrigin.elapsedNow().inWholeNanoseconds },
+    private val maxGapMs: Double = 1_000.0,
+) {
+    private var lastNanos: Long? = null
+
+    fun onDragUpdate() {
+        val now = nowNanos()
+        val gapMs = lastNanos?.let { (now - it) / 1_000_000.0 }
+        lastNanos = now
+        if (gapMs != null && gapMs in 0.0..maxGapMs) InteractionProfiling.record(InteractionProfiling.WINDOW_DRAG_GAP, gapMs)
+    }
+
+    fun reset() {
+        lastNanos = null
+    }
+}

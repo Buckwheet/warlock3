@@ -29,6 +29,7 @@ import warlockfe.warlock3.compose.ui.window.StreamProfileSnapshot
 import warlockfe.warlock3.compose.ui.window.StreamProfiling
 import warlockfe.warlock3.compose.ui.window.StreamStallEvent
 import warlockfe.warlock3.compose.ui.window.StreamWorkQueue
+import warlockfe.warlock3.compose.ui.window.WindowFrameTelemetry
 import warlockfe.warlock3.wrayth.network.FeedProfileSnapshot
 import warlockfe.warlock3.wrayth.network.FeedProfiling
 import warlockfe.warlock3.wrayth.network.FeedStallEvent
@@ -63,6 +64,7 @@ class PerformanceMonitorTest {
         FeedProfiling.enabled = false
         FeedProfiling.onReport = null
         FeedProfiling.onStall = null
+        WindowFrameTelemetry.setEnabled(false)
     }
 
     private fun snapshot(
