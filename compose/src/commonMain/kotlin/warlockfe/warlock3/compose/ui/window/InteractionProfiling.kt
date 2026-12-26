@@ -134,19 +134,23 @@ class WindowFrameTiming(
 
 internal fun Modifier.frameTiming(timing: WindowFrameTiming): Modifier =
     drawWithContent {
-        timing.start()
+        val began = if (WindowFrameTelemetry.collecting) monotonicOrigin.elapsedNow().inWholeNanoseconds else 0L
         drawContent()
-        val began = timing.started
-        timing.started = 0L
         if (began != 0L && WindowFrameTelemetry.collecting) {
             WindowFrameTelemetry.record(timing, (monotonicOrigin.elapsedNow().inWholeNanoseconds - began) / 1_000_000.0)
         }
     }
 
 object WindowFrameTelemetry {
+    private data class WeightedFrame(
+        val ms: Double,
+        val weight: Long,
+    )
+
     private class Metrics {
         var windowName = ""
-        val frames = ArrayList<Double>()
+        val frames = ArrayList<WeightedFrame>()
+        var totalWeight = 0L
         var maxMs = 0.0
         var recomposes = 0
         var lines = 0
@@ -173,11 +177,18 @@ object WindowFrameTelemetry {
             if (ms != null && ms.isFinite() && ms >= 0.0) {
                 if (ms > m.maxMs) m.maxMs = ms
                 if (m.frames.size == 120) {
-                    val kept = m.frames.sorted().filterIndexed { i, _ -> i % 2 == 0 }
+                    val sorted = m.frames.sortedBy { it.ms }
                     m.frames.clear()
-                    m.frames.addAll(kept)
+                    var i = 0
+                    while (i < sorted.size) {
+                        val a = sorted[i]
+                        val b = sorted.getOrNull(i + 1)
+                        m.frames.add(if (b != null) WeightedFrame(b.ms, a.weight + b.weight) else a)
+                        i += 2
+                    }
                 }
-                m.frames.add(ms)
+                m.frames.add(WeightedFrame(ms, 1L))
+                m.totalWeight++
             }
         }
     }
@@ -186,8 +197,17 @@ object WindowFrameTelemetry {
         if (!collecting) return
         val drained = lock.withLock { windows.values.toList().also { windows.clear() } }
         drained.forEach { m ->
-            val sorted = m.frames.sorted()
-            val p95 = sorted.getOrElse(((sorted.size * 95 + 99) / 100 - 1).coerceAtLeast(0)) { 0.0 }
+            val sorted = m.frames.sortedBy { it.ms }
+            val target = (m.totalWeight * 95L + 99L) / 100L
+            var acc = 0L
+            var p95 = 0.0
+            for (entry in sorted) {
+                acc += entry.weight
+                if (acc >= target) {
+                    p95 = entry.ms
+                    break
+                }
+            }
             report(m.windowName, p95, m.maxMs, m.recomposes, m.lines, m.heights)
         }
     }

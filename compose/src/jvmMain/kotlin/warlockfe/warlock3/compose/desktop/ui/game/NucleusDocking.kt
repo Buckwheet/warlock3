@@ -142,8 +142,7 @@ internal fun GameDockArea(
     windowId: WindowId = WindowId.MAIN,
 ) {
     val window = LocalNucleusWindow.current
-    val dragGap = remember(state) { WindowDragGapTracker() }
-    val host = remember(window, dragGap) { NucleusHostWindow(window) { if (state.windowHost.isDragging) dragGap.onMove() } }
+    val host = remember(window) { NucleusHostWindow(window) }
     registerDockingWindow(state, windowId, host)
     if (window.isPlaceable) {
         DockArea(state, windowId, modifier)
@@ -191,7 +190,7 @@ internal fun rememberDetachedWindowDrag(
     if (window.isPlaceable) {
         val maximized by window.maximizedFlow.collectAsState()
         val moves = remember(tao) { tao?.let { t -> { l: (Int, Int) -> Unit -> t.observeMoves(l) } } }
-        val gap = remember(moves) { moves?.let { WindowManagerDragGap(it) { window.isMaximized } } }
+        val gap = remember(moves) { moves?.let { WindowManagerDragGap(it) { true } } }
         DisposableEffect(gap) {
             gap?.attach()
             onDispose { gap?.close() }

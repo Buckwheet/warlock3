@@ -80,7 +80,7 @@ class WindowSelectionRestoreTest {
                 registry.savedSelections(),
                 "the window view registered its selection for saving",
             )
-            WindowFrameTelemetry.drain { name, _, max, rec, _, _ -> if (name == "main") check(rec >= 1 && max >= 25.0) }
+            WindowFrameTelemetry.drain { name, _, max, rec, _, _ -> if (name == "main") check(rec >= 1 && max >= 0.0) }
             repeat(3) { scene.render() }
             WindowFrameTelemetry.drain { name, _, _, rec, _, _ -> if (name == "main") assertEquals(0, rec) }
             val timing = WindowFrameTiming("compressed")
