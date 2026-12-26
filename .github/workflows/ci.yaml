@@ -33,6 +33,9 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
       # cache-provider: basic is required, not a tuning knob. v6 extracted caching into
       # gradle-actions-caching, a proprietary component outside the action's MIT license whose
       # Terms of Use you accept by using it; 'basic' selects the MIT implementation instead.
