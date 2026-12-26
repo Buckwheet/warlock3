@@ -252,7 +252,7 @@ nucleus.application {
         description = "Warlock Front-end"
         vendor = "Warlock Project"
         copyright = "Copyright 2026 Sean Proctor"
-        homepage = "https://warlockfe.github.io/"
+        homepage = "https://github.com/Buckwheet/warlock3"
         licenseFile.set(project.file("../LICENSE"))
 
         modules(
@@ -334,7 +334,7 @@ nucleus.application {
         }
         linux {
             iconFile.set(project.file("../icons/icon-512.png"))
-            debMaintainer = "Sean Proctor <sproctor@gmail.com>"
+            debMaintainer = "Buckwheet <https://github.com/Buckwheet/warlock3>"
         }
     }
 

@@ -1,14 +1,14 @@
 # Warlock
 
-A multi-platform front-end client for [Simutronics](https://www.simutronics.com/) MUDs — DragonRealms, GemStone IV, and other Simutronics titles. Built with Kotlin Multiplatform and Jetpack Compose, with targets for Desktop (Windows, macOS, Linux), Android, and iOS.
+A multi-platform front-end client for [Simutronics](https://www.simutronics.com/) MUDs — GemStone IV, DragonRealms, and other Simutronics titles. Built with Kotlin Multiplatform and Jetpack Compose.
 
-For player-facing information, screenshots, and general usage, see the project site at [warlockfe.github.io](https://warlockfe.github.io/).
+> **About this fork:** This repository (`Buckwheet/warlock3`) is an independently maintained fork of Sean Proctor's original [Warlock 3 (`sproctor/warlock3`)](https://github.com/sproctor/warlock3) project. Full credit goes to Sean Proctor and the upstream contributors for the foundation; this fork is actively evolving in its own direction (multi-box Group HUD, performance/memory optimization, anonymous opt-in telemetry, and Windows/Linux native-image releases).
 
 ## Download
 
-Pre-built desktop packages for Windows, macOS (Apple Silicon and Intel), and Linux (deb, AppImage) are available on the [GitHub Releases page](https://github.com/sproctor/warlock3/releases).
+Pre-built desktop packages for **Windows** (`.exe` installer) and **Linux** (`.deb`, `AppImage`) are available on the [GitHub Releases page](https://github.com/Buckwheet/warlock3/releases).
 
-Installed copies update themselves automatically against published releases. The Android and iOS versions are still a WIP and haven't had any official releases.
+Installed copies update themselves automatically against published releases from this repository. macOS, Android, and iOS builds are not currently published by this fork.
 
 ## Documentation
 
@@ -19,8 +19,8 @@ Installed copies update themselves automatically against published releases. The
 
 Bug reports and pull requests are welcome.
 
-- **Issues:** file bugs and feature requests at [github.com/sproctor/warlock3/issues](https://github.com/sproctor/warlock3/issues). Include the OS, the build version (Help → About), and steps to reproduce.
-- **Pull requests:** branch from `develop`, keep changes focused, and run `./gradlew check` before pushing. ktlint runs as part of `check` — fix any formatting violations with `./gradlew ktlintFormat`.
+- **Issues:** file bugs and feature requests at [github.com/Buckwheet/warlock3/issues](https://github.com/Buckwheet/warlock3/issues). Include the OS, the build version (Help → About), and steps to reproduce.
+- **Pull requests:** branch from `main`, keep changes focused, and run `./gradlew check` before pushing. ktlint runs as part of `check` — fix any formatting violations with `./gradlew ktlintFormat`.
 - **Larger changes:** open an issue first to talk through the approach before writing the code.
 - **License:** the project is Apache 2.0 (see [LICENSE](LICENSE)). By contributing, you agree your changes are licensed under the same terms.
 
