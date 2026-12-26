@@ -33,6 +33,8 @@ import warlockfe.warlock3.compose.ui.window.WindowFrameTelemetry
 import warlockfe.warlock3.compose.ui.window.WindowFrameTiming
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Files
@@ -240,11 +242,22 @@ class PostHogTelemetryClientTest {
                 client(File(dir, "on"), TelemetryPreferences(performanceMetrics = true)).apply {
                     recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, postGcLiveMb = 42.5, offHeapMb = 100.25, directBufferMb = 3.75)
                     recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, postGcLiveMb = Double.NaN, offHeapMb = Double.POSITIVE_INFINITY)
+                    recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, threadCount = 42, privateBytesMb = 123.5)
+                    for (bad in listOf(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
+                        recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, privateBytesMb = bad)
+                    }
                 }
             val batch = payload(live.previewNextPayload())
             assertEquals(listOf("42.5", "100.25", "3.75"), keys.map { batch.eventProps(0).pr(it).content })
             keys.forEach { assertFalse(batch.eventProps(1).containsKey(it)) }
-            val off = client(File(dir, "off")).apply { recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, postGcLiveMb = 42.5) }
+            val p2 = batch.eventProps(2)
+            assertEquals(JsonPrimitive(123.5) to JsonPrimitive(42), p2["private_bytes_mb"] to p2["thread_count"])
+            assertEquals(6, batch.events().size)
+            for (i in 3..5) assertFalse("private_bytes_mb" in batch.eventProps(i) || "thread_count" in batch.eventProps(i))
+            val offPrefs = AtomicReference(TelemetryPreferences())
+            val off = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "off")), { offPrefs.get() }, "1.2.3")
+            off.recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, postGcLiveMb = 42.5, threadCount = 42, privateBytesMb = 123.5)
+            offPrefs.set(TelemetryPreferences(performanceMetrics = true))
             assertEquals(emptyList(), payload(off.previewNextPayload()).events())
         }
 
@@ -797,7 +810,13 @@ class PostHogTelemetryClientTest {
             val c = client(dir, TelemetryPreferences(performanceMetrics = true))
             var fail = false
             val direct = { if (fail) error("x") else 3.75 }
-            val m = PerformanceMonitor(postGcLiveReader = { 42.5 }, offHeapReader = { 100.25 }, directBufferReader = direct)
+            val m =
+                PerformanceMonitor(
+                    postGcLiveReader = { 42.5 },
+                    offHeapReader = { 100.25 },
+                    directBufferReader = direct,
+                    privateBytesReader = { if (fail) error("x") else 55.5 },
+                )
             m.setPerformanceTelemetry(c)
             runBlocking { m.recordSessionHealth(1, 2) }
             WindowFrameTelemetry.record(WindowFrameTiming("main").apply { lineCount = 100 }, 19.0)
@@ -806,10 +825,38 @@ class PostHogTelemetryClientTest {
             val b = payload(c.previewNextPayload())
             assertEquals(JsonPrimitive(42.5) to JsonPrimitive(100.25), b.eventProps(0)["post_gc_live_mb"] to b.eventProps(0)["off_heap_mb"])
             assertEquals(JsonPrimitive(3.75), b.eventProps(0)["direct_buffer_mb"])
+            assertEquals(JsonPrimitive(55.5), b.eventProps(0)["private_bytes_mb"])
+            assertTrue((b.eventProps(0)["thread_count"] as JsonPrimitive).let { !it.isString && it.content.toInt() >= 1 })
             assertEquals(JsonPrimitive(42.5) to JsonPrimitive(100.25), b.eventProps(1)["post_gc_live_mb"] to b.eventProps(1)["off_heap_mb"])
             assertFalse(b.eventProps(1).containsKey("direct_buffer_mb"))
+            assertFalse(b.eventProps(1).containsKey("private_bytes_mb"))
             assertEquals("main" to "19.0", b.eventProps(2).pr("window_kind").content to b.eventProps(2).pr("frame_p95_ms").content)
             m.setPerformanceTelemetry(null)
+        }
+
+    @Test
+    fun `cancelling a stalled footprint probe reaps its process and reader before sampling completes`() =
+        withDir { dir ->
+            val probe = StalledFootprintProcess()
+            val m = PerformanceMonitor(privateBytesReader = { readMacosFootprintOutput({ probe })?.let(::parseMacosPrivateBytesMb) })
+            m.setPerformanceTelemetry(client(dir, TelemetryPreferences(performanceMetrics = true)))
+            runBlocking {
+                val job = launch(Dispatchers.Default) { m.recordSessionHealth(1, 2) }
+                try {
+                    assertTrue(probe.entered.await(5, TimeUnit.SECONDS) && probe.reading.await(5, TimeUnit.SECONDS))
+                    val reader = checkNotNull(probe.readerThread.get()).also { assertTrue(it.isAlive) }
+                    withTimeout(2_000) { job.cancelAndJoin() }
+                    assertTrue(probe.reaped.get() && !probe.isAlive && !reader.isAlive)
+                } finally {
+                    probe.destroyForcibly()
+                    runCatching { probe.inputStream.close() }.let {}
+                    runCatching { withTimeout(5_000) { job.cancelAndJoin() } }.let {}
+                    m.setPerformanceTelemetry(null)
+                }
+            }
+            val failed = StalledFootprintProcess()
+            assertEquals(null, readMacosFootprintOutput({ failed }, { throw OutOfMemoryError("no thread") }))
+            assertTrue(failed.reaped.get() && !failed.isAlive && failed.closed.count == 0L)
         }
 
     private fun runGatedHealthCycle(
@@ -1651,4 +1698,47 @@ class PostHogTelemetryClientTest {
             assertEquals(JsonPrimitive(false), cleanExit(true))
             assertEquals(JsonPrimitive(true), cleanExit(false))
         }
+}
+
+private class StalledFootprintProcess : Process() {
+    private val stopped = CountDownLatch(1)
+    val closed = CountDownLatch(1)
+    val entered = CountDownLatch(1)
+    val reading = CountDownLatch(1)
+    val reaped = AtomicBoolean(false)
+    val readerThread = AtomicReference<Thread?>()
+    private val stdout =
+        object : InputStream() {
+            override fun read() =
+                -1.also {
+                    readerThread.compareAndSet(null, Thread.currentThread())
+                    reading.countDown()
+                    closed.await()
+                }
+
+            override fun close() = closed.countDown()
+        }
+
+    override fun getInputStream() = stdout
+
+    override fun getOutputStream(): OutputStream = OutputStream.nullOutputStream()
+
+    override fun getErrorStream(): InputStream = InputStream.nullInputStream()
+
+    override fun waitFor() = 137.also { waitFor(0, TimeUnit.SECONDS) }
+
+    override fun waitFor(
+        timeout: Long,
+        unit: TimeUnit,
+    ): Boolean {
+        entered.countDown()
+        stopped.await()
+        return (!isAlive).also { if (it) reaped.set(true) }
+    }
+
+    override fun exitValue() = if (isAlive) throw IllegalThreadStateException() else 137
+
+    override fun destroy() = stopped.countDown()
+
+    override fun isAlive() = stopped.count > 0
 }

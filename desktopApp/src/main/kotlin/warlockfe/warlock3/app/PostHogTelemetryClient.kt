@@ -220,6 +220,8 @@ class PostHogTelemetryClient(
         directBufferMb: Double? = null,
         totalScrollbackLines: Int? = null,
         expectedConsentRevision: Long? = null,
+        threadCount: Int? = null,
+        privateBytesMb: Double? = null,
     ) = enqueueEvent(
         "session_health",
         { it.performanceMetrics },
@@ -241,6 +243,8 @@ class PostHogTelemetryClient(
         putFinite("post_gc_live_mb", postGcLiveMb)
         putFinite("off_heap_mb", offHeapMb)
         putFinite("direct_buffer_mb", directBufferMb)
+        if (threadCount != null) put("thread_count", threadCount)
+        putFinite("private_bytes_mb", privateBytesMb)
     }
 
     fun recordGcPauseSpike(
