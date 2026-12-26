@@ -14,6 +14,16 @@ class NativeImageGcConfigTest {
             ?: error("desktopApp/build.gradle.kts not found from ${File(".").absolutePath}")
     }
 
+    // Written by :verifyNativeImageGcConfig from the resolved Nucleus graalvm settings, so a later
+    // buildArgs.set(...) that drops a flag fails this test instead of leaving script text green.
+    private val resolvedConfig: List<String> by lazy {
+        listOf(
+            File("build/native-image-gc-config.txt"),
+            File("desktopApp/build/native-image-gc-config.txt"),
+        ).firstOrNull { it.isFile }?.readLines()
+            ?: error("resolved native-image GC config missing; run :desktopApp:verifyNativeImageGcConfig")
+    }
+
     private fun graalvmBlock(includeComments: Boolean): String {
         val source = script.readText()
         val stripped = stripComments(source)
@@ -87,66 +97,33 @@ class NativeImageGcConfigTest {
         return out.toString()
     }
 
-    // Returns the active (uncommented) buildArgs statements in the graalvm block, so a flag that
-    // only survives in comments does not count as configured.
-    private fun activeBuildArgs(block: String): String {
-        val code = stripComments(block)
-        val statements = mutableListOf<String>()
-        val head = Regex("""\bbuildArgs(?:\.add(?:All)?)?\s*(?:\(|\+=|=)""")
-        var match = head.find(code)
-        while (match != null) {
-            var i = match.range.last + 1
-            val end =
-                if (code[match.range.last] == '(') {
-                    var depth = 1
-                    while (i < code.length && depth > 0) {
-                        when (code[i]) {
-                            '(' -> depth++
-                            ')' -> depth--
-                        }
-                        i++
-                    }
-                    i
-                } else {
-                    val newline = code.indexOf('\n', i)
-                    if (newline < 0) code.length else newline
-                }
-            statements += code.substring(match.range.first, end)
-            match = head.find(code, end)
-        }
-        return statements.joinToString("\n")
-    }
-
     @Test
     fun `graalvm native image bounds heap and young generation`() {
-        val block = graalvmBlock(includeComments = false)
         assertTrue(
-            Regex("""\bmaxHeapSize\s*=\s*"256m"""").containsMatchIn(block),
-            "graalvm block must bound maxHeapSize",
+            resolvedConfig.contains("maxHeapSize=256m"),
+            "resolved graalvm config must bound maxHeapSize",
         )
-        val args = activeBuildArgs(block)
-        assertTrue(args.isNotEmpty(), "graalvm block must configure buildArgs")
-        assertTrue(args.contains("\"-R:MinHeapSize=64m\""), "active buildArgs must set MinHeapSize")
         assertTrue(
-            args.contains("\"-R:MaxNewSize=128m\""),
-            "active buildArgs must bound MaxNewSize",
+            resolvedConfig.contains("buildArg=-R:MinHeapSize=64m"),
+            "resolved buildArgs must set MinHeapSize",
+        )
+        assertTrue(
+            resolvedConfig.contains("buildArg=-R:MaxNewSize=64m"),
+            "resolved buildArgs must cap MaxNewSize below CE's heap/3 default",
         )
         assertFalse(
-            args.contains("MaximumYoungGenerationSize"),
+            resolvedConfig.any { it.contains("MaximumYoungGenerationSize") },
             "MaximumYoungGenerationSize is rejected by GraalVM 25 CE",
         )
     }
 
     @Test
     fun `graalvm native image selects Serial GC without Oracle-only flags`() {
-        val block = graalvmBlock(includeComments = false)
         assertTrue(
-            Regex("""\bgarbageCollector\s*=\s*NativeImageGarbageCollector\.SERIAL\b""")
-                .containsMatchIn(block),
-            "graalvm block must select the Serial GC",
+            resolvedConfig.contains("garbageCollector=SERIAL"),
+            "resolved graalvm config must select the Serial GC",
         )
-        assertFalse(Regex("""\bG1\b""").containsMatchIn(block), "G1 is Oracle GraalVM only")
-        assertFalse(block.contains("--gc=G1"), "G1 is Oracle GraalVM only")
+        assertFalse(resolvedConfig.any { it.contains("G1") }, "G1 is Oracle GraalVM only")
     }
 
     @Test

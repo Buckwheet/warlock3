@@ -93,11 +93,49 @@ tasks.withType<AbstractComposeHotRun>().configureEach {
     javaLauncher = devRuntime
 }
 
+// #210: verify the *resolved* native-image GC and heap settings, not script text, so a later
+// buildArgs.set(...) that drops a flag fails verification. The snapshot is read by
+// NativeImageGcConfigTest.
+val graalvmSettings = nucleus.application.graalvm
+val resolvedGcConfigFile = layout.buildDirectory.file("native-image-gc-config.txt")
+val verifyNativeImageGcConfig =
+    tasks.register("verifyNativeImageGcConfig") {
+        val maxHeapSize = graalvmSettings.maxHeapSize
+        val garbageCollector = graalvmSettings.garbageCollector
+        val buildArgs = graalvmSettings.buildArgs
+        inputs.property("maxHeapSize", maxHeapSize)
+        inputs.property("garbageCollector", garbageCollector)
+        inputs.property("buildArgs", buildArgs)
+        outputs.file(resolvedGcConfigFile)
+        doLast {
+            val args = buildArgs.get()
+            val problems =
+                buildList {
+                    if (maxHeapSize.orNull != "256m") add("maxHeapSize must be 256m")
+                    if (garbageCollector.orNull != NativeImageGarbageCollector.SERIAL) add("GC must be SERIAL")
+                    if (args.lastOrNull { it.startsWith("-R:MinHeapSize=") } != "-R:MinHeapSize=64m") add("MinHeapSize must be 64m")
+                    if (args.lastOrNull { it.startsWith("-R:MaxNewSize=") } != "-R:MaxNewSize=64m") add("MaxNewSize must be 64m")
+                    if (args.any { it.contains("MaximumYoungGenerationSize") || it.contains("G1") }) {
+                        add("unsupported young-gen or G1 flag")
+                    }
+                }
+            if (problems.isNotEmpty()) {
+                throw GradleException("Native-image GC config (#210) invalid: ${problems.joinToString("; ")}")
+            }
+            val lines =
+                listOf("maxHeapSize=${maxHeapSize.orNull}", "garbageCollector=${garbageCollector.orNull?.name}") +
+                    args.map { "buildArg=$it" }
+            outputs.files.singleFile.writeText(lines.joinToString("\n"))
+        }
+    }
+
 tasks.named<Test>("test") {
     javaLauncher = devRuntime
-    // NativeImageGcConfigTest reads this script, so removing or changing a native-image flag must
-    // rerun the test instead of leaving the task up to date or restoring a cached pass.
+    dependsOn(verifyNativeImageGcConfig)
+    // NativeImageGcConfigTest reads this script and the resolved config snapshot, so changing a
+    // native-image flag must rerun the test instead of leaving the task up to date or cached.
     inputs.file(layout.projectDirectory.file("build.gradle.kts"))
+    inputs.file(resolvedGcConfigFile)
 }
 
 // External CI/CD entry point for the performance and telemetry-privacy contracts. Self-contained:
@@ -157,14 +195,16 @@ nucleus.application {
         // Bound the heap and young generation to keep GC stop-the-world pauses short under
         // multi-tab load (#210: 837 ms SafepointSlowpath.freezeAtSafepoint stalls). Keep the Serial
         // GC, the default on GraalVM CE (Windows/Linux); G1 is Oracle-GraalVM only. Absolute sizes
-        // apply on any distribution, and MaxHeapSize matches the JVM target above. MaxNewSize is
-        // GraalVM 25's young-generation option; MaximumYoungGenerationSize is rejected by CE.
+        // apply on any distribution, and MaxHeapSize matches the JVM target above. Cap the young
+        // generation at 64m, below CE's heap/3 default (~85m at this heap), so it does not take
+        // old-generation headroom and trigger full GCs earlier. MaxNewSize is GraalVM 25's
+        // young-generation option; MaximumYoungGenerationSize is rejected by CE.
         maxHeapSize = "256m"
         garbageCollector = NativeImageGarbageCollector.SERIAL
         buildArgs.addAll(
             listOf(
                 "-R:MinHeapSize=64m",
-                "-R:MaxNewSize=128m",
+                "-R:MaxNewSize=64m",
             ),
         )
         // The game protocol is decoded as windows-1252, which native-image leaves out by default.
