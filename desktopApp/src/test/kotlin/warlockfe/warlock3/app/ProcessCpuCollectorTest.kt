@@ -37,4 +37,13 @@ class ProcessCpuCollectorTest {
         assertEquals(null, cpuLoadOrNull(-1.0))
         assertEquals(0.0, cpuLoadOrNull(0.0))
     }
+
+    @Test
+    fun `process CPU percent scales the load fraction and stays null when unavailable`() {
+        assertEquals(25.0, readProcessCpuPct { 0.25 })
+        assertEquals(null, readProcessCpuPct { null })
+        assertEquals(null, readProcessCpuPct { -1.0 })
+        assertEquals(null, readProcessCpuPct { Double.NaN })
+        assertEquals(null, readProcessCpuPct { throw IllegalStateException("unsupported") })
+    }
 }

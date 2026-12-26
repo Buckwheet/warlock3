@@ -150,6 +150,8 @@ class PostHogTelemetryClient(
         put("top_frames", JsonArray(topFrames.take(3).map { JsonPrimitive(it) }))
     }
 
+    internal fun isPerformanceMetricsEnabled(): Boolean = preferences().performanceMetrics
+
     fun recordSessionHealth(
         fps: Double,
         frameMaxMs: Double,
@@ -158,6 +160,10 @@ class PostHogTelemetryClient(
         gcDeltaTimeMs: Long,
         windowCount: Int,
         tabCount: Int,
+        processCpuPct: Double? = null,
+        uiThreadCpuPct: Double? = null,
+        gcThreadCpuPct: Double? = null,
+        networkThreadCpuPct: Double? = null,
     ) = enqueueEvent("session_health", { it.performanceMetrics }) {
         put("fps", fps.toTelemetryJson())
         put("frame_max_ms", frameMaxMs.toTelemetryJson())
@@ -166,6 +172,17 @@ class PostHogTelemetryClient(
         put("gc_delta_time_ms", gcDeltaTimeMs)
         put("window_count", windowCount)
         put("tab_count", tabCount)
+        putFinite("process_cpu_pct", processCpuPct)
+        putFinite("ui_thread_cpu_pct", uiThreadCpuPct)
+        putFinite("gc_thread_cpu_pct", gcThreadCpuPct)
+        putFinite("network_thread_cpu_pct", networkThreadCpuPct)
+    }
+
+    private fun JsonObjectBuilder.putFinite(
+        key: String,
+        value: Double?,
+    ) {
+        if (value != null && value.isFinite()) put(key, value)
     }
 
     fun recordConnectionOutcome(
