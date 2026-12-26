@@ -580,13 +580,14 @@ class PostHogTelemetryClientTest {
             val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
             val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
             c.recordProxyHandoff(123.5, 2, true)
+            c.recordProxyHandoff(250.75, 3, false)
             c.recordAppStartup(456.25, 78.5)
             c.recordUpdaterOutcome(true)
             c.recordUpdaterOutcome(false, "download_failed")
             val batch = payload(c.previewNextPayload())
             val events = batch.events()
             assertEquals(
-                listOf("proxy_handoff", "app_startup", "updater_outcome", "updater_outcome"),
+                listOf("proxy_handoff", "proxy_handoff", "app_startup", "updater_outcome", "updater_outcome"),
                 events.map { it.pr("event").content },
             )
             assertAnonymousBatch(events)
@@ -598,17 +599,27 @@ class PostHogTelemetryClientTest {
                 setOf("\$process_person_profile", "app_release", "duration_ms", "retry_count", "success", "\$geoip_disable"),
                 proxy.keys,
             )
-            val startup = batch.eventProps(1)
+            val failedProxy = batch.eventProps(1)
+            assertEquals("1.2.3", failedProxy.pr("app_release").content)
+            assertEquals(JsonPrimitive(250.75) to JsonPrimitive(3), failedProxy["duration_ms"] to failedProxy["retry_count"])
+            assertEquals(JsonPrimitive(false), failedProxy["success"])
+            assertEquals(
+                setOf("\$process_person_profile", "app_release", "duration_ms", "retry_count", "success", "\$geoip_disable"),
+                failedProxy.keys,
+            )
+            val startup = batch.eventProps(2)
             assertEquals("1.2.3", startup.pr("app_release").content)
             assertEquals(JsonPrimitive(456.25) to JsonPrimitive(78.5), startup["total_ms"] to startup["db_open_ms"])
             assertEquals(
                 setOf("\$process_person_profile", "app_release", "total_ms", "db_open_ms", "\$geoip_disable"),
                 startup.keys,
             )
-            val okUpdater = batch.eventProps(2)
+            val okUpdater = batch.eventProps(3)
+            assertEquals("1.2.3", okUpdater.pr("app_release").content)
             assertEquals(JsonPrimitive(true), okUpdater["success"])
             assertEquals(setOf("\$process_person_profile", "app_release", "success", "\$geoip_disable"), okUpdater.keys)
-            val failedUpdater = batch.eventProps(3)
+            val failedUpdater = batch.eventProps(4)
+            assertEquals("1.2.3", failedUpdater.pr("app_release").content)
             assertEquals(JsonPrimitive(false), failedUpdater["success"])
             assertEquals("download_failed", failedUpdater.pr("error_category").content)
             assertEquals(
@@ -638,6 +649,8 @@ class PostHogTelemetryClientTest {
                     "/Users/alice/Library/Caches/warlock/update.zip",
                     "--proxy http://UpdaterHost.invalid:8080",
                     "-H UpdaterHost.invalid",
+                    "updates.internal",
+                    "curl updates.internal",
                 )
             secrets.forEach { live.recordUpdaterOutcome(false, it) }
             live.recordProxyHandoff(123.5, 2, true)
@@ -662,7 +675,7 @@ class PostHogTelemetryClientTest {
                 val props = event.getValue("properties").jsonObject
                 assertTrue(props.pr("os_name").content.isNotBlank() && props.pr("renderer").content.isNotBlank())
             }
-            listOf("alice", "UpdaterHost", "C:\\Users", "update.zip").forEach {
+            listOf("alice", "UpdaterHost", "C:\\Users", "update.zip", "updates.internal", "curl").forEach {
                 assertFalse(payloadText.contains(it), "payload leaked $it")
             }
 
