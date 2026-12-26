@@ -22,6 +22,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.net.ServerSocket
@@ -341,6 +342,87 @@ class PostHogTelemetryClientTest {
             assertEquals(JsonPrimitive(1234), props["line_count"])
             assertEquals(JsonPrimitive(9), props["measured_heights_count"])
             assertFalse(props.containsKey("os_name") || props.containsKey("renderer"))
+        }
+
+    @Test
+    fun `interaction probes emit canonical names and numeric counts`() =
+        withDir { dir ->
+            assertEquals(
+                listOf("tab_switch", "window_drag_gap", "find_in_window_ms"),
+                listOf(
+                    InteractionProfiling.TAB_SWITCH,
+                    InteractionProfiling.WINDOW_DRAG_GAP,
+                    InteractionProfiling.FIND_IN_WINDOW_MS,
+                ),
+            )
+            val c = client(dir, on)
+            c.recordTabSwitch(18.5, 4)
+            c.recordWindowDragGap(42.25)
+            c.recordFindInWindow(9.5, 240)
+            val events = payload(c.previewNextPayload()).events()
+            assertAnonymousBatch(events)
+            assertEquals(listOf("interaction_timing", "interaction_timing", "interaction_timing"), events.map { it.pr("event").content })
+            val props = events.map { it.getValue("properties").jsonObject }
+            assertEquals(
+                listOf("tab_switch", "window_drag_gap", "find_in_window_ms"),
+                props.map { it.pr("name").content },
+            )
+            assertEquals(
+                listOf(JsonPrimitive(18.5), JsonPrimitive(42.25), JsonPrimitive(9.5)),
+                props.map { it["duration_ms"] },
+            )
+            assertEquals(
+                listOf(JsonPrimitive(4), JsonPrimitive(0), JsonPrimitive(240)),
+                props.map { it["item_count"] },
+            )
+            props.forEach { p ->
+                assertEquals(
+                    setOf("\$process_person_profile", "app_release", "name", "duration_ms", "item_count", "\$geoip_disable"),
+                    p.keys,
+                )
+            }
+        }
+
+    @Test
+    fun `interaction probes are dropped without consent and never carry query or window title`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences())
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
+            c.recordTabSwitch(18.5, 4)
+            c.recordWindowDragGap(42.25)
+            c.recordFindInWindow(9.5, 240)
+            assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+            // Events recorded without consent must not resurface after a later opt-in.
+            prefs.set(TelemetryPreferences(interactionTiming = true))
+            assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+
+            val query = "secret search query probe"
+            val title = "SecretCharacterChat"
+            val livePrefs = AtomicReference(TelemetryPreferences(interactionTiming = true, systemProfile = true))
+            val live =
+                PostHogTelemetryClient(
+                    TelemetryBatchRingBuffer(File(dir, "live")),
+                    { livePrefs.get() },
+                    "1.2.3",
+                    renderer = { title },
+                    osName = { title },
+                )
+            live.recordTabSwitch(18.5, 4)
+            live.recordWindowDragGap(42.25)
+            live.recordFindInWindow(9.5, 240)
+            livePrefs.set(TelemetryPreferences(interactionTiming = true))
+            val payloadText = live.previewNextPayload()
+            val events = payload(payloadText).events()
+            assertEquals(3, events.size)
+            assertAnonymousBatch(events)
+            assertFalse(payloadText.contains(query), "payload leaked search query")
+            assertFalse(payloadText.contains(title), "payload leaked custom window title")
+            events.forEach { e ->
+                assertFalse(e.getValue("properties").jsonObject.containsKey("query"))
+                assertFalse(e.getValue("properties").jsonObject.containsKey("window_title"))
+            }
+            livePrefs.set(TelemetryPreferences())
+            assertEquals(emptyList(), payload(live.previewNextPayload()).events())
         }
 
     @Test
