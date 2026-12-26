@@ -119,6 +119,10 @@ internal class PerformanceMonitor(
     // Injectable so tests can supply deterministic CPU readings without real collectors.
     private val processCpuReader: () -> Double? = ::readProcessCpuPct,
     private val threadGroupCpu: ThreadGroupCpu = ThreadGroupCpu(),
+    // Injectable so tests can supply deterministic memory readings without real collectors.
+    private val postGcLiveReader: () -> Double? = { null },
+    private val offHeapReader: () -> Double? = { readOffHeapGapMb() },
+    private val directBufferReader: () -> Double? = { readDirectBufferMb() },
 ) {
     private val lock = Any()
     private val frames = ArrayDeque<Long>()
@@ -333,6 +337,9 @@ internal class PerformanceMonitor(
             val delta = gcDelta(healthGcBaseline ?: totals, totals).also { healthGcBaseline = totals }
             val processCpu = runCatching { processCpuReader() }.getOrNull()
             val threadCpu = threadGroupCpu.sample()
+            val postGcLive = runCatching { postGcLiveReader() }.getOrNull()
+            val offHeap = runCatching { offHeapReader() }.getOrNull()
+            val directBuffer = runCatching { directBufferReader() }.getOrNull()
             client.recordSessionHealth(
                 state.fps,
                 state.frameMaxMs,
@@ -345,6 +352,9 @@ internal class PerformanceMonitor(
                 threadCpu?.uiPct,
                 threadCpu?.gcPct,
                 threadCpu?.networkPct,
+                postGcLive,
+                offHeap,
+                directBuffer,
             )
         }
     }

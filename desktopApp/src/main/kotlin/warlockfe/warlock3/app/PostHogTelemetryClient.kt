@@ -164,6 +164,9 @@ class PostHogTelemetryClient(
         uiThreadCpuPct: Double? = null,
         gcThreadCpuPct: Double? = null,
         networkThreadCpuPct: Double? = null,
+        postGcLiveMb: Double? = null,
+        offHeapMb: Double? = null,
+        directBufferMb: Double? = null,
     ) = enqueueEvent("session_health", { it.performanceMetrics }) {
         put("fps", fps.toTelemetryJson())
         put("frame_max_ms", frameMaxMs.toTelemetryJson())
@@ -176,6 +179,9 @@ class PostHogTelemetryClient(
         putFinite("ui_thread_cpu_pct", uiThreadCpuPct)
         putFinite("gc_thread_cpu_pct", gcThreadCpuPct)
         putFinite("network_thread_cpu_pct", networkThreadCpuPct)
+        putFinite("post_gc_live_mb", postGcLiveMb)
+        putFinite("off_heap_mb", offHeapMb)
+        putFinite("direct_buffer_mb", directBufferMb)
     }
 
     private fun JsonObjectBuilder.putFinite(

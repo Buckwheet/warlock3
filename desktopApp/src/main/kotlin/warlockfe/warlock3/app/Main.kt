@@ -221,7 +221,7 @@ private class WarlockCommand : CliktCommand() {
 
         // Live telemetry: `--profile` starts it, Help -> Performance toggles it, cleanups stops it.
         val metricRegistry = MetricRegistry()
-        registerDefaultCollectors(metricRegistry)
+        val postGcLive = registerDefaultCollectors(metricRegistry)
         val uiLag = UiLagProbe(metricRegistry)
         val tabGauges = TabGauges(metricRegistry)
         val groupMirror = GroupMirrorGauges(metricRegistry)
@@ -238,6 +238,7 @@ private class WarlockCommand : CliktCommand() {
                         selectionStats = ::liveSelectionStats,
                     ),
                 groupMirror = groupMirror::report,
+                postGcLiveReader = postGcLive::latestMb,
             )
         registerPerformanceMonitor(performanceMonitor, cleanups)
         val perfLogFile = File(appDirs.getUserDataDir(), "perf-${ProcessHandle.current().pid()}.csv")

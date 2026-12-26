@@ -224,6 +224,42 @@ class PostHogTelemetryClientTest {
         }
 
     @Test
+    fun `session health includes finite memory fields and omits missing or non-finite ones`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val memoryKeys = listOf("post_gc_live_mb", "off_heap_mb", "direct_buffer_mb")
+
+            fun PostHogTelemetryClient.health(
+                postGc: Double? = null,
+                offHeap: Double? = null,
+                directBuffer: Double? = null,
+            ) = recordSessionHealth(
+                60.0,
+                16.0,
+                100,
+                256,
+                5,
+                1,
+                2,
+                postGcLiveMb = postGc,
+                offHeapMb = offHeap,
+                directBufferMb = directBuffer,
+            )
+
+            fun clientAt(name: String) = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, name)), { prefs.get() }, "9.9.9")
+            val live = clientAt("live").also { it.health(42.5, 100.25, 3.75) }
+            val props = payload(live.previewNextPayload()).props()
+            assertEquals(listOf("42.5", "100.25", "3.75"), memoryKeys.map { props.getValue(it).jsonPrimitive.content })
+            val omitted = clientAt("omitted").also { it.health(Double.NaN, Double.POSITIVE_INFINITY, null) }
+            val omittedProps = payload(omitted.previewNextPayload()).props()
+            memoryKeys.forEach { assertFalse(omittedProps.containsKey(it), "expected $it to be omitted") }
+            prefs.set(TelemetryPreferences())
+            val off = clientAt("off").also { it.health(42.5, 100.25, 3.75) }
+            prefs.set(TelemetryPreferences(performanceMetrics = true))
+            assertEquals(emptyList(), payload(off.previewNextPayload()).events())
+        }
+
+    @Test
     fun `disabled performance telemetry performs zero CPU reads on construction or health recording`() =
         withDir { dir ->
             var sourceCalls = 0
@@ -264,6 +300,23 @@ class PostHogTelemetryClientTest {
             assertEquals(JsonPrimitive(25.0), props["ui_thread_cpu_pct"])
             assertEquals(JsonPrimitive(12.5), props["gc_thread_cpu_pct"])
             assertEquals(JsonPrimitive(2.5), props["network_thread_cpu_pct"])
+        }
+
+    @Test
+    fun `performance monitor forwards memory readings and omits failing readers`() =
+        withDir { dir ->
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { TelemetryPreferences(performanceMetrics = true) }, "9.9.9")
+            val monitor =
+                PerformanceMonitor(
+                    postGcLiveReader = { 42.5 },
+                    offHeapReader = { 100.25 },
+                    directBufferReader = { error("unavailable") },
+                )
+            monitor.setPerformanceTelemetry(c)
+            monitor.recordSessionHealth(windowCount = 1, tabCount = 2)
+            val props = payload(c.previewNextPayload()).props()
+            assertEquals(JsonPrimitive(42.5) to JsonPrimitive(100.25), props["post_gc_live_mb"] to props["off_heap_mb"])
+            assertFalse(props.containsKey("direct_buffer_mb"))
         }
 
     @Test
