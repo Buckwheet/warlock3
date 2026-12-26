@@ -129,6 +129,7 @@ internal class PerformanceMonitor(
     private val postGcLiveReader: () -> Double? = { null },
     private val offHeapReader: () -> Double? = { readOffHeapGapMb() },
     private val directBufferReader: () -> Double? = { readDirectBufferMb() },
+    private val privateBytesReader: () -> Double? = { readPrivateBytesMb() },
     // Off-heap memory reads /proc/self/stat on Linux; keep them off the frame callback's thread.
     private val memoryDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
@@ -348,12 +349,13 @@ internal class PerformanceMonitor(
         val scrollbackLines = runCatching { totalScrollbackLines() }.getOrNull()
         val connectedTabCount = runCatching { connectedTabs() }.getOrNull() ?: tabCount
         // Sample deep memory off the UI dispatcher and outside [lock] (Linux /proc reads can block).
-        val (postGcLiveMb, offHeapMb, directBufferMb) =
+        val (postGcLiveMb, offHeapMb, directBufferMb, privateBytesMb) =
             withContext(memoryDispatcher) {
-                Triple(
+                listOf(
                     runCatching { postGcLiveReader() }.getOrNull(),
                     runCatching { offHeapReader() }.getOrNull(),
                     runCatching { directBufferReader() }.getOrNull(),
+                    runCatching { privateBytesReader() }.getOrNull(),
                 )
             }
         val currentStoreRevision = client.performanceConsentRevision()
@@ -371,6 +373,7 @@ internal class PerformanceMonitor(
                 val delta = gcDelta(healthGcBaseline ?: totals, totals).also { healthGcBaseline = totals }
                 val processCpu = runCatching { processCpuReader() }.getOrNull()
                 val threadCpu = threadGroupCpu.sample()
+                val threadCount = runCatching { ManagementFactory.getThreadMXBean().threadCount }.getOrNull()
                 healthBaselineStoreRevision = currentStoreRevision
                 {
                     client.recordSessionHealth(
@@ -390,6 +393,8 @@ internal class PerformanceMonitor(
                         directBufferMb,
                         totalScrollbackLines = scrollbackLines,
                         expectedConsentRevision = startStoreRevision,
+                        threadCount = threadCount,
+                        privateBytesMb = privateBytesMb,
                     )
                     client.recordGcPauseSpike(
                         delta.timeMs,

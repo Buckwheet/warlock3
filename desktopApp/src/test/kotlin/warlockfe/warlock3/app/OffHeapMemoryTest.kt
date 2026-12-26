@@ -60,6 +60,29 @@ class OffHeapMemoryTest {
     }
 
     @Test
+    fun `linux private memory prefers RssAnon and falls back to VmData`() {
+        assertEquals(1.0, parseLinuxPrivateBytesMb("VmData:\t 2048 kB\nRssAnon:\t 1024 kB\n"))
+        assertEquals(2.0, parseLinuxPrivateBytesMb("VmData:\t 2048 kB\n"))
+        assertEquals(null, parseLinuxPrivateBytesMb("VmSize:\t 2048 kB\n"))
+        assertEquals(2.0, parseLinuxPrivateBytesMb("RssAnon:\t not-a-number kB\nVmData:\t 2048 kB\n"))
+        assertEquals(null, parseLinuxPrivateBytesMb("RssAnon:\t 1024 TB\n"))
+        assertEquals(null, parseLinuxPrivateBytesMb(""))
+    }
+
+    @Test
+    fun `private bytes dispatch reuses windows committed memory and parses linux status`() {
+        assertEquals(512.0, readPrivateBytesMb("Windows 11", linuxStatus = { null }, windowsCommittedBytes = { (512 * mb).toLong() }))
+        assertEquals(null, readPrivateBytesMb("Windows 11", linuxStatus = { null }, windowsCommittedBytes = { null }))
+        assertEquals(null, readPrivateBytesMb("Windows 11", linuxStatus = { null }, windowsCommittedBytes = { -1L }))
+        assertEquals(2.0, readPrivateBytesMb("Linux", linuxStatus = { "VmData:\t 2048 kB\n" }, windowsCommittedBytes = { null }))
+        assertEquals(null, readPrivateBytesMb("Linux", linuxStatus = { null }, windowsCommittedBytes = { null }))
+        assertEquals(
+            null,
+            readPrivateBytesMb("Mac OS X", linuxStatus = { "VmData:\t 2048 kB\n" }, windowsCommittedBytes = { (512 * mb).toLong() }),
+        )
+    }
+
+    @Test
     fun `the processMemory capability is false when the OS bean has no committed size`() {
         val registry = MetricRegistry()
         registerOffHeap(registry, supported = false)

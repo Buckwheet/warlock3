@@ -249,6 +249,39 @@ class PostHogTelemetryClientTest {
         }
 
     @Test
+    fun `session health carries thread count and private bytes, filtering non-finite values and opt-outs`() =
+        withDir { dir ->
+            val live =
+                client(File(dir, "on"), TelemetryPreferences(performanceMetrics = true)).apply {
+                    recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, threadCount = 42, privateBytesMb = 123.5)
+                    recordSessionHealth(
+                        60.0,
+                        16.0,
+                        100,
+                        256,
+                        5,
+                        1,
+                        2,
+                        threadCount = 7,
+                        privateBytesMb = Double.NaN,
+                    )
+                    recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, privateBytesMb = Double.NEGATIVE_INFINITY)
+                }
+            val batch = payload(live.previewNextPayload())
+            assertEquals(JsonPrimitive(42), batch.eventProps(0)["thread_count"])
+            assertEquals(JsonPrimitive(123.5), batch.eventProps(0)["private_bytes_mb"])
+            assertEquals(JsonPrimitive(7), batch.eventProps(1)["thread_count"])
+            assertFalse(batch.eventProps(1).containsKey("private_bytes_mb"))
+            assertFalse(batch.eventProps(2).containsKey("thread_count"))
+            assertFalse(batch.eventProps(2).containsKey("private_bytes_mb"))
+            val off =
+                client(File(dir, "off")).apply {
+                    recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, threadCount = 42, privateBytesMb = 123.5)
+                }
+            assertEquals(emptyList(), payload(off.previewNextPayload()).events())
+        }
+
+    @Test
     fun `window frame metrics anonymize known kinds and never reveal custom titles`() =
         withDir { dir ->
             assertEquals("main", anonymizeWindowKind("main"))
@@ -797,7 +830,14 @@ class PostHogTelemetryClientTest {
             val c = client(dir, TelemetryPreferences(performanceMetrics = true))
             var fail = false
             val direct = { if (fail) error("x") else 3.75 }
-            val m = PerformanceMonitor(postGcLiveReader = { 42.5 }, offHeapReader = { 100.25 }, directBufferReader = direct)
+            val private = { if (fail) error("x") else 55.5 }
+            val m =
+                PerformanceMonitor(
+                    postGcLiveReader = { 42.5 },
+                    offHeapReader = { 100.25 },
+                    directBufferReader = direct,
+                    privateBytesReader = private,
+                )
             m.setPerformanceTelemetry(c)
             runBlocking { m.recordSessionHealth(1, 2) }
             WindowFrameTelemetry.record(WindowFrameTiming("main").apply { lineCount = 100 }, 19.0)
@@ -806,8 +846,19 @@ class PostHogTelemetryClientTest {
             val b = payload(c.previewNextPayload())
             assertEquals(JsonPrimitive(42.5) to JsonPrimitive(100.25), b.eventProps(0)["post_gc_live_mb"] to b.eventProps(0)["off_heap_mb"])
             assertEquals(JsonPrimitive(3.75), b.eventProps(0)["direct_buffer_mb"])
+            assertEquals(JsonPrimitive(55.5), b.eventProps(0)["private_bytes_mb"])
+            assertTrue(
+                (
+                    b
+                        .eventProps(0)
+                        .pr("thread_count")
+                        .content
+                        .toIntOrNull() ?: 0
+                ) >= 1,
+            )
             assertEquals(JsonPrimitive(42.5) to JsonPrimitive(100.25), b.eventProps(1)["post_gc_live_mb"] to b.eventProps(1)["off_heap_mb"])
             assertFalse(b.eventProps(1).containsKey("direct_buffer_mb"))
+            assertFalse(b.eventProps(1).containsKey("private_bytes_mb"))
             assertEquals("main" to "19.0", b.eventProps(2).pr("window_kind").content to b.eventProps(2).pr("frame_p95_ms").content)
             m.setPerformanceTelemetry(null)
         }
