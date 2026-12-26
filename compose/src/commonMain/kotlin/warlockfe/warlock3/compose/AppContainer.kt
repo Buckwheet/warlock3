@@ -105,6 +105,7 @@ import warlockfe.warlock3.wrayth.settings.WraythImporter
 import warlockfe.warlock3.wrayth.util.CommandListStore
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
 /**
  * What a platform's entry point supplies to [AppContainer.open]: where things live, and the few
@@ -115,6 +116,8 @@ import kotlin.time.Duration.Companion.seconds
  *   crash-reporting choice is in effect before anything in the container can fail.
  * @param parentJob the job the container's background work runs under, for a host that wants to
  *   stop it; null for work that lasts as long as the app.
+ * @param onProxyHandoff told when a connection through a local proxy completes or fails.
+ * @param onDatabaseOpened told how many milliseconds opening the settings database took.
  */
 class AppPlatform(
     val warlockDirs: WarlockDirs,
@@ -124,6 +127,8 @@ class AppPlatform(
     val crashReporting: CrashReporting,
     val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     val parentJob: Job? = null,
+    val onProxyHandoff: ((durationMs: Double, retryCount: Int, success: Boolean) -> Unit)? = null,
+    val onDatabaseOpened: ((Double) -> Unit)? = null,
 )
 
 /**
@@ -140,6 +145,7 @@ class AppContainer private constructor(
     private val fileSystem = platform.fileSystem
     private val soundPlayer = platform.soundPlayer
     private val warlockProxyFactory = platform.warlockProxyFactory
+    private val onProxyHandoff = platform.onProxyHandoff
 
     /** Held here so the UI can reach it; see [AppPlatform.crashReporting]. */
     val crashReporting = platform.crashReporting
@@ -472,6 +478,7 @@ class AppContainer private constructor(
             dirs = warlockDirs,
             ioDispatcher = ioDispatcher,
             selectorManager = selectorManager,
+            onProxyHandoff = onProxyHandoff,
         )
     }
 
@@ -526,7 +533,9 @@ class AppContainer private constructor(
             databaseBuilder: (databaseFilePath: String) -> RoomDatabase.Builder<PrefsDatabase>,
         ): AppContainer =
             withContext(platform.ioDispatcher) {
+                val databaseStart = TimeSource.Monotonic.markNow()
                 val database = openPrefsDatabase(databaseDirectory, platform.fileSystem, databaseBuilder)
+                platform.onDatabaseOpened?.invoke(databaseStart.elapsedNow().inWholeMicroseconds / 1000.0)
                 val container = AppContainer(database, platform)
                 try {
                     container.load()

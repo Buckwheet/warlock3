@@ -26,6 +26,8 @@ internal fun openDesktopAppContainer(
     appDirs: AppDirs,
     crashReporting: CrashReporting,
     logger: Logger,
+    onProxyHandoff: ((durationMs: Double, retryCount: Int, success: Boolean) -> Unit)? = null,
+    onDatabaseOpened: ((Double) -> Unit)? = null,
 ): AppContainer {
     val configDir = appDirs.getUserConfigDir()
     File(configDir).mkdirs()
@@ -50,6 +52,8 @@ internal fun openDesktopAppContainer(
                     soundPlayer = DesktopSoundPlayer(warlockDirs),
                     warlockProxyFactory = { JavaProxy(it) },
                     crashReporting = crashReporting,
+                    onProxyHandoff = onProxyHandoff,
+                    onDatabaseOpened = onDatabaseOpened,
                 ),
             databaseDirectory = databaseDirectory,
             databaseBuilder = ::getPrefsDatabaseBuilder,

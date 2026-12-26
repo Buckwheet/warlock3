@@ -44,6 +44,7 @@ suspend fun testAppContainer(
     ioDispatcher: CoroutineDispatcher,
     warlockProxyFactory: WarlockProxy.Factory = WarlockProxy.Factory { throw UnsupportedOperationException() },
     parentJob: Job? = null,
+    onProxyHandoff: ((durationMs: Double, retryCount: Int, success: Boolean) -> Unit)? = null,
 ): AppContainer {
     val ownJob = if (parentJob == null) Job() else null
     val job = parentJob ?: ownJob!!
@@ -79,6 +80,7 @@ suspend fun testAppContainer(
                         ),
                     ioDispatcher = ioDispatcher,
                     parentJob = job,
+                    onProxyHandoff = onProxyHandoff,
                 ),
             databaseDirectory = Path(dir.toString()),
             databaseBuilder = { filename -> Room.databaseBuilder<PrefsDatabase>(name = filename) },
