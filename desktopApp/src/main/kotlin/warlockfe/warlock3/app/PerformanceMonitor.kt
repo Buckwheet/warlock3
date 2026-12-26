@@ -91,9 +91,6 @@ internal fun gcDelta(
 
 internal fun formatDecimal(value: Double): String = ((value * 10).roundToLong() / 10.0).toString()
 
-/** Runs a blocking reader interruptibly so cancelling the sampling effect stops waits and probes promptly. */
-private suspend fun <T> sampleOffThread(reader: () -> T?): T? = runInterruptible { runCatching { reader() }.getOrNull() }
-
 private fun summarizeInteraction(
     name: String,
     durations: Collection<Double>,
@@ -355,12 +352,9 @@ internal class PerformanceMonitor(
         // Sample deep memory off the UI dispatcher and outside [lock] (Linux /proc reads can block).
         val (postGcLiveMb, offHeapMb, directBufferMb, privateBytesMb) =
             withContext(memoryDispatcher) {
-                listOf(
-                    sampleOffThread(postGcLiveReader),
-                    sampleOffThread(offHeapReader),
-                    sampleOffThread(directBufferReader),
-                    sampleOffThread(privateBytesReader),
-                )
+                listOf(postGcLiveReader, offHeapReader, directBufferReader, privateBytesReader).map {
+                    runInterruptible { runCatching { it() }.getOrNull() }
+                }
             }
         val currentStoreRevision = client.performanceConsentRevision()
         val emit =

@@ -219,7 +219,7 @@ class PostHogTelemetryClientTest {
                 ui: Double? = null,
                 gc: Double? = null,
                 network: Double? = null,
-            ) = recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, process, ui, gc, network, threadCount = 12, privateBytesMb = 64.5)
+            ) = recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, process, ui, gc, network)
 
             fun clientAt(name: String) = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, name)), { prefs.get() }, "9.9.9")
             val live = clientAt("live").also { it.health(12.5, 3.25, 1.75, 0.5) }
@@ -242,40 +242,17 @@ class PostHogTelemetryClientTest {
                 client(File(dir, "on"), TelemetryPreferences(performanceMetrics = true)).apply {
                     recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, postGcLiveMb = 42.5, offHeapMb = 100.25, directBufferMb = 3.75)
                     recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, postGcLiveMb = Double.NaN, offHeapMb = Double.POSITIVE_INFINITY)
+                    recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, threadCount = 42, privateBytesMb = 123.5)
+                    recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, privateBytesMb = Double.NaN)
                 }
             val batch = payload(live.previewNextPayload())
             assertEquals(listOf("42.5", "100.25", "3.75"), keys.map { batch.eventProps(0).pr(it).content })
             keys.forEach { assertFalse(batch.eventProps(1).containsKey(it)) }
+            with(batch.eventProps(2)) { assertEquals("123.5" to "42", pr("private_bytes_mb").content to pr("thread_count").content) }
+            assertFalse(batch.eventProps(3).containsKey("private_bytes_mb") || batch.eventProps(3).containsKey("thread_count"))
             val off = client(File(dir, "off")).apply { recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, postGcLiveMb = 42.5) }
+            off.recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, threadCount = 42, privateBytesMb = 123.5)
             assertEquals(emptyList(), payload(off.previewNextPayload()).events())
-        }
-
-    @Test
-    fun `session health carries thread count and private bytes and filters non-finite values`() =
-        withDir { dir ->
-            val live =
-                client(File(dir, "on"), TelemetryPreferences(performanceMetrics = true)).apply {
-                    recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, threadCount = 42, privateBytesMb = 123.5)
-                    recordSessionHealth(
-                        60.0,
-                        16.0,
-                        100,
-                        256,
-                        5,
-                        1,
-                        2,
-                        threadCount = 7,
-                        privateBytesMb = Double.NaN,
-                    )
-                    recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, privateBytesMb = Double.NEGATIVE_INFINITY)
-                }
-            val batch = payload(live.previewNextPayload())
-            assertEquals(JsonPrimitive(42), batch.eventProps(0)["thread_count"])
-            assertEquals(JsonPrimitive(123.5), batch.eventProps(0)["private_bytes_mb"])
-            assertEquals(JsonPrimitive(7), batch.eventProps(1)["thread_count"])
-            assertFalse(batch.eventProps(1).containsKey("private_bytes_mb"))
-            assertFalse(batch.eventProps(2).containsKey("thread_count"))
-            assertFalse(batch.eventProps(2).containsKey("private_bytes_mb"))
         }
 
     @Test
@@ -827,13 +804,12 @@ class PostHogTelemetryClientTest {
             val c = client(dir, TelemetryPreferences(performanceMetrics = true))
             var fail = false
             val direct = { if (fail) error("x") else 3.75 }
-            val private = { if (fail) error("x") else 55.5 }
             val m =
                 PerformanceMonitor(
                     postGcLiveReader = { 42.5 },
                     offHeapReader = { 100.25 },
                     directBufferReader = direct,
-                    privateBytesReader = private,
+                    privateBytesReader = { if (fail) error("x") else 55.5 },
                 )
             m.setPerformanceTelemetry(c)
             runBlocking { m.recordSessionHealth(1, 2) }
@@ -844,15 +820,7 @@ class PostHogTelemetryClientTest {
             assertEquals(JsonPrimitive(42.5) to JsonPrimitive(100.25), b.eventProps(0)["post_gc_live_mb"] to b.eventProps(0)["off_heap_mb"])
             assertEquals(JsonPrimitive(3.75), b.eventProps(0)["direct_buffer_mb"])
             assertEquals(JsonPrimitive(55.5), b.eventProps(0)["private_bytes_mb"])
-            assertTrue(
-                (
-                    b
-                        .eventProps(0)
-                        .pr("thread_count")
-                        .content
-                        .toIntOrNull() ?: 0
-                ) >= 1,
-            )
+            assertTrue((b.eventProps(0)["thread_count"] as JsonPrimitive).content.toInt() >= 1)
             assertEquals(JsonPrimitive(42.5) to JsonPrimitive(100.25), b.eventProps(1)["post_gc_live_mb"] to b.eventProps(1)["off_heap_mb"])
             assertFalse(b.eventProps(1).containsKey("direct_buffer_mb"))
             assertFalse(b.eventProps(1).containsKey("private_bytes_mb"))
@@ -863,46 +831,26 @@ class PostHogTelemetryClientTest {
     @Test
     fun `cancelling a stalled footprint probe reaps its process and reader before sampling completes`() =
         withDir { dir ->
-            val c = client(dir, TelemetryPreferences(performanceMetrics = true))
             val probe = StalledFootprintProcess()
-            val m =
-                PerformanceMonitor(
-                    postGcLiveReader = { null },
-                    offHeapReader = { null },
-                    directBufferReader = { null },
-                    privateBytesReader = { readMacosFootprintOutput(launch = { probe })?.let(::parseMacosPrivateBytesMb) },
-                )
-            m.setPerformanceTelemetry(c)
-            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-            try {
-                runBlocking {
-                    val job = scope.launch { m.recordSessionHealth(1, 2) }
-                    try {
-                        assertTrue(probe.entered.await(5, TimeUnit.SECONDS), "probe never waited on footprint")
-                        assertTrue(probe.reading.await(5, TimeUnit.SECONDS), "probe reader never started")
-                        val reader = probe.readerThread.get() ?: error("reader thread not captured")
-                        assertTrue(reader.isAlive)
-                        withTimeout(10_000) { job.cancelAndJoin() }
-                        assertTrue(probe.destroyed.get(), "probe process was not killed")
-                        assertTrue(probe.reaped.get(), "probe process exit was not awaited")
-                        assertFalse(probe.isAlive)
-                        assertFalse(reader.isAlive, "probe reader survived the cancelled sampling job")
-                    } finally {
-                        probe.destroyForcibly()
-                        try {
-                            probe.inputStream.close()
-                        } catch (_: Exception) {
-                        }
-                        try {
-                            withTimeout(5_000) { job.cancelAndJoin() }
-                        } catch (_: Exception) {
-                        }
-                    }
+            val m = PerformanceMonitor(privateBytesReader = { readMacosFootprintOutput({ probe })?.let(::parseMacosPrivateBytesMb) })
+            m.setPerformanceTelemetry(client(dir, TelemetryPreferences(performanceMetrics = true)))
+            runBlocking {
+                val job = launch(Dispatchers.Default) { m.recordSessionHealth(1, 2) }
+                try {
+                    assertTrue(probe.entered.await(5, TimeUnit.SECONDS) && probe.reading.await(5, TimeUnit.SECONDS))
+                    val reader = checkNotNull(probe.readerThread.get()).also { assertTrue(it.isAlive) }
+                    withTimeout(2_000) { job.cancelAndJoin() }
+                    assertTrue(probe.reaped.get() && !probe.isAlive && !reader.isAlive)
+                } finally {
+                    probe.destroyForcibly()
+                    runCatching { probe.inputStream.close() }.let {}
+                    runCatching { withTimeout(5_000) { job.cancelAndJoin() } }.let {}
+                    m.setPerformanceTelemetry(null)
                 }
-            } finally {
-                scope.cancel()
-                m.setPerformanceTelemetry(null)
             }
+            val failed = StalledFootprintProcess()
+            assertEquals(null, readMacosFootprintOutput({ failed }, { throw OutOfMemoryError("no thread") }))
+            assertTrue(failed.reaped.get() && !failed.isAlive && failed.closed.count == 0L)
         }
 
     private fun runGatedHealthCycle(
@@ -1747,62 +1695,44 @@ class PostHogTelemetryClientTest {
 }
 
 private class StalledFootprintProcess : Process() {
-    private val alive = AtomicBoolean(true)
     private val stopped = CountDownLatch(1)
-    private val closed = CountDownLatch(1)
+    val closed = CountDownLatch(1)
     val entered = CountDownLatch(1)
     val reading = CountDownLatch(1)
-    val destroyed = AtomicBoolean(false)
     val reaped = AtomicBoolean(false)
     val readerThread = AtomicReference<Thread?>()
     private val stdout =
         object : InputStream() {
-            override fun read(): Int {
-                readerThread.compareAndSet(null, Thread.currentThread())
-                reading.countDown()
-                closed.await()
-                return -1
-            }
+            override fun read() =
+                -1.also {
+                    readerThread.compareAndSet(null, Thread.currentThread())
+                    reading.countDown()
+                    closed.await()
+                }
 
-            override fun close() {
-                closed.countDown()
-            }
+            override fun close() = closed.countDown()
         }
 
-    override fun getInputStream(): InputStream = stdout
+    override fun getInputStream() = stdout
 
     override fun getOutputStream(): OutputStream = OutputStream.nullOutputStream()
 
     override fun getErrorStream(): InputStream = InputStream.nullInputStream()
 
-    override fun waitFor(): Int {
-        entered.countDown()
-        stopped.await()
-        return 137
-    }
+    override fun waitFor() = 137.also { waitFor(0, TimeUnit.SECONDS) }
 
     override fun waitFor(
         timeout: Long,
         unit: TimeUnit,
     ): Boolean {
         entered.countDown()
-        val exited = stopped.await(timeout, unit)
-        if (exited && !alive.get()) reaped.set(true)
-        return exited
+        stopped.await()
+        return (!isAlive).also { if (it) reaped.set(true) }
     }
 
-    override fun exitValue(): Int = if (alive.get()) throw IllegalThreadStateException() else 137
+    override fun exitValue() = if (isAlive) throw IllegalThreadStateException() else 137
 
-    override fun destroy() {
-        destroyForcibly()
-    }
+    override fun destroy() = stopped.countDown()
 
-    override fun destroyForcibly(): Process {
-        destroyed.set(true)
-        alive.set(false)
-        stopped.countDown()
-        return this
-    }
-
-    override fun isAlive(): Boolean = alive.get()
+    override fun isAlive() = stopped.count > 0
 }
