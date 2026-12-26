@@ -98,18 +98,13 @@ tasks.withType<AbstractComposeHotRun>().configureEach {
 // --gc and -R:MaxHeapSize flags it generates, and GraalVM evaluates repeated -R:/--gc= options in
 // order with the last one winning, so resolve the effective values in that same order. Otherwise a
 // trailing `-R:MaxHeapSize=0` in buildArgs would leave the maxHeapSize property at 256m while
-// restoring GraalVM's automatic heap sizing. The snapshot is read by NativeImageGcConfigTest.
+// restoring GraalVM's automatic heap sizing.
 val graalvmSettings = nucleus.application.graalvm
-val resolvedGcConfigFile = layout.buildDirectory.file("native-image-gc-config.txt")
 val verifyNativeImageGcConfig =
     tasks.register("verifyNativeImageGcConfig") {
         val maxHeapSize = graalvmSettings.maxHeapSize
         val garbageCollector = graalvmSettings.garbageCollector
         val buildArgs = graalvmSettings.buildArgs
-        inputs.property("maxHeapSize", maxHeapSize)
-        inputs.property("garbageCollector", garbageCollector)
-        inputs.property("buildArgs", buildArgs)
-        outputs.file(resolvedGcConfigFile)
         doLast {
             val args = buildArgs.get()
             val gc = garbageCollector.orNull
@@ -153,29 +148,12 @@ val verifyNativeImageGcConfig =
             if (overrideProblems.none { it.contains("MaxHeapSize") }) {
                 throw GradleException("Native-image GC config (#210) check fails to reject -R:MaxHeapSize=0")
             }
-
-            fun effectiveValue(prefix: String): String? = effectiveArgs.lastOrNull { it.startsWith(prefix) }?.removePrefix(prefix)
-            val lines =
-                listOf(
-                    "maxHeapSize=${maxHeapSize.orNull}",
-                    "garbageCollector=${gc?.name}",
-                    "effectiveGarbageCollector=${effectiveValue("--gc=")}",
-                    "effectiveMaxHeapSize=${effectiveValue("-R:MaxHeapSize=")}",
-                    "effectiveMinHeapSize=${effectiveValue("-R:MinHeapSize=")}",
-                    "effectiveMaxNewSize=${effectiveValue("-R:MaxNewSize=")}",
-                    "rejectsMaxHeapOverride=true",
-                ) + args.map { "buildArg=$it" }
-            outputs.files.singleFile.writeText(lines.joinToString("\n"))
         }
     }
 
 tasks.named<Test>("test") {
     javaLauncher = devRuntime
     dependsOn(verifyNativeImageGcConfig)
-    // NativeImageGcConfigTest reads this script and the resolved config snapshot, so changing a
-    // native-image flag must rerun the test instead of leaving the task up to date or cached.
-    inputs.file(layout.projectDirectory.file("build.gradle.kts"))
-    inputs.file(resolvedGcConfigFile)
 }
 
 // External CI/CD entry point for the performance and telemetry-privacy contracts. Self-contained:
