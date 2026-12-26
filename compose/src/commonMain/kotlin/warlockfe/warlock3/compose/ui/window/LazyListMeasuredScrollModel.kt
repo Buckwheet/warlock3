@@ -27,9 +27,10 @@ import kotlin.math.abs
  * Heights are keyed by [StreamLine.serialNumber] (stable across buffer trimming and re-filtering)
  * rather than by list index, which shifts whenever the scrollback buffer drops its oldest lines.
  *
- * The geometry is derived from a [prefixSums] snapshot that is rebuilt only when a height, a line's
- * visibility, or the line set changes - not on every scroll - so the per-frame `contentSize` /
- * `scrollOffset` reads the scrollbar makes while dragging are O(1) instead of re-summing the buffer.
+ * Each rendered row contributes to one of two Fenwick trees: its measured height, or a fallback
+ * count weighted by the running-average height. A single line's height changing is therefore an
+ * O(log N) point update, and a new row height never rescans `isRendered` over the buffer because
+ * visibility is derived separately. `contentSize`, `scrollOffset` and snapping stay exact.
  *
  * @param state the backing list state.
  * @param itemCount current number of lines (must match the lazy list's item count).
@@ -50,62 +51,239 @@ class LazyListMeasuredScrollModel(
     private val isRendered: (index: Int) -> Boolean,
     private val measuredHeights: SnapshotStateMap<Long, Int>,
 ) {
-    /** Mean of the known heights, the fallback for any line not yet measured. */
-    private val averageHeight =
+    private class Layout(
+        val count: Int,
+        val keys: LongArray,
+        val rendered: BooleanArray,
+    )
+
+    private class HeightChange(
+        val key: Long,
+        val oldHeight: Int?,
+        val newHeight: Int?,
+    )
+
+    /** Visibility per index, independent of heights so recording one never rescans the buffer. */
+    private val layout =
         derivedStateOf {
-            var sum = 0L
-            var count = 0
-            for (height in measuredHeights.values) {
-                if (height > 0) {
-                    sum += height
-                    count++
-                }
+            val count = itemCount()
+            val keys = LongArray(count)
+            val rendered = BooleanArray(count)
+            for (i in 0 until count) {
+                keys[i] = keyAt(i) ?: NO_KEY
+                rendered[i] = isRendered(i)
             }
-            if (count == 0) 0.0 else sum.toDouble() / count
+            Layout(count, keys, rendered)
+        }
+
+    private var syncedLayout: Layout? = null
+    private val pendingChanges = ArrayList<HeightChange>()
+    private var keyToIndex: Map<Long, Int> = emptyMap()
+
+    // Running mean of all positive heights in measuredHeights, O(1) per change.
+    private var measuredSum = 0L
+    private var measuredCount = 0
+
+    // Fenwick trees (1-based) over the current layout: measured heights and fallback row counts.
+    private var measuredTree = DoubleArray(1)
+    private var fallbackTree = IntArray(1)
+    private var measuredTotal = 0.0
+    private var fallbackCount = 0
+    private var currentCount = 0
+    private var geometryRevision = 0L
+
+    /**
+     * Geometry snapshot version. Recomputes on layout changes, height changes, or external map
+     * writes; repeated `contentSize` / `scrollOffset` reads during scrolling are cache hits.
+     */
+    private val geometry =
+        derivedStateOf {
+            val count = itemCount()
+            // Subscribe to height writes (including direct map writes) without walking the map.
+            val mapSize = measuredHeights.size
+            InteractionProfiling.measure("prefix_sum_rebuild", itemCount = count) {
+                syncGeometry(layout.value, mapSize)
+            }
+            ++geometryRevision
         }
 
     /**
-     * Running prefix sums of the line heights: `prefixSums[i]` is the summed height of lines
-     * `0 until i`, so `prefixSums[itemCount]` is the whole content (excluding the list's content
-     * padding). Backed by [derivedStateOf] so it rebuilds only when a height, a line's visibility, or
-     * the line set changes - never on a plain scroll - which keeps `contentSize` and `scrollOffset`
-     * O(1) per read.
+     * Records the measured height of [serialNumber]. The row measurer calls this so a newly visible
+     * line updates the geometry incrementally instead of forcing a full-buffer rebuild; direct map
+     * writes still work but rescan.
      */
-    private val prefixSums =
-        derivedStateOf {
-            val count = itemCount()
-            val average = averageHeight.value
-            InteractionProfiling.measure("prefix_sum_rebuild", itemCount = count) {
-                val sums = DoubleArray(count + 1)
-                var total = 0.0
-                for (i in 0 until count) {
-                    sums[i] = total
-                    total += heightOf(i, average)
-                }
-                sums[count] = total
-                sums
+    fun recordHeight(
+        serialNumber: Long,
+        height: Int,
+    ) {
+        if (height <= 0) return
+        val previous = measuredHeights[serialNumber]
+        if (previous == height) return
+        measuredHeights[serialNumber] = height
+        pendingChanges += HeightChange(serialNumber, previous, height)
+    }
+
+    /** Drops cached heights for lines that have left the buffer. */
+    fun removeHeightsBefore(oldestSerial: Long) {
+        for (key in measuredHeights.keys.filter { it < oldestSerial }) {
+            val removed = measuredHeights.remove(key) ?: continue
+            pendingChanges += HeightChange(key, removed, null)
+        }
+    }
+
+    private fun syncGeometry(
+        layout: Layout,
+        mapSize: Int,
+    ) {
+        when {
+            syncedLayout !== layout -> rebuildGeometry(layout, mapSize)
+
+            pendingChanges.isNotEmpty() -> applyPendingChanges()
+
+            // A map change we were not told about (a direct write); rescan to stay exact.
+            else -> rebuildGeometry(layout, mapSize)
+        }
+        syncedLayout = layout
+        currentCount = layout.count
+        pendingChanges.clear()
+    }
+
+    private fun rebuildGeometry(
+        layout: Layout,
+        mapSize: Int,
+    ) {
+        val count = layout.count
+        val newMeasuredTree = DoubleArray(count + 1)
+        val newFallbackTree = IntArray(count + 1)
+        var sum = 0L
+        var positiveCount = 0
+        for (height in measuredHeights.values) {
+            if (height > 0) {
+                sum += height
+                positiveCount++
             }
         }
+        val index = HashMap<Long, Int>(maxOf(count, mapSize))
+        var total = 0.0
+        var fallback = 0
+        for (i in 0 until count) {
+            if (!layout.rendered[i]) continue
+            val key = layout.keys[i]
+            val height = if (key != NO_KEY) measuredHeights[key] else null
+            if (key != NO_KEY) index[key] = i
+            if (height != null) {
+                newMeasuredTree[i + 1] = height.toDouble()
+                total += height
+            } else {
+                newFallbackTree[i + 1] = 1
+                fallback++
+            }
+        }
+        for (i in 1..count) {
+            val parent = i + (i and -i)
+            if (parent <= count) {
+                newMeasuredTree[parent] += newMeasuredTree[i]
+                newFallbackTree[parent] += newFallbackTree[i]
+            }
+        }
+        keyToIndex = index
+        measuredSum = sum
+        measuredCount = positiveCount
+        measuredTree = newMeasuredTree
+        fallbackTree = newFallbackTree
+        measuredTotal = total
+        fallbackCount = fallback
+    }
 
-    private fun heightOf(
+    private fun applyPendingChanges() {
+        for (change in pendingChanges) {
+            val oldHeight = change.oldHeight
+            val newHeight = change.newHeight
+            if (oldHeight != null && oldHeight > 0) {
+                measuredSum -= oldHeight
+                measuredCount--
+            }
+            if (newHeight != null && newHeight > 0) {
+                measuredSum += newHeight
+                measuredCount++
+            }
+            if (oldHeight == newHeight) continue
+            val index = keyToIndex[change.key] ?: continue
+            when {
+                oldHeight != null && newHeight != null -> {
+                    val delta = newHeight.toDouble() - oldHeight
+                    if (delta != 0.0) {
+                        add(measuredTree, index, delta)
+                        measuredTotal += delta
+                    }
+                }
+
+                oldHeight != null -> {
+                    add(measuredTree, index, -oldHeight.toDouble())
+                    measuredTotal -= oldHeight
+                    add(fallbackTree, index, 1)
+                    fallbackCount++
+                }
+
+                newHeight != null -> {
+                    add(measuredTree, index, newHeight.toDouble())
+                    measuredTotal += newHeight
+                    add(fallbackTree, index, -1)
+                    fallbackCount--
+                }
+            }
+        }
+    }
+
+    private fun add(
+        tree: DoubleArray,
         index: Int,
-        average: Double,
-    ): Double {
-        if (!isRendered(index)) return 0.0
-        val key = keyAt(index) ?: return average
-        return measuredHeights[key]?.toDouble() ?: average
+        delta: Double,
+    ) {
+        var i = index + 1
+        while (i < tree.size) {
+            tree[i] += delta
+            i += i and -i
+        }
+    }
+
+    private fun add(
+        tree: IntArray,
+        index: Int,
+        delta: Int,
+    ) {
+        var i = index + 1
+        while (i < tree.size) {
+            tree[i] += delta
+            i += i and -i
+        }
+    }
+
+    private fun fallbackHeight(rows: Int): Double =
+        if (measuredCount == 0 || rows == 0) 0.0 else measuredSum.toDouble() * rows / measuredCount
+
+    private fun prefixHeight(index: Int): Double {
+        var i = index.coerceIn(0, currentCount)
+        var measured = 0.0
+        var fallback = 0
+        while (i > 0) {
+            measured += measuredTree[i]
+            fallback += fallbackTree[i]
+            i -= i and -i
+        }
+        return measured + fallbackHeight(fallback)
     }
 
     /** Total height of the content, summing measured heights and estimating the rest. */
     val contentSize: Double
         get() {
-            val sums = prefixSums.value
+            geometry.value
             // Content padding is read live here (cheap, and changes only on a relayout) rather than
-            // inside the prefix-sum derivation, so that scrolling does not invalidate the sums. This
+            // inside the geometry derivation, so that scrolling does not invalidate the sums. This
             // matches the stock adapter, which adds beforeContentPadding + afterContentPadding so the
             // scrollable range (contentSize - viewportSize) reaches the list's true bottom.
             val info = state.layoutInfo
-            return sums[sums.size - 1] + info.beforeContentPadding + info.afterContentPadding
+            return measuredTotal + fallbackHeight(fallbackCount) + info.beforeContentPadding + info.afterContentPadding
         }
 
     val viewportSize: Double
@@ -117,10 +295,41 @@ class LazyListMeasuredScrollModel(
     /** Distance from the top of the content to the top of the viewport. */
     val scrollOffset: Double
         get() {
-            val sums = prefixSums.value
-            val first = state.firstVisibleItemIndex.coerceIn(0, sums.size - 1)
-            return sums[first] + state.firstVisibleItemScrollOffset
+            geometry.value
+            val first = state.firstVisibleItemIndex.coerceIn(0, currentCount)
+            return prefixHeight(first) + state.firstVisibleItemScrollOffset
         }
+
+    private fun findSnapTarget(target: Double): SnapTarget? {
+        if (currentCount <= 0) return null
+        var index = 0
+        var measured = 0.0
+        var fallback = 0
+        var step = 1
+        while (step <= currentCount / 2) step = step shl 1
+        while (step >= 1) {
+            val next = index + step
+            if (next <= currentCount) {
+                val nextMeasured = measured + measuredTree[next]
+                val nextFallback = fallback + fallbackTree[next]
+                if (nextMeasured + fallbackHeight(nextFallback) <= target) {
+                    index = next
+                    measured = nextMeasured
+                    fallback = nextFallback
+                }
+            }
+            step = step shr 1
+        }
+        // Matches a linear scan for the first prefix > target: past the end snaps to the last row.
+        if (index >= currentCount) return null
+        return SnapTarget(index, (target - (measured + fallbackHeight(fallback))).toInt().coerceAtLeast(0))
+    }
+
+    /** The row and offset [snapTo] would jump to for [scrollOffset], or null for the last row. */
+    internal fun snapTarget(scrollOffset: Double): SnapTarget? {
+        geometry.value
+        return findSnapTarget(scrollOffset.coerceAtLeast(0.0))
+    }
 
     /** Jump so the content top sits [scrollOffset] pixels above the viewport top. */
     suspend fun scrollTo(scrollOffset: Double) {
@@ -141,16 +350,21 @@ class LazyListMeasuredScrollModel(
     }
 
     private suspend fun snapTo(scrollOffset: Double) {
-        val sums = prefixSums.value
-        val count = sums.size - 1
-        if (count <= 0) return
-        val target = scrollOffset.coerceAtLeast(0.0)
-        for (i in 0 until count) {
-            if (sums[i + 1] > target) {
-                state.scrollToItem(i, (target - sums[i]).toInt().coerceAtLeast(0))
-                return
-            }
+        val target = snapTarget(scrollOffset)
+        if (target != null) {
+            state.scrollToItem(target.index, target.offset)
+        } else if (currentCount > 0) {
+            state.scrollToItem(currentCount - 1)
         }
-        state.scrollToItem(count - 1)
+    }
+
+    private companion object {
+        const val NO_KEY = Long.MIN_VALUE
     }
 }
+
+/** The row [LazyListMeasuredScrollModel] snaps to: [index] and the pixel [offset] into that row. */
+internal data class SnapTarget(
+    val index: Int,
+    val offset: Int,
+)

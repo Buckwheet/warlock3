@@ -379,11 +379,7 @@ private fun WindowViewContent(
                 LaunchedEffect(measuredHeights) {
                     snapshotFlow { currentLines.value.firstOrNull()?.serialNumber }
                         .filterNotNull()
-                        .collect { oldest ->
-                            measuredHeights.keys
-                                .filter { it < oldest }
-                                .forEach { measuredHeights.remove(it) }
-                        }
+                        .collect { oldest -> heightModel.removeHeightsBefore(oldest) }
                 }
                 listContainer(scrollState, heightModel) {
                     LazyColumn(
@@ -418,7 +414,7 @@ private fun WindowViewContent(
                                                 Modifier
                                                     .fillMaxWidth()
                                                     // Fires only on a size change.
-                                                    .recordRowHeight(line.serialNumber, measuredHeights)
+                                                    .recordRowHeight(line.serialNumber, heightModel::recordHeight)
                                                     .background(
                                                         line.entireLineStyle?.backgroundColor?.toColor()
                                                             ?: Color.Unspecified,
@@ -460,7 +456,7 @@ private fun WindowViewContent(
                                             .zIndex(1f)
                                             // The row slot stays at defaultHeight even when a hovered
                                             // image overflows it, so this is what the list lays out.
-                                            .recordRowHeight(line.serialNumber, measuredHeights),
+                                            .recordRowHeight(line.serialNumber, heightModel::recordHeight),
                                     ) {
                                         val painter =
                                             rememberAsyncImagePainter(
