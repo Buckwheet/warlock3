@@ -152,23 +152,6 @@ internal fun proxyHandoffCallback(client: PostHogTelemetryClient): (durationMs: 
         client.recordProxyHandoff(durationMs, retryCount, success)
     }
 
-/** Records `app_startup` once the first window's render context is ready. */
-@Composable
-internal fun AppStartupEffect(
-    startedNanos: Long,
-    dbOpenMs: Double,
-    recorded: AtomicBoolean,
-    client: PostHogTelemetryClient,
-    backendProvider: @Composable () -> TaoRenderBackend? = { rememberTaoGpuRenderContext()?.backend },
-    nowNanos: () -> Long = System::nanoTime,
-) {
-    val backend = backendProvider()
-    val now = rememberUpdatedState(nowNanos)
-    if (backend != null) {
-        LaunchedEffect(backend) { recordAppStartup(startedNanos, dbOpenMs, recorded, client, now.value) }
-    }
-}
-
 @Composable
 internal fun StartupSessionEffect(
     activeRenderer: AtomicReference<String>,
@@ -566,10 +549,14 @@ private class WarlockCommand(
                             minimumSize = DpSize(640.dp, 240.dp),
                             onPreviewKeyEvent = group.activeDockHost::cancelDragOnEscape,
                         ) {
-                            StartupSessionEffect(activeRenderer, sessionStartRecorded, telemetry.client)
-                            if (group === windowGroups.firstOrNull()) {
-                                AppStartupEffect(startupNanos, dbOpenMs, appStartupRecorded, telemetry.client)
-                            }
+                            StartupSessionEffect(
+                                activeRenderer,
+                                sessionStartRecorded,
+                                telemetry.client,
+                                onSample = {
+                                    recordAppStartup(startupNanos, dbOpenMs, appStartupRecorded, telemetry.client)
+                                },
+                            )
                             Column(Modifier.fillMaxSize()) {
                                 CompositionLocalProvider(
                                     LocalSkin provides skin,

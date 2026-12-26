@@ -39,6 +39,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.GZIPInputStream
 import kotlin.concurrent.thread
@@ -1471,27 +1472,51 @@ class PostHogTelemetryClientTest {
         withDir { dir ->
             val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
             val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
+            val activeRenderer = AtomicReference("unknown")
+            val sessionRecorded = AtomicBoolean(false)
             val recorded = AtomicBoolean(false)
             val backend = mutableStateOf<TaoRenderBackend?>(null)
+            val activeProviders = AtomicInteger(0)
+            val contentMounted = AtomicBoolean(false)
             val startedNanos = 1_000_000_000L
             runComposeUiTest {
                 setContent {
+                    contentMounted.set(true)
+                    DisposableEffect(Unit) { onDispose { contentMounted.set(false) } }
                     // Two initial windows share the process's one-shot flag; only readiness emits.
                     repeat(2) {
-                        AppStartupEffect(
-                            startedNanos,
-                            dbOpenMs = 42.5,
-                            recorded = recorded,
-                            client = c,
-                            backendProvider = { backend.value },
-                            nowNanos = { startedNanos + 250_000_000L },
+                        StartupSessionEffect(
+                            activeRenderer,
+                            sessionRecorded,
+                            c,
+                            backendProvider = {
+                                DisposableEffect(Unit) {
+                                    activeProviders.incrementAndGet()
+                                    onDispose { activeProviders.decrementAndGet() }
+                                }
+                                backend.value
+                            },
+                            scaleFactorProvider = { 1f },
+                            onSample = {
+                                recordAppStartup(
+                                    startedNanos,
+                                    dbOpenMs = 42.5,
+                                    recorded = recorded,
+                                    client = c,
+                                    nowNanos = { startedNanos + 250_000_000L },
+                                )
+                            },
                         )
                     }
                 }
                 waitForIdle()
                 assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+                assertEquals(2, activeProviders.get())
                 runOnIdle { backend.value = TaoRenderBackend.METAL }
                 waitForIdle()
+                // Every window's GPU lease must be released while the startup window stays open.
+                assertTrue(contentMounted.get())
+                assertEquals(0, activeProviders.get())
             }
             val events = payload(c.previewNextPayload()).events()
             assertEquals(listOf("app_startup"), events.map { it.pr("event").content })
@@ -1502,17 +1527,27 @@ class PostHogTelemetryClientTest {
             val optedOutPrefs = AtomicReference(TelemetryPreferences())
             val optedOut =
                 PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "opted-out")), { optedOutPrefs.get() }, "1.2.3")
+            val optedOutActiveRenderer = AtomicReference("unknown")
+            val optedOutSessionRecorded = AtomicBoolean(false)
             val optedOutRecorded = AtomicBoolean(false)
             val optedOutBackend = mutableStateOf<TaoRenderBackend?>(null)
             runComposeUiTest {
                 setContent {
-                    AppStartupEffect(
-                        startedNanos,
-                        dbOpenMs = 42.5,
-                        recorded = optedOutRecorded,
-                        client = optedOut,
+                    StartupSessionEffect(
+                        optedOutActiveRenderer,
+                        optedOutSessionRecorded,
+                        optedOut,
                         backendProvider = { optedOutBackend.value },
-                        nowNanos = { startedNanos + 250_000_000L },
+                        scaleFactorProvider = { 1f },
+                        onSample = {
+                            recordAppStartup(
+                                startedNanos,
+                                dbOpenMs = 42.5,
+                                recorded = optedOutRecorded,
+                                client = optedOut,
+                                nowNanos = { startedNanos + 250_000_000L },
+                            )
+                        },
                     )
                 }
                 runOnIdle { optedOutBackend.value = TaoRenderBackend.METAL }
@@ -1521,6 +1556,53 @@ class PostHogTelemetryClientTest {
             // Consent granted after startup must not resurrect the event recorded without it.
             optedOutPrefs.set(TelemetryPreferences(performanceMetrics = true))
             assertEquals(emptyList(), payload(optedOut.previewNextPayload()).events())
+        }
+
+    @Test
+    fun `flushBeforeRestart runs off the UI dispatcher and bounds wait when local save blocks`() =
+        withDir { dir ->
+            val uiDispatcher = Executors.newSingleThreadExecutor { Thread(it, "fake-ui") }.asCoroutineDispatcher()
+            val uiScope = CoroutineScope(SupervisorJob() + uiDispatcher)
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val savingStarted = CountDownLatch(1)
+            val releaseSave = CountDownLatch(1)
+            val saveThread = AtomicReference("")
+            val pausedDir =
+                object : File(dir.path) {
+                    override fun listFiles(): Array<File>? {
+                        saveThread.set(Thread.currentThread().name)
+                        savingStarted.countDown()
+                        releaseSave.await(10, TimeUnit.SECONDS)
+                        return super.listFiles()
+                    }
+                }
+            val c =
+                PostHogTelemetryClient(
+                    TelemetryBatchRingBuffer(pausedDir),
+                    { prefs.get() },
+                    "1.2.3",
+                    transport = { _, _ -> true },
+                )
+            try {
+                c.recordUpdaterOutcome(true)
+                val flushJob = uiScope.launch { c.flushBeforeRestart(timeoutMs = 100L) }
+                assertTrue(savingStarted.await(5, TimeUnit.SECONDS))
+                assertFalse(saveThread.get().contains("fake-ui"), "save ran on ${saveThread.get()}")
+                runBlocking {
+                    withTimeout(2_000) {
+                        val uiResponsive = CompletableDeferred<Unit>()
+                        uiScope.launch { uiResponsive.complete(Unit) }
+                        uiResponsive.await()
+                        flushJob.join()
+                    }
+                }
+                assertEquals(1L, releaseSave.count, "restart wait did not return before blocked save finished")
+            } finally {
+                releaseSave.countDown()
+                c.shutdown()
+                uiScope.cancel()
+                uiDispatcher.close()
+            }
         }
 
     @Test

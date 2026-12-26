@@ -162,7 +162,12 @@ class GameConnectionTest {
         block: suspend (AppContainer, MutableList<Triple<Double, Int, Boolean>>) -> Unit,
     ) {
         val handoffs = CopyOnWriteArrayList<Triple<Double, Int, Boolean>>()
-        block(testAppContainer(dir, Dispatchers.IO, factory, onProxyHandoff = handoffsTo(handoffs)), handoffs)
+        val container = testAppContainer(dir, Dispatchers.IO, factory, onProxyHandoff = handoffsTo(handoffs))
+        try {
+            block(container, handoffs)
+        } finally {
+            container.close()
+        }
     }
 
     private suspend fun connectThroughProxy(

@@ -421,7 +421,8 @@ class PostHogTelemetryClient(
 
     /** Gives just-recorded events a bounded chance to upload before an update restarts the app. */
     suspend fun flushBeforeRestart(timeoutMs: Long = 2_000L) {
-        withTimeoutOrNull(timeoutMs) { flushOnce(force = true) }
+        val job = scheduleFlush(force = true)
+        withTimeoutOrNull(timeoutMs) { job.join() }
     }
 
     fun shutdown() {
