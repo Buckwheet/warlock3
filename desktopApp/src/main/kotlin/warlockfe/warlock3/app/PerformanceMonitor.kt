@@ -197,8 +197,6 @@ internal class PerformanceMonitor(
                 healthBaselineStoreRevision = storeRevision
             }
             performanceTelemetryClient = client
-            // Per-window UI metrics are collected only while performance telemetry is attached, and
-            // detaching discards whatever had not been flushed yet.
             WindowFrameTelemetry.setEnabled(client != null)
             val frameTiming = _state.value.enabled || client != null
             if (_state.value.frameTimingEnabled != frameTiming) _state.value = _state.value.copy(frameTimingEnabled = frameTiming)
@@ -369,7 +367,6 @@ internal class PerformanceMonitor(
                 val delta = gcDelta(healthGcBaseline ?: totals, totals).also { healthGcBaseline = totals }
                 val processCpu = runCatching { processCpuReader() }.getOrNull()
                 val threadCpu = threadGroupCpu.sample()
-                val windowMetrics = WindowFrameTelemetry.drain()
                 healthBaselineStoreRevision = currentStoreRevision
                 {
                     client.recordSessionHealth(
@@ -389,16 +386,8 @@ internal class PerformanceMonitor(
                         directBufferMb,
                         expectedConsentRevision = startStoreRevision,
                     )
-                    // Per-window metrics share the health snapshot's cadence, never the frame path.
-                    windowMetrics.forEach {
-                        client.recordWindowFrameMetrics(
-                            it.windowName,
-                            it.frameP95Ms,
-                            it.frameMaxMs,
-                            it.recomposeCount,
-                            it.lineCount,
-                            it.measuredHeightsCount,
-                        )
+                    WindowFrameTelemetry.drain { name, p95, max, recomposes, lines, heights ->
+                        client.recordWindowFrameMetrics(name, p95, max, recomposes, lines, heights)
                     }
                 }
             }

@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CoroutineScope
@@ -47,6 +48,7 @@ class WindowSelectionRestoreTest {
                     style = StyleDefinition(),
                     data = StreamWindowData(stream(scope)),
                 )
+            WindowFrameTelemetry.setEnabled(true)
             scene.setContent {
                 CompositionLocalProvider(LocalSaveableStateRegistry provides registry) {
                     WindowViewScaffold(
@@ -62,7 +64,9 @@ class WindowSelectionRestoreTest {
                         onOpenWindowSettings = {},
                         clearStream = {},
                         defaultFontSize = 14.sp,
-                        surface = { modifier, content -> Box(modifier) { content() } },
+                        surface = { modifier, content ->
+                            Box(modifier.drawWithContent { Thread.sleep(25).run { drawContent() } }) { content() }
+                        },
                         header = { _, _ -> },
                         listContainer = { _, _, content -> content() },
                         actionContextMenu = { _, _, _ -> },
@@ -76,7 +80,11 @@ class WindowSelectionRestoreTest {
                 registry.savedSelections(),
                 "the window view registered its selection for saving",
             )
+            val metrics = mutableListOf<Pair<Int, Double>>()
+            WindowFrameTelemetry.drain { name, _, max, rec, _, _ -> if (name == "main") metrics += rec to max }
+            check(metrics.single().let { (rec, max) -> rec >= 1 && max >= 25.0 })
         } finally {
+            WindowFrameTelemetry.setEnabled(false)
             scene.close()
             scope.cancel()
         }

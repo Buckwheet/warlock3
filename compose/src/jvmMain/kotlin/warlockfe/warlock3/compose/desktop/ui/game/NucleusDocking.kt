@@ -74,6 +74,7 @@ import kotlin.math.roundToInt
  */
 private class NucleusHostWindow(
     val window: NucleusWindow,
+    private val onMove: () -> Unit = {},
 ) : DockHostWindow {
     override fun contentBoundsOnScreen(): Rect? {
         if (!window.isPlaceable) return null
@@ -86,7 +87,24 @@ private class NucleusHostWindow(
     override val isFocused: Boolean get() = window.isFocused
 
     override fun moveContentTo(position: Offset) {
+        onMove()
         window.unsafe.taoWindow?.setOuterPosition(position.x.toDouble(), position.y.toDouble())
+    }
+}
+
+internal class DockDragGap(
+    private val dragging: () -> Boolean,
+) {
+    private val tracker = WindowDragGapTracker()
+
+    suspend fun observe() = snapshotFlow(dragging).collect(::onDragState)
+
+    fun onDragState(active: Boolean) = tracker.setActive(active)
+
+    fun onMove() {
+        if (!dragging()) return
+        if (!tracker.active) tracker.setActive(true)
+        tracker.onDragUpdate()
     }
 }
 
@@ -117,7 +135,9 @@ internal fun GameDockArea(
     windowId: WindowId = WindowId.MAIN,
 ) {
     val window = LocalNucleusWindow.current
-    val host = remember(window) { NucleusHostWindow(window) }
+    val dragGap = remember(state) { DockDragGap { state.windowHost.isDragging } }
+    LaunchedEffect(state, dragGap) { dragGap.observe() }
+    val host = remember(window, dragGap) { NucleusHostWindow(window, dragGap::onMove) }
     registerDockingWindow(state, windowId, host)
     if (window.isPlaceable) {
         DockArea(state, windowId, modifier)
@@ -393,12 +413,11 @@ internal fun NucleusApplicationScope.GameDragPreviewWindow(state: DockState) {
     LaunchedEffect(host, windowState) {
         val dragGap = WindowDragGapTracker()
         snapshotFlow { host.dragPreview?.screenPosition }.collect { position ->
-            if (position != null) {
-                windowState.position = previewPosition(position)
+            position?.let {
+                windowState.position = previewPosition(it)
+                if (!dragGap.active) dragGap.setActive(true)
                 dragGap.onDragUpdate()
-            } else {
-                dragGap.reset()
-            }
+            } ?: dragGap.setActive(false)
         }
     }
     DecoratedWindow(

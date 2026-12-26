@@ -15,6 +15,8 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowState
@@ -41,17 +43,15 @@ internal fun GroupHudWindow(
     // Test renderers for the native window chrome, which needs a Tao window: the host supplies the
     // window scope, while the chrome/body wiring below is production's own.
     windowHost: (@Composable (content: @Composable DecoratedWindowScope.() -> Unit) -> Unit)? = null,
-    titleBarContent: @Composable DecoratedWindowScope.() -> Unit = {
-        WarlockTitleBar { Text("Group HUD", modifier = Modifier.align(Alignment.Start).padding(start = 12.dp)) }
+    titleBarContent: @Composable DecoratedWindowScope.(Modifier) -> Unit = { dragModifier ->
+        WarlockTitleBar(modifier = dragModifier) { Text("Group HUD", modifier = Modifier.align(Alignment.Start).padding(start = 12.dp)) }
     },
+    windowState: WindowState = remember { WindowState(width = 980.dp, height = 260.dp) },
+    dragGap: WindowDragGapTracker = remember { WindowDragGapTracker() },
     onWindowContentCompose: () -> Unit = {},
     inlineBody: Boolean = false,
 ) {
-    val windowState = remember { WindowState(width = 980.dp, height = 260.dp) }
-    val dragGap = remember { WindowDragGapTracker() }
-    LaunchedEffect(windowState) {
-        snapshotFlow { windowState.position }.collect { dragGap.onDragUpdate() }
-    }
+    LaunchedEffect(windowState, dragGap) { snapshotFlow { windowState.position }.collect { dragGap.onDragUpdate() } }
     val currentOnCloseRequest = rememberUpdatedState(onCloseRequest)
     val controls =
         remember {
@@ -63,7 +63,7 @@ internal fun GroupHudWindow(
 
     val windowContent: @Composable DecoratedWindowScope.() -> Unit = {
         onWindowContentCompose()
-        titleBarContent()
+        titleBarContent(Modifier.windowDragGap(dragGap))
         if (inlineBody) GroupHudBodyContent(group, controls) else GroupHudBody(group, controls)
     }
 
@@ -145,3 +145,14 @@ private fun GroupHudBodyContent(
         onClose = controls::close,
     )
 }
+
+private fun Modifier.windowDragGap(tracker: WindowDragGapTracker): Modifier =
+    pointerInput(tracker) {
+        try {
+            awaitPointerEventScope {
+                while (true) tracker.onPointerEvent(awaitPointerEvent(PointerEventPass.Initial).type)
+            }
+        } finally {
+            tracker.setActive(false)
+        }
+    }

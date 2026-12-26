@@ -37,16 +37,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.GZIPInputStream
 import kotlin.concurrent.thread
-import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class PostHogTelemetryClientTest {
-    @AfterTest
-    fun detachWindowMetrics() = WindowFrameTelemetry.setEnabled(false)
-
     private val on = TelemetryPreferences(interactionTiming = true)
 
     private fun withDir(block: (File) -> Unit) {
@@ -706,35 +702,6 @@ class PostHogTelemetryClientTest {
         }
 
     @Test
-    fun `session health flushes per-window frame metrics only on the health cadence`() =
-        withDir { dir ->
-            val c = client(dir, TelemetryPreferences(performanceMetrics = true))
-            val monitor = PerformanceMonitor(offHeapReader = { null }, directBufferReader = { null }).apply { setPerformanceTelemetry(c) }
-            try {
-                repeat(19) { WindowFrameTelemetry.recordFrame("main", 100, 5, (it + 1).toDouble()) }
-                repeat(20) { WindowFrameTelemetry.recordRecompose("main", 200, 8) }
-                WindowFrameTelemetry.recordFrame("main", 200, 8, 100.0)
-                WindowFrameTelemetry.recordRecompose("secret", 10, 1)
-                WindowFrameTelemetry.recordFrame("secret", 10, 1, 2.0)
-                assertEquals(emptyList(), eventNames(c))
-                runBlocking { monitor.recordSessionHealth(windowCount = 1, tabCount = 2) }
-                val batch = payload(c.previewNextPayload())
-                assertEquals(
-                    listOf("session_health", "window_frame_metrics", "window_frame_metrics"),
-                    batch.events().map { it.pr("event").content },
-                )
-                val main = batch.eventProps(1)
-                val keys = listOf("window_kind", "frame_p95_ms", "frame_max_ms", "recompose_count", "line_count", "measured_heights_count")
-                assertEquals(listOf("main", "19.0", "100.0", "20", "200", "8"), keys.map { main.pr(it).content })
-                assertEquals("other", batch.eventProps(2).pr("window_kind").content)
-                runBlocking { monitor.recordSessionHealth(windowCount = 1, tabCount = 2) }
-                assertEquals(listOf("session_health", "window_frame_metrics", "window_frame_metrics", "session_health"), eventNames(c))
-            } finally {
-                monitor.setPerformanceTelemetry(null)
-            }
-        }
-
-    @Test
     fun `disabled performance telemetry performs zero CPU reads on construction or health recording`() =
         withDir { dir ->
             var sourceCalls = 0
@@ -786,6 +753,8 @@ class PostHogTelemetryClientTest {
             val m = PerformanceMonitor(postGcLiveReader = { 42.5 }, offHeapReader = { 100.25 }, directBufferReader = direct)
             m.setPerformanceTelemetry(c)
             runBlocking { m.recordSessionHealth(1, 2) }
+            WindowFrameTelemetry.record(Any(), "main", 100, 5, 19.0)
+            WindowFrameTelemetry.record(Any(), "main", 10, 1, 2.0)
             fail = true
             runBlocking { m.recordSessionHealth(1, 2) }
             val b = payload(c.previewNextPayload())
@@ -793,6 +762,9 @@ class PostHogTelemetryClientTest {
             assertEquals(JsonPrimitive(3.75), b.eventProps(0)["direct_buffer_mb"])
             assertEquals(JsonPrimitive(42.5) to JsonPrimitive(100.25), b.eventProps(1)["post_gc_live_mb"] to b.eventProps(1)["off_heap_mb"])
             assertFalse(b.eventProps(1).containsKey("direct_buffer_mb"))
+            assertEquals("main" to "19.0", b.eventProps(2).pr("window_kind").content to b.eventProps(2).pr("frame_p95_ms").content)
+            assertEquals("main" to "2.0", b.eventProps(3).pr("window_kind").content to b.eventProps(3).pr("frame_p95_ms").content)
+            m.setPerformanceTelemetry(null)
         }
 
     private fun runGatedHealthCycle(

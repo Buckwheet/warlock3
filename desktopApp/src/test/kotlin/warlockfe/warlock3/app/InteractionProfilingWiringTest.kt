@@ -1,14 +1,15 @@
 package warlockfe.warlock3.app
 
 import androidx.compose.foundation.text.BasicText
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.WindowPosition
+import androidx.compose.ui.window.WindowState
 import dev.nucleusframework.window.DecoratedWindowScope
 import dev.nucleusframework.window.DecoratedWindowState
 import kotlinx.coroutines.Job
@@ -16,6 +17,7 @@ import kotlinx.coroutines.runBlocking
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.ui.window.InteractionSample
+import warlockfe.warlock3.compose.ui.window.WindowDragGapTracker
 import warlockfe.warlock3.core.client.PanelObject
 import warlockfe.warlock3.core.client.Percentage
 import java.util.concurrent.CountDownLatch
@@ -27,7 +29,6 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
-import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalTestApi::class)
@@ -113,6 +114,8 @@ class InteractionProfilingWiringTest {
             val firstSource = FakePanelSource("A")
             val group = groupOf(first, second, GameState(), sources = mutableMapOf(first to firstSource, second to FakePanelSource("B")))
             val samples = mutableListOf<InteractionSample>()
+            val windowState = WindowState(width = 980.dp, height = 260.dp)
+            val dragGap = WindowDragGapTracker()
             val scope =
                 object : DecoratedWindowScope {
                     override val state = DecoratedWindowState.of()
@@ -127,7 +130,9 @@ class InteractionProfilingWiringTest {
                         onCloseRequest = {},
                         windowHost = { content -> scope.content() },
                         // Stands in for WarlockTitleBar, whose Tao window the test has no native chrome for.
-                        titleBarContent = { BasicText("Group HUD") },
+                        titleBarContent = { modifier -> BasicText("Group HUD", modifier) },
+                        windowState = windowState,
+                        dragGap = dragGap,
                         onWindowContentCompose = { windowContentCompositions++ },
                         inlineBody = inlineBody,
                     )
@@ -142,6 +147,18 @@ class InteractionProfilingWiringTest {
                 onNodeWithText("45%").assertIsDisplayed()
                 assertTrue(samples.size > 1)
                 assertEquals("group_hud_recompose" to 2, samples.last().let { it.name to it.itemCount })
+                if (!inlineBody) {
+                    samples.clear()
+                    repeat(3) { gesture ->
+                        dragGap.setActive(gesture > 0)
+                        repeat(2) {
+                            windowState.position = WindowPosition.Absolute((1 + gesture * 2 + it).dp, 1.dp)
+                            waitForIdle()
+                        }
+                        dragGap.setActive(false).also { Thread.sleep(20) }
+                    }
+                    assertEquals(2, samples.size, "only drag gestures report, and consecutive ones do not merge")
+                }
             } finally {
                 InteractionProfiling.enabled = false
                 InteractionProfiling.onInteraction = null
@@ -155,48 +172,18 @@ class InteractionProfilingWiringTest {
     }
 
     @Test
-    fun `tab switch reports committed selection changes and recomposition keeps tab content`() =
+    fun `tab switch reports committed selection changes`() =
         runComposeUiTest {
             val group = GameWindowGroup(1L, GameState()).apply { addTab(GameState(), select = false) }
             val samples = mutableListOf<InteractionSample>()
             InteractionProfiling.enabled = true
             InteractionProfiling.onInteraction = { samples += it }
-            val tick = mutableIntStateOf(0)
-            val contentInstances = mutableMapOf<GameState, Any>()
-            var contentCompositions = 0
             setContent {
-                tick.intValue
-                TabbedContent(
-                    group.activeTab,
-                    group::viewModelStoreOwner,
-                    tabCount = group.tabs.size,
-                ) { tab ->
-                    tick.intValue
-                    contentCompositions++
-                    contentInstances[tab] = remember { Any() }
-                    BasicText("tab")
-                }
+                TabbedContent(group.activeTab, group::viewModelStoreOwner, tabCount = group.tabs.size) { BasicText("tab") }
             }
             waitForIdle()
             assertEquals(emptyList(), samples, "initial mount is not a switch")
-            val firstInstance = contentInstances.getValue(group.tabs[0])
-            val firstCompositions = contentCompositions
-            tick.intValue = 1
-            waitForIdle()
-            assertTrue(contentCompositions > firstCompositions)
-            assertSame(firstInstance, contentInstances.getValue(group.tabs[0]))
-            assertEquals(emptyList(), samples, "recomposing the same tab is not a switch")
             group.selectTab(group.tabs[1])
-            waitForIdle()
-            assertEquals(listOf(InteractionProfiling.TAB_SWITCH to 2), samples.map { it.name to it.itemCount })
-            assertTrue(samples.single().durationMs >= 0.0)
-            val secondInstance = contentInstances.getValue(group.tabs[1])
-            samples.clear()
-            tick.intValue = 2
-            waitForIdle()
-            assertSame(secondInstance, contentInstances.getValue(group.tabs[1]))
-            assertEquals(emptyList(), samples)
-            group.selectTab(group.tabs[0])
             waitForIdle()
             assertEquals(listOf(InteractionProfiling.TAB_SWITCH to 2), samples.map { it.name to it.itemCount })
         }

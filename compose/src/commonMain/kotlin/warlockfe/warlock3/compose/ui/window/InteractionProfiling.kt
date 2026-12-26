@@ -1,5 +1,6 @@
 package warlockfe.warlock3.compose.ui.window
 
+import androidx.compose.ui.input.pointer.PointerEventType
 import kotlin.concurrent.Volatile
 import kotlin.concurrent.atomics.AtomicLong
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
@@ -46,15 +47,8 @@ object InteractionProfiling {
         }
     }
 
-    /** Reports an already-measured duration while profiling is on. */
-    fun record(
-        name: String,
-        durationMs: Double,
-        itemCount: Int = 0,
-    ) {
-        if (!enabled) return
-        val callback = onInteraction ?: return
-        callback(InteractionSample(name, durationMs, itemCount))
+    val record: (String, Double, Int) -> Unit = { name, durationMs, itemCount ->
+        if (enabled) onInteraction?.invoke(InteractionSample(name, durationMs, itemCount))
     }
 
     /** Like [measure], but only reports when the block's result satisfies [report]. */
@@ -87,21 +81,24 @@ data class InteractionSample(
 
 private val monotonicOrigin = TimeSource.Monotonic.markNow()
 
-/** Reports the gap between drag updates as [InteractionProfiling.WINDOW_DRAG_GAP]; a pause over [maxGapMs] re-baselines. */
-class WindowDragGapTracker(
-    private val nowNanos: () -> Long = { monotonicOrigin.elapsedNow().inWholeNanoseconds },
-    private val maxGapMs: Double = 1_000.0,
-) {
+class WindowDragGapTracker {
     private var lastNanos: Long? = null
+    val active: Boolean get() = lastNanos != null
 
-    fun onDragUpdate() {
-        val now = nowNanos()
-        val gapMs = lastNanos?.let { (now - it) / 1_000_000.0 }
-        lastNanos = now
-        if (gapMs != null && gapMs in 0.0..maxGapMs) InteractionProfiling.record(InteractionProfiling.WINDOW_DRAG_GAP, gapMs)
+    fun setActive(value: Boolean) {
+        lastNanos = if (value) 0L else null
     }
 
-    fun reset() {
-        lastNanos = null
+    fun onPointerEvent(type: PointerEventType) {
+        if (type == PointerEventType.Press || type == PointerEventType.Release) setActive(type == PointerEventType.Press)
+    }
+
+    fun onDragUpdate() {
+        val previous = lastNanos ?: return
+        val now = monotonicOrigin.elapsedNow().inWholeNanoseconds
+        lastNanos = now
+        if (previous != 0L && (now - previous) / 1_000_000.0 <= 1_000.0) {
+            InteractionProfiling.record(InteractionProfiling.WINDOW_DRAG_GAP, (now - previous) / 1_000_000.0, 0)
+        }
     }
 }

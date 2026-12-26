@@ -29,6 +29,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -231,8 +232,8 @@ private fun WindowViewContent(
     actionContextMenu: @Composable (offset: Offset?, menuData: WarlockMenuData, onDismiss: () -> Unit) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val frameTiming = remember(windowName) { WindowFrameTiming(windowName) }
-    frameTiming.onCompositionStarted()
+    val frameStart = remember(windowName) { mutableLongStateOf(0L) }
+    startWindowFrame(frameStart)
     val backgroundColor = flashedBackground(windowName, style.backgroundColor.toColor())
     val textColor = style.textColor.toColor()
     // The window's base (normal) font: its per-window override if set, otherwise the character default.
@@ -258,9 +259,8 @@ private fun WindowViewContent(
 
     val lines = stream.lines.collectAsState(emptyList()).value
 
-    // Kept across width and style changes so a stale height self-corrects when the line renders again.
     val measuredHeights = remember { mutableStateMapOf<Long, Int>() }
-    SideEffect { frameTiming.onRecomposed(lines.size) { measuredHeights.size } }
+    SideEffect { WindowFrameTelemetry.record(frameStart, windowName, lines.size, measuredHeights.size, null) }
 
     val findController = LocalWindowFindController.current
     val findUiState by findController.state.collectAsState()
@@ -308,7 +308,7 @@ private fun WindowViewContent(
     Box(
         modifier
             .fillMaxSize()
-            .windowFrameTiming(frameTiming)
+            .windowFrameTiming(frameStart, windowName, lines.size) { measuredHeights.size }
             .onPress(PointerEventPass.Initial) { event ->
                 Logger.d { "Click: $event" }
                 clickOffset = event.changes.firstOrNull()?.position
