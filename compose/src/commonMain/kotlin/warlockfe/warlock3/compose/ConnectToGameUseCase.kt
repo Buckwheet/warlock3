@@ -57,6 +57,18 @@ class ConnectToGameUseCase(
         starter: GameStarter,
     ): GameConnectResult =
         withContext(ioDispatcher) {
+            val handoffStart = TimeSource.Monotonic.markNow()
+            var retryAttempt = 0
+
+            fun reportHandoff(success: Boolean) {
+                if (proxySettings.enabled) {
+                    onProxyHandoff?.invoke(
+                        handoffStart.elapsedNow().inWholeMicroseconds / 1000.0,
+                        retryAttempt,
+                        success,
+                    )
+                }
+            }
             val target: SimuGameCredentials
             val proxy: WarlockProxy?
             if (proxySettings.enabled) {
@@ -84,7 +96,12 @@ class ConnectToGameUseCase(
                 proxy =
                     proxyCommand?.let {
                         logger.d { "Launching proxy command: ${it.joinToString(" ")}" }
-                        warlockProxyFactory.create(it)
+                        try {
+                            warlockProxyFactory.create(it)
+                        } catch (e: Throwable) {
+                            reportHandoff(false)
+                            throw e
+                        }
                     }
             } else {
                 target = credentials
@@ -92,9 +109,7 @@ class ConnectToGameUseCase(
             }
             val address = "${target.host}:${target.port}"
             val deadline = TimeSource.Monotonic.markNow() + 30.seconds
-            val handoffStart = TimeSource.Monotonic.markNow()
             var result: GameConnectResult? = null
-            var retryAttempt = 0
             try {
                 while (result == null) {
                     val socket = NetworkSocket(ioDispatcher, selectorManager)
@@ -146,13 +161,7 @@ class ConnectToGameUseCase(
                 // A started game's client owns the proxy, and closes it with itself. Otherwise (a
                 // failure, or the user gave up waiting) nothing else ever will.
                 if (result != GameConnectResult.Started) proxy?.close()
-                if (proxySettings.enabled) {
-                    onProxyHandoff?.invoke(
-                        handoffStart.elapsedNow().inWholeMicroseconds / 1000.0,
-                        retryAttempt,
-                        result == GameConnectResult.Started,
-                    )
-                }
+                reportHandoff(result == GameConnectResult.Started)
             }
         }
 

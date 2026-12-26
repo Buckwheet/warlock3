@@ -118,6 +118,7 @@ import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
 /**
  * What a platform's entry point supplies to [AppContainer.open]: where things live, and the few
@@ -646,17 +647,22 @@ class AppContainer private constructor(
         suspend fun open(
             platform: AppPlatform,
             databaseDirectory: Path,
+            onDatabaseOpened: ((Double) -> Unit)? = null,
             databaseBuilder: (databaseFilePath: String) -> RoomDatabase.Builder<PrefsDatabase>,
-        ): AppContainer = open(platform, databaseDirectory, databaseBuilder, lichVmClientFactory = null)
+        ): AppContainer =
+            open(platform, databaseDirectory, databaseBuilder, lichVmClientFactory = null, onDatabaseOpened = onDatabaseOpened)
 
         internal suspend fun open(
             platform: AppPlatform,
             databaseDirectory: Path,
             databaseBuilder: (databaseFilePath: String) -> RoomDatabase.Builder<PrefsDatabase>,
             lichVmClientFactory: (() -> HttpClient)?,
+            onDatabaseOpened: ((Double) -> Unit)? = null,
         ): AppContainer =
             withContext(platform.ioDispatcher) {
+                val databaseStart = TimeSource.Monotonic.markNow()
                 val database = openPrefsDatabase(databaseDirectory, platform.fileSystem, databaseBuilder)
+                onDatabaseOpened?.invoke(databaseStart.elapsedNow().inWholeMicroseconds / 1000.0)
                 val container = AppContainer(database, platform, lichVmClientFactory)
                 try {
                     container.load()

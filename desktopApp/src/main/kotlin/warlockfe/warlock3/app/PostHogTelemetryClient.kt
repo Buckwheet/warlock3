@@ -419,6 +419,11 @@ class PostHogTelemetryClient(
 
     fun flushAsync() = scheduleFlush(force = false)
 
+    /** Gives just-recorded events a bounded chance to upload before an update restarts the app. */
+    suspend fun flushBeforeRestart(timeoutMs: Long = 2_000L) {
+        withTimeoutOrNull(timeoutMs) { flushOnce(force = true) }
+    }
+
     fun shutdown() {
         runBlocking { withTimeoutOrNull(5_000L) { flushOnce(force = true) } }
         scope.coroutineContext[Job]?.let { runBlocking { it.cancelAndJoin() } }

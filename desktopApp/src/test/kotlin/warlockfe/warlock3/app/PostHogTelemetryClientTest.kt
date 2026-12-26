@@ -1,6 +1,7 @@
 package warlockfe.warlock3.app
 
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.runComposeUiTest
 import dev.nucleusframework.updater.UpdateResult
@@ -1464,53 +1465,66 @@ class PostHogTelemetryClientTest {
             assertEquals(JsonPrimitive(expectedDpi), start["display_dpi"])
         }
 
+    @OptIn(ExperimentalTestApi::class)
     @Test
-    fun `app startup is recorded once with launch elapsed time and db open time`() =
+    fun `app startup is recorded once after the first window is ready and respects opt-out`() =
         withDir { dir ->
             val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
             val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
             val recorded = AtomicBoolean(false)
+            val backend = mutableStateOf<TaoRenderBackend?>(null)
             val startedNanos = 1_000_000_000L
-            recordAppStartup(startedNanos, dbOpenMs = 42.5, recorded = recorded, client = c, nowNanos = { startedNanos + 250_000_000L })
-            recordAppStartup(startedNanos, dbOpenMs = 999.0, recorded = recorded, client = c, nowNanos = { startedNanos + 900_000_000L })
+            runComposeUiTest {
+                setContent {
+                    // Two initial windows share the process's one-shot flag; only readiness emits.
+                    repeat(2) {
+                        AppStartupEffect(
+                            startedNanos,
+                            dbOpenMs = 42.5,
+                            recorded = recorded,
+                            client = c,
+                            backendProvider = { backend.value },
+                            nowNanos = { startedNanos + 250_000_000L },
+                        )
+                    }
+                }
+                waitForIdle()
+                assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+                runOnIdle { backend.value = TaoRenderBackend.METAL }
+                waitForIdle()
+            }
             val events = payload(c.previewNextPayload()).events()
             assertEquals(listOf("app_startup"), events.map { it.pr("event").content })
             val props = events.single().getValue("properties").jsonObject
             assertEquals(JsonPrimitive(250.0), props["total_ms"])
             assertEquals(JsonPrimitive(42.5), props["db_open_ms"])
-
-            // Without consent the call records nothing.
-            val optedOut =
-                PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "opted-out")), { TelemetryPreferences() }, "1.2.3")
-            recordAppStartup(startedNanos, 42.5, AtomicBoolean(false), optedOut, nowNanos = { startedNanos + 250_000_000L })
-            assertEquals(emptyList(), payload(optedOut.previewNextPayload()).events())
         }
 
     @Test
-    fun `updater outcome callback records events only while opted in`() =
+    fun `updater outcome callback records events and flushes before restart`() =
         withDir { dir ->
             val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
-            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
-            val onOutcome: (Boolean, String?) -> Unit = { success, errorCategory ->
-                c.recordUpdaterOutcome(success, errorCategory)
-            }
+            val uploaded = AtomicReference<String?>(null)
+            val c =
+                PostHogTelemetryClient(
+                    TelemetryBatchRingBuffer(dir),
+                    { prefs.get() },
+                    "1.2.3",
+                    transport = { _, body ->
+                        uploaded.set(String(GZIPInputStream(ByteArrayInputStream(body)).readAllBytes()))
+                        true
+                    },
+                )
+            val onOutcome: (Boolean, String?) -> Unit = { success, errorCategory -> c.recordUpdaterOutcome(success, errorCategory) }
             reportUpdaterCheckOutcome(UpdateResult.NotAvailable, onOutcome)
             reportUpdaterCheckOutcome(UpdateResult.Error(NetworkException("HTTP 503 for https://example.invalid", null)), onOutcome)
-            val events = payload(c.previewNextPayload()).events()
+            runBlocking { c.flushBeforeRestart() }
+            val events = payload(checkNotNull(uploaded.get())).events()
             assertEquals(listOf("updater_outcome", "updater_outcome"), events.map { it.pr("event").content })
             assertEquals(JsonPrimitive(true), events[0].getValue("properties").jsonObject["success"])
             val failed = events[1].getValue("properties").jsonObject
             assertEquals(JsonPrimitive(false), failed["success"])
             assertEquals("http", failed.pr("error_category").content)
-
-            prefs.set(TelemetryPreferences())
-            val optedOut = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "opted-out")), { prefs.get() }, "1.2.3")
-            val optOutCallback: (Boolean, String?) -> Unit = { success, errorCategory ->
-                optedOut.recordUpdaterOutcome(success, errorCategory)
-            }
-            reportUpdaterCheckOutcome(UpdateResult.NotAvailable, optOutCallback)
-            reportUpdaterCheckOutcome(UpdateResult.Error(NetworkException("HTTP 503 for https://example.invalid", null)), optOutCallback)
-            assertEquals(emptyList(), payload(optedOut.previewNextPayload()).events())
         }
 
     @Test

@@ -134,11 +134,6 @@ internal fun recordStartupSession(
     }
 }
 
-internal fun elapsedMs(
-    startNanos: Long,
-    endNanos: Long,
-): Double = (endNanos - startNanos).coerceAtLeast(0L) / 1_000_000.0
-
 /** Records `app_startup` once: [dbOpenMs] came from opening the settings, [startedNanos] from launch. */
 internal fun recordAppStartup(
     startedNanos: Long,
@@ -148,7 +143,24 @@ internal fun recordAppStartup(
     nowNanos: () -> Long = System::nanoTime,
 ) {
     if (!recorded.compareAndSet(false, true)) return
-    client.recordAppStartup(elapsedMs(startedNanos, nowNanos()), dbOpenMs)
+    client.recordAppStartup((nowNanos() - startedNanos).coerceAtLeast(0L) / 1_000_000.0, dbOpenMs)
+}
+
+/** Records `app_startup` once the first window's render context is ready. */
+@Composable
+internal fun AppStartupEffect(
+    startedNanos: Long,
+    dbOpenMs: Double,
+    recorded: AtomicBoolean,
+    client: PostHogTelemetryClient,
+    backendProvider: @Composable () -> TaoRenderBackend? = { rememberTaoGpuRenderContext()?.backend },
+    nowNanos: () -> Long = System::nanoTime,
+) {
+    val backend = backendProvider()
+    val now = rememberUpdatedState(nowNanos)
+    if (backend != null) {
+        LaunchedEffect(backend) { recordAppStartup(startedNanos, dbOpenMs, recorded, client, now.value) }
+    }
 }
 
 @Composable
@@ -178,7 +190,9 @@ internal fun StartupSessionEffect(
     }
 }
 
-private class WarlockCommand : CliktCommand() {
+private class WarlockCommand(
+    private val startupNanos: Long = System.nanoTime(),
+) : CliktCommand() {
     val port: Int? by option("-p", "--port", help = "Port to connect to").int()
     val host: String? by option("-H", "--host", help = "Host to connect to")
     val key: String? by option("-k", "--key", help = "Character key to connect with")
@@ -226,7 +240,6 @@ private class WarlockCommand : CliktCommand() {
         cleanExit: () -> Boolean,
     ) {
         val started = TimeSource.Monotonic.markNow()
-        val startupNanos = System.nanoTime()
         Logger.setLogWriters(platformLogWriter())
         ComposeFoundationFlags.isNewContextMenuEnabled = true
 
@@ -294,7 +307,7 @@ private class WarlockCommand : CliktCommand() {
         // Every store treats missing data as "nothing saved yet", so starting anyway would mean
         // coming up with empty settings and then saving them over settings that were only
         // unreachable, not gone.
-        val dbOpenStartNanos = System.nanoTime()
+        var dbOpenMs = 0.0
         val appContainer =
             try {
                 // Loads the config files, runs the DB->TOML migration and seeds default macros before
@@ -306,6 +319,7 @@ private class WarlockCommand : CliktCommand() {
                     onProxyHandoff = { durationMs, retryCount, success ->
                         telemetry.client.recordProxyHandoff(durationMs, retryCount, success)
                     },
+                    onDatabaseOpened = { dbOpenMs = it },
                 ).also { container ->
                     container.observeSkin(logger) { path ->
                         File(path).takeIf { it.exists() }?.readBytes()
@@ -314,7 +328,6 @@ private class WarlockCommand : CliktCommand() {
             } catch (e: SettingsUnreadableException) {
                 reportUnreadableSettingsAndExit(e.problem, logger)
             }
-        val dbOpenMs = elapsedMs(dbOpenStartNanos, System.nanoTime())
         cleanups += { runBlocking { appContainer.close() } }
         registerAppGauges(metricRegistry, openLoggers = { appContainer.loggingRepository.openLoggerCount })
         val clientSettings = appContainer.clientSettings
@@ -349,7 +362,6 @@ private class WarlockCommand : CliktCommand() {
             }
         val allGames by derivedStateOf { windowGroups.flatMap { it.tabs } }
         sessionCounts = { windowGroups.size to allGames.size }
-        recordAppStartup(startupNanos, dbOpenMs, appStartupRecorded, telemetry.client)
 
         val updater = buildUpdater(appVersion = appVersion, clientSettings = clientSettings)
         val updateSupported = updater.isUpdateSupported()
@@ -436,6 +448,7 @@ private class WarlockCommand : CliktCommand() {
                     onOutcome = { success, errorCategory ->
                         telemetry.client.recordUpdaterOutcome(success, errorCategory)
                     },
+                    onBeforeRestart = { telemetry.client.flushBeforeRestart() },
                 )
 
                 // App-wide, and rendered once out here rather than per game window: the failure is
@@ -550,6 +563,9 @@ private class WarlockCommand : CliktCommand() {
                             onPreviewKeyEvent = group.activeDockHost::cancelDragOnEscape,
                         ) {
                             StartupSessionEffect(activeRenderer, sessionStartRecorded, telemetry.client)
+                            if (group === windowGroups.firstOrNull()) {
+                                AppStartupEffect(startupNanos, dbOpenMs, appStartupRecorded, telemetry.client)
+                            }
                             Column(Modifier.fillMaxSize()) {
                                 CompositionLocalProvider(
                                     LocalSkin provides skin,
@@ -798,7 +814,7 @@ private class WarlockCommand : CliktCommand() {
 }
 
 fun main(args: Array<String>) =
-    WarlockCommand()
+    WarlockCommand(System.nanoTime())
         .versionOption(appVersion)
         // Nucleus packs the Linux AppImage via electron-builder, whose AppRun injects --no-sandbox
         // when the kernel blocks unprivileged user namespaces (Ubuntu 24.04+ default), assuming an

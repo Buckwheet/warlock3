@@ -31,6 +31,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -153,6 +154,29 @@ class GameConnectionTest {
     private fun proxyTo(port: Int) =
         ConnectionProxySettings(enabled = true, launchCommand = "proxy", host = "127.0.0.1", port = port.toString())
 
+    private fun handoffsTo(list: MutableList<Triple<Double, Int, Boolean>>) =
+        { durationMs: Double, retryCount: Int, success: Boolean -> list += Triple(durationMs, retryCount, success) }
+
+    private suspend fun withHandoffs(
+        factory: WarlockProxy.Factory = WarlockProxy.Factory { throw UnsupportedOperationException() },
+        block: suspend (AppContainer, MutableList<Triple<Double, Int, Boolean>>) -> Unit,
+    ) {
+        val handoffs = CopyOnWriteArrayList<Triple<Double, Int, Boolean>>()
+        block(testAppContainer(dir, Dispatchers.IO, factory, onProxyHandoff = handoffsTo(handoffs)), handoffs)
+    }
+
+    private suspend fun connectThroughProxy(
+        appContainer: AppContainer,
+        port: Int,
+        launch: String? = null,
+        credentials: SimuGameCredentials = SimuGameCredentials(host = "game.example", port = 1, key = "KEY"),
+    ): GameConnectResult =
+        appContainer.connectToGameUseCase(
+            credentials,
+            ConnectionProxySettings(enabled = true, launchCommand = launch, host = "127.0.0.1", port = port.toString()),
+            RecordingStarter(),
+        )
+
     @Test
     fun aProxyStillStartingUpIsTriedAgainAndAReconnectShutsTheOldOneFirst() =
         runBlocking {
@@ -218,112 +242,61 @@ class GameConnectionTest {
         }
 
     @Test
-    fun aProxyHandoffThatStartsTheGameIsReportedOnce() =
+    fun aProxyHandoffReportsSuccessFailureAndNoHandoffForADirectConnection() =
         runBlocking {
-            val handoffs = CopyOnWriteArrayList<Triple<Double, Int, Boolean>>()
-            val appContainer =
-                testAppContainer(dir, Dispatchers.IO) { durationMs, retryCount, success ->
-                    handoffs += Triple(durationMs, retryCount, success)
+            withHandoffs { container, handoffs ->
+                ServerSocket(0).use { server ->
+                    assertEquals(GameConnectResult.Started, connectThroughProxy(container, server.localPort))
                 }
-            ServerSocket(0).use { server ->
-                val settings =
-                    ConnectionProxySettings(
-                        enabled = true,
-                        launchCommand = null,
-                        host = "127.0.0.1",
-                        port = server.localPort.toString(),
-                    )
-                val result =
-                    appContainer.connectToGameUseCase(
-                        SimuGameCredentials(host = "game.example", port = 1, key = "KEY"),
-                        settings,
+                val closedPort = ServerSocket(0).use { it.localPort }
+                assertIs<GameConnectResult.Failure>(connectThroughProxy(container, closedPort))
+                val direct =
+                    container.connectToGameUseCase(
+                        SimuGameCredentials(host = "127.0.0.1", port = closedPort, key = "KEY"),
+                        ConnectionProxySettings.NONE,
                         RecordingStarter(),
                     )
-                assertEquals(GameConnectResult.Started, result)
+                assertIs<GameConnectResult.Failure>(direct)
+                assertEquals(listOf(0 to true, 0 to false), handoffs.map { it.second to it.third })
+                handoffs.forEach { assertTrue(it.first >= 0.0, "duration was ${it.first}") }
             }
-            val handoff = handoffs.single()
-            assertTrue(handoff.first >= 0.0, "duration was ${handoff.first}")
-            assertEquals(0, handoff.second)
-            assertEquals(true, handoff.third)
-        }
-
-    @Test
-    fun aProxyHandoffThatFailsIsReportedAsFailed() =
-        runBlocking {
-            val handoffs = CopyOnWriteArrayList<Triple<Double, Int, Boolean>>()
-            val appContainer =
-                testAppContainer(dir, Dispatchers.IO) { durationMs, retryCount, success ->
-                    handoffs += Triple(durationMs, retryCount, success)
-                }
-            val closedPort = ServerSocket(0).use { it.localPort }
-            val settings =
-                ConnectionProxySettings(
-                    enabled = true,
-                    launchCommand = null,
-                    host = "127.0.0.1",
-                    port = closedPort.toString(),
-                )
-            val result =
-                appContainer.connectToGameUseCase(
-                    SimuGameCredentials(host = "game.example", port = 1, key = "KEY"),
-                    settings,
-                    RecordingStarter(),
-                )
-            assertIs<GameConnectResult.Failure>(result)
-            val handoff = handoffs.single()
-            assertTrue(handoff.first >= 0.0, "duration was ${handoff.first}")
-            assertEquals(0, handoff.second)
-            assertEquals(false, handoff.third)
         }
 
     @Test
     fun aProxyHandoffThatRetriesCountsItsRetries() =
         runBlocking {
-            val handoffs = CopyOnWriteArrayList<Triple<Double, Int, Boolean>>()
-            val proxyFactory = FakeProxyFactory()
-            val appContainer =
-                testAppContainer(dir, Dispatchers.IO, proxyFactory) { durationMs, retryCount, success ->
-                    handoffs += Triple(durationMs, retryCount, success)
+            withHandoffs(FakeProxyFactory()) { container, handoffs ->
+                val port = ServerSocket(0).use { it.localPort }
+                val server =
+                    async(Dispatchers.IO) {
+                        delay(300)
+                        ServerSocket(port)
+                    }
+                try {
+                    assertEquals(GameConnectResult.Started, connectThroughProxy(container, port, launch = "proxy"))
+                } finally {
+                    server.await().close()
                 }
-            val port = ServerSocket(0).use { it.localPort }
-            val server =
-                async(Dispatchers.IO) {
-                    delay(300)
-                    ServerSocket(port)
-                }
-            try {
-                val result =
-                    appContainer.connectToGameUseCase(
-                        SimuGameCredentials(host = "game.example", port = 1, key = "KEY"),
-                        proxyTo(port),
-                        RecordingStarter(),
-                    )
-                assertEquals(GameConnectResult.Started, result)
-            } finally {
-                server.await().close()
+                val handoff = handoffs.single()
+                assertTrue(handoff.second >= 1, "expected retries, got ${handoff.second}")
+                assertEquals(true, handoff.third)
             }
-            val handoff = handoffs.single()
-            assertTrue(handoff.second >= 1, "expected retries, got ${handoff.second}")
-            assertEquals(true, handoff.third)
         }
 
     @Test
-    fun aDirectConnectionReportsNoProxyHandoff() =
+    fun aThrowingProxyFactoryReportsAFailedHandoffAndPropagates() =
         runBlocking {
-            val handoffs = CopyOnWriteArrayList<Triple<Double, Int, Boolean>>()
-            val appContainer =
-                testAppContainer(dir, Dispatchers.IO) { durationMs, retryCount, success ->
-                    handoffs += Triple(durationMs, retryCount, success)
-                }
-            val closedPort = ServerSocket(0).use { it.localPort }
-            val result =
-                appContainer.connectToGameUseCase(
-                    SimuGameCredentials(host = "127.0.0.1", port = closedPort, key = "KEY"),
-                    ConnectionProxySettings.NONE,
-                    RecordingStarter(),
-                )
-            assertIs<GameConnectResult.Failure>(result)
-            assertTrue(handoffs.isEmpty())
+            val factory = WarlockProxy.Factory { throw IllegalStateException("missing executable") }
+            withHandoffs(factory) { container, handoffs ->
+                val error =
+                    assertFailsWith<IllegalStateException> {
+                        connectThroughProxy(container, 1, launch = "proxy")
+                    }
+                assertEquals("missing executable", error.message)
+                val handoff = handoffs.single()
+                assertTrue(handoff.first >= 0.0, "duration was ${handoff.first}")
+                assertEquals(0 to false, handoff.second to handoff.third)
+            }
         }
 
     @Test
