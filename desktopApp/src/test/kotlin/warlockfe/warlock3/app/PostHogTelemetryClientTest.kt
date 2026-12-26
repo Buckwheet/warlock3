@@ -198,6 +198,112 @@ class PostHogTelemetryClientTest {
         }
 
     @Test
+    fun `session health includes finite CPU fields and omits missing or non-finite ones`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val cpuKeys = listOf("process_cpu_pct", "ui_thread_cpu_pct", "gc_thread_cpu_pct", "network_thread_cpu_pct")
+
+            fun PostHogTelemetryClient.health(
+                process: Double? = null,
+                ui: Double? = null,
+                gc: Double? = null,
+                network: Double? = null,
+            ) = recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, process, ui, gc, network)
+
+            fun clientAt(name: String) = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, name)), { prefs.get() }, "9.9.9")
+            val live = clientAt("live").also { it.health(12.5, 3.25, 1.75, 0.5) }
+            val props = payload(live.previewNextPayload()).props()
+            assertEquals(listOf("12.5", "3.25", "1.75", "0.5"), cpuKeys.map { props.getValue(it).jsonPrimitive.content })
+            val omitted = clientAt("omitted").also { it.health(ui = Double.NaN, gc = Double.POSITIVE_INFINITY) }
+            val omittedProps = payload(omitted.previewNextPayload()).props()
+            cpuKeys.forEach { assertFalse(omittedProps.containsKey(it), "expected $it to be omitted") }
+            prefs.set(TelemetryPreferences())
+            val off = clientAt("off").also { it.health(12.5, 3.25, 1.75, 0.5) }
+            prefs.set(TelemetryPreferences(performanceMetrics = true))
+            assertEquals(emptyList(), payload(off.previewNextPayload()).events())
+        }
+
+    @Test
+    fun `disabled performance telemetry performs zero CPU reads on construction or health recording`() =
+        withDir { dir ->
+            var sourceCalls = 0
+            var cpuReads = 0
+            var processReads = 0
+            val source = FakeThreadCpuSource(longArrayOf(1), mapOf(1L to 100L), mapOf(1L to "AWT-EventQueue-0")) { cpuReads++ }
+            val monitor =
+                PerformanceMonitor(
+                    processCpuReader = { 10.0.also { processReads++ } },
+                    threadGroupCpu = ThreadGroupCpu({ source.also { sourceCalls++ } }),
+                )
+            monitor.setPerformanceTelemetry(null)
+            monitor.recordSessionHealth(windowCount = 1, tabCount = 2)
+            assertEquals(Triple(0, 0, 0), Triple(sourceCalls, cpuReads, processReads))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { TelemetryPreferences(performanceMetrics = true) }, "9.9.9")
+            monitor.setPerformanceTelemetry(c)
+            assertEquals(1 to 0, sourceCalls to processReads)
+            assertTrue(cpuReads > 0)
+        }
+
+    @Test
+    fun `performance monitor forwards distinct CPU readings to session_health`() =
+        withDir { dir ->
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { TelemetryPreferences(performanceMetrics = true) }, "9.9.9")
+            val cpu = mutableMapOf(1L to 100_000_000L, 2L to 50_000_000L, 3L to 10_000_000L)
+            val names = mapOf(1L to "AWT-EventQueue-0", 2L to "GC Thread#0", 3L to "HttpClient-1-Worker-0")
+            var nanos = 1_000_000_000L
+            val sampler = ThreadGroupCpu({ FakeThreadCpuSource(longArrayOf(1, 2, 3), cpu, names) }, now = { nanos })
+            val monitor = PerformanceMonitor(processCpuReader = { 37.5 }, threadGroupCpu = sampler)
+            monitor.setPerformanceTelemetry(c)
+            nanos += 2_000_000_000L
+            cpu[1L] = cpu.getValue(1L) + 500_000_000L
+            cpu[2L] = cpu.getValue(2L) + 250_000_000L
+            cpu[3L] = cpu.getValue(3L) + 50_000_000L
+            monitor.recordSessionHealth(windowCount = 1, tabCount = 2)
+            val props = payload(c.previewNextPayload()).props()
+            assertEquals(JsonPrimitive(37.5), props["process_cpu_pct"])
+            assertEquals(JsonPrimitive(25.0), props["ui_thread_cpu_pct"])
+            assertEquals(JsonPrimitive(12.5), props["gc_thread_cpu_pct"])
+            assertEquals(JsonPrimitive(2.5), props["network_thread_cpu_pct"])
+        }
+
+    @Test
+    fun `revoking performance metrics stops CPU reads while the monitor still holds the client`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "9.9.9")
+            var sourceCalls = 0
+            var cpuReads = 0
+            var processReads = 0
+            val cpu = mutableMapOf(1L to 100_000_000L)
+            val source = FakeThreadCpuSource(longArrayOf(1), cpu, mapOf(1L to "AWT-EventQueue-0")) { cpuReads++ }
+            var nanos = 1_000_000_000L
+            val monitor =
+                PerformanceMonitor(
+                    processCpuReader = { 37.5.also { processReads++ } },
+                    threadGroupCpu = ThreadGroupCpu({ source.also { sourceCalls++ } }, now = { nanos }),
+                )
+            monitor.setPerformanceTelemetry(c)
+            val primed = Triple(sourceCalls, cpuReads, processReads)
+            assertTrue(cpuReads > 0, "attaching the client should prime the CPU baseline")
+
+            // Opt out without detaching the client, as between the store write and the Compose observer.
+            prefs.set(TelemetryPreferences(performanceMetrics = false))
+            monitor.recordSessionHealth(windowCount = 1, tabCount = 2)
+            assertEquals(primed, Triple(sourceCalls, cpuReads, processReads), "CPU was read after revoking the preference")
+            assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+
+            // Re-enabling records fresh intervals without reporting CPU used while opted out.
+            prefs.set(TelemetryPreferences(performanceMetrics = true))
+            monitor.recordSessionHealth(windowCount = 1, tabCount = 2) // primes again after invalidation
+            nanos += 2_000_000_000L
+            cpu[1L] = cpu.getValue(1L) + 500_000_000L
+            monitor.recordSessionHealth(windowCount = 1, tabCount = 2)
+            val last = payload(c.previewNextPayload()).events().last().let { it.getValue("properties").jsonObject }
+            assertEquals(JsonPrimitive(37.5), last["process_cpu_pct"])
+            assertEquals(JsonPrimitive(25.0), last["ui_thread_cpu_pct"])
+        }
+
+    @Test
     fun `events are anonymous scrubbed and preference gated`() =
         withDir { dir ->
             val off = client(dir)

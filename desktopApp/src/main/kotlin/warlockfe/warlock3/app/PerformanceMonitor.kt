@@ -116,6 +116,9 @@ internal class PerformanceMonitor(
     private val afterCsvSample: () -> Unit = {},
     private val telemetry: TelemetrySink = TelemetrySink.Off,
     private val groupMirror: () -> GroupMirrorReport? = { null },
+    // Injectable so tests can supply deterministic CPU readings without real collectors.
+    private val processCpuReader: () -> Double? = ::readProcessCpuPct,
+    private val threadGroupCpu: ThreadGroupCpu = ThreadGroupCpu(),
 ) {
     private val lock = Any()
     private val frames = ArrayDeque<Long>()
@@ -169,7 +172,17 @@ internal class PerformanceMonitor(
 
     internal fun setPerformanceTelemetry(client: PostHogTelemetryClient?) =
         synchronized(lock) {
-            if (client != null && performanceTelemetryClient == null) healthGcBaseline = readGcTotals()
+            if (client != null && performanceTelemetryClient == null) {
+                // The observer can still hold a client whose live opt-out has already been written;
+                // do not read thread CPU for a preference the client will refuse to record.
+                if (client.isPerformanceMetricsEnabled()) {
+                    healthGcBaseline = readGcTotals()
+                    threadGroupCpu.reset()
+                } else {
+                    healthGcBaseline = null
+                    threadGroupCpu.invalidate()
+                }
+            }
             performanceTelemetryClient = client
             val frameTiming = _state.value.enabled || client != null
             if (_state.value.frameTimingEnabled != frameTiming) _state.value = _state.value.copy(frameTimingEnabled = frameTiming)
@@ -304,13 +317,35 @@ internal class PerformanceMonitor(
         windowCount: Int,
         tabCount: Int,
     ) {
-        val heap = ManagementFactory.getMemoryMXBean().heapMemoryUsage
         synchronized(lock) {
             val client = performanceTelemetryClient ?: return
+            // The Compose observer may not yet have detached the client after an opt-out. Check the
+            // live preference before sampling CPU (or priming a baseline), and drop the old interval
+            // so re-enabling cannot report work done while opted out.
+            if (!client.isPerformanceMetricsEnabled()) {
+                healthGcBaseline = null
+                threadGroupCpu.invalidate()
+                return
+            }
+            val heap = ManagementFactory.getMemoryMXBean().heapMemoryUsage
             val state = _state.value
             val totals = readGcTotals()
             val delta = gcDelta(healthGcBaseline ?: totals, totals).also { healthGcBaseline = totals }
-            client.recordSessionHealth(state.fps, state.frameMaxMs, heap.used / MB, heap.max / MB, delta.timeMs, windowCount, tabCount)
+            val processCpu = runCatching { processCpuReader() }.getOrNull()
+            val threadCpu = threadGroupCpu.sample()
+            client.recordSessionHealth(
+                state.fps,
+                state.frameMaxMs,
+                heap.used / MB,
+                heap.max / MB,
+                delta.timeMs,
+                windowCount,
+                tabCount,
+                processCpu,
+                threadCpu?.uiPct,
+                threadCpu?.gcPct,
+                threadCpu?.networkPct,
+            )
         }
     }
 
