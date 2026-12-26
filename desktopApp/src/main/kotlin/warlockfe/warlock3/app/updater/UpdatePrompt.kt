@@ -206,6 +206,7 @@ private fun UpdateDialog(
                                 runCatching { updater.installAndRestart(file) }.onFailure {
                                     ensureActive()
                                     logger.e(it) { "Update install failed" }
+                                    downloadProgress = null
                                 }
                             } catch (e: Exception) {
                                 ensureActive()
