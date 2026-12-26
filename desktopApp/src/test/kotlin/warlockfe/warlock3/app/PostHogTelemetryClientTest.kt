@@ -33,6 +33,8 @@ import warlockfe.warlock3.compose.ui.window.WindowFrameTelemetry
 import warlockfe.warlock3.compose.ui.window.WindowFrameTiming
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Files
@@ -856,6 +858,51 @@ class PostHogTelemetryClientTest {
             assertFalse(b.eventProps(1).containsKey("private_bytes_mb"))
             assertEquals("main" to "19.0", b.eventProps(2).pr("window_kind").content to b.eventProps(2).pr("frame_p95_ms").content)
             m.setPerformanceTelemetry(null)
+        }
+
+    @Test
+    fun `cancelling a stalled footprint probe reaps its process and reader before sampling completes`() =
+        withDir { dir ->
+            val c = client(dir, TelemetryPreferences(performanceMetrics = true))
+            val probe = StalledFootprintProcess()
+            val m =
+                PerformanceMonitor(
+                    postGcLiveReader = { null },
+                    offHeapReader = { null },
+                    directBufferReader = { null },
+                    privateBytesReader = { readMacosFootprintOutput(launch = { probe })?.let(::parseMacosPrivateBytesMb) },
+                )
+            m.setPerformanceTelemetry(c)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                runBlocking {
+                    val job = scope.launch { m.recordSessionHealth(1, 2) }
+                    try {
+                        assertTrue(probe.entered.await(5, TimeUnit.SECONDS), "probe never waited on footprint")
+                        assertTrue(probe.reading.await(5, TimeUnit.SECONDS), "probe reader never started")
+                        val reader = probe.readerThread.get() ?: error("reader thread not captured")
+                        assertTrue(reader.isAlive)
+                        withTimeout(10_000) { job.cancelAndJoin() }
+                        assertTrue(probe.destroyed.get(), "probe process was not killed")
+                        assertTrue(probe.reaped.get(), "probe process exit was not awaited")
+                        assertFalse(probe.isAlive)
+                        assertFalse(reader.isAlive, "probe reader survived the cancelled sampling job")
+                    } finally {
+                        probe.destroyForcibly()
+                        try {
+                            probe.inputStream.close()
+                        } catch (_: Exception) {
+                        }
+                        try {
+                            withTimeout(5_000) { job.cancelAndJoin() }
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            } finally {
+                scope.cancel()
+                m.setPerformanceTelemetry(null)
+            }
         }
 
     private fun runGatedHealthCycle(
@@ -1697,4 +1744,65 @@ class PostHogTelemetryClientTest {
             assertEquals(JsonPrimitive(false), cleanExit(true))
             assertEquals(JsonPrimitive(true), cleanExit(false))
         }
+}
+
+private class StalledFootprintProcess : Process() {
+    private val alive = AtomicBoolean(true)
+    private val stopped = CountDownLatch(1)
+    private val closed = CountDownLatch(1)
+    val entered = CountDownLatch(1)
+    val reading = CountDownLatch(1)
+    val destroyed = AtomicBoolean(false)
+    val reaped = AtomicBoolean(false)
+    val readerThread = AtomicReference<Thread?>()
+    private val stdout =
+        object : InputStream() {
+            override fun read(): Int {
+                readerThread.compareAndSet(null, Thread.currentThread())
+                reading.countDown()
+                closed.await()
+                return -1
+            }
+
+            override fun close() {
+                closed.countDown()
+            }
+        }
+
+    override fun getInputStream(): InputStream = stdout
+
+    override fun getOutputStream(): OutputStream = OutputStream.nullOutputStream()
+
+    override fun getErrorStream(): InputStream = InputStream.nullInputStream()
+
+    override fun waitFor(): Int {
+        entered.countDown()
+        stopped.await()
+        return 137
+    }
+
+    override fun waitFor(
+        timeout: Long,
+        unit: TimeUnit,
+    ): Boolean {
+        entered.countDown()
+        val exited = stopped.await(timeout, unit)
+        if (exited && !alive.get()) reaped.set(true)
+        return exited
+    }
+
+    override fun exitValue(): Int = if (alive.get()) throw IllegalThreadStateException() else 137
+
+    override fun destroy() {
+        destroyForcibly()
+    }
+
+    override fun destroyForcibly(): Process {
+        destroyed.set(true)
+        alive.set(false)
+        stopped.countDown()
+        return this
+    }
+
+    override fun isAlive(): Boolean = alive.get()
 }

@@ -8,6 +8,7 @@ import kotlin.concurrent.thread
 
 private const val MB_BYTES = 1024.0 * 1024.0
 private const val FOOTPRINT_TIMEOUT_SECONDS = 5L
+private const val FOOTPRINT_CLEANUP_SECONDS = 2L
 private val STATUS_FIELD_SPLIT = Regex("\\s+")
 private val MACOS_FOOTPRINT = Regex("""\b(phys_footprint|Footprint):\s*([0-9]+(?:\.[0-9]+)?)\s*(B|KB|MB|GB|TB)\b""")
 
@@ -63,19 +64,57 @@ internal fun parseMacosPrivateBytesMb(output: String): Double? {
     return header
 }
 
-/** Raw `footprint -p <pid>` output, or null on timeout or a failed launch. */
-internal fun readMacosFootprintOutput(): String? =
-    runCatching {
-        val process = ProcessBuilder("/usr/bin/footprint", "-p", ProcessHandle.current().pid().toString()).redirectErrorStream(true).start()
+/** Raw `footprint -p <pid>` output, or null on timeout, interruption or a failed launch. */
+internal fun readMacosFootprintOutput(
+    launch: () -> Process = {
+        ProcessBuilder("/usr/bin/footprint", "-p", ProcessHandle.current().pid().toString()).redirectErrorStream(true).start()
+    },
+): String? {
+    val process = runCatching { launch() }.getOrNull() ?: return null
+    val read = FutureTask { process.inputStream.bufferedReader().use { it.readText() } }
+    val reader = thread(isDaemon = true, name = "macos-footprint-reader") { read.run() }
+    return try {
+        if (!process.waitFor(FOOTPRINT_TIMEOUT_SECONDS, TimeUnit.SECONDS)) return null
+        read.get(FOOTPRINT_TIMEOUT_SECONDS, TimeUnit.SECONDS).takeIf { process.exitValue() == 0 }
+    } catch (_: InterruptedException) {
+        null
+    } catch (_: Exception) {
+        null
+    } finally {
+        cleanupFootprint(process, reader)
+    }
+}
+
+/** Kills the probe, closes its pipes and awaits both the process and its reader before returning. */
+private fun cleanupFootprint(
+    process: Process,
+    reader: Thread,
+) {
+    process.destroyForcibly()
+    awaitCleanup { remainingNs -> process.waitFor(remainingNs, TimeUnit.NANOSECONDS) }
+    for (stream in listOf(process.inputStream, process.outputStream, process.errorStream)) {
         try {
-            val read = FutureTask { process.inputStream.bufferedReader().use { it.readText() } }
-            thread(isDaemon = true, name = "macos-footprint-reader") { read.run() }
-            if (!process.waitFor(FOOTPRINT_TIMEOUT_SECONDS, TimeUnit.SECONDS)) return@runCatching null
-            read.get(FOOTPRINT_TIMEOUT_SECONDS, TimeUnit.SECONDS).takeIf { process.exitValue() == 0 }
-        } finally {
-            process.destroyForcibly()
+            stream.close()
+        } catch (_: Exception) {
         }
-    }.getOrNull()
+    }
+    awaitCleanup { remainingNs -> reader.join(TimeUnit.NANOSECONDS.toMillis(remainingNs).coerceAtLeast(1)) }
+}
+
+/** Runs a blocking cleanup wait, retrying with the remaining budget if cancellation interrupts it. */
+private inline fun awaitCleanup(await: (Long) -> Unit) {
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(FOOTPRINT_CLEANUP_SECONDS)
+    while (true) {
+        val remainingNs = deadline - System.nanoTime()
+        if (remainingNs <= 0) return
+        try {
+            await(remainingNs)
+            return
+        } catch (_: InterruptedException) {
+            // Cancellation interrupts the probe; cleanup must still finish before the probe returns.
+        }
+    }
+}
 
 /**
  * Process private memory in MB: Windows private commit, Linux anonymous RSS/data, macOS phys_footprint;

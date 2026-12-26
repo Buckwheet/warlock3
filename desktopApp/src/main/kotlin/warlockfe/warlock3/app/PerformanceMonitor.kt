@@ -5,6 +5,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.ui.window.InteractionSample
@@ -89,6 +90,9 @@ internal fun gcDelta(
 ): GcTotals = GcTotals((current.count - previous.count).coerceAtLeast(0), (current.timeMs - previous.timeMs).coerceAtLeast(0))
 
 internal fun formatDecimal(value: Double): String = ((value * 10).roundToLong() / 10.0).toString()
+
+/** Runs a blocking reader interruptibly so cancelling the sampling effect stops waits and probes promptly. */
+private suspend fun <T> sampleOffThread(reader: () -> T?): T? = runInterruptible { runCatching { reader() }.getOrNull() }
 
 private fun summarizeInteraction(
     name: String,
@@ -352,10 +356,10 @@ internal class PerformanceMonitor(
         val (postGcLiveMb, offHeapMb, directBufferMb, privateBytesMb) =
             withContext(memoryDispatcher) {
                 listOf(
-                    runCatching { postGcLiveReader() }.getOrNull(),
-                    runCatching { offHeapReader() }.getOrNull(),
-                    runCatching { directBufferReader() }.getOrNull(),
-                    runCatching { privateBytesReader() }.getOrNull(),
+                    sampleOffThread(postGcLiveReader),
+                    sampleOffThread(offHeapReader),
+                    sampleOffThread(directBufferReader),
+                    sampleOffThread(privateBytesReader),
                 )
             }
         val currentStoreRevision = client.performanceConsentRevision()
