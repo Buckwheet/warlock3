@@ -29,6 +29,7 @@ internal fun openDesktopAppContainer(
     appDirs: AppDirs,
     crashReporting: CrashReporting,
     logger: Logger,
+    onProxyHandoff: ((durationMs: Double, retryCount: Int, success: Boolean) -> Unit)? = null,
 ): AppContainer {
     val configDir = appDirs.getUserConfigDir()
     File(configDir).mkdirs()
@@ -56,6 +57,7 @@ internal fun openDesktopAppContainer(
                     lichVmLogFileHandler = LichVmLogFileWriter(),
                     warlockProxyFactory = { JavaProxy(it) },
                     crashReporting = crashReporting,
+                    onProxyHandoff = onProxyHandoff,
                 ),
             databaseDirectory = databaseDirectory,
             databaseBuilder = ::getPrefsDatabaseBuilder,

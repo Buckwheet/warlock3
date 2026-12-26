@@ -218,6 +218,115 @@ class GameConnectionTest {
         }
 
     @Test
+    fun aProxyHandoffThatStartsTheGameIsReportedOnce() =
+        runBlocking {
+            val handoffs = CopyOnWriteArrayList<Triple<Double, Int, Boolean>>()
+            val appContainer =
+                testAppContainer(dir, Dispatchers.IO) { durationMs, retryCount, success ->
+                    handoffs += Triple(durationMs, retryCount, success)
+                }
+            ServerSocket(0).use { server ->
+                val settings =
+                    ConnectionProxySettings(
+                        enabled = true,
+                        launchCommand = null,
+                        host = "127.0.0.1",
+                        port = server.localPort.toString(),
+                    )
+                val result =
+                    appContainer.connectToGameUseCase(
+                        SimuGameCredentials(host = "game.example", port = 1, key = "KEY"),
+                        settings,
+                        RecordingStarter(),
+                    )
+                assertEquals(GameConnectResult.Started, result)
+            }
+            val handoff = handoffs.single()
+            assertTrue(handoff.first >= 0.0, "duration was ${handoff.first}")
+            assertEquals(0, handoff.second)
+            assertEquals(true, handoff.third)
+        }
+
+    @Test
+    fun aProxyHandoffThatFailsIsReportedAsFailed() =
+        runBlocking {
+            val handoffs = CopyOnWriteArrayList<Triple<Double, Int, Boolean>>()
+            val appContainer =
+                testAppContainer(dir, Dispatchers.IO) { durationMs, retryCount, success ->
+                    handoffs += Triple(durationMs, retryCount, success)
+                }
+            val closedPort = ServerSocket(0).use { it.localPort }
+            val settings =
+                ConnectionProxySettings(
+                    enabled = true,
+                    launchCommand = null,
+                    host = "127.0.0.1",
+                    port = closedPort.toString(),
+                )
+            val result =
+                appContainer.connectToGameUseCase(
+                    SimuGameCredentials(host = "game.example", port = 1, key = "KEY"),
+                    settings,
+                    RecordingStarter(),
+                )
+            assertIs<GameConnectResult.Failure>(result)
+            val handoff = handoffs.single()
+            assertTrue(handoff.first >= 0.0, "duration was ${handoff.first}")
+            assertEquals(0, handoff.second)
+            assertEquals(false, handoff.third)
+        }
+
+    @Test
+    fun aProxyHandoffThatRetriesCountsItsRetries() =
+        runBlocking {
+            val handoffs = CopyOnWriteArrayList<Triple<Double, Int, Boolean>>()
+            val proxyFactory = FakeProxyFactory()
+            val appContainer =
+                testAppContainer(dir, Dispatchers.IO, proxyFactory) { durationMs, retryCount, success ->
+                    handoffs += Triple(durationMs, retryCount, success)
+                }
+            val port = ServerSocket(0).use { it.localPort }
+            val server =
+                async(Dispatchers.IO) {
+                    delay(300)
+                    ServerSocket(port)
+                }
+            try {
+                val result =
+                    appContainer.connectToGameUseCase(
+                        SimuGameCredentials(host = "game.example", port = 1, key = "KEY"),
+                        proxyTo(port),
+                        RecordingStarter(),
+                    )
+                assertEquals(GameConnectResult.Started, result)
+            } finally {
+                server.await().close()
+            }
+            val handoff = handoffs.single()
+            assertTrue(handoff.second >= 1, "expected retries, got ${handoff.second}")
+            assertEquals(true, handoff.third)
+        }
+
+    @Test
+    fun aDirectConnectionReportsNoProxyHandoff() =
+        runBlocking {
+            val handoffs = CopyOnWriteArrayList<Triple<Double, Int, Boolean>>()
+            val appContainer =
+                testAppContainer(dir, Dispatchers.IO) { durationMs, retryCount, success ->
+                    handoffs += Triple(durationMs, retryCount, success)
+                }
+            val closedPort = ServerSocket(0).use { it.localPort }
+            val result =
+                appContainer.connectToGameUseCase(
+                    SimuGameCredentials(host = "127.0.0.1", port = closedPort, key = "KEY"),
+                    ConnectionProxySettings.NONE,
+                    RecordingStarter(),
+                )
+            assertIs<GameConnectResult.Failure>(result)
+            assertTrue(handoffs.isEmpty())
+        }
+
+    @Test
     fun aGameThatFailsToStartIsNotADialFailureAndIsNotRetried() =
         runBlocking {
             val proxyFactory = FakeProxyFactory()

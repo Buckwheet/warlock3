@@ -66,14 +66,18 @@ internal fun UpdatePrompt(
     logger: Logger,
     showDialog: Boolean,
     onShowDialogChange: (Boolean) -> Unit,
+    onOutcome: (success: Boolean, errorCategory: String?) -> Unit = { _, _ -> },
 ) {
     var availableUpdate: UpdateInfo? by remember { mutableStateOf(null) }
     val currentOnShowDialogChange by rememberUpdatedState(onShowDialogChange)
+    val currentOnOutcome by rememberUpdatedState(onOutcome)
 
     if (checkOnLaunch) {
         LaunchedEffect(Unit) {
             // Only the network check runs off the main thread; the state it leads to is set here.
-            when (val result = withContext(Dispatchers.IO) { updater.checkForUpdates() }) {
+            val result = withContext(Dispatchers.IO) { updater.checkForUpdates() }
+            reportUpdaterCheckOutcome(result) { success, errorCategory -> currentOnOutcome(success, errorCategory) }
+            when (result) {
                 is UpdateResult.Available -> {
                     availableUpdate = result.info
                     if (updateSupported && !clientSettings.getIgnoreUpdates()) {
@@ -100,6 +104,7 @@ internal fun UpdatePrompt(
             clientSettings = clientSettings,
             logger = logger,
             onDismiss = { onShowDialogChange(false) },
+            onOutcome = { success, errorCategory -> currentOnOutcome(success, errorCategory) },
         )
     }
 }
@@ -112,6 +117,7 @@ private fun UpdateDialog(
     clientSettings: ClientSettingRepository,
     logger: Logger,
     onDismiss: () -> Unit,
+    onOutcome: (success: Boolean, errorCategory: String?) -> Unit,
 ) {
     var downloadProgress: Double? by remember { mutableStateOf(null) }
     var downloadedFile: File? by remember { mutableStateOf(null) }
@@ -186,10 +192,12 @@ private fun UpdateDialog(
                                     progress.file?.let { downloadedFile = it }
                                 }
                                 downloadedFile?.let { updater.installAndRestart(it) }
+                                onOutcome(true, null)
                             } catch (e: Exception) {
                                 ensureActive()
                                 logger.e(e) { "Update download failed" }
                                 downloadProgress = null
+                                onOutcome(false, updaterErrorCategory(e))
                             }
                         }
                     },

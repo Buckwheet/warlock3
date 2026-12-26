@@ -32,6 +32,7 @@ class ConnectToGameUseCase(
     private val dirs: WarlockDirs,
     private val ioDispatcher: CoroutineDispatcher,
     private val selectorManager: SelectorManager,
+    private val onProxyHandoff: ((durationMs: Double, retryCount: Int, success: Boolean) -> Unit)? = null,
 ) {
     private val logger = Logger.withTag("ConnectToGameUseCase")
 
@@ -91,6 +92,7 @@ class ConnectToGameUseCase(
             }
             val address = "${target.host}:${target.port}"
             val deadline = TimeSource.Monotonic.markNow() + 30.seconds
+            val handoffStart = TimeSource.Monotonic.markNow()
             var result: GameConnectResult? = null
             var retryAttempt = 0
             try {
@@ -144,6 +146,13 @@ class ConnectToGameUseCase(
                 // A started game's client owns the proxy, and closes it with itself. Otherwise (a
                 // failure, or the user gave up waiting) nothing else ever will.
                 if (result != GameConnectResult.Started) proxy?.close()
+                if (proxySettings.enabled) {
+                    onProxyHandoff?.invoke(
+                        handoffStart.elapsedNow().inWholeMicroseconds / 1000.0,
+                        retryAttempt,
+                        result == GameConnectResult.Started,
+                    )
+                }
             }
         }
 

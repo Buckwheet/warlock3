@@ -134,6 +134,23 @@ internal fun recordStartupSession(
     }
 }
 
+internal fun elapsedMs(
+    startNanos: Long,
+    endNanos: Long,
+): Double = (endNanos - startNanos).coerceAtLeast(0L) / 1_000_000.0
+
+/** Records `app_startup` once: [dbOpenMs] came from opening the settings, [startedNanos] from launch. */
+internal fun recordAppStartup(
+    startedNanos: Long,
+    dbOpenMs: Double,
+    recorded: AtomicBoolean,
+    client: PostHogTelemetryClient,
+    nowNanos: () -> Long = System::nanoTime,
+) {
+    if (!recorded.compareAndSet(false, true)) return
+    client.recordAppStartup(elapsedMs(startedNanos, nowNanos()), dbOpenMs)
+}
+
 @Composable
 internal fun StartupSessionEffect(
     activeRenderer: AtomicReference<String>,
@@ -209,6 +226,7 @@ private class WarlockCommand : CliktCommand() {
         cleanExit: () -> Boolean,
     ) {
         val started = TimeSource.Monotonic.markNow()
+        val startupNanos = System.nanoTime()
         Logger.setLogWriters(platformLogWriter())
         ComposeFoundationFlags.isNewContextMenuEnabled = true
 
@@ -249,6 +267,7 @@ private class WarlockCommand : CliktCommand() {
         // Updated from the first window's active Tao render context; read by every system-profile event.
         val activeRenderer = AtomicReference("unknown")
         val sessionStartRecorded = AtomicBoolean(false)
+        val appStartupRecorded = AtomicBoolean(false)
         val telemetry =
             TelemetryServices(
                 telemetryPreferences,
@@ -275,11 +294,19 @@ private class WarlockCommand : CliktCommand() {
         // Every store treats missing data as "nothing saved yet", so starting anyway would mean
         // coming up with empty settings and then saving them over settings that were only
         // unreachable, not gone.
+        val dbOpenStartNanos = System.nanoTime()
         val appContainer =
             try {
                 // Loads the config files, runs the DB->TOML migration and seeds default macros before
                 // any startup reads below (window size, release channel, auto-connect) touch them.
-                openDesktopAppContainer(appDirs, crashReporting, logger).also { container ->
+                openDesktopAppContainer(
+                    appDirs = appDirs,
+                    crashReporting = crashReporting,
+                    logger = logger,
+                    onProxyHandoff = { durationMs, retryCount, success ->
+                        telemetry.client.recordProxyHandoff(durationMs, retryCount, success)
+                    },
+                ).also { container ->
                     container.observeSkin(logger) { path ->
                         File(path).takeIf { it.exists() }?.readBytes()
                     }
@@ -287,6 +314,7 @@ private class WarlockCommand : CliktCommand() {
             } catch (e: SettingsUnreadableException) {
                 reportUnreadableSettingsAndExit(e.problem, logger)
             }
+        val dbOpenMs = elapsedMs(dbOpenStartNanos, System.nanoTime())
         cleanups += { runBlocking { appContainer.close() } }
         registerAppGauges(metricRegistry, openLoggers = { appContainer.loggingRepository.openLoggerCount })
         val clientSettings = appContainer.clientSettings
@@ -321,6 +349,7 @@ private class WarlockCommand : CliktCommand() {
             }
         val allGames by derivedStateOf { windowGroups.flatMap { it.tabs } }
         sessionCounts = { windowGroups.size to allGames.size }
+        recordAppStartup(startupNanos, dbOpenMs, appStartupRecorded, telemetry.client)
 
         val updater = buildUpdater(appVersion = appVersion, clientSettings = clientSettings)
         val updateSupported = updater.isUpdateSupported()
@@ -404,6 +433,9 @@ private class WarlockCommand : CliktCommand() {
                     logger = logger,
                     showDialog = showUpdateDialog,
                     onShowDialogChange = { showUpdateDialog = it },
+                    onOutcome = { success, errorCategory ->
+                        telemetry.client.recordUpdaterOutcome(success, errorCategory)
+                    },
                 )
 
                 // App-wide, and rendered once out here rather than per game window: the failure is

@@ -123,9 +123,11 @@ private val UPDATER_ERROR_CATEGORIES =
         "install_failed",
         "verification_failed",
         "network",
+        "http",
         "timeout",
         "cancelled",
         "io",
+        "other",
         "unsupported",
     )
 private val DESKTOP_RENDERERS = setOf("metal", "opengl", "direct3d", "vulkan", "software", "angle")
