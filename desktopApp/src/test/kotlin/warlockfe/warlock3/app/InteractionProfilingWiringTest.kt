@@ -1,14 +1,21 @@
 package warlockfe.warlock3.app
 
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.runComposeUiTest
+import dev.nucleusframework.window.DecoratedWindowScope
+import dev.nucleusframework.window.DecoratedWindowState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.ui.window.InteractionSample
+import warlockfe.warlock3.core.client.PanelObject
+import warlockfe.warlock3.core.client.Percentage
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -90,22 +97,46 @@ class InteractionProfilingWiringTest {
     }
 
     @Test
-    fun `group hud window records initial and recomposed member extraction`() =
+    fun `group hud window records panel recomposition without recomposing chrome`() {
+        assertEquals(1, runGroupHudPanelEmission(inlineBody = false), "window content must not recompose for member flow ticks")
+        assertEquals(2, runGroupHudPanelEmission(inlineBody = true), "window content probe must trip when body is inlined")
+    }
+
+    private fun runGroupHudPanelEmission(inlineBody: Boolean): Int {
+        var windowContentCompositions = 0
         runComposeUiTest {
             val first = GameState()
             val second = GameState()
             val firstSource = FakePanelSource("A")
             val group = groupOf(first, second, GameState(), sources = mutableMapOf(first to firstSource, second to FakePanelSource("B")))
             val samples = mutableListOf<InteractionSample>()
+            val scope =
+                object : DecoratedWindowScope {
+                    override val state = DecoratedWindowState.of()
+                }
             InteractionProfiling.enabled = true
             InteractionProfiling.onInteraction = { samples += it }
             try {
-                setContent { GroupHudWindow(group, ColorPainter(Color.Transparent), onCloseRequest = {}, windowHost = { it() }) }
+                setContent {
+                    GroupHudWindow(
+                        group = group,
+                        appIcon = ColorPainter(Color.Transparent),
+                        onCloseRequest = {},
+                        windowHost = { content -> scope.content() },
+                        // Stands in for WarlockTitleBar, whose Tao window the test has no native chrome for.
+                        titleBarContent = { BasicText("Group HUD") },
+                        onWindowContentCompose = { windowContentCompositions++ },
+                        inlineBody = inlineBody,
+                    )
+                }
                 waitForIdle()
+                assertEquals(1, windowContentCompositions)
                 assertEquals("group_hud_recompose" to 2, samples.single().let { it.name to it.itemCount })
                 assertTrue(samples.single().durationMs >= 0.0)
-                runOnIdle { firstSource.characterName.value = "Renamed" }
+                onNodeWithText("Group HUD").assertIsDisplayed()
+                runOnIdle { firstSource.panel("minivitals").value = listOf(healthPanel("45%")) }
                 waitForIdle()
+                onNodeWithText("45%").assertIsDisplayed()
                 assertTrue(samples.size > 1)
                 assertEquals("group_hud_recompose" to 2, samples.last().let { it.name to it.itemCount })
             } finally {
@@ -117,4 +148,9 @@ class InteractionProfilingWiringTest {
                 }
             }
         }
+        return windowContentCompositions
+    }
+
+    private fun healthPanel(text: String) =
+        PanelObject.ProgressBar("health", null, null, null, null, null, null, null, null, Percentage(45), text)
 }
