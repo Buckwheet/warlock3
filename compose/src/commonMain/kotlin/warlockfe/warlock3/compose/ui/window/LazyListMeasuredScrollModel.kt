@@ -86,9 +86,15 @@ class LazyListMeasuredScrollModel(
         val root: Node?,
         val sum: Long,
         val pos: Int,
-        val mapSize: Int,
+        val heights: Map<Long, Int>,
     ) {
         val averageHeight: Double get() = if (pos == 0) 0.0 else sum.toDouble() / pos
+
+        fun heightOf(index: Int): Double {
+            if (!layout.rendered[index]) return 0.0
+            val key = layout.keys[index]
+            return if (key == NO_KEY) averageHeight else heights[key]?.toDouble() ?: averageHeight
+        }
     }
 
     private val layout =
@@ -107,28 +113,40 @@ class LazyListMeasuredScrollModel(
 
     private val geometry =
         derivedStateOf {
-            val current = layout.value
-            val mapSize = measuredHeights.size
-            val synced = committed.value
-            InteractionProfiling.measure("prefix_sum_rebuild", itemCount = current.count) {
-                if (synced != null && synced.layout === current && synced.mapSize == mapSize) synced else computeGeometry(current)
-            }
+            val itemCount = itemCount()
+            var rebuilt = false
+            InteractionProfiling.measure(
+                name = "prefix_sum_rebuild",
+                itemCount = itemCount,
+                block = {
+                    val current = layout.value
+                    val heights = measuredHeights.toMap()
+                    val synced = committed.value
+                    if (synced != null && synced.layout === current && synced.heights === heights) {
+                        synced
+                    } else {
+                        rebuilt = true
+                        computeGeometry(current, heights)
+                    }
+                },
+                report = { _: Geometry -> rebuilt },
+            )
         }
 
-    private fun baseGeometry(): Geometry =
-        committed.value?.takeIf { it.layout === layout.value && it.mapSize == measuredHeights.size } ?: geometry.value
-
-    private fun computeGeometry(layout: Layout): Geometry {
+    private fun computeGeometry(
+        layout: Layout,
+        heights: Map<Long, Int>,
+    ): Geometry {
         var sum = 0L
         var pos = 0
-        for (h in measuredHeights.values) if (h > 0) sum += h.also { pos++ }
+        for (h in heights.values) if (h > 0) sum += h.also { pos++ }
 
         fun build(
             lo: Int,
             hi: Int,
         ): Node {
             if (hi - lo == 1) {
-                val h = if (layout.rendered[lo] && layout.keys[lo] != NO_KEY) measuredHeights[layout.keys[lo]] else null
+                val h = if (layout.rendered[lo] && layout.keys[lo] != NO_KEY) heights[layout.keys[lo]] else null
                 return Node(h?.toLong() ?: 0L, if (layout.rendered[lo] && h == null) 1 else 0)
             }
             val mid = (lo + hi) ushr 1
@@ -137,7 +155,7 @@ class LazyListMeasuredScrollModel(
             return Node(l.m + r.m, l.f + r.f, l, r)
         }
         geometryRebuilds++
-        return Geometry(layout, if (layout.count > 0) build(0, layout.count) else null, sum, pos, measuredHeights.size)
+        return Geometry(layout, if (layout.count > 0) build(0, layout.count) else null, sum, pos, heights)
     }
 
     /** Records [height] for [serialNumber] with an O(log N) tree update instead of a rebuild. */
@@ -148,17 +166,20 @@ class LazyListMeasuredScrollModel(
         if (height <= 0) return
         val prev = measuredHeights[serialNumber]
         if (prev == height) return
-        val base = baseGeometry()
+        val base = geometry.value
         measuredHeights[serialNumber] = height
-        committed.value = base.withHeight(serialNumber, prev, height)
+        committed.value = base.withHeight(serialNumber, prev, height, measuredHeights.toMap())
     }
 
     /** Drops cached heights for lines that have left the buffer. */
     fun removeHeightsBefore(oldestSerial: Long) {
         val keys = measuredHeights.keys.filter { it < oldestSerial }
         if (keys.isEmpty()) return
-        var current = baseGeometry()
-        for (key in keys) current = current.withHeight(key, measuredHeights.remove(key) ?: continue, null)
+        var current = geometry.value
+        for (key in keys) {
+            val removed = measuredHeights.remove(key) ?: continue
+            current = current.withHeight(key, removed, null, measuredHeights.toMap())
+        }
         committed.value = current
     }
 
@@ -166,6 +187,7 @@ class LazyListMeasuredScrollModel(
         key: Long,
         oldH: Int?,
         newH: Int?,
+        heights: Map<Long, Int>,
     ): Geometry {
         val idx = layout.index[key]
         val dM = if (idx != null) (newH ?: 0).toLong() - (oldH ?: 0).toLong() else 0L
@@ -173,7 +195,7 @@ class LazyListMeasuredScrollModel(
         val nextRoot = if (idx != null && (dM != 0L || dF != 0)) root?.update(0, layout.count, idx, dM, dF) else root
         val dSum = (if (newH != null && newH > 0) newH.toLong() else 0L) - (if (oldH != null && oldH > 0) oldH.toLong() else 0L)
         val dCnt = (if (newH != null && newH > 0) 1 else 0) - (if (oldH != null && oldH > 0) 1 else 0)
-        return Geometry(layout, nextRoot, sum + dSum, pos + dCnt, measuredHeights.size)
+        return Geometry(layout, nextRoot, sum + dSum, pos + dCnt, heights)
     }
 
     /** Total height of the content, summing measured heights and estimating the rest. */
@@ -225,25 +247,41 @@ class LazyListMeasuredScrollModel(
         // differing height. Snap only for jumps larger than a viewport (track clicks, dragging across
         // the whole track), where an incremental scroll would be needlessly slow. This mirrors the
         // stock lazy-list scrollbar adapter.
-        val distance = scrollOffset - this.scrollOffset
-        if (abs(distance) <= viewportSize) {
+        val current = this.scrollOffset
+        val viewport = viewportSize
+        var distance = scrollOffset - current
+        // At the exact viewport boundary grouped tree sums can round one ulp away from the legacy
+        // left-to-right prefix sum, flipping the scrollBy/scrollToItem choice. Re-evaluate the rare
+        // boundary case against the legacy sum so the sticky-scroll decision matches.
+        val cutoff = 1e-9 * maxOf(1.0, viewport, abs(scrollOffset), abs(current))
+        if (abs(abs(distance) - viewport) <= cutoff) {
+            val legacy = legacyPrefixHeight(geometry.value, state.firstVisibleItemIndex) + state.firstVisibleItemScrollOffset
+            distance = scrollOffset - legacy
+        }
+        if (abs(distance) <= viewport) {
             state.scrollBy(distance.toFloat())
         } else {
             snapTo(scrollOffset)
         }
     }
 
+    private fun legacyPrefixHeight(
+        g: Geometry,
+        end: Int,
+    ): Double {
+        var total = 0.0
+        for (i in 0 until end.coerceIn(0, g.layout.count)) total += g.heightOf(i)
+        return total
+    }
+
     internal fun snapTarget(scrollOffset: Double): Pair<Int, Int>? {
         val g = geometry.value
         if (g.layout.count <= 0) return null
         val target = scrollOffset.coerceAtLeast(0.0)
-        val average = g.averageHeight
         var total = 0.0
         for (i in 0 until g.layout.count) {
-            if (!g.layout.rendered[i]) continue
             val before = total
-            val key = g.layout.keys[i]
-            total += if (key == NO_KEY) average else measuredHeights[key]?.toDouble() ?: average
+            total += g.heightOf(i)
             if (total > target) return i to (target - before).toInt().coerceAtLeast(0)
         }
         return null

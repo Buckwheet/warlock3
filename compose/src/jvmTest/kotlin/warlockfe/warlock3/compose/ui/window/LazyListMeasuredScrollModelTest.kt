@@ -1,12 +1,26 @@
 package warlockfe.warlock3.compose.ui.window
 
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.snapshots.SnapshotStateObserver
+import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.runBlocking
 import warlockfe.warlock3.compose.desktop.ui.window.MeasuredScrollbarAdapter
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class LazyListMeasuredScrollModelTest {
@@ -39,6 +53,10 @@ class LazyListMeasuredScrollModelTest {
         assertEquivalent(model)
         assertEquals(1, model.geometryRebuilds)
         assertEquals(11 to 25, model.snapTarget(242.0)) // fractional average lands just above 242
+        heights[100L] = 31 // same-size overwrite after recordHeight committed geometry
+        Snapshot.sendApplyNotifications()
+        assertEquivalent(model)
+        assertEquals(2, model.geometryRebuilds)
         model.recordHeight(103L, 41)
         model.recordHeight(102L, 55) // hidden row only moves the average
         model.recordHeight(105L, 31) // stale key only moves the average
@@ -47,10 +65,43 @@ class LazyListMeasuredScrollModelTest {
         heights[108L] = 22 // direct map write takes the external-resync path
         Snapshot.sendApplyNotifications()
         assertEquivalent(model)
-        assertEquals(2, model.geometryRebuilds)
+        assertEquals(3, model.geometryRebuilds)
         model.removeHeightsBefore(104L)
         Snapshot.sendApplyNotifications()
         assertEquivalent(model)
+    }
+
+    @Test
+    fun scrollToPreservesLegacySnapDecisionAtViewportBoundary() {
+        val thread = Executors.newSingleThreadExecutor()
+
+        fun <T> call(action: () -> T): T = thread.submit(Callable(action)).get()
+        val state = LazyListState(6, 0)
+        val scene = call { ImageComposeScene(124, 124, Density(1f), coroutineContext = thread.asCoroutineDispatcher()) }
+        try {
+            call {
+                scene.setContent {
+                    LazyColumn(state = state, modifier = Modifier.fillMaxSize()) {
+                        items(12) { BasicText("line $it", Modifier.fillMaxWidth().height(40.dp)) }
+                    }
+                }
+                scene.render()
+            }
+            call {
+                val heights = mutableStateMapOf(1000L to 20, 1001L to 21, 1002L to 21)
+                val model = LazyListMeasuredScrollModel(state, { 12 }, { it.toLong() }, { true }, heights)
+                assertEquals(124.0, model.viewportSize)
+                assertEquals(124.0, model.scrollOffset) // tree groups six 62/3 estimates to 124.0
+                runBlocking { model.scrollTo(0.0) }
+                scene.render()
+                assertEquals(0, state.firstVisibleItemIndex)
+                assertEquals(0, state.firstVisibleItemScrollOffset)
+                assertFalse(state.lastScrolledBackward, "legacy sequential sum exceeds the viewport and snaps")
+            }
+        } finally {
+            call { scene.close() }
+            thread.shutdown()
+        }
     }
 
     @Test
