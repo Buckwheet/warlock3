@@ -5,6 +5,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.ui.window.InteractionSample
@@ -129,6 +130,7 @@ internal class PerformanceMonitor(
     private val postGcLiveReader: () -> Double? = { null },
     private val offHeapReader: () -> Double? = { readOffHeapGapMb() },
     private val directBufferReader: () -> Double? = { readDirectBufferMb() },
+    private val privateBytesReader: () -> Double? = { readPrivateBytesMb() },
     // Off-heap memory reads /proc/self/stat on Linux; keep them off the frame callback's thread.
     private val memoryDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
@@ -348,13 +350,11 @@ internal class PerformanceMonitor(
         val scrollbackLines = runCatching { totalScrollbackLines() }.getOrNull()
         val connectedTabCount = runCatching { connectedTabs() }.getOrNull() ?: tabCount
         // Sample deep memory off the UI dispatcher and outside [lock] (Linux /proc reads can block).
-        val (postGcLiveMb, offHeapMb, directBufferMb) =
+        val (postGcLiveMb, offHeapMb, directBufferMb, privateBytesMb) =
             withContext(memoryDispatcher) {
-                Triple(
-                    runCatching { postGcLiveReader() }.getOrNull(),
-                    runCatching { offHeapReader() }.getOrNull(),
-                    runCatching { directBufferReader() }.getOrNull(),
-                )
+                listOf(postGcLiveReader, offHeapReader, directBufferReader, privateBytesReader).map {
+                    runInterruptible { runCatching { it() }.getOrNull() }
+                }
             }
         val currentStoreRevision = client.performanceConsentRevision()
         val emit =
@@ -371,6 +371,7 @@ internal class PerformanceMonitor(
                 val delta = gcDelta(healthGcBaseline ?: totals, totals).also { healthGcBaseline = totals }
                 val processCpu = runCatching { processCpuReader() }.getOrNull()
                 val threadCpu = threadGroupCpu.sample()
+                val threadCount = runCatching { ManagementFactory.getThreadMXBean().threadCount }.getOrNull()
                 healthBaselineStoreRevision = currentStoreRevision
                 {
                     client.recordSessionHealth(
@@ -390,6 +391,8 @@ internal class PerformanceMonitor(
                         directBufferMb,
                         totalScrollbackLines = scrollbackLines,
                         expectedConsentRevision = startStoreRevision,
+                        threadCount = threadCount,
+                        privateBytesMb = privateBytesMb,
                     )
                     client.recordGcPauseSpike(
                         delta.timeMs,
