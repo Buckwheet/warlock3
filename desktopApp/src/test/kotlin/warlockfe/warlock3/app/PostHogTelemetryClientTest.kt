@@ -344,6 +344,78 @@ class PostHogTelemetryClientTest {
         }
 
     @Test
+    fun `scrollback depth bucket covers every boundary`() {
+        assertEquals("<1k", scrollbackDepthBucket(0))
+        assertEquals("<1k", scrollbackDepthBucket(999))
+        assertEquals("1k-5k", scrollbackDepthBucket(1000))
+        assertEquals("1k-5k", scrollbackDepthBucket(4999))
+        assertEquals("5k-20k", scrollbackDepthBucket(5000))
+        assertEquals("5k-20k", scrollbackDepthBucket(19999))
+        assertEquals("20k+", scrollbackDepthBucket(20000))
+        assertEquals("20k+", scrollbackDepthBucket(250000))
+    }
+
+    @Test
+    fun `gc pause spike emits only at threshold and serializes every field`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
+            c.recordGcPauseSpike(99L, 128L, 512L, 3, 1234)
+            assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+
+            c.recordGcPauseSpike(100L, 128L, 512L, 3, 1234)
+            c.recordGcPauseSpike(100L, 128L, 512L, 3, 20000)
+            c.recordGcPauseSpike(200L, 64L, 256L, 1, 999)
+            val batch = payload(c.previewNextPayload())
+            assertEquals(
+                listOf("1k-5k", "20k+", "<1k"),
+                listOf(0, 1, 2).map { batch.eventProps(it).pr("scrollback_depth_bucket").content },
+            )
+            val event = batch.events().first()
+            assertAnonymousBatch(batch.events())
+            val props = event.getValue("properties").jsonObject
+            assertEquals("gc_pause_spike" to "1.2.3", event.pr("event").content to props.pr("app_release").content)
+            assertEquals(JsonPrimitive(100L) to JsonPrimitive(128L), props["gc_delta_time_ms"] to props["heap_used_mb"])
+            assertEquals(JsonPrimitive(512L), props["heap_max_mb"])
+            assertEquals(JsonPrimitive(3) to JsonPrimitive(1234), props["connected_tabs"] to props["total_scrollback_lines"])
+            assertFalse(props.containsKey("os_name") || props.containsKey("renderer"))
+        }
+
+    @Test
+    fun `gc pause spike is dropped unless performance metrics is on and strips system profile when off`() =
+        withDir { dir ->
+            val offPrefs = AtomicReference(TelemetryPreferences(interactionTiming = true, systemProfile = true))
+            val off = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "off")), { offPrefs.get() }, "1.2.3")
+            off.recordGcPauseSpike(150L, 128L, 512L, 3, 1234)
+            assertEquals(emptyList(), payload(off.previewNextPayload()).events())
+            offPrefs.set(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
+            assertEquals(emptyList(), payload(off.previewNextPayload()).events())
+
+            val livePrefs = AtomicReference(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
+            val live = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "live")), { livePrefs.get() }, "1.2.3")
+            live.recordGcPauseSpike(150L, 128L, 512L, 3, 1234)
+            val profiled = payload(live.previewNextPayload()).props()
+            assertTrue(profiled.pr("os_name").content.isNotBlank() && profiled.pr("renderer").content.isNotBlank())
+            livePrefs.set(TelemetryPreferences(performanceMetrics = true, systemProfile = false))
+            val stripped = payload(live.previewNextPayload()).props()
+            assertFalse(stripped.containsKey("os_name") || stripped.containsKey("renderer"))
+            livePrefs.set(TelemetryPreferences(performanceMetrics = false, systemProfile = true))
+            assertEquals(emptyList(), payload(live.previewNextPayload()).events())
+        }
+
+    @Test
+    fun `session health includes scrollback depth bucket only when supplied`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
+            c.recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, totalScrollbackLines = 20000)
+            c.recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2)
+            val batch = payload(c.previewNextPayload())
+            assertEquals("20k+", batch.eventProps(0).pr("scrollback_depth_bucket").content)
+            assertFalse(batch.eventProps(1).containsKey("scrollback_depth_bucket"))
+        }
+
+    @Test
     fun `disabled performance telemetry performs zero CPU reads on construction or health recording`() =
         withDir { dir ->
             var sourceCalls = 0

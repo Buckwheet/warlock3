@@ -43,6 +43,16 @@ internal fun anonymizeWindowKind(rawName: String?): String =
         else -> "other"
     }
 
+internal fun scrollbackDepthBucket(totalLines: Int): String =
+    when {
+        totalLines < 1000 -> "<1k"
+        totalLines < 5000 -> "1k-5k"
+        totalLines < 20000 -> "5k-20k"
+        else -> "20k+"
+    }
+
+private const val GC_PAUSE_SPIKE_THRESHOLD_MS = 100L
+
 // Every event is anonymous and sets $geoip_disable; PostHog still sees the connection IP on upload
 // unless the receiving project enables Settings -> Project -> "Discard client IP data".
 
@@ -176,8 +186,15 @@ class PostHogTelemetryClient(
         postGcLiveMb: Double? = null,
         offHeapMb: Double? = null,
         directBufferMb: Double? = null,
+        totalScrollbackLines: Int? = null,
         expectedConsentRevision: Long? = null,
-    ) = enqueueEvent("session_health", { it.performanceMetrics }, expectedConsentRevision = expectedConsentRevision) {
+    ) = enqueueEvent(
+        "session_health",
+        { it.performanceMetrics },
+        expectedConsentRevision = expectedConsentRevision,
+        trustedStringProperties =
+            totalScrollbackLines?.let { mapOf("scrollback_depth_bucket" to scrollbackDepthBucket(it)) }.orEmpty(),
+    ) {
         put("fps", fps.toTelemetryJson())
         put("frame_max_ms", frameMaxMs.toTelemetryJson())
         put("heap_used_mb", heapUsedMb)
@@ -192,6 +209,27 @@ class PostHogTelemetryClient(
         putFinite("post_gc_live_mb", postGcLiveMb)
         putFinite("off_heap_mb", offHeapMb)
         putFinite("direct_buffer_mb", directBufferMb)
+    }
+
+    fun recordGcPauseSpike(
+        gcDeltaTimeMs: Long,
+        heapUsedMb: Long,
+        heapMaxMb: Long,
+        connectedTabs: Int,
+        totalScrollbackLines: Int,
+    ) {
+        if (gcDeltaTimeMs < GC_PAUSE_SPIKE_THRESHOLD_MS) return
+        enqueueEvent(
+            "gc_pause_spike",
+            { it.performanceMetrics },
+            trustedStringProperties = mapOf("scrollback_depth_bucket" to scrollbackDepthBucket(totalScrollbackLines)),
+        ) {
+            put("gc_delta_time_ms", gcDeltaTimeMs)
+            put("heap_used_mb", heapUsedMb)
+            put("heap_max_mb", heapMaxMb)
+            put("connected_tabs", connectedTabs)
+            put("total_scrollback_lines", totalScrollbackLines)
+        }
     }
 
     fun recordWindowFrameMetrics(
@@ -256,12 +294,13 @@ class PostHogTelemetryClient(
         enabled: (TelemetryPreferences) -> Boolean,
         includeSystemProfile: Boolean = true,
         expectedConsentRevision: Long? = null,
+        trustedStringProperties: Map<String, String> = emptyMap(),
         build: JsonObjectBuilder.() -> Unit,
     ) {
         fun consentOk(): TelemetryPreferences? =
             preferences().takeIf { enabled(it) && (expectedConsentRevision == null || preferenceRevision() == expectedConsentRevision) }
         val prefs = synchronized(preferenceLock) { consentOk() } ?: return
-        val properties =
+        val sanitized =
             buildJsonObject {
                 put("\$process_person_profile", false)
                 put("app_release", safeAppRelease(appRelease))
@@ -271,6 +310,13 @@ class PostHogTelemetryClient(
                     put("renderer", normalizeRenderer(renderer()))
                 }
             }.withSafeStrings() as JsonObject
+        // Internal literals such as scrollback buckets contain characters safeName strips.
+        val properties =
+            if (trustedStringProperties.isEmpty()) {
+                sanitized
+            } else {
+                JsonObject(sanitized + trustedStringProperties.mapValues { JsonPrimitive(it.value) })
+            }
         enqueue(eventName, properties) { consentOk() != null }
     }
 
@@ -312,7 +358,7 @@ class PostHogTelemetryClient(
                     if (!prefs.interactionTiming) return@mapNotNull null
                 }
 
-                "ui_stall", "session_health", "connection_outcome", "window_frame_metrics" -> {
+                "ui_stall", "session_health", "connection_outcome", "window_frame_metrics", "gc_pause_spike" -> {
                     if (!prefs.performanceMetrics) return@mapNotNull null
                 }
 
