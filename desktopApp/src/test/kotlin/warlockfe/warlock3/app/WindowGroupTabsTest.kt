@@ -79,6 +79,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -119,6 +120,7 @@ import warlockfe.warlock3.compose.ui.sge.SgeViewModel
 import warlockfe.warlock3.compose.ui.sge.SgeViewState
 import warlockfe.warlock3.compose.ui.window.ComposePanelState
 import warlockfe.warlock3.compose.ui.window.PanelWindowData
+import warlockfe.warlock3.compose.ui.window.StreamWindowData
 import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.core.client.ClientEvent
 import warlockfe.warlock3.core.client.ClientOpenWindowEvent
@@ -139,6 +141,7 @@ import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.sge.SimuGameCredentials
 import warlockfe.warlock3.core.sge.StoredConnection
 import warlockfe.warlock3.core.text.StyleDefinition
+import warlockfe.warlock3.core.text.StyledString
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.util.WarlockDirs
 import warlockfe.warlock3.core.webui.LichWebUiClient
@@ -2097,7 +2100,7 @@ class WindowGroupTabsTest {
         }
 
     @Test
-    fun `a live connection is not reported lost`() =
+    fun `a live connection is not reported lost and keeps its hidden scrollback`() =
         runComposeUiTest {
             Dispatchers.setMain(Edt)
             withGameApp("warlock-group-single") { container ->
@@ -2107,6 +2110,16 @@ class WindowGroupTabsTest {
                 runBlocking { container.gameViewModelFactory.start(GameConnection(client, registry, "key", null), tab) }
                 val model = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
                 assertFalse(model.connectionLost)
+                val stream = assertIs<StreamWindowData>(model.mainWindowUiState.value.data).stream
+                runBlocking {
+                    stream.appendLine(StyledString("one"), ignoreWhenBlank = false, showWhenClosed = null)
+                    withTimeout(5_000) { stream.lines.first { it.isNotEmpty() } }
+                    stream.setNameFilter(true)
+                    withTimeout(5_000) { stream.lines.first { it.isEmpty() } }
+                }
+                assertEquals(listOf(1, 1), listOf(connectedTabCount(listOf(tab)), totalScrollbackLines(listOf(tab)) ?: -1))
+                client.lost.value = true
+                assertEquals(listOf(0, 1), listOf(connectedTabCount(listOf(tab)), totalScrollbackLines(listOf(tab)) ?: -1))
             }
         }
 

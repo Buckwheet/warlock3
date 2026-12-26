@@ -60,6 +60,9 @@ class StreamProfilingTest {
         StreamProfiling.enabled = false
         StreamProfiling.onReport = null
         StreamProfiling.onStall = null
+        StreamDiagnostics.enabled = false
+        StreamDiagnostics.onStreamParseSpike = null
+        StreamDiagnostics.onStreamQueueBacklog = null
     }
 
     @Test
@@ -1311,6 +1314,59 @@ class StreamProfilingTest {
                 assertEquals(1, closesWindow.flushCount, "the surviving summary lost its window's flush")
             } finally {
                 release.complete(Unit)
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `stream diagnostics hooks enforce thresholds and report one backlog peak per overload`() =
+        runBlocking {
+            val spikes = mutableListOf<Triple<Double, Int, Int>>()
+            val calls = mutableListOf<Int>()
+            StreamDiagnostics.onStreamParseSpike = { d, h, a -> spikes += Triple(d, h, a) }
+            StreamDiagnostics.onStreamQueueBacklog = { calls += it }
+            StreamDiagnostics.recordParseSpike(25.0, 1, 2)
+            StreamDiagnostics.recordQueueBacklog(101)
+            assertTrue(spikes.isEmpty() && calls.isEmpty())
+            StreamDiagnostics.enabled = true
+            StreamDiagnostics.recordParseSpike(24.99, 1, 1)
+            StreamDiagnostics.recordQueueBacklog(100)
+            assertTrue(spikes.isEmpty() && calls.isEmpty())
+            StreamDiagnostics.recordParseSpike(25.0, 2, 3)
+            assertEquals(listOf(Triple(25.0, 2, 3)), spikes)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val queue = StreamWorkQueue(scope)
+            try {
+                suspend fun overload(count: Int) {
+                    val begun = CompletableDeferred<Unit>()
+                    val release = CompletableDeferred<Unit>()
+                    val done = CompletableDeferred<Unit>()
+                    val gate = count > 260
+                    queue.submit("blocker") {
+                        begun.complete(Unit)
+                        release.await()
+                    }
+                    begun.await()
+                    repeat(count) { i ->
+                        if (gate && i == 260) {
+                            queue.submit("late") {
+                                repeat(100) { queue.submit("extra$it") {} }
+                                queue.submit("done") { done.complete(Unit) }
+                            }
+                        } else if (!gate && i == count - 1) {
+                            queue.submit("done") { done.complete(Unit) }
+                        } else {
+                            queue.submit("op$i") {}
+                        }
+                    }
+                    release.complete(Unit)
+                    withTimeout(5_000) { done.await() }
+                    withTimeout(5_000) { queue.awaitFlushed() }
+                }
+                overload(400)
+                overload(105)
+                assertEquals(listOf(400, 105), calls)
+            } finally {
                 scope.cancel()
             }
         }

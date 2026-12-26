@@ -83,6 +83,8 @@ import warlockfe.warlock3.compose.observeSkin
 import warlockfe.warlock3.compose.shim.WarlockAlertDialog
 import warlockfe.warlock3.compose.shim.WarlockButton
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
+import warlockfe.warlock3.compose.ui.window.StreamDiagnostics
+import warlockfe.warlock3.compose.ui.window.StreamWindowData
 import warlockfe.warlock3.compose.util.LocalSkin
 import warlockfe.warlock3.compose.util.SentryCrashReporter
 import warlockfe.warlock3.compose.util.configureWarlockImageLoader
@@ -143,6 +145,19 @@ internal fun recordAppStartup(
 ) {
     if (recorded.compareAndSet(false, true)) client.recordAppStartup((nowNanos() - startedNanos).coerceAtLeast(0L) / 1_000_000.0, dbOpenMs)
 }
+
+internal fun totalScrollbackLines(tabs: List<GameState>): Int? =
+    runCatching {
+        tabs.sumOf { tab ->
+            val vm = (tab.screen as? GameScreen.ConnectedGameState)?.viewModel ?: return@sumOf 0
+            (vm.windowUiStates.value + vm.mainWindowUiState.value).sumOf {
+                (it.data as? StreamWindowData)?.stream?.retainedLineCount ?: 0
+            }
+        }
+    }.getOrNull()
+
+internal fun connectedTabCount(tabs: List<GameState>): Int =
+    tabs.count { !((it.screen as? GameScreen.ConnectedGameState)?.viewModel?.connectionLost ?: true) }
 
 @Composable
 internal fun StartupSessionEffect(
@@ -239,6 +254,7 @@ private class WarlockCommand(
         val groupMirror = GroupMirrorGauges(metricRegistry)
         groupMirror.attachHooks(cleanups)
         A11yGauges(metricRegistry)
+        var perfEnvironment: () -> Pair<Int?, Int?> = { null to null }
         val performanceMonitor =
             PerformanceMonitor(
                 initialEnabled = profile,
@@ -250,6 +266,8 @@ private class WarlockCommand(
                         selectionStats = ::liveSelectionStats,
                     ),
                 groupMirror = groupMirror::report,
+                totalScrollbackLines = { perfEnvironment().first },
+                connectedTabs = { perfEnvironment().second },
                 postGcLiveReader = postGcLive::latestMb,
             )
         registerPerformanceMonitor(performanceMonitor, cleanups)
@@ -340,6 +358,7 @@ private class WarlockCommand(
             }
         val allGames by derivedStateOf { windowGroups.flatMap { it.tabs } }
         sessionCounts = { windowGroups.size to allGames.size }
+        perfEnvironment = { totalScrollbackLines(allGames) to connectedTabCount(allGames) }
 
         val updater = buildUpdater(appVersion = appVersion, clientSettings = clientSettings)
         val updateSupported = updater.isUpdateSupported()
@@ -378,7 +397,7 @@ private class WarlockCommand(
                         )
                         groupMirror.update(windowGroups.map { it.mirrorStat() })
                         val tabs = tabsSnapshot.size
-                        val connected = tabsSnapshot.count { it.screen is GameScreen.ConnectedGameState }
+                        val connected = connectedTabCount(tabsSnapshot)
                         val probeStart = uiLag.started()
                         launch { uiLag.ranOnUi(probeStart) }
                         // Sample and append under the CSV lock so rows stay in sampling order.
@@ -867,9 +886,13 @@ internal fun applyTelemetryPreferences(
     client: PostHogTelemetryClient,
     monitor: PerformanceMonitor? = null,
 ) {
+    val performance = preferences.performanceMetrics
+    StreamDiagnostics.enabled = performance
+    StreamDiagnostics.onStreamParseSpike = if (performance) client::recordStreamParseSpike else null
+    StreamDiagnostics.onStreamQueueBacklog = if (performance) client::recordStreamQueueBacklog else null
     if (monitor != null) {
         monitor.setTelemetryInteraction(client.takeIf { preferences.interactionTiming })
-        monitor.setPerformanceTelemetry(client.takeIf { preferences.performanceMetrics })
+        monitor.setPerformanceTelemetry(client.takeIf { performance })
     } else {
         InteractionProfiling.enabled = preferences.interactionTiming
         InteractionProfiling.onInteraction =

@@ -16,6 +16,7 @@ import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.concurrent.atomics.decrementAndFetch
 import kotlin.concurrent.atomics.incrementAndFetch
+import kotlin.concurrent.atomics.update
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.ExperimentalTime
@@ -54,10 +55,14 @@ class StreamWorkQueue(
             onBufferOverflow = BufferOverflow.SUSPEND,
         )
 
-    // Submitted-but-not-yet-started op count, maintained only while profiling is enabled (it feeds the
+    // Submitted-but-not-yet-started op count, maintained while profiling or backlog telemetry is enabled (it feeds the
     // queue-depth metric). It is an upper bound during backpressure: a producer increments before its
     // channel.send() may suspend, so a blocked producer is counted before its op is actually enqueued.
     private val pending = AtomicInt(0)
+
+    // Highest pending depth since the last report, and the last peak reported for this overload.
+    private val backlogPeak = AtomicInt(0)
+    private var lastReportedBacklog = 0
 
     // Streams that produced output during the current drain batch and barriers waiting for it to be
     // published. Both are only touched from the single consumer coroutine, so need no synchronization.
@@ -139,11 +144,13 @@ class StreamWorkQueue(
                         runOp(next)
                         if (++sinceFlush >= MAX_OPS_BETWEEN_FLUSHES) {
                             flushAll()
+                            reportQueueBacklog()
                             sinceFlush = 0
                         }
                     }
                     // Channel drained: publish the coalesced output, then release anyone awaiting it.
                     flushAll()
+                    reportQueueBacklog()
                     completeBarriers()
                 }
             }
@@ -206,24 +213,45 @@ class StreamWorkQueue(
         }
     }
 
+    private fun noteQueueDepth(depth: Int) {
+        backlogPeak.update { maxOf(it, depth) }
+    }
+
+    // Reports each new overload peak once; reset only after the drained overload's final sample.
+    private fun reportQueueBacklog() {
+        val peak = backlogPeak.exchange(0)
+        val active = StreamDiagnostics.enabled && StreamDiagnostics.onStreamQueueBacklog != null
+        if (active && peak > StreamDiagnostics.QUEUE_BACKLOG_THRESHOLD && peak > lastReportedBacklog) {
+            lastReportedBacklog = peak
+            StreamDiagnostics.recordQueueBacklog(peak)
+        }
+        if (!active || pending.load() == 0) lastReportedBacklog = 0
+    }
+
     suspend fun submit(
         label: String = "?",
         op: suspend () -> Unit,
     ) {
         // The switch and this op's run are read together, so it cannot publish into a later run.
         val session = StreamProfiling.currentSession()
-        // Default path (profiling disabled): enqueue the op directly. No clock read, no atomic, and no
-        // wrapper allocation, so the work queue adds nothing measurable to the per-op hot path.
-        if (!session.enabled) {
+        val watchBacklog = StreamDiagnostics.enabled && StreamDiagnostics.onStreamQueueBacklog != null
+        // Default path (profiling and backlog off): enqueue directly, adding no clock read, atomic, or wrapper.
+        if (!session.enabled && !watchBacklog) {
             channel.send(op)
             return
         }
         // Profiling enabled: wrap the op so the consumer records its queue-wait, exec time, and depth.
-        val submittedAt = TimeSource.Monotonic.markNow()
-        pending.incrementAndFetch()
-        beforeSend?.invoke()
-        channel.send {
-            val depth = pending.decrementAndFetch()
+        val submittedAt = if (session.enabled) TimeSource.Monotonic.markNow() else null
+        val queuedDepth = pending.incrementAndFetch()
+        if (watchBacklog) noteQueueDepth(queuedDepth)
+        // 0: counted in pending, 1: consumer decrements, 2: producer abandoned the send; exactly one wins.
+        val accounting = AtomicInt(0)
+        val wrapped: suspend () -> Unit = wrapped@{
+            val depth = if (accounting.compareAndSet(0, 1)) pending.decrementAndFetch() else pending.load()
+            if (submittedAt == null) {
+                op()
+                return@wrapped
+            }
             val waited = submittedAt.elapsedNow()
             // A Stop or restart may land while this op waits; only the run that admitted it may
             // log or publish a stall after that.
@@ -241,10 +269,17 @@ class StreamWorkQueue(
             val execMark = TimeSource.Monotonic.markNow()
             op()
             // The op always runs, but a run that was replaced must not reset a newer run's window.
-            if (StreamProfiling.currentSession() != session) return@send
+            if (StreamProfiling.currentSession() != session) return@wrapped
             stats.record(label = label, waited = waited, exec = execMark.elapsedNow(), depth = depth, runId = session.runId)
             // An op that leaves output to flush must not close the window before that flush runs: the post-drain flushAll() records it then.
             if (pendingFlushes.isEmpty()) stats.maybeReport(tag, ::enqueueTelemetry)
+        }
+        try {
+            beforeSend?.invoke()
+            channel.send(wrapped)
+        } catch (e: Throwable) {
+            if (accounting.compareAndSet(0, 2)) pending.decrementAndFetch()
+            throw e
         }
     }
 
