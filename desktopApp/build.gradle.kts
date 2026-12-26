@@ -94,8 +94,11 @@ tasks.withType<AbstractComposeHotRun>().configureEach {
 }
 
 // #210: verify the *resolved* native-image GC and heap settings, not script text, so a later
-// buildArgs.set(...) that drops a flag fails verification. The snapshot is read by
-// NativeImageGcConfigTest.
+// buildArgs.set(...) that drops a flag fails verification. Nucleus appends buildArgs after the
+// --gc and -R:MaxHeapSize flags it generates, and GraalVM evaluates repeated -R:/--gc= options in
+// order with the last one winning, so resolve the effective values in that same order. Otherwise a
+// trailing `-R:MaxHeapSize=0` in buildArgs would leave the maxHeapSize property at 256m while
+// restoring GraalVM's automatic heap sizing. The snapshot is read by NativeImageGcConfigTest.
 val graalvmSettings = nucleus.application.graalvm
 val resolvedGcConfigFile = layout.buildDirectory.file("native-image-gc-config.txt")
 val verifyNativeImageGcConfig =
@@ -109,22 +112,59 @@ val verifyNativeImageGcConfig =
         outputs.file(resolvedGcConfigFile)
         doLast {
             val args = buildArgs.get()
-            val problems =
+            val gc = garbageCollector.orNull
+            // Same order as Nucleus' native-image command line: generated GC/heap flags first,
+            // then buildArgs last.
+            val generatedArgs =
+                listOfNotNull(
+                    gc?.let { "--gc=${it.name.lowercase()}" },
+                    maxHeapSize.orNull?.let { "-R:MaxHeapSize=$it" },
+                )
+            val effectiveArgs = generatedArgs + args
+
+            fun problemsFor(candidate: List<String>): List<String> =
                 buildList {
-                    if (maxHeapSize.orNull != "256m") add("maxHeapSize must be 256m")
-                    if (garbageCollector.orNull != NativeImageGarbageCollector.SERIAL) add("GC must be SERIAL")
-                    if (args.lastOrNull { it.startsWith("-R:MinHeapSize=") } != "-R:MinHeapSize=64m") add("MinHeapSize must be 64m")
-                    if (args.lastOrNull { it.startsWith("-R:MaxNewSize=") } != "-R:MaxNewSize=64m") add("MaxNewSize must be 64m")
-                    if (args.any { it.contains("MaximumYoungGenerationSize") || it.contains("G1") }) {
+                    if (candidate.lastOrNull { it.startsWith("--gc=") } != "--gc=serial") {
+                        add("effective GC must be --gc=serial")
+                    }
+                    if (candidate.lastOrNull { it.startsWith("-R:MaxHeapSize=") } != "-R:MaxHeapSize=256m") {
+                        add("effective MaxHeapSize must be 256m")
+                    }
+                    if (candidate.any { it.startsWith("-R:MaximumHeapSizePercent=") }) {
+                        add("MaximumHeapSizePercent must not be set")
+                    }
+                    if (candidate.lastOrNull { it.startsWith("-R:MinHeapSize=") } != "-R:MinHeapSize=64m") {
+                        add("effective MinHeapSize must be 64m")
+                    }
+                    if (candidate.lastOrNull { it.startsWith("-R:MaxNewSize=") } != "-R:MaxNewSize=64m") {
+                        add("effective MaxNewSize must be 64m")
+                    }
+                    if (candidate.any { it.contains("MaximumYoungGenerationSize") || it.contains("G1") }) {
                         add("unsupported young-gen or G1 flag")
                     }
                 }
+            val problems = problemsFor(effectiveArgs)
             if (problems.isNotEmpty()) {
                 throw GradleException("Native-image GC config (#210) invalid: ${problems.joinToString("; ")}")
             }
+            // Negative control: a trailing override must fail the same check instead of slipping
+            // past because the maxHeapSize property still reads 256m.
+            val overrideProblems = problemsFor(effectiveArgs + "-R:MaxHeapSize=0")
+            if (overrideProblems.none { it.contains("MaxHeapSize") }) {
+                throw GradleException("Native-image GC config (#210) check fails to reject -R:MaxHeapSize=0")
+            }
+
+            fun effectiveValue(prefix: String): String? = effectiveArgs.lastOrNull { it.startsWith(prefix) }?.removePrefix(prefix)
             val lines =
-                listOf("maxHeapSize=${maxHeapSize.orNull}", "garbageCollector=${garbageCollector.orNull?.name}") +
-                    args.map { "buildArg=$it" }
+                listOf(
+                    "maxHeapSize=${maxHeapSize.orNull}",
+                    "garbageCollector=${gc?.name}",
+                    "effectiveGarbageCollector=${effectiveValue("--gc=")}",
+                    "effectiveMaxHeapSize=${effectiveValue("-R:MaxHeapSize=")}",
+                    "effectiveMinHeapSize=${effectiveValue("-R:MinHeapSize=")}",
+                    "effectiveMaxNewSize=${effectiveValue("-R:MaxNewSize=")}",
+                    "rejectsMaxHeapOverride=true",
+                ) + args.map { "buildArg=$it" }
             outputs.files.singleFile.writeText(lines.joinToString("\n"))
         }
     }

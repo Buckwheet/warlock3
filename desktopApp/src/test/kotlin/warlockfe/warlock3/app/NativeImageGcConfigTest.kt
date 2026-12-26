@@ -2,6 +2,7 @@ package warlockfe.warlock3.app
 
 import java.io.File
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -124,6 +125,39 @@ class NativeImageGcConfigTest {
             "resolved graalvm config must select the Serial GC",
         )
         assertFalse(resolvedConfig.any { it.contains("G1") }, "G1 is Oracle GraalVM only")
+    }
+
+    @Test
+    fun `resolved effective heap and GC flags follow Nucleus argument order`() {
+        val generatedMaxHeap =
+            "-R:MaxHeapSize=" + resolvedConfig.single { it.startsWith("maxHeapSize=") }.substringAfter("=")
+        val buildArgs = resolvedConfig.filter { it.startsWith("buildArg=") }.map { it.removePrefix("buildArg=") }
+        val effectiveMaxHeap =
+            (listOf(generatedMaxHeap) + buildArgs)
+                .lastOrNull { it.startsWith("-R:MaxHeapSize=") }
+                ?.substringAfter("=")
+        assertEquals("256m", effectiveMaxHeap, "buildArgs must not override the max heap cap")
+        assertEquals(
+            "0",
+            (listOf(generatedMaxHeap) + buildArgs + "-R:MaxHeapSize=0")
+                .lastOrNull { it.startsWith("-R:MaxHeapSize=") }
+                ?.substringAfter("="),
+            "a trailing MaxHeapSize override must win in argument order",
+        )
+        assertTrue(
+            resolvedConfig.contains("effectiveMaxHeapSize=256m"),
+            "verification must resolve MaxHeapSize after generated flags and buildArgs",
+        )
+        assertTrue(resolvedConfig.contains("effectiveMinHeapSize=64m"), "effective MinHeapSize must be 64m")
+        assertTrue(resolvedConfig.contains("effectiveMaxNewSize=64m"), "effective MaxNewSize must be 64m")
+        assertTrue(
+            resolvedConfig.contains("effectiveGarbageCollector=serial"),
+            "effective GC must be the Serial GC",
+        )
+        assertTrue(
+            resolvedConfig.contains("rejectsMaxHeapOverride=true"),
+            "verification must reject a trailing -R:MaxHeapSize=0 override",
+        )
     }
 
     @Test
