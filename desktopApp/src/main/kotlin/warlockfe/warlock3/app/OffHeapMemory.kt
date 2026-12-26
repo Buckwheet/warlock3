@@ -17,6 +17,12 @@ internal fun readHeapAndNonHeapCommittedBytes(): Pair<Long, Long> {
     return memory.heapMemoryUsage.committed to memory.nonHeapMemoryUsage.committed
 }
 
+/** Off-heap gap in MB (process committed minus heap and non-heap committed), or null when unavailable. */
+internal fun readOffHeapGapMb(
+    processCommitted: () -> Long? = ::readProcessCommittedBytes,
+    committedPools: () -> Pair<Long, Long> = ::readHeapAndNonHeapCommittedBytes,
+): Double? = processCommitted()?.let { p -> committedPools().let { (heap, nonHeap) -> (p - heap - nonHeap) / MB_BYTES } }
+
 internal fun registerOffHeap(
     registry: MetricRegistry,
     processCommitted: () -> Long? = ::readProcessCommittedBytes,
@@ -25,7 +31,5 @@ internal fun registerOffHeap(
 ) {
     registry.declareCapability("processMemory", supported)
     registry.gauge("process.committedMb") { processCommitted()?.let { it / MB_BYTES } }
-    registry.gauge("process.offHeapGapMb") {
-        processCommitted()?.let { p -> committedPools().let { (heap, nonHeap) -> (p - heap - nonHeap) / MB_BYTES } }
-    }
+    registry.gauge("process.offHeapGapMb") { readOffHeapGapMb(processCommitted, committedPools) }
 }

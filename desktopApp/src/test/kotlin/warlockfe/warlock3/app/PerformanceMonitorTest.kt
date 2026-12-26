@@ -1054,10 +1054,11 @@ class PerformanceMonitorTest {
                 PostHogTelemetryClient(batches, { prefsStore.preferences.value }, "1.2.3", transport = { _, body ->
                     uploaded += batchEvents(String(GZIPInputStream(ByteArrayInputStream(body)).readAllBytes()))
                     true
-                })
+                }, preferenceLock = prefsStore.lock, preferenceRevision = prefsStore::performanceConsentRevision)
             val telemetry = TelemetryServices(prefsStore, batches, client)
             val gc = AtomicReference(GcTotals(1, 100))
-            val monitor = PerformanceMonitor(initialEnabled = false, gcReader = { gc.get() })
+            // Keep the periodic health sample synchronous for the test clock; production samples on IO.
+            val monitor = PerformanceMonitor(initialEnabled = false, gcReader = { gc.get() }, memoryDispatcher = Dispatchers.Unconfined)
             val cleanups = mutableListOf<() -> Unit>()
             val group = GameWindowGroup(1L, GameState()).apply { addTab(GameState(), select = false) }
             val windowGroups = mutableStateListOf(group)

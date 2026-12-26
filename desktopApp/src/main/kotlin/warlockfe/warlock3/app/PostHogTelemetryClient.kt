@@ -119,6 +119,7 @@ class PostHogTelemetryClient(
     private val renderer: () -> String = ::defaultRendererName,
     private val osName: () -> String? = { System.getProperty("os.name") },
     private val arch: () -> String? = { System.getProperty("os.arch") },
+    private val preferenceRevision: () -> Long = { 0L },
 ) {
     private val distinctId: String = UUID.randomUUID().toString()
     private val lock = Any()
@@ -150,7 +151,8 @@ class PostHogTelemetryClient(
         put("top_frames", JsonArray(topFrames.take(3).map { JsonPrimitive(it) }))
     }
 
-    internal fun isPerformanceMetricsEnabled(): Boolean = preferences().performanceMetrics
+    internal fun performanceConsentRevision(): Long? =
+        synchronized(preferenceLock) { if (preferences().performanceMetrics) preferenceRevision() else null }
 
     fun recordSessionHealth(
         fps: Double,
@@ -164,7 +166,11 @@ class PostHogTelemetryClient(
         uiThreadCpuPct: Double? = null,
         gcThreadCpuPct: Double? = null,
         networkThreadCpuPct: Double? = null,
-    ) = enqueueEvent("session_health", { it.performanceMetrics }) {
+        postGcLiveMb: Double? = null,
+        offHeapMb: Double? = null,
+        directBufferMb: Double? = null,
+        expectedConsentRevision: Long? = null,
+    ) = enqueueEvent("session_health", { it.performanceMetrics }, expectedConsentRevision = expectedConsentRevision) {
         put("fps", fps.toTelemetryJson())
         put("frame_max_ms", frameMaxMs.toTelemetryJson())
         put("heap_used_mb", heapUsedMb)
@@ -176,6 +182,9 @@ class PostHogTelemetryClient(
         putFinite("ui_thread_cpu_pct", uiThreadCpuPct)
         putFinite("gc_thread_cpu_pct", gcThreadCpuPct)
         putFinite("network_thread_cpu_pct", networkThreadCpuPct)
+        putFinite("post_gc_live_mb", postGcLiveMb)
+        putFinite("off_heap_mb", offHeapMb)
+        putFinite("direct_buffer_mb", directBufferMb)
     }
 
     private fun JsonObjectBuilder.putFinite(
@@ -223,9 +232,12 @@ class PostHogTelemetryClient(
         eventName: String,
         enabled: (TelemetryPreferences) -> Boolean,
         includeSystemProfile: Boolean = true,
+        expectedConsentRevision: Long? = null,
         build: JsonObjectBuilder.() -> Unit,
     ) {
-        val prefs = preferences().also { if (!enabled(it)) return }
+        fun consentOk(): TelemetryPreferences? =
+            preferences().takeIf { enabled(it) && (expectedConsentRevision == null || preferenceRevision() == expectedConsentRevision) }
+        val prefs = synchronized(preferenceLock) { consentOk() } ?: return
         val properties =
             buildJsonObject {
                 put("\$process_person_profile", false)
@@ -236,7 +248,7 @@ class PostHogTelemetryClient(
                     put("renderer", normalizeRenderer(renderer()))
                 }
             }.withSafeStrings() as JsonObject
-        enqueue(eventName, properties)
+        enqueue(eventName, properties) { consentOk() != null }
     }
 
     fun submitBugReport(
@@ -290,6 +302,7 @@ class PostHogTelemetryClient(
     private fun enqueue(
         eventName: String,
         properties: JsonObject,
+        admit: (() -> Boolean)? = null,
     ) {
         val event =
             JsonObject(
@@ -299,11 +312,21 @@ class PostHogTelemetryClient(
                     "properties" to JsonObject(properties + ("\$geoip_disable" to JsonPrimitive(true))),
                 ),
             )
-        val shouldFlush =
+
+        fun append(): Boolean =
             synchronized(lock) {
                 if (pending.size >= 1024) pending.removeFirst()
                 pending.addLast(event)
                 pending.size >= 50
+            }
+        val shouldFlush =
+            if (admit == null) {
+                append()
+            } else {
+                synchronized(preferenceLock) {
+                    if (!admit()) return
+                    append()
+                }
             }
         if (shouldFlush) scheduleFlush(force = false)
     }

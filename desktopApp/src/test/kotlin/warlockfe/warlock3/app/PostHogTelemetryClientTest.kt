@@ -224,6 +224,22 @@ class PostHogTelemetryClientTest {
         }
 
     @Test
+    fun `session health includes finite memory fields and omits missing or non-finite ones`() =
+        withDir { dir ->
+            val keys = listOf("post_gc_live_mb", "off_heap_mb", "direct_buffer_mb")
+            val live =
+                client(File(dir, "on"), TelemetryPreferences(performanceMetrics = true)).apply {
+                    recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, postGcLiveMb = 42.5, offHeapMb = 100.25, directBufferMb = 3.75)
+                    recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, postGcLiveMb = Double.NaN, offHeapMb = Double.POSITIVE_INFINITY)
+                }
+            val batch = payload(live.previewNextPayload())
+            assertEquals(listOf("42.5", "100.25", "3.75"), keys.map { batch.eventProps(0).pr(it).content })
+            keys.forEach { assertFalse(batch.eventProps(1).containsKey(it)) }
+            val off = client(File(dir, "off")).apply { recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, postGcLiveMb = 42.5) }
+            assertEquals(emptyList(), payload(off.previewNextPayload()).events())
+        }
+
+    @Test
     fun `disabled performance telemetry performs zero CPU reads on construction or health recording`() =
         withDir { dir ->
             var sourceCalls = 0
@@ -236,7 +252,7 @@ class PostHogTelemetryClientTest {
                     threadGroupCpu = ThreadGroupCpu({ source.also { sourceCalls++ } }),
                 )
             monitor.setPerformanceTelemetry(null)
-            monitor.recordSessionHealth(windowCount = 1, tabCount = 2)
+            runBlocking { monitor.recordSessionHealth(windowCount = 1, tabCount = 2) }
             assertEquals(Triple(0, 0, 0), Triple(sourceCalls, cpuReads, processReads))
             val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { TelemetryPreferences(performanceMetrics = true) }, "9.9.9")
             monitor.setPerformanceTelemetry(c)
@@ -258,12 +274,250 @@ class PostHogTelemetryClientTest {
             cpu[1L] = cpu.getValue(1L) + 500_000_000L
             cpu[2L] = cpu.getValue(2L) + 250_000_000L
             cpu[3L] = cpu.getValue(3L) + 50_000_000L
-            monitor.recordSessionHealth(windowCount = 1, tabCount = 2)
+            runBlocking { monitor.recordSessionHealth(windowCount = 1, tabCount = 2) }
             val props = payload(c.previewNextPayload()).props()
             assertEquals(JsonPrimitive(37.5), props["process_cpu_pct"])
             assertEquals(JsonPrimitive(25.0), props["ui_thread_cpu_pct"])
             assertEquals(JsonPrimitive(12.5), props["gc_thread_cpu_pct"])
             assertEquals(JsonPrimitive(2.5), props["network_thread_cpu_pct"])
+        }
+
+    @Test
+    fun `performance monitor forwards finite memory readings and omits throwing ones`() =
+        withDir { dir ->
+            val c = client(dir, TelemetryPreferences(performanceMetrics = true))
+            var fail = false
+            val direct = { if (fail) error("x") else 3.75 }
+            val m = PerformanceMonitor(postGcLiveReader = { 42.5 }, offHeapReader = { 100.25 }, directBufferReader = direct)
+            m.setPerformanceTelemetry(c)
+            runBlocking { m.recordSessionHealth(1, 2) }
+            fail = true
+            runBlocking { m.recordSessionHealth(1, 2) }
+            val b = payload(c.previewNextPayload())
+            assertEquals(JsonPrimitive(42.5) to JsonPrimitive(100.25), b.eventProps(0)["post_gc_live_mb"] to b.eventProps(0)["off_heap_mb"])
+            assertEquals(JsonPrimitive(3.75), b.eventProps(0)["direct_buffer_mb"])
+            assertEquals(JsonPrimitive(42.5) to JsonPrimitive(100.25), b.eventProps(1)["post_gc_live_mb"] to b.eventProps(1)["off_heap_mb"])
+            assertFalse(b.eventProps(1).containsKey("direct_buffer_mb"))
+        }
+
+    private fun runGatedHealthCycle(
+        client: PostHogTelemetryClient,
+        setup: (PerformanceMonitor) -> Unit = { it.setPerformanceTelemetry(client) },
+        onOffHeap: (PerformanceMonitor) -> Unit,
+        onDirect: ((PerformanceMonitor, () -> Unit) -> Unit)? = null,
+        beforeRetry: () -> Unit = {},
+    ): JsonObject {
+        val started = CountDownLatch(1)
+        val offGate = CountDownLatch(1)
+        val directEntered = CountDownLatch(1)
+        val directGate = CountDownLatch(1)
+        val readerThread = AtomicReference<Thread?>()
+        var offCalls = 0
+        var directCalls = 0
+        var gc = GcTotals(1, 100)
+        val cpu = mutableMapOf(1L to 100_000_000L)
+        var nanos = 1_000_000_000L
+        val src = FakeThreadCpuSource(longArrayOf(1), cpu, mapOf(1L to "AWT-EventQueue-0"))
+
+        fun rO(): Double {
+            if (++offCalls > 1) return 21.5
+            readerThread.set(Thread.currentThread())
+            started.countDown()
+            offGate.await(30, TimeUnit.SECONDS)
+            return 12.5
+        }
+
+        fun rD(): Double? {
+            if (onDirect != null && ++directCalls == 1) directEntered.countDown().also { directGate.await(30, TimeUnit.SECONDS) }
+            return null
+        }
+
+        val tgc = ThreadGroupCpu({ src }, now = { nanos })
+        val m = PerformanceMonitor(gcReader = { gc }, threadGroupCpu = tgc, offHeapReader = ::rO, directBufferReader = ::rD)
+        setup(m)
+        val beforeCount = payload(client.previewNextPayload()).events().size
+        val caller = AtomicReference<Thread?>()
+        var frameWorker: Thread? = null
+        val worker = thread { caller.set(Thread.currentThread()).also { runBlocking { m.recordSessionHealth(1, 2) } } }
+        try {
+            assertTrue(started.await(5, TimeUnit.SECONDS) && readerThread.get() !== caller.get())
+            val frameDone = CountDownLatch(1)
+            frameWorker = thread { m.recordFrameNanos(1_000_000L).also { frameDone.countDown() } }
+            assertTrue(frameDone.await(5, TimeUnit.SECONDS))
+            onOffHeap(m)
+            offGate.countDown()
+            if (onDirect != null) {
+                assertTrue(directEntered.await(5, TimeUnit.SECONDS))
+                onDirect(m) {
+                    gc = GcTotals(2, 150)
+                    nanos += 2_000_000_000L
+                    cpu[1L] = cpu.getValue(1L) + 500_000_000L
+                }
+            }
+        } finally {
+            offGate.countDown()
+            directGate.countDown()
+            frameWorker?.join(5_000)
+            worker.join(5_000)
+        }
+        assertFalse(frameWorker.isAlive)
+        assertFalse(worker.isAlive)
+        assertEquals(beforeCount, payload(client.previewNextPayload()).events().size)
+        beforeRetry()
+        runBlocking { m.recordSessionHealth(1, 2) }
+        return payload(client.previewNextPayload()).eventProps(beforeCount)
+    }
+
+    @Test
+    fun `memory sampling runs off frame lock and rejects opt-out across reattach preserving baselines`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+
+            fun opt(on: Boolean) = prefs.set(TelemetryPreferences(performanceMetrics = on))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "9.9.9")
+            val p1 = runGatedHealthCycle(c, onOffHeap = { opt(false) }, beforeRetry = { opt(true) })
+            assertEquals(JsonPrimitive(21.5), p1["off_heap_mb"])
+            val p2 =
+                runGatedHealthCycle(
+                    c,
+                    onOffHeap = { m -> opt(false).also { m.setPerformanceTelemetry(null) } },
+                    onDirect = { m, adv -> opt(true).also { m.setPerformanceTelemetry(c) }.also { adv() } },
+                )
+            assertEquals(JsonPrimitive(21.5), p2["off_heap_mb"])
+            assertEquals(JsonPrimitive(50L) to JsonPrimitive(25.0), p2["gc_delta_time_ms"] to p2["ui_thread_cpu_pct"])
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `sample spanning opt-out and re-enable is rejected while observer is paused`() =
+        runComposeUiTest {
+            mainClock.autoAdvance = false
+            withDir { dir ->
+                val s = TelemetryPreferencesStore(dir).apply { update { it.copy(performanceMetrics = true) } }
+                val b = TelemetryBatchRingBuffer(File(dir, "b"))
+                val r = s::performanceConsentRevision
+                val c = PostHogTelemetryClient(b, { s.preferences.value }, "9.9.9", preferenceLock = s.lock, preferenceRevision = r)
+                val props =
+                    runGatedHealthCycle(
+                        c,
+                        setup = { m ->
+                            setContent { TelemetrySessionEffects(TelemetryServices(s, b, c), m) { 1 to 2 } }.also { waitForIdle() }
+                        },
+                        onOffHeap = { s.update { it.copy(performanceMetrics = false) } },
+                        onDirect = { _, adv -> adv().also { s.update { it.copy(performanceMetrics = true) } }.also { waitForIdle() } },
+                    )
+                assertEquals(JsonPrimitive(21.5) to JsonPrimitive(0L), props["off_heap_mb"] to props["gc_delta_time_ms"])
+                assertFalse(props.containsKey("ui_thread_cpu_pct"))
+            }
+        }
+
+    @Test
+    fun `health event opted out and re-enabled during property construction is rejected`() =
+        withDir { dir ->
+            val store =
+                TelemetryPreferencesStore(dir).apply {
+                    update { TelemetryPreferences(performanceMetrics = true, systemProfile = true) }
+                }
+            val started = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val pause = AtomicBoolean(true)
+            val c =
+                PostHogTelemetryClient(
+                    TelemetryBatchRingBuffer(File(dir, "b")),
+                    { store.preferences.value },
+                    "9.9.9",
+                    preferenceLock = store.lock,
+                    preferenceRevision = store::performanceConsentRevision,
+                    renderer = {
+                        if (pause.compareAndSet(true, false)) {
+                            started.countDown()
+                            assertTrue(release.await(30, TimeUnit.SECONDS))
+                        }
+                        "metal"
+                    },
+                )
+            val rev = c.performanceConsentRevision()!!
+            val worker = thread { c.recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, postGcLiveMb = 42.5, expectedConsentRevision = rev) }
+            try {
+                assertTrue(started.await(5, TimeUnit.SECONDS))
+                store.update { it.copy(performanceMetrics = false) }
+                store.update { it.copy(performanceMetrics = true) }
+            } finally {
+                release.countDown()
+                worker.join(5_000)
+            }
+            assertFalse(worker.isAlive)
+            assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+            c.recordSessionHealth(
+                60.0,
+                16.0,
+                100,
+                256,
+                5,
+                1,
+                2,
+                postGcLiveMb = 55.0,
+                expectedConsentRevision = c.performanceConsentRevision(),
+            )
+            assertEquals(JsonPrimitive(55.0), payload(c.previewNextPayload()).props()["post_gc_live_mb"])
+        }
+
+    @Test
+    fun `frame recording does not block on preference lock or health admission`() =
+        withDir { dir ->
+            val store =
+                TelemetryPreferencesStore(dir).apply {
+                    update { TelemetryPreferences(performanceMetrics = true, systemProfile = true) }
+                }
+            val prefLocked = CountDownLatch(1)
+            val releasePref = CountDownLatch(1)
+            val building = CountDownLatch(1)
+            val releaseBuild = CountDownLatch(1)
+            val pauseBuild = AtomicBoolean(true)
+            val c =
+                PostHogTelemetryClient(
+                    TelemetryBatchRingBuffer(File(dir, "b")),
+                    { store.preferences.value },
+                    "9.9.9",
+                    preferenceLock = store.lock,
+                    preferenceRevision = store::performanceConsentRevision,
+                    renderer = {
+                        if (pauseBuild.compareAndSet(true, false)) {
+                            building.countDown()
+                            assertTrue(releaseBuild.await(30, TimeUnit.SECONDS))
+                        }
+                        "metal"
+                    },
+                )
+            val m = PerformanceMonitor(offHeapReader = { 10.0 }, directBufferReader = { 2.0 }).apply { setPerformanceTelemetry(c) }
+            val holder = thread { store.update { prefLocked.countDown().also { releasePref.await(30, TimeUnit.SECONDS) }.let { _ -> it } } }
+            var healthWorker: Thread? = null
+            var frame1: Thread? = null
+            var frame2: Thread? = null
+            try {
+                assertTrue(prefLocked.await(5, TimeUnit.SECONDS))
+                healthWorker = thread { runBlocking { m.recordSessionHealth(1, 2) } }
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (healthWorker.state != Thread.State.BLOCKED && System.nanoTime() < deadline) Thread.sleep(5)
+                assertEquals(Thread.State.BLOCKED, healthWorker.state)
+                val f1Done = CountDownLatch(1)
+                frame1 = thread { m.recordFrameNanos(1_000_000L).also { f1Done.countDown() } }
+                assertTrue(f1Done.await(5, TimeUnit.SECONDS))
+                releasePref.countDown()
+                assertTrue(building.await(5, TimeUnit.SECONDS))
+                val f2Done = CountDownLatch(1)
+                frame2 = thread { m.recordFrameNanos(1_000_000L).also { f2Done.countDown() } }
+                assertTrue(f2Done.await(5, TimeUnit.SECONDS))
+            } finally {
+                releasePref.countDown()
+                releaseBuild.countDown()
+                frame1?.join(5_000)
+                frame2?.join(5_000)
+                healthWorker?.join(5_000)
+                holder.join(5_000)
+            }
+            assertFalse(holder.isAlive || healthWorker.isAlive || frame1.isAlive || frame2.isAlive)
+            assertEquals(1, payload(c.previewNextPayload()).events().size)
         }
 
     @Test
@@ -288,16 +542,16 @@ class PostHogTelemetryClientTest {
 
             // Opt out without detaching the client, as between the store write and the Compose observer.
             prefs.set(TelemetryPreferences(performanceMetrics = false))
-            monitor.recordSessionHealth(windowCount = 1, tabCount = 2)
+            runBlocking { monitor.recordSessionHealth(windowCount = 1, tabCount = 2) }
             assertEquals(primed, Triple(sourceCalls, cpuReads, processReads), "CPU was read after revoking the preference")
             assertEquals(emptyList(), payload(c.previewNextPayload()).events())
 
             // Re-enabling records fresh intervals without reporting CPU used while opted out.
             prefs.set(TelemetryPreferences(performanceMetrics = true))
-            monitor.recordSessionHealth(windowCount = 1, tabCount = 2) // primes again after invalidation
+            runBlocking { monitor.recordSessionHealth(windowCount = 1, tabCount = 2) } // primes again after invalidation
             nanos += 2_000_000_000L
             cpu[1L] = cpu.getValue(1L) + 500_000_000L
-            monitor.recordSessionHealth(windowCount = 1, tabCount = 2)
+            runBlocking { monitor.recordSessionHealth(windowCount = 1, tabCount = 2) }
             val last = payload(c.previewNextPayload()).events().last().let { it.getValue("properties").jsonObject }
             assertEquals(JsonPrimitive(37.5), last["process_cpu_pct"])
             assertEquals(JsonPrimitive(25.0), last["ui_thread_cpu_pct"])
