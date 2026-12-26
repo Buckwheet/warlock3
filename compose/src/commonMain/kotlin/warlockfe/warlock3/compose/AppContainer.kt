@@ -130,6 +130,7 @@ import kotlin.time.TimeSource
  * @param parentJob the job the container's background work runs under, for a host that wants to
  *   stop it; null for work that lasts as long as the app.
  * @param onProxyHandoff told when a connection through a local proxy completes or fails.
+ * @param onDatabaseOpened told how many milliseconds opening the settings database took.
  */
 class AppPlatform(
     val warlockDirs: WarlockDirs,
@@ -143,6 +144,7 @@ class AppPlatform(
     val lichVmLogFileHandler: LichVmLogFileHandler = LichVmLogFileHandler.NONE,
     val parentJob: Job? = null,
     val onProxyHandoff: ((durationMs: Double, retryCount: Int, success: Boolean) -> Unit)? = null,
+    val onDatabaseOpened: ((Double) -> Unit)? = null,
 )
 
 /**
@@ -647,22 +649,19 @@ class AppContainer private constructor(
         suspend fun open(
             platform: AppPlatform,
             databaseDirectory: Path,
-            onDatabaseOpened: ((Double) -> Unit)? = null,
             databaseBuilder: (databaseFilePath: String) -> RoomDatabase.Builder<PrefsDatabase>,
-        ): AppContainer =
-            open(platform, databaseDirectory, databaseBuilder, lichVmClientFactory = null, onDatabaseOpened = onDatabaseOpened)
+        ): AppContainer = open(platform, databaseDirectory, databaseBuilder, lichVmClientFactory = null)
 
         internal suspend fun open(
             platform: AppPlatform,
             databaseDirectory: Path,
             databaseBuilder: (databaseFilePath: String) -> RoomDatabase.Builder<PrefsDatabase>,
             lichVmClientFactory: (() -> HttpClient)?,
-            onDatabaseOpened: ((Double) -> Unit)? = null,
         ): AppContainer =
             withContext(platform.ioDispatcher) {
                 val databaseStart = TimeSource.Monotonic.markNow()
                 val database = openPrefsDatabase(databaseDirectory, platform.fileSystem, databaseBuilder)
-                onDatabaseOpened?.invoke(databaseStart.elapsedNow().inWholeMicroseconds / 1000.0)
+                platform.onDatabaseOpened?.invoke(databaseStart.elapsedNow().inWholeMicroseconds / 1000.0)
                 val container = AppContainer(database, platform, lichVmClientFactory)
                 try {
                     container.load()

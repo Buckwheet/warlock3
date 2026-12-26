@@ -134,7 +134,6 @@ internal fun recordStartupSession(
     }
 }
 
-/** Records `app_startup` once: [dbOpenMs] came from opening the settings, [startedNanos] from launch. */
 internal fun recordAppStartup(
     startedNanos: Long,
     dbOpenMs: Double,
@@ -142,15 +141,8 @@ internal fun recordAppStartup(
     client: PostHogTelemetryClient,
     nowNanos: () -> Long = System::nanoTime,
 ) {
-    if (!recorded.compareAndSet(false, true)) return
-    client.recordAppStartup((nowNanos() - startedNanos).coerceAtLeast(0L) / 1_000_000.0, dbOpenMs)
+    if (recorded.compareAndSet(false, true)) client.recordAppStartup((nowNanos() - startedNanos).coerceAtLeast(0L) / 1_000_000.0, dbOpenMs)
 }
-
-/** Telemetry callback for a connection through a local proxy completing or failing. */
-internal fun proxyHandoffCallback(client: PostHogTelemetryClient): (durationMs: Double, retryCount: Int, success: Boolean) -> Unit =
-    { durationMs, retryCount, success ->
-        client.recordProxyHandoff(durationMs, retryCount, success)
-    }
 
 @Composable
 internal fun StartupSessionEffect(
@@ -302,12 +294,11 @@ private class WarlockCommand(
                 // Loads the config files, runs the DB->TOML migration and seeds default macros before
                 // any startup reads below (window size, release channel, auto-connect) touch them.
                 openDesktopAppContainer(
-                    appDirs = appDirs,
-                    crashReporting = crashReporting,
-                    logger = logger,
-                    onProxyHandoff = proxyHandoffCallback(telemetry.client),
-                    onDatabaseOpened = { dbOpenMs = it },
-                ).also { container ->
+                    appDirs,
+                    crashReporting,
+                    logger,
+                    telemetry.client::recordProxyHandoff,
+                ) { dbOpenMs = it }.also { container ->
                     container.observeSkin(logger) { path ->
                         File(path).takeIf { it.exists() }?.readBytes()
                     }
@@ -432,9 +423,7 @@ private class WarlockCommand(
                     logger = logger,
                     showDialog = showUpdateDialog,
                     onShowDialogChange = { showUpdateDialog = it },
-                    onOutcome = { success, errorCategory ->
-                        telemetry.client.recordUpdaterOutcome(success, errorCategory)
-                    },
+                    onOutcome = telemetry.client::recordUpdaterOutcome,
                     onBeforeRestart = { telemetry.client.flushBeforeRestart() },
                 )
 
@@ -549,14 +538,9 @@ private class WarlockCommand(
                             minimumSize = DpSize(640.dp, 240.dp),
                             onPreviewKeyEvent = group.activeDockHost::cancelDragOnEscape,
                         ) {
-                            StartupSessionEffect(
-                                activeRenderer,
-                                sessionStartRecorded,
-                                telemetry.client,
-                                onSample = {
-                                    recordAppStartup(startupNanos, dbOpenMs, appStartupRecorded, telemetry.client)
-                                },
-                            )
+                            StartupSessionEffect(activeRenderer, sessionStartRecorded, telemetry.client) {
+                                recordAppStartup(startupNanos, dbOpenMs, appStartupRecorded, telemetry.client)
+                            }
                             Column(Modifier.fillMaxSize()) {
                                 CompositionLocalProvider(
                                     LocalSkin provides skin,
@@ -805,7 +789,7 @@ private class WarlockCommand(
 }
 
 fun main(args: Array<String>) =
-    WarlockCommand(System.nanoTime())
+    WarlockCommand()
         .versionOption(appVersion)
         // Nucleus packs the Linux AppImage via electron-builder, whose AppRun injects --no-sandbox
         // when the kernel blocks unprivileged user namespaces (Ubuntu 24.04+ default), assuming an

@@ -59,10 +59,10 @@ internal fun openDesktopAppContainer(
                     warlockProxyFactory = { JavaProxy(it) },
                     crashReporting = crashReporting,
                     onProxyHandoff = onProxyHandoff,
+                    onDatabaseOpened = onDatabaseOpened,
                 ),
             databaseDirectory = databaseDirectory,
             databaseBuilder = ::getPrefsDatabaseBuilder,
-            onDatabaseOpened = onDatabaseOpened,
         )
     }
 }

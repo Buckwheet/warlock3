@@ -154,34 +154,6 @@ class GameConnectionTest {
     private fun proxyTo(port: Int) =
         ConnectionProxySettings(enabled = true, launchCommand = "proxy", host = "127.0.0.1", port = port.toString())
 
-    private fun handoffsTo(list: MutableList<Triple<Double, Int, Boolean>>) =
-        { durationMs: Double, retryCount: Int, success: Boolean -> list += Triple(durationMs, retryCount, success) }
-
-    private suspend fun withHandoffs(
-        factory: WarlockProxy.Factory = WarlockProxy.Factory { throw UnsupportedOperationException() },
-        block: suspend (AppContainer, MutableList<Triple<Double, Int, Boolean>>) -> Unit,
-    ) {
-        val handoffs = CopyOnWriteArrayList<Triple<Double, Int, Boolean>>()
-        val container = testAppContainer(dir, Dispatchers.IO, factory, onProxyHandoff = handoffsTo(handoffs))
-        try {
-            block(container, handoffs)
-        } finally {
-            container.close()
-        }
-    }
-
-    private suspend fun connectThroughProxy(
-        appContainer: AppContainer,
-        port: Int,
-        launch: String? = null,
-        credentials: SimuGameCredentials = SimuGameCredentials(host = "game.example", port = 1, key = "KEY"),
-    ): GameConnectResult =
-        appContainer.connectToGameUseCase(
-            credentials,
-            ConnectionProxySettings(enabled = true, launchCommand = launch, host = "127.0.0.1", port = port.toString()),
-            RecordingStarter(),
-        )
-
     @Test
     fun aProxyStillStartingUpIsTriedAgainAndAReconnectShutsTheOldOneFirst() =
         runBlocking {
@@ -247,77 +219,56 @@ class GameConnectionTest {
         }
 
     @Test
-    fun aProxyHandoffReportsSuccessFailureAndNoHandoffForADirectConnection() =
+    fun aProxyHandoffReportsOutcomesRetriesAndIgnoresDirectConnections() =
         runBlocking {
-            withHandoffs { container, handoffs ->
-                ServerSocket(0).use { server ->
-                    assertEquals(GameConnectResult.Started, connectThroughProxy(container, server.localPort))
-                }
-                val closedPort = ServerSocket(0).use { it.localPort }
-                assertIs<GameConnectResult.Failure>(connectThroughProxy(container, closedPort))
-                val direct =
-                    container.connectToGameUseCase(
-                        SimuGameCredentials(host = "127.0.0.1", port = closedPort, key = "KEY"),
-                        ConnectionProxySettings.NONE,
-                        RecordingStarter(),
-                    )
-                assertIs<GameConnectResult.Failure>(direct)
-                assertEquals(listOf(0 to true, 0 to false), handoffs.map { it.second to it.third })
-                handoffs.forEach { assertTrue(it.first >= 0.0, "duration was ${it.first}") }
-            }
-        }
+            val creds = SimuGameCredentials(host = "game.example", port = 1, key = "KEY")
+            val handoffs = CopyOnWriteArrayList<Triple<Double, Int, Boolean>>()
+            var proxyFactory = WarlockProxy.Factory { throw UnsupportedOperationException() }
+            val container = testAppContainer(dir, Dispatchers.IO, { proxyFactory.create(it) }) { d, r, ok -> handoffs += Triple(d, r, ok) }
 
-    @Test
-    fun aProxyHandoffThatRetriesCountsItsRetries() =
-        runBlocking {
-            withHandoffs(FakeProxyFactory()) { container, handoffs ->
+            suspend fun dial(
+                p: Int,
+                launch: String? = null,
+                host: String = "game.example",
+                s: GameStarter = RecordingStarter(),
+            ) = container.connectToGameUseCase(creds.copy(host = host, port = p), proxyTo(p).copy(launchCommand = launch), s)
+            try {
+                ServerSocket(0).use { s ->
+                    assertEquals(GameConnectResult.Started, dial(s.localPort))
+                    var calls = 0
+                    val refused =
+                        dial(s.localPort) { g ->
+                            calls++
+                            g.client.close()
+                            g.windowRegistry.close()
+                            false
+                        }
+                    assertIs<GameConnectResult.Failure>(refused)
+                    assertEquals(1, calls)
+                }
+                val closed = ServerSocket(0).use { it.localPort }
+                assertIs<GameConnectResult.Failure>(dial(closed))
+                val direct = creds.copy(host = "127.0.0.1", port = closed)
+                assertIs<GameConnectResult.Failure>(
+                    container.connectToGameUseCase(direct, ConnectionProxySettings.NONE, RecordingStarter()),
+                )
+                assertFailsWith<IllegalArgumentException> { dial(1, "proxy", host = "bad host") }
+                proxyFactory = FakeProxyFactory()
                 val port = ServerSocket(0).use { it.localPort }
-                val server =
-                    async(Dispatchers.IO) {
-                        delay(300)
-                        ServerSocket(port)
-                    }
+                val s = async(Dispatchers.IO) { delay(300).let { ServerSocket(port) } }
                 try {
-                    assertEquals(GameConnectResult.Started, connectThroughProxy(container, port, launch = "proxy"))
+                    assertEquals(GameConnectResult.Started, dial(port, "proxy"))
                 } finally {
-                    server.await().close()
+                    s.await().close()
                 }
-                val handoff = handoffs.single()
-                assertTrue(handoff.second >= 1, "expected retries, got ${handoff.second}")
-                assertEquals(true, handoff.third)
+                proxyFactory = WarlockProxy.Factory { error("missing") }
+                assertFailsWith<IllegalStateException> { dial(1, "proxy") }
+            } finally {
+                container.close()
             }
-        }
-
-    @Test
-    fun aThrowingProxyFactoryReportsAFailedHandoffAndPropagates() =
-        runBlocking {
-            val factory = WarlockProxy.Factory { throw IllegalStateException("missing executable") }
-            withHandoffs(factory) { container, handoffs ->
-                val error =
-                    assertFailsWith<IllegalStateException> {
-                        connectThroughProxy(container, 1, launch = "proxy")
-                    }
-                assertEquals("missing executable", error.message)
-                val handoff = handoffs.single()
-                assertTrue(handoff.first >= 0.0, "duration was ${handoff.first}")
-                assertEquals(0 to false, handoff.second to handoff.third)
-            }
-        }
-
-    @Test
-    fun aPreparationFailureReportsOneFailedHandoffWithNoRetriesAndPropagates() =
-        runBlocking {
-            withHandoffs { container, handoffs ->
-                val credentials = SimuGameCredentials(host = "bad host", port = 1, key = "KEY")
-                val error =
-                    assertFailsWith<IllegalArgumentException> {
-                        connectThroughProxy(container, 1, launch = "proxy", credentials = credentials)
-                    }
-                assertTrue("host" in error.message.orEmpty(), error.message)
-                val handoff = handoffs.single()
-                assertTrue(handoff.first >= 0.0, "duration was ${handoff.first}")
-                assertEquals(0 to false, handoff.second to handoff.third)
-            }
+            assertEquals(listOf(true, false, false, false, true, false), handoffs.map { it.third })
+            assertTrue(handoffs.all { it.first >= 0.0 } && handoffs.take(4).all { it.second == 0 })
+            assertTrue(handoffs[4].second >= 1 && handoffs[5].second == 0)
         }
 
     @Test

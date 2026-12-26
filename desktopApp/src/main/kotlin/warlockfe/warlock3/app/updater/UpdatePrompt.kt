@@ -18,15 +18,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import co.touchlab.kermit.Logger
-import dev.nucleusframework.updater.DownloadProgress
 import dev.nucleusframework.updater.NucleusUpdater
 import dev.nucleusframework.updater.UpdateInfo
 import dev.nucleusframework.updater.UpdateResult
+import dev.nucleusframework.updater.exception.NetworkException
 import dev.nucleusframework.updater.provider.GitHubProvider
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -37,6 +35,11 @@ import warlockfe.warlock3.compose.shim.WarlockDialog
 import warlockfe.warlock3.compose.shim.WarlockOutlinedButton
 import warlockfe.warlock3.core.prefs.repositories.ClientSettingRepository
 import java.io.File
+import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketException
+import java.net.UnknownHostException
+import java.net.http.HttpTimeoutException
 
 /** An updater for every release channel the user's setting says to check, from Warlock's GitHub releases. */
 internal fun buildUpdater(
@@ -75,13 +78,12 @@ internal fun UpdatePrompt(
     var availableUpdate: UpdateInfo? by remember { mutableStateOf(null) }
     val currentOnShowDialogChange by rememberUpdatedState(onShowDialogChange)
     val currentOnOutcome by rememberUpdatedState(onOutcome)
-    val currentOnBeforeRestart by rememberUpdatedState(onBeforeRestart)
 
     if (checkOnLaunch) {
         LaunchedEffect(Unit) {
             // Only the network check runs off the main thread; the state it leads to is set here.
             val result = withContext(Dispatchers.IO) { updater.checkForUpdates() }
-            reportUpdaterCheckOutcome(result) { success, errorCategory -> currentOnOutcome(success, errorCategory) }
+            reportUpdaterCheckOutcome(result, updateSupported) { s, c -> currentOnOutcome(s, c) }
             when (result) {
                 is UpdateResult.Available -> {
                     availableUpdate = result.info
@@ -109,8 +111,8 @@ internal fun UpdatePrompt(
             clientSettings = clientSettings,
             logger = logger,
             onDismiss = { onShowDialogChange(false) },
-            onOutcome = { success, errorCategory -> currentOnOutcome(success, errorCategory) },
-            onBeforeRestart = { currentOnBeforeRestart() },
+            onOutcome = onOutcome,
+            onBeforeRestart = onBeforeRestart,
         )
     }
 }
@@ -193,21 +195,24 @@ private fun UpdateDialog(
                         }
                         scope.launch {
                             clientSettings.putIgnoreUpdates(false)
-                            downloadAndInstallUpdate(
-                                info = info,
-                                download = updater::downloadUpdate,
-                                installAndRestart = updater::installAndRestart,
-                                onProgress = { progress ->
+                            try {
+                                updater.downloadUpdate(info).collect { progress ->
                                     downloadProgress = progress.percent
                                     progress.file?.let { downloadedFile = it }
-                                },
-                                onOutcome = onOutcome,
-                                onBeforeRestart = onBeforeRestart,
-                                onError = { e ->
-                                    logger.e(e) { "Update download failed" }
-                                    downloadProgress = null
-                                },
-                            )
+                                }
+                                val file = requireNotNull(downloadedFile) { "Update download produced no installer" }
+                                onOutcome(true, null)
+                                onBeforeRestart()
+                                runCatching { updater.installAndRestart(file) }.onFailure {
+                                    ensureActive()
+                                    logger.e(it) { "Update install failed" }
+                                }
+                            } catch (e: Exception) {
+                                ensureActive()
+                                onOutcome(false, updaterErrorCategory(e))
+                                logger.e(e) { "Update download failed" }
+                                downloadProgress = null
+                            }
                         }
                     },
                     enabled = availableUpdate != null && updateSupported && downloadProgress == null,
@@ -218,36 +223,25 @@ private fun UpdateDialog(
     }
 }
 
-/** Downloads [info], reports the outcome once a verified installer exists, then hands off to restart. */
-internal suspend fun downloadAndInstallUpdate(
-    info: UpdateInfo,
-    download: (UpdateInfo) -> Flow<DownloadProgress>,
-    installAndRestart: (File) -> Unit,
-    onProgress: (DownloadProgress) -> Unit,
-    onOutcome: (success: Boolean, errorCategory: String?) -> Unit,
-    onBeforeRestart: suspend () -> Unit = {},
-    onError: (Throwable) -> Unit = {},
-) {
-    val installer =
-        try {
-            var downloaded: File? = null
-            download(info).collect { progress ->
-                onProgress(progress)
-                progress.file?.let { downloaded = it }
-            }
-            requireNotNull(downloaded) { "Update download produced no installer" }
-        } catch (e: Exception) {
-            currentCoroutineContext().ensureActive()
-            onError(e)
-            onOutcome(false, updaterErrorCategory(e))
-            return
-        }
-    onOutcome(true, null)
-    onBeforeRestart()
-    try {
-        installAndRestart(installer)
-    } catch (e: Exception) {
-        currentCoroutineContext().ensureActive()
-        onError(e)
+private val HTTP_STATUS_CODE = Regex("""\bHTTP [1-5]\d\d\b""")
+
+internal fun updaterErrorCategory(error: Throwable?): String {
+    val causes = generateSequence(error) { it.cause }.toList()
+    val net = causes.any { it is HttpTimeoutException || it is ConnectException || it is UnknownHostException || it is SocketException }
+    return when {
+        net -> "network"
+        causes.any { it is NetworkException && it.message?.let(HTTP_STATUS_CODE::containsMatchIn) == true } -> "http"
+        causes.any { it is IOException } -> "io"
+        causes.any { it is NetworkException } -> "network"
+        else -> "other"
     }
+}
+
+internal fun reportUpdaterCheckOutcome(
+    result: UpdateResult,
+    updateSupported: Boolean,
+    onOutcome: (success: Boolean, errorCategory: String?) -> Unit,
+) {
+    if (!updateSupported) return
+    if (result is UpdateResult.Error) onOutcome(false, updaterErrorCategory(result.exception)) else onOutcome(true, null)
 }

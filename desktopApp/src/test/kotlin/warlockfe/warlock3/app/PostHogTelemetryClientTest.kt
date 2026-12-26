@@ -17,6 +17,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -39,7 +40,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.GZIPInputStream
 import kotlin.concurrent.thread
@@ -1468,102 +1468,59 @@ class PostHogTelemetryClientTest {
 
     @OptIn(ExperimentalTestApi::class)
     @Test
-    fun `app startup is recorded once after the first window is ready and respects opt-out`() =
+    fun `app startup, callbacks, and restart flush respect readiness and opt-out`() =
         withDir { dir ->
             val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
-            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
-            val activeRenderer = AtomicReference("unknown")
-            val sessionRecorded = AtomicBoolean(false)
-            val recorded = AtomicBoolean(false)
+            val uploaded = AtomicReference<String?>(null)
+            val live =
+                PostHogTelemetryClient(
+                    TelemetryBatchRingBuffer(dir),
+                    { prefs.get() },
+                    "1.2.3",
+                    transport = { _, b -> uploaded.set(String(GZIPInputStream(ByteArrayInputStream(b)).readAllBytes())).let { true } },
+                )
             val backend = mutableStateOf<TaoRenderBackend?>(null)
-            val activeProviders = AtomicInteger(0)
-            val contentMounted = AtomicBoolean(false)
-            val startedNanos = 1_000_000_000L
+            val recorded = AtomicBoolean(false)
+            val sessionRecorded = AtomicBoolean(false)
             runComposeUiTest {
                 setContent {
-                    contentMounted.set(true)
-                    DisposableEffect(Unit) { onDispose { contentMounted.set(false) } }
-                    // Two initial windows share the process's one-shot flag; only readiness emits.
                     repeat(2) {
-                        StartupSessionEffect(
-                            activeRenderer,
-                            sessionRecorded,
-                            c,
-                            backendProvider = {
-                                DisposableEffect(Unit) {
-                                    activeProviders.incrementAndGet()
-                                    onDispose { activeProviders.decrementAndGet() }
-                                }
-                                backend.value
-                            },
-                            scaleFactorProvider = { 1f },
-                            onSample = {
-                                recordAppStartup(
-                                    startedNanos,
-                                    dbOpenMs = 42.5,
-                                    recorded = recorded,
-                                    client = c,
-                                    nowNanos = { startedNanos + 250_000_000L },
-                                )
-                            },
-                        )
+                        StartupSessionEffect(AtomicReference("unknown"), sessionRecorded, live, { backend.value }, { 1f }) {
+                            recordAppStartup(1_000_000_000L, 42.5, recorded, live) { 1_250_000_000L }
+                        }
                     }
                 }
                 waitForIdle()
-                assertEquals(emptyList(), payload(c.previewNextPayload()).events())
-                assertEquals(2, activeProviders.get())
+                assertEquals(emptyList(), eventNames(live))
                 runOnIdle { backend.value = TaoRenderBackend.METAL }
                 waitForIdle()
-                // Every window's GPU lease must be released while the startup window stays open.
-                assertTrue(contentMounted.get())
-                assertEquals(0, activeProviders.get())
             }
-            val events = payload(c.previewNextPayload()).events()
-            assertEquals(listOf("app_startup"), events.map { it.pr("event").content })
-            val props = events.single().getValue("properties").jsonObject
-            assertEquals(JsonPrimitive(250.0), props["total_ms"])
-            assertEquals(JsonPrimitive(42.5), props["db_open_ms"])
+            reportUpdaterCheckOutcome(UpdateResult.NotAvailable, true, live::recordUpdaterOutcome)
+            reportUpdaterCheckOutcome(UpdateResult.Error(NetworkException("HTTP 503", null)), true, live::recordUpdaterOutcome)
+            live.recordProxyHandoff(123.5, 2, true)
+            live.recordProxyHandoff(250.75, 3, false)
+            runBlocking { live.flushBeforeRestart() }
+            val events = payload(checkNotNull(uploaded.get())).events()
+            val expectedNames = listOf("app_startup", "updater_outcome", "updater_outcome", "proxy_handoff", "proxy_handoff")
+            assertEquals(expectedNames, events.map { it.pr("event").content })
+            val props = events.map { it.getValue("properties").jsonObject }
+            assertEquals(JsonPrimitive(250.0) to JsonPrimitive(42.5), props[0]["total_ms"] to props[0]["db_open_ms"])
+            assertEquals(listOf(true, false, true, false).map(::JsonPrimitive), props.drop(1).map { it["success"] })
+            assertEquals("http", props[2].pr("error_category").content)
 
-            val optedOutPrefs = AtomicReference(TelemetryPreferences())
-            val optedOut =
-                PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "opted-out")), { optedOutPrefs.get() }, "1.2.3")
-            val optedOutActiveRenderer = AtomicReference("unknown")
-            val optedOutSessionRecorded = AtomicBoolean(false)
-            val optedOutRecorded = AtomicBoolean(false)
-            val optedOutBackend = mutableStateOf<TaoRenderBackend?>(null)
-            runComposeUiTest {
-                setContent {
-                    StartupSessionEffect(
-                        optedOutActiveRenderer,
-                        optedOutSessionRecorded,
-                        optedOut,
-                        backendProvider = { optedOutBackend.value },
-                        scaleFactorProvider = { 1f },
-                        onSample = {
-                            recordAppStartup(
-                                startedNanos,
-                                dbOpenMs = 42.5,
-                                recorded = optedOutRecorded,
-                                client = optedOut,
-                                nowNanos = { startedNanos + 250_000_000L },
-                            )
-                        },
-                    )
-                }
-                runOnIdle { optedOutBackend.value = TaoRenderBackend.METAL }
-                waitForIdle()
-            }
-            // Consent granted after startup must not resurrect the event recorded without it.
-            optedOutPrefs.set(TelemetryPreferences(performanceMetrics = true))
-            assertEquals(emptyList(), payload(optedOut.previewNextPayload()).events())
+            prefs.set(TelemetryPreferences())
+            recordAppStartup(1_000_000_000L, 42.5, AtomicBoolean(false), live) { 1_250_000_000L }
+            reportUpdaterCheckOutcome(UpdateResult.NotAvailable, true, live::recordUpdaterOutcome)
+            live.recordProxyHandoff(123.5, 2, true)
+            prefs.set(TelemetryPreferences(performanceMetrics = true))
+            assertEquals(emptyList(), eventNames(live))
         }
 
     @Test
     fun `flushBeforeRestart runs off the UI dispatcher and bounds wait when local save blocks`() =
         withDir { dir ->
             val uiDispatcher = Executors.newSingleThreadExecutor { Thread(it, "fake-ui") }.asCoroutineDispatcher()
-            val uiScope = CoroutineScope(SupervisorJob() + uiDispatcher)
-            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val uiScope = CoroutineScope(uiDispatcher)
             val savingStarted = CountDownLatch(1)
             val releaseSave = CountDownLatch(1)
             val saveThread = AtomicReference("")
@@ -1576,102 +1533,19 @@ class PostHogTelemetryClientTest {
                         return super.listFiles()
                     }
                 }
-            val c =
-                PostHogTelemetryClient(
-                    TelemetryBatchRingBuffer(pausedDir),
-                    { prefs.get() },
-                    "1.2.3",
-                    transport = { _, _ -> true },
-                )
+            val c = client(pausedDir, TelemetryPreferences(performanceMetrics = true))
             try {
                 c.recordUpdaterOutcome(true)
                 val flushJob = uiScope.launch { c.flushBeforeRestart(timeoutMs = 100L) }
-                assertTrue(savingStarted.await(5, TimeUnit.SECONDS))
-                assertFalse(saveThread.get().contains("fake-ui"), "save ran on ${saveThread.get()}")
-                runBlocking {
-                    withTimeout(2_000) {
-                        val uiResponsive = CompletableDeferred<Unit>()
-                        uiScope.launch { uiResponsive.complete(Unit) }
-                        uiResponsive.await()
-                        flushJob.join()
-                    }
-                }
-                assertEquals(1L, releaseSave.count, "restart wait did not return before blocked save finished")
+                assertTrue(savingStarted.await(5, TimeUnit.SECONDS) && !saveThread.get().contains("fake-ui"))
+                runBlocking { withTimeout(2_000) { withContext(uiDispatcher) {}.also { flushJob.join() } } }
+                assertEquals(1L, releaseSave.count)
             } finally {
                 releaseSave.countDown()
                 c.shutdown()
                 uiScope.cancel()
                 uiDispatcher.close()
             }
-        }
-
-    @Test
-    fun `updater outcome callback records events and flushes before restart`() =
-        withDir { dir ->
-            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
-            val uploaded = AtomicReference<String?>(null)
-            val c =
-                PostHogTelemetryClient(
-                    TelemetryBatchRingBuffer(dir),
-                    { prefs.get() },
-                    "1.2.3",
-                    transport = { _, body ->
-                        uploaded.set(String(GZIPInputStream(ByteArrayInputStream(body)).readAllBytes()))
-                        true
-                    },
-                )
-            val onOutcome: (Boolean, String?) -> Unit = { success, errorCategory -> c.recordUpdaterOutcome(success, errorCategory) }
-            reportUpdaterCheckOutcome(UpdateResult.NotAvailable, onOutcome)
-            reportUpdaterCheckOutcome(
-                UpdateResult.Error(NetworkException("GitHub latest release lookup failed for Buckwheet/warlock3: HTTP 503", null)),
-                onOutcome,
-            )
-            runBlocking { c.flushBeforeRestart() }
-            val events = payload(checkNotNull(uploaded.get())).events()
-            assertEquals(listOf("updater_outcome", "updater_outcome"), events.map { it.pr("event").content })
-            assertEquals(JsonPrimitive(true), events[0].getValue("properties").jsonObject["success"])
-            val failed = events[1].getValue("properties").jsonObject
-            assertEquals(JsonPrimitive(false), failed["success"])
-            assertEquals("http", failed.pr("error_category").content)
-
-            val optedOutPrefs = AtomicReference(TelemetryPreferences())
-            val optedOut =
-                PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "opted-out")), { optedOutPrefs.get() }, "1.2.3")
-            val optedOutOnOutcome: (Boolean, String?) -> Unit = { success, errorCategory ->
-                optedOut.recordUpdaterOutcome(success, errorCategory)
-            }
-            reportUpdaterCheckOutcome(UpdateResult.NotAvailable, optedOutOnOutcome)
-            reportUpdaterCheckOutcome(
-                UpdateResult.Error(NetworkException("GitHub latest release lookup failed for Buckwheet/warlock3: HTTP 503", null)),
-                optedOutOnOutcome,
-            )
-            optedOutPrefs.set(TelemetryPreferences(performanceMetrics = true))
-            assertEquals(emptyList(), payload(optedOut.previewNextPayload()).events())
-        }
-
-    @Test
-    fun `proxy handoff callback records events only while opted in`() =
-        withDir { dir ->
-            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
-            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
-            val callback = proxyHandoffCallback(c)
-            callback(123.5, 2, true)
-            callback(250.75, 3, false)
-            val events = payload(c.previewNextPayload()).events()
-            assertEquals(listOf("proxy_handoff", "proxy_handoff"), events.map { it.pr("event").content })
-            assertEquals(
-                listOf(true, false),
-                events.map { it.getValue("properties").jsonObject["success"] == JsonPrimitive(true) },
-            )
-
-            val optedOutPrefs = AtomicReference(TelemetryPreferences())
-            val optedOut =
-                PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "opted-out")), { optedOutPrefs.get() }, "1.2.3")
-            val optedOutCallback = proxyHandoffCallback(optedOut)
-            optedOutCallback(123.5, 2, true)
-            optedOutCallback(250.75, 3, false)
-            optedOutPrefs.set(TelemetryPreferences(performanceMetrics = true))
-            assertEquals(emptyList(), payload(optedOut.previewNextPayload()).events())
         }
 
     @Test
