@@ -1,8 +1,11 @@
 package warlockfe.warlock3.app
 
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.ui.window.InteractionSample
 import warlockfe.warlock3.compose.ui.window.StreamProfileSnapshot
@@ -78,6 +81,13 @@ internal data class GcTotals(
     val timeMs: Long,
 )
 
+/** One snapshot of the deep memory gauges, sampled together away from the frame lock. */
+private data class SessionMemory(
+    val postGcLiveMb: Double?,
+    val offHeapMb: Double?,
+    val directBufferMb: Double?,
+)
+
 /** GC work done between two reads; a collector reporting -1 (undefined) counts as no work. */
 internal fun gcDelta(
     previous: GcTotals,
@@ -123,6 +133,8 @@ internal class PerformanceMonitor(
     private val postGcLiveReader: () -> Double? = { null },
     private val offHeapReader: () -> Double? = { readOffHeapGapMb() },
     private val directBufferReader: () -> Double? = { readDirectBufferMb() },
+    // Off-heap memory reads /proc/self/stat on Linux; keep them off the frame callback's thread.
+    private val memoryDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val lock = Any()
     private val frames = ArrayDeque<Long>()
@@ -317,18 +329,38 @@ internal class PerformanceMonitor(
     }
 
     /** Publishes one session health snapshot to PostHog; the client enforces the performanceMetrics opt-in. */
-    fun recordSessionHealth(
+    suspend fun recordSessionHealth(
         windowCount: Int,
         tabCount: Int,
     ) {
+        val client =
+            synchronized(lock) {
+                val attached = performanceTelemetryClient ?: return
+                // The Compose observer may not yet have detached the client after an opt-out. Check the
+                // live preference before sampling, and drop the old interval so re-enabling cannot
+                // report work done while opted out.
+                if (!attached.isPerformanceMetricsEnabled()) {
+                    resetHealthBaselinesLocked()
+                    return
+                }
+                attached
+            }
+        // The memory readers can hit the filesystem (off-heap committed memory is /proc/self/stat on
+        // Linux), so sample them off the UI dispatcher and outside the lock frame callbacks take.
+        val memory =
+            withContext(memoryDispatcher) {
+                SessionMemory(
+                    postGcLiveMb = runCatching { postGcLiveReader() }.getOrNull(),
+                    offHeapMb = runCatching { offHeapReader() }.getOrNull(),
+                    directBufferMb = runCatching { directBufferReader() }.getOrNull(),
+                )
+            }
         synchronized(lock) {
-            val client = performanceTelemetryClient ?: return
-            // The Compose observer may not yet have detached the client after an opt-out. Check the
-            // live preference before sampling CPU (or priming a baseline), and drop the old interval
-            // so re-enabling cannot report work done while opted out.
+            // The client or its consent can change while the slow readers run; publish only if this
+            // sample is still authorized.
+            if (performanceTelemetryClient !== client) return
             if (!client.isPerformanceMetricsEnabled()) {
-                healthGcBaseline = null
-                threadGroupCpu.invalidate()
+                resetHealthBaselinesLocked()
                 return
             }
             val heap = ManagementFactory.getMemoryMXBean().heapMemoryUsage
@@ -337,9 +369,6 @@ internal class PerformanceMonitor(
             val delta = gcDelta(healthGcBaseline ?: totals, totals).also { healthGcBaseline = totals }
             val processCpu = runCatching { processCpuReader() }.getOrNull()
             val threadCpu = threadGroupCpu.sample()
-            val postGcLive = runCatching { postGcLiveReader() }.getOrNull()
-            val offHeap = runCatching { offHeapReader() }.getOrNull()
-            val directBuffer = runCatching { directBufferReader() }.getOrNull()
             client.recordSessionHealth(
                 state.fps,
                 state.frameMaxMs,
@@ -352,11 +381,16 @@ internal class PerformanceMonitor(
                 threadCpu?.uiPct,
                 threadCpu?.gcPct,
                 threadCpu?.networkPct,
-                postGcLive,
-                offHeap,
-                directBuffer,
+                memory.postGcLiveMb,
+                memory.offHeapMb,
+                memory.directBufferMb,
             )
         }
+    }
+
+    private fun resetHealthBaselinesLocked() {
+        healthGcBaseline = null
+        threadGroupCpu.invalidate()
     }
 
     /** A frame gap that was not drawing. Counted in telemetry only; it is not a stall event. */

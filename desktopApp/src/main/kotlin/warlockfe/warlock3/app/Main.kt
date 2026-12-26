@@ -795,7 +795,12 @@ internal fun registerTelemetryCleanups(
     cleanups: MutableList<() -> Unit>,
     cleanExit: () -> Boolean,
 ) {
-    cleanups += { sessionCounts().let { (windows, tabs) -> monitor.recordSessionHealth(windows, tabs) } }
+    cleanups += {
+        sessionCounts().let { (windows, tabs) ->
+            // Suspends while the memory readers run; keep the final sample ahead of telemetry shutdown.
+            runBlocking { monitor.recordSessionHealth(windows, tabs) }
+        }
+    }
     cleanups += {
         applyTelemetryPreferences(TelemetryPreferences(), telemetry.client, monitor)
         telemetry.client.recordSessionEnd(cleanExit = cleanExit())
