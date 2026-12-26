@@ -15,8 +15,6 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.painter.Painter
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowState
@@ -63,7 +61,7 @@ internal fun GroupHudWindow(
 
     val windowContent: @Composable DecoratedWindowScope.() -> Unit = {
         onWindowContentCompose()
-        titleBarContent(Modifier.windowDragGap(dragGap))
+        titleBarContent(dragGap.pointerModifier())
         if (inlineBody) GroupHudBodyContent(group, controls) else GroupHudBody(group, controls)
     }
 
@@ -145,14 +143,3 @@ private fun GroupHudBodyContent(
         onClose = controls::close,
     )
 }
-
-private fun Modifier.windowDragGap(tracker: WindowDragGapTracker): Modifier =
-    pointerInput(tracker) {
-        try {
-            awaitPointerEventScope {
-                while (true) tracker.onPointerEvent(awaitPointerEvent(PointerEventPass.Initial).type)
-            }
-        } finally {
-            tracker.setActive(false)
-        }
-    }

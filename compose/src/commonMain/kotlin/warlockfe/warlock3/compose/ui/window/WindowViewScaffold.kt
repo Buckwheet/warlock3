@@ -231,8 +231,8 @@ private fun WindowViewContent(
     actionContextMenu: @Composable (offset: Offset?, menuData: WarlockMenuData, onDismiss: () -> Unit) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val frameStart = remember(windowName) { WindowFrameTiming() }
-    startWindowFrame(frameStart)
+    val frameStart = remember(windowName) { WindowFrameTiming(windowName) }
+    frameStart.start()
     val backgroundColor = flashedBackground(windowName, style.backgroundColor.toColor())
     val textColor = style.textColor.toColor()
     // The window's base (normal) font: its per-window override if set, otherwise the character default.
@@ -259,7 +259,9 @@ private fun WindowViewContent(
     val lines = stream.lines.collectAsState(emptyList()).value
 
     val measuredHeights = remember { mutableStateMapOf<Long, Int>() }
-    SideEffect { WindowFrameTelemetry.record(frameStart, windowName, lines.size, measuredHeights.size, null) }
+    frameStart.lineCount = lines.size
+    frameStart.heights = measuredHeights
+    SideEffect { WindowFrameTelemetry.record(frameStart, null) }
 
     val findController = LocalWindowFindController.current
     val findUiState by findController.state.collectAsState()
@@ -305,13 +307,10 @@ private fun WindowViewContent(
     savedKeyModulus = keyModulus
 
     Box(
-        modifier
-            .fillMaxSize()
-            .windowFrameTiming(frameStart, windowName, lines.size) { measuredHeights.size }
-            .onPress(PointerEventPass.Initial) { event ->
-                Logger.d { "Click: $event" }
-                clickOffset = event.changes.firstOrNull()?.position
-            },
+        modifier.fillMaxSize().frameTiming(frameStart).onPress(PointerEventPass.Initial) { event ->
+            Logger.d { "Click: $event" }
+            clickOffset = event.changes.firstOrNull()?.position
+        },
     ) {
         // So {copy} and {selectall} can reach this window. The clipboard is a composition local.
         val selectionController = LocalWindowSelectionController.current

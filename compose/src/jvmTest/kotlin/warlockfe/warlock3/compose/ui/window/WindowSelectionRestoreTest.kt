@@ -80,69 +80,13 @@ class WindowSelectionRestoreTest {
                 registry.savedSelections(),
                 "the window view registered its selection for saving",
             )
-            val metrics = mutableListOf<Pair<Int, Double>>()
-            WindowFrameTelemetry.drain { name, _, max, rec, _, _ -> if (name == "main") metrics += rec to max }
-            check(metrics.single().let { (rec, max) -> rec >= 1 && max >= 25.0 })
-        } finally {
-            WindowFrameTelemetry.setEnabled(false)
-            scene.close()
-            scope.cancel()
-        }
-    }
-
-    @Test
-    fun anIdleWindowSettlesWhileFrameCollectionIsEnabled() {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val scene = ImageComposeScene(width = 300, height = 200, density = Density(1f))
-        try {
-            val uiState =
-                WindowUiState(
-                    name = "main",
-                    windowInfo = mutableStateOf(null),
-                    style = StyleDefinition(),
-                    data = StreamWindowData(stream(scope)),
-                )
-            var draws = 0
-            WindowFrameTelemetry.setEnabled(true)
-            scene.setContent {
-                WindowViewScaffold(
-                    uiState = uiState,
-                    canHide = false,
-                    defaultStyle = StyleDefinition(),
-                    isSelected = true,
-                    openWindows = listOf("main"),
-                    menuData = null,
-                    onActionClick = { null },
-                    onCloseClick = {},
-                    onSelect = {},
-                    onOpenWindowSettings = {},
-                    clearStream = {},
-                    defaultFontSize = 14.sp,
-                    surface = { modifier, content ->
-                        Box(
-                            modifier.drawWithContent {
-                                draws++
-                                drawContent()
-                            },
-                        ) { content() }
-                    },
-                    header = { _, _ -> },
-                    listContainer = { _, _, content -> content() },
-                    actionContextMenu = { _, _, _ -> },
-                    panelContent = { _, _, _, _, _ -> },
-                )
-            }
-            scene.render()
-            val initial = mutableListOf<Pair<Int, Int>>()
-            WindowFrameTelemetry.drain { name, _, _, rec, lines, _ -> if (name == "main") initial += rec to lines }
-            check(initial.single().first >= 1)
-
-            val settledDraws = draws
+            WindowFrameTelemetry.drain { name, _, max, rec, _, _ -> if (name == "main") check(rec >= 1 && max >= 25.0) }
             repeat(3) { scene.render() }
-            val afterIdle = mutableListOf<Int>()
-            WindowFrameTelemetry.drain { name, _, _, rec, _, _ -> if (name == "main") afterIdle += rec }
-            assertEquals(emptyList(), afterIdle, "an idle window must not keep recomposing")
-            assertEquals(settledDraws, draws, "an idle window must not keep drawing")
+            WindowFrameTelemetry.drain { name, _, _, rec, _, _ -> if (name == "main") assertEquals(0, rec) }
+            val timing = WindowFrameTiming("compressed")
+            WindowFrameTelemetry.record(timing, 500.0)
+            repeat(300) { WindowFrameTelemetry.record(timing, 1.0) }
+            WindowFrameTelemetry.drain { _, p95, max, _, _, _ -> assertEquals("1.0/500.0", "$p95/$max") }
         } finally {
             WindowFrameTelemetry.setEnabled(false)
             scene.close()

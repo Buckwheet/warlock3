@@ -50,6 +50,7 @@ import dev.nucleusframework.application.LocalNucleusWindow
 import dev.nucleusframework.application.NucleusApplicationScope
 import dev.nucleusframework.application.NucleusWindow
 import dev.nucleusframework.window.ExperimentalNucleusApi
+import dev.nucleusframework.window.tao.TaoWindow
 import dev.nucleusframework.window.tao.workspace.TransferDrag
 import dev.nucleusframework.window.tao.workspace.TransferDragGesture
 import dev.nucleusframework.window.tao.workspace.TransferGhostSource
@@ -92,64 +93,26 @@ private class NucleusHostWindow(
     }
 }
 
-internal class DockDragGap(
-    private val dragging: () -> Boolean,
-) {
-    private val tracker = WindowDragGapTracker()
+/** Registers a listener for the window manager's native moves and returns its release. */
+internal typealias WindowMoveSource = ((Int, Int) -> Unit) -> () -> Unit
 
-    suspend fun observe() = snapshotFlow(dragging).collect(::onDragState)
-
-    fun onDragState(active: Boolean) = tracker.setActive(active)
-
-    fun onMove() {
-        if (!dragging()) return
-        if (!tracker.active) tracker.setActive(true)
-        tracker.onDragUpdate()
-    }
+@Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
+private fun TaoWindow.observeMoves(listener: (Int, Int) -> Unit): () -> Unit {
+    onMoved(listener)
+    return { removeMovedListener(listener) }
 }
 
-/** The window manager's reports of a native window move, as a title bar drag area receives them. */
-internal fun interface WindowMoveSource {
-    fun onMoved(listener: (Int, Int) -> Unit)
-}
-
-/**
- * Samples gaps between native moves while a pointer gesture on a title-bar drag area is active.
- * A maximized window's bar hands its move to the window manager, so neither [DockHostWindow.moveContentTo]
- * nor the drag preview sees the updates.
- */
 internal class WindowManagerDragGap(
     private val moves: WindowMoveSource,
-    private val tracker: WindowDragGapTracker = WindowDragGapTracker(),
+    maximized: () -> Boolean,
 ) {
-    fun attach() {
-        moves.onMoved { _, _ -> tracker.onDragUpdate() }
-    }
+    val tracker = WindowDragGapTracker().apply { canStart = maximized }
+    private var detach: (() -> Unit)? = null
+    val modifier: Modifier = tracker.pointerModifier()
 
-    fun onPointerEvent(type: PointerEventType) = tracker.onPointerEvent(type)
+    fun attach() = moves { _, _ -> tracker.onDragUpdate() }.also { detach = it }
 
-    fun close() = tracker.setActive(false)
-
-    val modifier: Modifier =
-        Modifier.pointerInput(this) {
-            try {
-                awaitPointerEventScope {
-                    while (true) onPointerEvent(awaitPointerEvent(PointerEventPass.Initial).type)
-                }
-            } finally {
-                close()
-            }
-        }
-}
-
-@Composable
-internal fun rememberWindowManagerDragGap(moves: WindowMoveSource): Modifier {
-    val gap = remember(moves) { WindowManagerDragGap(moves) }
-    DisposableEffect(gap) {
-        gap.attach()
-        onDispose { gap.close() }
-    }
-    return gap.modifier
+    fun close() = (detach?.invoke() ?: Unit).also { detach = null }.also { tracker.start(false) }
 }
 
 /**
@@ -179,9 +142,8 @@ internal fun GameDockArea(
     windowId: WindowId = WindowId.MAIN,
 ) {
     val window = LocalNucleusWindow.current
-    val dragGap = remember(state) { DockDragGap { state.windowHost.isDragging } }
-    LaunchedEffect(state, dragGap) { dragGap.observe() }
-    val host = remember(window, dragGap) { NucleusHostWindow(window, dragGap::onMove) }
+    val dragGap = remember(state) { WindowDragGapTracker() }
+    val host = remember(window, dragGap) { NucleusHostWindow(window) { if (state.windowHost.isDragging) dragGap.onMove() } }
     registerDockingWindow(state, windowId, host)
     if (window.isPlaceable) {
         DockArea(state, windowId, modifier)
@@ -228,15 +190,19 @@ internal fun rememberDetachedWindowDrag(
     val tao = window.unsafe.taoWindow
     if (window.isPlaceable) {
         val maximized by window.maximizedFlow.collectAsState()
-        val moveSource = remember(tao) { tao?.let { window -> WindowMoveSource { listener -> window.onMoved(listener) } } }
-        val managerDrag = if (moveSource != null) rememberWindowManagerDragGap(moveSource) else null
-        val bar =
-            if (maximized && tao != null && managerDrag != null) {
-                Modifier.windowDragArea(tao).then(managerDrag)
+        val moves = remember(tao) { tao?.let { t -> { l: (Int, Int) -> Unit -> t.observeMoves(l) } } }
+        val gap = remember(moves) { moves?.let { WindowManagerDragGap(it) { window.isMaximized } } }
+        DisposableEffect(gap) {
+            gap?.attach()
+            onDispose { gap?.close() }
+        }
+        val drag =
+            if (maximized && tao != null) {
+                Modifier.windowDragArea(tao)
             } else {
                 Modifier.dockWindowDragArea(state, windowId).doubleClickToMaximize(window)
             }
-        return DetachedWindowDrag(bar, dockGrip = null)
+        return DetachedWindowDrag(gap?.let { it.modifier.then(drag) } ?: drag, dockGrip = null)
     }
     if (tao == null) return DetachedWindowDrag(Modifier, dockGrip = null)
     // Presses the dock grip and the buttons take for themselves don't reach this.
@@ -457,13 +423,8 @@ internal fun NucleusApplicationScope.GameDragPreviewWindow(state: DockState) {
             size = DragPreviewSize,
         )
     LaunchedEffect(host, windowState) {
-        val dragGap = WindowDragGapTracker()
         snapshotFlow { host.dragPreview?.screenPosition }.collect { position ->
-            position?.let {
-                windowState.position = previewPosition(it)
-                if (!dragGap.active) dragGap.setActive(true)
-                dragGap.onDragUpdate()
-            } ?: dragGap.setActive(false)
+            if (position != null) windowState.position = previewPosition(position)
         }
     }
     DecoratedWindow(

@@ -44,26 +44,22 @@ internal fun TabbedContent(
     // Composition retires a selected tab's destinations, so the group needs the tab it actually released, not the one selected.
     val mount = rememberUpdatedState(onTabMount)
     val unmount = rememberUpdatedState(onTabUnmount)
-    val committedTab = remember { mutableStateOf<GameState?>(null) }
+    val previous = remember { mutableStateOf<GameState?>(null) }
     key(activeTab) {
         DisposableEffect(activeTab) {
             mount.value(activeTab)
             onDispose { unmount.value(activeTab) }
         }
-        val switchStart = remember { committedTab.value?.takeIf { it !== activeTab }?.let { TimeSource.Monotonic.markNow() } }
+        val started = previous.value?.takeIf { it !== activeTab }?.let { TimeSource.Monotonic.markNow() }
         CompositionLocalProvider(
             LocalViewModelStoreOwner provides storeOf(activeTab),
             LocalDesktopDockHost provides dockHostOf(activeTab),
         ) { content(activeTab) }
         SideEffect {
-            if (switchStart != null && committedTab.value !== activeTab) {
-                InteractionProfiling.record(
-                    InteractionProfiling.TAB_SWITCH,
-                    switchStart.elapsedNow().inWholeNanoseconds / 1_000_000.0,
-                    tabCount,
-                )
+            if (started != null && previous.value !== activeTab) {
+                InteractionProfiling.record(InteractionProfiling.TAB_SWITCH, started.elapsedNow().inWholeMilliseconds.toDouble(), tabCount)
             }
-            committedTab.value = activeTab
+            previous.value = activeTab
         }
     }
 }

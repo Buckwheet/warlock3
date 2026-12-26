@@ -47,11 +47,9 @@ internal class WindowFinder(
         index = 0
         if (query.isNotEmpty()) {
             val lines = streamFor(windowName)?.lines?.value.orEmpty()
-            InteractionProfiling.measure(InteractionProfiling.FIND_IN_WINDOW_MS, itemCount = lines.size) {
-                recomputeMatches(lines)
-            }
+            InteractionProfiling.measure(InteractionProfiling.FIND_IN_WINDOW_MS, itemCount = lines.size) { recomputeMatches(lines) }
         } else {
-            recomputeMatches(emptyList())
+            recomputeMatches()
         }
     }
 
@@ -78,7 +76,7 @@ internal class WindowFinder(
         windowName = target
         query = ""
         index = 0
-        recomputeMatches(emptyList())
+        recomputeMatches()
     }
 
     // Step to another match, wrapping around. +1 is "next" (further up/older), -1 is "previous".
@@ -92,7 +90,7 @@ internal class WindowFinder(
 
     // Re-scan the target window's lines for the current query, ordering matches newest-first so the
     // bottom-most occurrence is selected first.
-    private fun recomputeMatches(lines: List<StreamLine>) {
+    private fun recomputeMatches(lines: List<StreamLine> = emptyList()) {
         val docOrder = mutableListOf<FindMatch>()
         if (query.isNotEmpty()) {
             lines.forEach { line ->

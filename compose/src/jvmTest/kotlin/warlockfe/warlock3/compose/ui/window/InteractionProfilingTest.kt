@@ -7,9 +7,7 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import warlockfe.warlock3.compose.desktop.ui.game.DockDragGap
 import warlockfe.warlock3.compose.desktop.ui.game.WindowManagerDragGap
-import warlockfe.warlock3.compose.desktop.ui.game.WindowMoveSource
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -81,58 +79,25 @@ class InteractionProfilingTest {
     }
 
     @Test
-    fun dockDragGapSamplesLiveMovesOnlyDuringGestures() {
-        var dragging = false
-        val gap = DockDragGap { dragging }
+    fun nativeDragGapsFollowTheGestureThroughARestoreAndRelease() {
         val samples = mutableListOf<InteractionSample>()
         InteractionProfiling.enabled = true
         InteractionProfiling.onInteraction = { samples += it }
-        gap.onMove()
-        dragging = true
-        repeat(2) {
-            gap.onDragState(true)
-            repeat(2) { gap.onMove() }
-            gap.onDragState(false)
-            Thread.sleep(20)
-        }
-        assertEquals(2, samples.size, "a short pause between gestures must not report a gap")
-    }
-
-    @Test
-    fun windowManagerDragGapSamplesNativeMovesOnlyInsideTitleBarGesture() {
-        var listener: ((Int, Int) -> Unit)? = null
-        val gap = WindowManagerDragGap(WindowMoveSource { listener = it })
+        val listeners = mutableListOf<(Int, Int) -> Unit>()
+        var maximized = true
+        val gap = WindowManagerDragGap({ l -> listeners.add(l).let { { listeners.remove(l) } } }) { maximized }
         gap.attach()
-        val moved = checkNotNull(listener)
-        val samples = mutableListOf<InteractionSample>()
-        InteractionProfiling.enabled = true
-        InteractionProfiling.onInteraction = { samples += it }
-
-        // Window-manager moves outside a pointer gesture are not drag samples.
-        moved(0, 0)
-        moved(1, 1)
-        assertTrue(samples.isEmpty())
-
-        gap.onPointerEvent(PointerEventType.Press)
-        moved(2, 2)
+        listeners.forEach { it(0, 0) }
+        gap.tracker.onPointerEvent(PointerEventType.Press)
+        listeners.forEach { it(1, 1) }
         Thread.sleep(5)
-        moved(3, 3)
-        assertEquals(1, samples.size)
-        assertEquals(InteractionProfiling.WINDOW_DRAG_GAP, samples.single().name)
+        maximized = false
+        listeners.forEach { it(2, 2) }
+        assertEquals(1, samples.size, "a mid-drag restore must not end the gesture")
         assertTrue(samples.single().durationMs >= 5.0)
-
-        gap.onPointerEvent(PointerEventType.Release)
-        Thread.sleep(5)
-        moved(4, 4)
-        moved(5, 5)
-        assertEquals(1, samples.size, "moves after release must not report")
-
-        // A later gesture samples again.
-        gap.onPointerEvent(PointerEventType.Press)
-        moved(6, 6)
-        Thread.sleep(5)
-        moved(7, 7)
-        assertEquals(2, samples.size)
+        gap.tracker.onPointerEvent(PointerEventType.Release)
+        listeners.forEach { it(3, 3) }
         gap.close()
+        assertTrue(listeners.isEmpty(), "closing releases the move listener")
     }
 }

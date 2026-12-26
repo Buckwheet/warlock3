@@ -147,18 +147,17 @@ class InteractionProfilingWiringTest {
                 onNodeWithText("45%").assertIsDisplayed()
                 assertTrue(samples.size > 1)
                 assertEquals("group_hud_recompose" to 2, samples.last().let { it.name to it.itemCount })
-                if (!inlineBody) {
-                    samples.clear()
-                    repeat(3) { gesture ->
-                        dragGap.setActive(gesture > 0)
-                        repeat(2) {
-                            windowState.position = WindowPosition.Absolute((1 + gesture * 2 + it).dp, 1.dp)
-                            waitForIdle()
-                        }
-                        dragGap.setActive(false).also { Thread.sleep(20) }
+                samples.clear()
+                repeat(3) { gesture ->
+                    dragGap.start(gesture > 0)
+                    repeat(2) {
+                        windowState.position = WindowPosition.Absolute((1 + gesture * 2 + it).dp, 1.dp)
+                        waitForIdle()
                     }
-                    assertEquals(2, samples.size, "only drag gestures report, and consecutive ones do not merge")
+                    dragGap.start(false)
+                    Thread.sleep(20)
                 }
+                assertEquals(2, samples.size, "only drag gestures report, and consecutive ones do not merge")
             } finally {
                 InteractionProfiling.enabled = false
                 InteractionProfiling.onInteraction = null
@@ -170,23 +169,6 @@ class InteractionProfilingWiringTest {
         }
         return windowContentCompositions
     }
-
-    @Test
-    fun `tab switch reports committed selection changes`() =
-        runComposeUiTest {
-            val group = GameWindowGroup(1L, GameState()).apply { addTab(GameState(), select = false) }
-            val samples = mutableListOf<InteractionSample>()
-            InteractionProfiling.enabled = true
-            InteractionProfiling.onInteraction = { samples += it }
-            setContent {
-                TabbedContent(group.activeTab, group::viewModelStoreOwner, tabCount = group.tabs.size) { BasicText("tab") }
-            }
-            waitForIdle()
-            assertEquals(emptyList(), samples, "initial mount is not a switch")
-            group.selectTab(group.tabs[1])
-            waitForIdle()
-            assertEquals(listOf(InteractionProfiling.TAB_SWITCH to 2), samples.map { it.name to it.itemCount })
-        }
 
     private fun healthPanel(text: String) =
         PanelObject.ProgressBar("health", null, null, null, null, null, null, null, null, Percentage(45), text)

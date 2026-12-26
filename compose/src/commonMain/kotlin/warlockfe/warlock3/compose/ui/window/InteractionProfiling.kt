@@ -1,6 +1,10 @@
 package warlockfe.warlock3.compose.ui.window
 
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
 import kotlin.concurrent.Volatile
 import kotlin.concurrent.atomics.AtomicLong
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
@@ -82,23 +86,109 @@ data class InteractionSample(
 private val monotonicOrigin = TimeSource.Monotonic.markNow()
 
 class WindowDragGapTracker {
-    private var lastNanos: Long? = null
-    val active: Boolean get() = lastNanos != null
+    var canStart: () -> Boolean = { true }
+    private var lastNanos = 0L
+    val active: Boolean get() = lastNanos != 0L
 
-    fun setActive(value: Boolean) {
-        lastNanos = if (value) 0L else null
-    }
+    fun start(active: Boolean = true) = run { lastNanos = if (active) -1_000_000_001L else 0L }
 
     fun onPointerEvent(type: PointerEventType) {
-        if (type == PointerEventType.Press || type == PointerEventType.Release) setActive(type == PointerEventType.Press)
+        if (type == PointerEventType.Press) start(canStart())
+        if (type == PointerEventType.Release) start(false)
     }
 
     fun onDragUpdate() {
-        val previous = lastNanos ?: return
+        if (!active) return
         val now = monotonicOrigin.elapsedNow().inWholeNanoseconds
+        val gap = now - lastNanos
         lastNanos = now
-        if (previous != 0L && (now - previous) / 1_000_000.0 <= 1_000.0) {
-            InteractionProfiling.record(InteractionProfiling.WINDOW_DRAG_GAP, (now - previous) / 1_000_000.0, 0)
+        if (gap in 1..1_000_000_000L) InteractionProfiling.record(InteractionProfiling.WINDOW_DRAG_GAP, gap / 1_000_000.0, 0)
+    }
+
+    fun onMove() = if (!active) start().also { onDragUpdate() } else onDragUpdate()
+
+    fun pointerModifier(): Modifier =
+        Modifier.pointerInput(this) {
+            try {
+                awaitPointerEventScope {
+                    while (true) onPointerEvent(awaitPointerEvent(PointerEventPass.Initial).type)
+                }
+            } finally {
+                start(false)
+            }
+        }
+}
+
+class WindowFrameTiming(
+    val name: String,
+) {
+    @Volatile var started = 0L
+
+    @Volatile var lineCount = 0
+    var heights: Map<Long, Int> = emptyMap()
+
+    fun start() {
+        if (WindowFrameTelemetry.collecting && started == 0L) started = monotonicOrigin.elapsedNow().inWholeNanoseconds
+    }
+}
+
+internal fun Modifier.frameTiming(timing: WindowFrameTiming): Modifier =
+    drawWithContent {
+        timing.start()
+        drawContent()
+        val began = timing.started
+        timing.started = 0L
+        if (began != 0L && WindowFrameTelemetry.collecting) {
+            WindowFrameTelemetry.record(timing, (monotonicOrigin.elapsedNow().inWholeNanoseconds - began) / 1_000_000.0)
+        }
+    }
+
+object WindowFrameTelemetry {
+    private class Metrics {
+        var windowName = ""
+        val frames = ArrayList<Double>()
+        var maxMs = 0.0
+        var recomposes = 0
+        var lines = 0
+        var heights = 0
+    }
+
+    @Volatile var collecting = false
+        private set
+    private val lock = RenderLock()
+    private val windows = mutableMapOf<Any, Metrics>()
+
+    fun setEnabled(value: Boolean) = if (collecting == value) Unit else lock.withLock { windows.clear().also { collecting = value } }
+
+    fun record(
+        timing: WindowFrameTiming,
+        ms: Double?,
+    ) {
+        if (!collecting) return
+        lock.withLock {
+            val m = windows.getOrPut(timing) { Metrics().also { it.windowName = timing.name } }
+            m.lines = timing.lineCount
+            m.heights = timing.heights.size
+            if (ms == null) m.recomposes++
+            if (ms != null && ms.isFinite() && ms >= 0.0) {
+                if (ms > m.maxMs) m.maxMs = ms
+                if (m.frames.size == 120) {
+                    val kept = m.frames.sorted().filterIndexed { i, _ -> i % 2 == 0 }
+                    m.frames.clear()
+                    m.frames.addAll(kept)
+                }
+                m.frames.add(ms)
+            }
+        }
+    }
+
+    fun drain(report: (String, Double, Double, Int, Int, Int) -> Unit) {
+        if (!collecting) return
+        val drained = lock.withLock { windows.values.toList().also { windows.clear() } }
+        drained.forEach { m ->
+            val sorted = m.frames.sorted()
+            val p95 = sorted.getOrElse(((sorted.size * 95 + 99) / 100 - 1).coerceAtLeast(0)) { 0.0 }
+            report(m.windowName, p95, m.maxMs, m.recomposes, m.lines, m.heights)
         }
     }
 }

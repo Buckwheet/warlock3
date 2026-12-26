@@ -386,9 +386,7 @@ internal class PerformanceMonitor(
                         directBufferMb,
                         expectedConsentRevision = startStoreRevision,
                     )
-                    WindowFrameTelemetry.drain { name, p95, max, recomposes, lines, heights ->
-                        client.recordWindowFrameMetrics(name, p95, max, recomposes, lines, heights)
-                    }
+                    WindowFrameTelemetry.drain(client::recordWindowFrameMetrics)
                 }
             }
         emit()

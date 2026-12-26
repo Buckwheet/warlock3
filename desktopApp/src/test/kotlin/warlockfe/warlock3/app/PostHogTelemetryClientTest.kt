@@ -24,6 +24,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.ui.window.WindowFrameTelemetry
+import warlockfe.warlock3.compose.ui.window.WindowFrameTiming
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.net.ServerSocket
@@ -753,8 +754,7 @@ class PostHogTelemetryClientTest {
             val m = PerformanceMonitor(postGcLiveReader = { 42.5 }, offHeapReader = { 100.25 }, directBufferReader = direct)
             m.setPerformanceTelemetry(c)
             runBlocking { m.recordSessionHealth(1, 2) }
-            WindowFrameTelemetry.record(Any(), "main", 100, 5, 19.0)
-            WindowFrameTelemetry.record(Any(), "main", 10, 1, 2.0)
+            WindowFrameTelemetry.record(WindowFrameTiming("main").apply { lineCount = 100 }, 19.0)
             fail = true
             runBlocking { m.recordSessionHealth(1, 2) }
             val b = payload(c.previewNextPayload())
@@ -763,7 +763,6 @@ class PostHogTelemetryClientTest {
             assertEquals(JsonPrimitive(42.5) to JsonPrimitive(100.25), b.eventProps(1)["post_gc_live_mb"] to b.eventProps(1)["off_heap_mb"])
             assertFalse(b.eventProps(1).containsKey("direct_buffer_mb"))
             assertEquals("main" to "19.0", b.eventProps(2).pr("window_kind").content to b.eventProps(2).pr("frame_p95_ms").content)
-            assertEquals("main" to "2.0", b.eventProps(3).pr("window_kind").content to b.eventProps(3).pr("frame_p95_ms").content)
             m.setPerformanceTelemetry(null)
         }
 
