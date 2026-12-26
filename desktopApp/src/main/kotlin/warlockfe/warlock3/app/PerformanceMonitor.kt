@@ -11,6 +11,7 @@ import warlockfe.warlock3.compose.ui.window.InteractionSample
 import warlockfe.warlock3.compose.ui.window.StreamProfileSnapshot
 import warlockfe.warlock3.compose.ui.window.StreamProfiling
 import warlockfe.warlock3.compose.ui.window.StreamStallEvent
+import warlockfe.warlock3.compose.ui.window.WindowFrameTelemetry
 import warlockfe.warlock3.wrayth.network.FeedProfileSnapshot
 import warlockfe.warlock3.wrayth.network.FeedProfiling
 import warlockfe.warlock3.wrayth.network.FeedStallEvent
@@ -196,6 +197,7 @@ internal class PerformanceMonitor(
                 healthBaselineStoreRevision = storeRevision
             }
             performanceTelemetryClient = client
+            WindowFrameTelemetry.setEnabled(client != null)
             val frameTiming = _state.value.enabled || client != null
             if (_state.value.frameTimingEnabled != frameTiming) _state.value = _state.value.copy(frameTimingEnabled = frameTiming)
         }
@@ -384,6 +386,7 @@ internal class PerformanceMonitor(
                         directBufferMb,
                         expectedConsentRevision = startStoreRevision,
                     )
+                    WindowFrameTelemetry.drain(client::recordWindowFrameMetrics)
                 }
             }
         emit()

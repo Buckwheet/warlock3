@@ -50,12 +50,14 @@ import dev.nucleusframework.application.LocalNucleusWindow
 import dev.nucleusframework.application.NucleusApplicationScope
 import dev.nucleusframework.application.NucleusWindow
 import dev.nucleusframework.window.ExperimentalNucleusApi
+import dev.nucleusframework.window.tao.TaoWindow
 import dev.nucleusframework.window.tao.workspace.TransferDrag
 import dev.nucleusframework.window.tao.workspace.TransferDragGesture
 import dev.nucleusframework.window.tao.workspace.TransferGhostSource
 import dev.nucleusframework.window.tao.workspace.positionInWindowPx
 import dev.nucleusframework.window.tao.workspace.transferDragHandle
 import dev.nucleusframework.window.windowDragArea
+import warlockfe.warlock3.compose.ui.window.WindowDragGapTracker
 import kotlin.math.roundToInt
 
 // The docking library's window API, answered by Nucleus's Tao windows. Adapted from the Tao demo in
@@ -73,6 +75,7 @@ import kotlin.math.roundToInt
  */
 private class NucleusHostWindow(
     val window: NucleusWindow,
+    private val onMove: () -> Unit = {},
 ) : DockHostWindow {
     override fun contentBoundsOnScreen(): Rect? {
         if (!window.isPlaceable) return null
@@ -85,8 +88,31 @@ private class NucleusHostWindow(
     override val isFocused: Boolean get() = window.isFocused
 
     override fun moveContentTo(position: Offset) {
+        onMove()
         window.unsafe.taoWindow?.setOuterPosition(position.x.toDouble(), position.y.toDouble())
     }
+}
+
+/** Registers a listener for the window manager's native moves and returns its release. */
+internal typealias WindowMoveSource = ((Int, Int) -> Unit) -> () -> Unit
+
+@Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
+private fun TaoWindow.observeMoves(listener: (Int, Int) -> Unit): () -> Unit {
+    onMoved(listener)
+    return { removeMovedListener(listener) }
+}
+
+internal class WindowManagerDragGap(
+    private val moves: WindowMoveSource,
+    maximized: () -> Boolean,
+) {
+    val tracker = WindowDragGapTracker().apply { canStart = maximized }
+    private var detach: (() -> Unit)? = null
+    val modifier: Modifier = tracker.pointerModifier()
+
+    fun attach() = moves { _, _ -> tracker.onDragUpdate() }.also { detach = it }
+
+    fun close() = (detach?.invoke() ?: Unit).also { detach = null }.also { tracker.start(false) }
 }
 
 /**
@@ -163,13 +189,19 @@ internal fun rememberDetachedWindowDrag(
     val tao = window.unsafe.taoWindow
     if (window.isPlaceable) {
         val maximized by window.maximizedFlow.collectAsState()
-        val bar =
+        val moves = remember(tao) { tao?.let { t -> { l: (Int, Int) -> Unit -> t.observeMoves(l) } } }
+        val gap = remember(moves) { moves?.let { WindowManagerDragGap(it) { true } } }
+        DisposableEffect(gap) {
+            gap?.attach()
+            onDispose { gap?.close() }
+        }
+        val drag =
             if (maximized && tao != null) {
                 Modifier.windowDragArea(tao)
             } else {
                 Modifier.dockWindowDragArea(state, windowId).doubleClickToMaximize(window)
             }
-        return DetachedWindowDrag(bar, dockGrip = null)
+        return DetachedWindowDrag(gap?.let { it.modifier.then(drag) } ?: drag, dockGrip = null)
     }
     if (tao == null) return DetachedWindowDrag(Modifier, dockGrip = null)
     // Presses the dock grip and the buttons take for themselves don't reach this.

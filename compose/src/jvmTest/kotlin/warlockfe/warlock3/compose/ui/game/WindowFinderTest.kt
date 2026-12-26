@@ -7,6 +7,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import warlockfe.warlock3.compose.ui.window.ComposeTextStream
+import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.ui.window.StreamWorkQueue
 import warlockfe.warlock3.compose.util.HighlightIndex
 import warlockfe.warlock3.core.text.StyledString
@@ -48,6 +49,7 @@ class WindowFinderTest {
     @AfterTest
     fun tearDown() {
         scope.cancel()
+        InteractionProfiling.enabled = false
     }
 
     private fun lines(vararg texts: String) =
@@ -80,7 +82,11 @@ class WindowFinderTest {
     fun selectsTheNewestMatchFirstAndStepsUpTheBuffer() {
         lines("an orc", "nothing", "Orc and orc")
         finder.nextOrOpen(MAIN_WINDOW_NAME)
+        val samples = mutableListOf<Pair<String, Int>>()
+        InteractionProfiling.enabled = true
+        InteractionProfiling.onInteraction = { samples += it.name to it.itemCount }
         finder.setQuery("orc")
+        assertEquals(listOf(InteractionProfiling.FIND_IN_WINDOW_MS to 3), samples)
 
         var state = finder.state.value!!
         assertEquals(3, state.totalMatches)

@@ -7,6 +7,9 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.WindowPosition
+import androidx.compose.ui.window.WindowState
 import dev.nucleusframework.window.DecoratedWindowScope
 import dev.nucleusframework.window.DecoratedWindowState
 import kotlinx.coroutines.Job
@@ -14,6 +17,7 @@ import kotlinx.coroutines.runBlocking
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.ui.window.InteractionSample
+import warlockfe.warlock3.compose.ui.window.WindowDragGapTracker
 import warlockfe.warlock3.core.client.PanelObject
 import warlockfe.warlock3.core.client.Percentage
 import java.util.concurrent.CountDownLatch
@@ -110,6 +114,8 @@ class InteractionProfilingWiringTest {
             val firstSource = FakePanelSource("A")
             val group = groupOf(first, second, GameState(), sources = mutableMapOf(first to firstSource, second to FakePanelSource("B")))
             val samples = mutableListOf<InteractionSample>()
+            val windowState = WindowState(width = 980.dp, height = 260.dp)
+            val dragGap = WindowDragGapTracker()
             val scope =
                 object : DecoratedWindowScope {
                     override val state = DecoratedWindowState.of()
@@ -124,7 +130,9 @@ class InteractionProfilingWiringTest {
                         onCloseRequest = {},
                         windowHost = { content -> scope.content() },
                         // Stands in for WarlockTitleBar, whose Tao window the test has no native chrome for.
-                        titleBarContent = { BasicText("Group HUD") },
+                        titleBarContent = { modifier -> BasicText("Group HUD", modifier) },
+                        windowState = windowState,
+                        dragGap = dragGap,
                         onWindowContentCompose = { windowContentCompositions++ },
                         inlineBody = inlineBody,
                     )
@@ -139,6 +147,17 @@ class InteractionProfilingWiringTest {
                 onNodeWithText("45%").assertIsDisplayed()
                 assertTrue(samples.size > 1)
                 assertEquals("group_hud_recompose" to 2, samples.last().let { it.name to it.itemCount })
+                samples.clear()
+                repeat(3) { gesture ->
+                    dragGap.start(gesture > 0)
+                    repeat(2) {
+                        windowState.position = WindowPosition.Absolute((1 + gesture * 2 + it).dp, 1.dp)
+                        waitForIdle()
+                    }
+                    dragGap.start(false)
+                    Thread.sleep(20)
+                }
+                assertEquals(2, samples.size, "only drag gestures report, and consecutive ones do not merge")
             } finally {
                 InteractionProfiling.enabled = false
                 InteractionProfiling.onInteraction = null

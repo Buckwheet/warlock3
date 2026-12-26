@@ -4,7 +4,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -16,6 +19,8 @@ import warlockfe.warlock3.compose.desktop.ui.game.LocalDesktopDockHost
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.game.GameViewModel
+import warlockfe.warlock3.compose.ui.window.InteractionProfiling
+import kotlin.time.TimeSource
 
 /** Draws only the selected tab; its stores, connection and dock host stay with the owning group. */
 @Composable
@@ -29,6 +34,7 @@ internal fun TabbedContent(
     frameTimingEnabled: Boolean = false,
     awaitFrameNanos: suspend () -> Long = { withFrameNanos { it } },
     stallClockNanos: () -> Long = System::nanoTime,
+    tabCount: Int = 1,
     content: @Composable (GameState) -> Unit,
 ) {
     // Frame timing belongs to the window, outside the keyed tab: a collector inside the tab would
@@ -38,15 +44,23 @@ internal fun TabbedContent(
     // Composition retires a selected tab's destinations, so the group needs the tab it actually released, not the one selected.
     val mount = rememberUpdatedState(onTabMount)
     val unmount = rememberUpdatedState(onTabUnmount)
+    val previous = remember { mutableStateOf<GameState?>(null) }
     key(activeTab) {
         DisposableEffect(activeTab) {
             mount.value(activeTab)
             onDispose { unmount.value(activeTab) }
         }
+        val started = previous.value?.takeIf { it !== activeTab }?.let { TimeSource.Monotonic.markNow() }
         CompositionLocalProvider(
             LocalViewModelStoreOwner provides storeOf(activeTab),
             LocalDesktopDockHost provides dockHostOf(activeTab),
         ) { content(activeTab) }
+        SideEffect {
+            if (started != null && previous.value !== activeTab) {
+                InteractionProfiling.record(InteractionProfiling.TAB_SWITCH, started.elapsedNow().inWholeMilliseconds.toDouble(), tabCount)
+            }
+            previous.value = activeTab
+        }
     }
 }
 
