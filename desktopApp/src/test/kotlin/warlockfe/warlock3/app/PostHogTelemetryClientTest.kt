@@ -28,6 +28,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import warlockfe.warlock3.app.updater.reportUpdaterCheckOutcome
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
+import warlockfe.warlock3.compose.ui.window.StreamDiagnostics
 import warlockfe.warlock3.compose.ui.window.WindowFrameTelemetry
 import warlockfe.warlock3.compose.ui.window.WindowFrameTiming
 import java.io.ByteArrayInputStream
@@ -579,6 +580,46 @@ class PostHogTelemetryClientTest {
             }
             livePrefs.set(TelemetryPreferences(performanceMetrics = false, systemProfile = true))
             assertEquals(emptyList(), payload(live.previewNextPayload()).events())
+        }
+
+    @Test
+    fun `performance telemetry emits gc pause spikes and stream diagnostics hooks`() =
+        withDir { dir ->
+            val prefs = TelemetryPreferences(performanceMetrics = true)
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs }, "1.2.3")
+            var gc = GcTotals(1, 100)
+            var scrollback: Int? = 20000
+            var connected: Int? = 3
+            val monitor =
+                PerformanceMonitor(
+                    gcReader = { gc },
+                    totalScrollbackLines = { scrollback },
+                    connectedTabs = { connected },
+                    memoryDispatcher = Dispatchers.Unconfined,
+                )
+            monitor.setPerformanceTelemetry(c)
+            runBlocking { monitor.recordSessionHealth(2, 4) }
+            gc = GcTotals(3, 330)
+            runBlocking { monitor.recordSessionHealth(2, 4) }
+            val batch = payload(c.previewNextPayload())
+            assertEquals(listOf("session_health", "session_health", "gc_pause_spike"), batch.events().map { it.pr("event").content })
+            assertEquals("20k+", batch.eventProps(1).pr("scrollback_depth_bucket").content)
+            val spike = batch.eventProps(2)
+            val keys = listOf("gc_delta_time_ms", "connected_tabs", "total_scrollback_lines", "scrollback_depth_bucket")
+            assertEquals(listOf("230", "3", "20000", "20k+"), keys.map { spike.pr(it).content })
+            try {
+                applyTelemetryPreferences(prefs, c)
+                StreamDiagnostics.recordParseSpike(40.0, 12, 4)
+                StreamDiagnostics.recordQueueBacklog(150)
+                val after = payload(c.previewNextPayload())
+                assertEquals(listOf("stream_parse_spike", "stream_queue_backlog"), after.events().drop(3).map { it.pr("event").content })
+                applyTelemetryPreferences(TelemetryPreferences(performanceMetrics = false), c)
+                StreamDiagnostics.recordParseSpike(40.0, 12, 4)
+                StreamDiagnostics.recordQueueBacklog(150)
+                assertEquals(5, payload(c.previewNextPayload()).events().size, "an opted-out hook must not fire")
+            } finally {
+                applyTelemetryPreferences(TelemetryPreferences(), c)
+            }
         }
 
     @Test

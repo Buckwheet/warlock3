@@ -22,12 +22,14 @@ import warlockfe.warlock3.compose.model.ViewHighlight
 import warlockfe.warlock3.compose.model.ViewIgnore
 import warlockfe.warlock3.compose.ui.window.ComposeTextStream
 import warlockfe.warlock3.compose.ui.window.LineRenderCache
+import warlockfe.warlock3.compose.ui.window.StreamDiagnostics
 import warlockfe.warlock3.compose.ui.window.StreamImageLine
 import warlockfe.warlock3.compose.ui.window.StreamLine
 import warlockfe.warlock3.compose.ui.window.StreamTextLine
 import warlockfe.warlock3.compose.ui.window.StreamWorkQueue
 import warlockfe.warlock3.compose.ui.window.effectiveMaxLines
 import warlockfe.warlock3.compose.ui.window.initialBufferCapacity
+import warlockfe.warlock3.compose.ui.window.renderStreamLineContent
 import warlockfe.warlock3.compose.ui.window.toStreamLineWithObserver
 import warlockfe.warlock3.compose.util.HighlightIndex
 import warlockfe.warlock3.compose.util.getEntireLineStyles
@@ -50,6 +52,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlin.uuid.ExperimentalUuidApi
@@ -429,6 +432,7 @@ class ComposeTextStreamTest {
                     f.stream.lines.value
                         .serials(),
                 )
+                assertEquals(2, f.stream.retainedLineCount)
             }
         }
 
@@ -1345,5 +1349,36 @@ class ComposeTextStreamTest {
         val merged = matching.renderLine(mapOf("roomName" to room, "hp" to hp), variables, highlights, true)
         assertTrue(merged.entireLineStyle!!.let { it.entireLine && it.bold && it.italic && it.underline })
         assertEquals("a 100", merged.text?.text)
+    }
+
+    @Test
+    fun slowLineTransformReportsParseSpikeFromTheLivePass() {
+        val spikes = mutableListOf<Triple<Double, Int, Int>>()
+        StreamDiagnostics.enabled = true
+        StreamDiagnostics.onStreamParseSpike = { d, h, a -> spikes += Triple(d, h, a) }
+        try {
+            val marks = listOf(0, 6, 12, 18, 24, 30, 0, 1, 2, 3, 4, 5).map { it.milliseconds }
+            var next = 0
+            StyledString("a".repeat(1000)).renderStreamLineContent(
+                streamName = "main",
+                showTimestamp = false,
+                ignoreWhenBlank = false,
+                serialNumber = 1,
+                timestamp = Instant.fromEpochSeconds(0),
+                highlightIndex = HighlightIndex(List(2) { RegexHighlight(Regex("a+"), emptyMap(), null) }),
+                alterations = List(3) { replaceAlteration("z$it", "x") },
+                presets = emptyMap(),
+                monoFont = null,
+                components = emptyMap(),
+                actionHandler = {},
+                markLinks = false,
+                applyStyling = true,
+                now = { marks[next++] },
+            )
+            assertEquals(Triple(30.0, 2, 3), spikes.single())
+        } finally {
+            StreamDiagnostics.enabled = false
+            StreamDiagnostics.onStreamParseSpike = null
+        }
     }
 }
