@@ -110,11 +110,8 @@ internal suspend fun dialAndStart(
         val windowRegistry = windowRegistryFactory.create().also { registry = it }
         val client = createClient(windowRegistry)
         handedOff = true
-        return if (starter.start(GameConnection(client, windowRegistry, key, reconnect))) {
-            StartAttempt.Started
-        } else {
-            StartAttempt.StartFailed(IllegalStateException("Game starter refused connection"))
-        }
+        starter.start(GameConnection(client, windowRegistry, key, reconnect))
+        return StartAttempt.Started
     } catch (e: Exception) {
         currentCoroutineContext().ensureActive()
         return if (dialed) {
