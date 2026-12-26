@@ -711,9 +711,11 @@ class PostHogTelemetryClientTest {
             val c = client(dir, TelemetryPreferences(performanceMetrics = true))
             val monitor = PerformanceMonitor(offHeapReader = { null }, directBufferReader = { null }).apply { setPerformanceTelemetry(c) }
             try {
-                repeat(19) { WindowFrameTelemetry.recordRecompose("main", 100, 5, (it + 1).toDouble()) }
-                WindowFrameTelemetry.recordRecompose("main", 200, 8, 100.0)
-                WindowFrameTelemetry.recordRecompose("secret", 10, 1, 2.0)
+                repeat(19) { WindowFrameTelemetry.recordFrame("main", 100, 5, (it + 1).toDouble()) }
+                repeat(20) { WindowFrameTelemetry.recordRecompose("main", 200, 8) }
+                WindowFrameTelemetry.recordFrame("main", 200, 8, 100.0)
+                WindowFrameTelemetry.recordRecompose("secret", 10, 1)
+                WindowFrameTelemetry.recordFrame("secret", 10, 1, 2.0)
                 assertEquals(emptyList(), eventNames(c))
                 runBlocking { monitor.recordSessionHealth(windowCount = 1, tabCount = 2) }
                 val batch = payload(c.previewNextPayload())

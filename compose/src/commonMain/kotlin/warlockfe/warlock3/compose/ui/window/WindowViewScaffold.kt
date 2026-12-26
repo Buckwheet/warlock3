@@ -89,7 +89,6 @@ import warlockfe.warlock3.core.text.FontConfig
 import warlockfe.warlock3.core.text.StyleDefinition
 import warlockfe.warlock3.core.text.toFontConfig
 import warlockfe.warlock3.core.window.ClientBackgroundImage
-import kotlin.time.TimeSource
 
 /**
  * Platform-agnostic window view: the frame, header, stream/panel dispatch, render loop and scroll
@@ -232,6 +231,8 @@ private fun WindowViewContent(
     actionContextMenu: @Composable (offset: Offset?, menuData: WarlockMenuData, onDismiss: () -> Unit) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val frameTiming = remember(windowName) { WindowFrameTiming(windowName) }
+    frameTiming.onCompositionStarted()
     val backgroundColor = flashedBackground(windowName, style.backgroundColor.toColor())
     val textColor = style.textColor.toColor()
     // The window's base (normal) font: its per-window override if set, otherwise the character default.
@@ -259,15 +260,7 @@ private fun WindowViewContent(
 
     // Kept across width and style changes so a stale height self-corrects when the line renders again.
     val measuredHeights = remember { mutableStateMapOf<Long, Int>() }
-    val frameStart = TimeSource.Monotonic.markNow()
-    SideEffect {
-        WindowFrameTelemetry.recordRecompose(
-            windowName = windowName,
-            lineCount = lines.size,
-            measuredHeightsCount = measuredHeights.size,
-            frameMs = frameStart.elapsedNow().inWholeNanoseconds / 1_000_000.0,
-        )
-    }
+    SideEffect { frameTiming.onRecomposed(lines.size) { measuredHeights.size } }
 
     val findController = LocalWindowFindController.current
     val findUiState by findController.state.collectAsState()
@@ -313,10 +306,13 @@ private fun WindowViewContent(
     savedKeyModulus = keyModulus
 
     Box(
-        modifier.fillMaxSize().onPress(PointerEventPass.Initial) { event ->
-            Logger.d { "Click: $event" }
-            clickOffset = event.changes.firstOrNull()?.position
-        },
+        modifier
+            .fillMaxSize()
+            .windowFrameTiming(frameTiming)
+            .onPress(PointerEventPass.Initial) { event ->
+                Logger.d { "Click: $event" }
+                clickOffset = event.changes.firstOrNull()?.position
+            },
     ) {
         // So {copy} and {selectall} can reach this window. The clipboard is a composition local.
         val selectionController = LocalWindowSelectionController.current

@@ -1,6 +1,8 @@
 package warlockfe.warlock3.app
 
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -25,6 +27,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalTestApi::class)
@@ -152,23 +155,48 @@ class InteractionProfilingWiringTest {
     }
 
     @Test
-    fun `tab switch reports composition timing and the group tab count`() =
+    fun `tab switch reports committed selection changes and recomposition keeps tab content`() =
         runComposeUiTest {
             val group = GameWindowGroup(1L, GameState()).apply { addTab(GameState(), select = false) }
             val samples = mutableListOf<InteractionSample>()
             InteractionProfiling.enabled = true
             InteractionProfiling.onInteraction = { samples += it }
+            val tick = mutableIntStateOf(0)
+            val contentInstances = mutableMapOf<GameState, Any>()
+            var contentCompositions = 0
             setContent {
+                tick.intValue
                 TabbedContent(
                     group.activeTab,
                     group::viewModelStoreOwner,
                     tabCount = group.tabs.size,
-                ) { BasicText("tab") }
+                ) { tab ->
+                    tick.intValue
+                    contentCompositions++
+                    contentInstances[tab] = remember { Any() }
+                    BasicText("tab")
+                }
             }
             waitForIdle()
-            assertEquals(listOf(InteractionProfiling.TAB_SWITCH to 2), samples.map { it.name to it.itemCount })
-            samples.clear()
+            assertEquals(emptyList(), samples, "initial mount is not a switch")
+            val firstInstance = contentInstances.getValue(group.tabs[0])
+            val firstCompositions = contentCompositions
+            tick.intValue = 1
+            waitForIdle()
+            assertTrue(contentCompositions > firstCompositions)
+            assertSame(firstInstance, contentInstances.getValue(group.tabs[0]))
+            assertEquals(emptyList(), samples, "recomposing the same tab is not a switch")
             group.selectTab(group.tabs[1])
+            waitForIdle()
+            assertEquals(listOf(InteractionProfiling.TAB_SWITCH to 2), samples.map { it.name to it.itemCount })
+            assertTrue(samples.single().durationMs >= 0.0)
+            val secondInstance = contentInstances.getValue(group.tabs[1])
+            samples.clear()
+            tick.intValue = 2
+            waitForIdle()
+            assertSame(secondInstance, contentInstances.getValue(group.tabs[1]))
+            assertEquals(emptyList(), samples)
+            group.selectTab(group.tabs[0])
             waitForIdle()
             assertEquals(listOf(InteractionProfiling.TAB_SWITCH to 2), samples.map { it.name to it.itemCount })
         }

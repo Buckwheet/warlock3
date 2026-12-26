@@ -20,6 +20,8 @@ import warlockfe.warlock3.compose.model.GameState
 import warlockfe.warlock3.compose.ui.game.GameViewModel
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.time.TimeSource
 
 /** Draws only the selected tab; its stores, connection and dock host stay with the owning group. */
 @Composable
@@ -43,23 +45,31 @@ internal fun TabbedContent(
     // Composition retires a selected tab's destinations, so the group needs the tab it actually released, not the one selected.
     val mount = rememberUpdatedState(onTabMount)
     val unmount = rememberUpdatedState(onTabUnmount)
+    // The tab whose content last committed: a switch is timed from the newly selected tab's first
+    // composition and reported only once that composition commits.
+    val committedTab = remember { AtomicReference<GameState?>(null) }
     key(activeTab) {
         DisposableEffect(activeTab) {
             mount.value(activeTab)
             onDispose { unmount.value(activeTab) }
         }
-        val body: @Composable () -> Unit = {
-            CompositionLocalProvider(
-                LocalViewModelStoreOwner provides storeOf(activeTab),
-                LocalDesktopDockHost provides dockHostOf(activeTab),
-            ) { content(activeTab) }
-        }
-        val switched = remember { AtomicBoolean(false) }
-        if (!switched.get()) {
-            InteractionProfiling.measure(InteractionProfiling.TAB_SWITCH, tabCount) { body() }
-            SideEffect { switched.set(true) }
-        } else {
-            body()
+        val previous = committedTab.get()
+        val switchStart = remember { if (previous != null && previous !== activeTab) TimeSource.Monotonic.markNow() else null }
+        val reported = remember { AtomicBoolean(false) }
+        CompositionLocalProvider(
+            LocalViewModelStoreOwner provides storeOf(activeTab),
+            LocalDesktopDockHost provides dockHostOf(activeTab),
+        ) { content(activeTab) }
+        SideEffect {
+            val started = switchStart
+            if (started != null && reported.compareAndSet(false, true)) {
+                InteractionProfiling.record(
+                    InteractionProfiling.TAB_SWITCH,
+                    started.elapsedNow().inWholeNanoseconds / 1_000_000.0,
+                    tabCount,
+                )
+            }
+            committedTab.set(activeTab)
         }
     }
 }

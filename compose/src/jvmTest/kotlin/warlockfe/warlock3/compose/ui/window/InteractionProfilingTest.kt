@@ -1,11 +1,28 @@
 package warlockfe.warlock3.compose.ui.window
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import warlockfe.warlock3.compose.util.HighlightIndex
+import warlockfe.warlock3.core.text.StyleDefinition
+import warlockfe.warlock3.core.text.StyledString
+import warlockfe.warlock3.core.util.SoundPlayer
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -99,20 +116,100 @@ class InteractionProfilingTest {
 
     @Test
     fun windowFrameTelemetryCollectsPerWindowUntilDrained() {
-        WindowFrameTelemetry.recordRecompose("main", 10, 2, 5.0)
+        WindowFrameTelemetry.recordRecompose("main", 10, 2)
         assertTrue(WindowFrameTelemetry.drain().isEmpty(), "recording while disabled is ignored")
         WindowFrameTelemetry.setEnabled(true)
-        repeat(19) { WindowFrameTelemetry.recordRecompose("main", 100, 5, (it + 1).toDouble()) }
-        WindowFrameTelemetry.recordRecompose("main", 200, 8, 100.0)
-        WindowFrameTelemetry.recordRecompose("thoughts", 20, 2, 3.0)
+        repeat(19) { WindowFrameTelemetry.recordFrame("main", 100, 5, (it + 1).toDouble()) }
+        repeat(20) { WindowFrameTelemetry.recordRecompose("main", 200, 8) }
+        WindowFrameTelemetry.recordFrame("main", 200, 8, 100.0)
+        WindowFrameTelemetry.recordRecompose("thoughts", 20, 2)
+        WindowFrameTelemetry.recordFrame("thoughts", 20, 2, 3.0)
         val drained = WindowFrameTelemetry.drain().associateBy { it.windowName }
         assertEquals(setOf("main", "thoughts"), drained.keys)
         assertEquals(WindowFrameMetrics("main", 19.0, 100.0, 20, 200, 8), drained.getValue("main"))
         assertEquals(WindowFrameMetrics("thoughts", 3.0, 3.0, 1, 20, 2), drained.getValue("thoughts"))
         assertTrue(WindowFrameTelemetry.drain().isEmpty())
-        WindowFrameTelemetry.recordRecompose("room", 1, 0, 2.0)
+        WindowFrameTelemetry.recordRecompose("room", 1, 0)
         WindowFrameTelemetry.setEnabled(false)
         WindowFrameTelemetry.setEnabled(true)
         assertTrue(WindowFrameTelemetry.drain().isEmpty(), "detaching must discard unflushed metrics")
+    }
+
+    @Test
+    fun windowViewFramePathRecordsMetricsIncludingDrawing() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val scene = ImageComposeScene(width = 300, height = 200, density = Density(1f))
+        try {
+            val workQueue = StreamWorkQueue(scope)
+            val stream =
+                ComposeTextStream(
+                    id = "main",
+                    maxLines = 100,
+                    markLinks = false,
+                    showImages = false,
+                    showTimestamps = false,
+                    suppressPrompts = false,
+                    highlights = MutableStateFlow(HighlightIndex(emptyList())),
+                    names = MutableStateFlow(emptyList()),
+                    ignores = MutableStateFlow(emptyList()),
+                    alterations = MutableStateFlow(emptyList()),
+                    presets = MutableStateFlow(emptyMap()),
+                    monoFont = MutableStateFlow(null),
+                    soundPlayer =
+                        object : SoundPlayer {
+                            override suspend fun playSound(filename: String): String? = null
+                        },
+                    workQueue = workQueue,
+                    scope = scope,
+                )
+            runBlocking {
+                listOf("first", "second", "third").forEach {
+                    stream.appendLine(StyledString(it), ignoreWhenBlank = false, showWhenClosed = null)
+                }
+                workQueue.awaitFlushed()
+            }
+            val uiState = WindowUiState("main", mutableStateOf(null), StyleDefinition(), data = StreamWindowData(stream))
+            val drawDelayMs = 25L
+            WindowFrameTelemetry.setEnabled(true)
+            scene.setContent {
+                WindowViewScaffold(
+                    uiState = uiState,
+                    canHide = false,
+                    defaultStyle = StyleDefinition(),
+                    isSelected = true,
+                    openWindows = listOf("main"),
+                    menuData = null,
+                    onActionClick = { null },
+                    onCloseClick = {},
+                    onSelect = {},
+                    onOpenWindowSettings = {},
+                    clearStream = {},
+                    defaultFontSize = 14.sp,
+                    surface = { modifier, content -> Box(modifier) { content() } },
+                    header = { _, _ -> },
+                    listContainer = { _, _, content ->
+                        Box(
+                            Modifier.fillMaxSize().drawWithContent {
+                                Thread.sleep(drawDelayMs)
+                                drawContent()
+                            },
+                        ) { content() }
+                    },
+                    actionContextMenu = { _, _, _ -> },
+                    panelContent = { _, _, _, _, _ -> },
+                )
+            }
+            scene.render()
+            scene.render()
+            val metrics = WindowFrameTelemetry.drain().single { it.windowName == "main" }
+            assertEquals(3, metrics.lineCount)
+            assertTrue(metrics.recomposeCount >= 1)
+            assertTrue(metrics.measuredHeightsCount >= 1)
+            assertTrue(metrics.frameMaxMs >= drawDelayMs.toDouble(), "frame timing must include drawing")
+            assertTrue(metrics.frameP95Ms > 0.0 && metrics.frameP95Ms <= metrics.frameMaxMs)
+        } finally {
+            scene.close()
+            scope.cancel()
+        }
     }
 }
