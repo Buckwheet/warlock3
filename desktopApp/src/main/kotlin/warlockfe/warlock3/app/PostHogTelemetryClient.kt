@@ -119,6 +119,7 @@ class PostHogTelemetryClient(
     private val renderer: () -> String = ::defaultRendererName,
     private val osName: () -> String? = { System.getProperty("os.name") },
     private val arch: () -> String? = { System.getProperty("os.arch") },
+    private val preferenceRevision: () -> Long = { 0L },
 ) {
     private val distinctId: String = UUID.randomUUID().toString()
     private val lock = Any()
@@ -150,7 +151,8 @@ class PostHogTelemetryClient(
         put("top_frames", JsonArray(topFrames.take(3).map { JsonPrimitive(it) }))
     }
 
-    internal fun isPerformanceMetricsEnabled(): Boolean = preferences().performanceMetrics
+    internal fun performanceConsentRevision(): Long? =
+        synchronized(preferenceLock) { if (preferences().performanceMetrics) preferenceRevision() else null }
 
     fun recordSessionHealth(
         fps: Double,
@@ -167,7 +169,8 @@ class PostHogTelemetryClient(
         postGcLiveMb: Double? = null,
         offHeapMb: Double? = null,
         directBufferMb: Double? = null,
-    ) = enqueueEvent("session_health", { it.performanceMetrics }) {
+        expectedConsentRevision: Long? = null,
+    ) = enqueueEvent("session_health", { it.performanceMetrics }, expectedConsentRevision = expectedConsentRevision) {
         put("fps", fps.toTelemetryJson())
         put("frame_max_ms", frameMaxMs.toTelemetryJson())
         put("heap_used_mb", heapUsedMb)
@@ -229,9 +232,14 @@ class PostHogTelemetryClient(
         eventName: String,
         enabled: (TelemetryPreferences) -> Boolean,
         includeSystemProfile: Boolean = true,
+        expectedConsentRevision: Long? = null,
         build: JsonObjectBuilder.() -> Unit,
     ) {
-        val prefs = preferences().also { if (!enabled(it)) return }
+        val prefs =
+            synchronized(preferenceLock) {
+                if (expectedConsentRevision != null && preferenceRevision() != expectedConsentRevision) return
+                preferences().also { if (!enabled(it)) return }
+            }
         val properties =
             buildJsonObject {
                 put("\$process_person_profile", false)

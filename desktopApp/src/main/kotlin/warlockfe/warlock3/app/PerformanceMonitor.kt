@@ -81,13 +81,6 @@ internal data class GcTotals(
     val timeMs: Long,
 )
 
-/** One snapshot of the deep memory gauges, sampled together away from the frame lock. */
-private data class SessionMemory(
-    val postGcLiveMb: Double?,
-    val offHeapMb: Double?,
-    val directBufferMb: Double?,
-)
-
 /** GC work done between two reads; a collector reporting -1 (undefined) counts as no work. */
 internal fun gcDelta(
     previous: GcTotals,
@@ -166,6 +159,7 @@ internal class PerformanceMonitor(
     // Advances on every attach/detach of performance telemetry, so a sample taken across an opt-out
     // cannot publish after consent is restored on the same client instance.
     private var performanceConsentRevision: Long = 0L
+    private var healthBaselineStoreRevision: Long? = null
 
     init {
         StreamProfiling.enabled = initialEnabled
@@ -193,16 +187,13 @@ internal class PerformanceMonitor(
     internal fun setPerformanceTelemetry(client: PostHogTelemetryClient?) =
         synchronized(lock) {
             if (client != performanceTelemetryClient) performanceConsentRevision++
-            if (client != null && performanceTelemetryClient == null) {
-                // The observer can still hold a client whose live opt-out has already been written;
-                // do not read thread CPU for a preference the client will refuse to record.
-                if (client.isPerformanceMetricsEnabled()) {
-                    healthGcBaseline = readGcTotals()
-                    threadGroupCpu.reset()
-                } else {
-                    healthGcBaseline = null
-                    threadGroupCpu.invalidate()
-                }
+            val storeRevision = if (client != null && performanceTelemetryClient == null) client.performanceConsentRevision() else null
+            if (client == null || (performanceTelemetryClient == null && storeRevision == null)) {
+                resetHealthBaselinesLocked()
+            } else if (performanceTelemetryClient == null && storeRevision != null) {
+                healthGcBaseline = readGcTotals()
+                threadGroupCpu.reset()
+                healthBaselineStoreRevision = storeRevision
             }
             performanceTelemetryClient = client
             val frameTiming = _state.value.enabled || client != null
@@ -338,36 +329,28 @@ internal class PerformanceMonitor(
         windowCount: Int,
         tabCount: Int,
     ) {
-        var consentRevision = 0L
-        val client =
+        val (client, consentRevision, startStoreRevision) =
             synchronized(lock) {
                 val attached = performanceTelemetryClient ?: return
-                // The Compose observer may not yet have detached the client after an opt-out. Check the
-                // live preference before sampling, and drop the old interval so re-enabling cannot
-                // report work done while opted out.
-                if (!attached.isPerformanceMetricsEnabled()) {
-                    resetHealthBaselinesLocked()
-                    return
-                }
-                consentRevision = performanceConsentRevision
-                attached
+                val storeRevision = attached.performanceConsentRevision() ?: return resetHealthBaselinesLocked()
+                if (healthBaselineStoreRevision != storeRevision) resetHealthBaselinesLocked()
+                Triple(attached, performanceConsentRevision, storeRevision)
             }
-        // The memory readers can hit the filesystem (off-heap committed memory is /proc/self/stat on
-        // Linux), so sample them off the UI dispatcher and outside the lock frame callbacks take.
-        val memory =
+        // Sample deep memory off the UI dispatcher and outside [lock] (Linux /proc reads can block).
+        val (postGcLiveMb, offHeapMb, directBufferMb) =
             withContext(memoryDispatcher) {
-                SessionMemory(
-                    postGcLiveMb = runCatching { postGcLiveReader() }.getOrNull(),
-                    offHeapMb = runCatching { offHeapReader() }.getOrNull(),
-                    directBufferMb = runCatching { directBufferReader() }.getOrNull(),
+                Triple(
+                    runCatching { postGcLiveReader() }.getOrNull(),
+                    runCatching { offHeapReader() }.getOrNull(),
+                    runCatching { directBufferReader() }.getOrNull(),
                 )
             }
         synchronized(lock) {
-            // The client or its consent can change while the slow readers run; publish only if this
-            // sample is still authorized. A consent off/on cycle on the same client bumps the revision.
-            if (performanceTelemetryClient !== client) return
-            if (performanceConsentRevision != consentRevision || !client.isPerformanceMetricsEnabled()) {
-                resetHealthBaselinesLocked()
+            // Return before touching baselines when a reattach already established new ones.
+            if (performanceTelemetryClient !== client || performanceConsentRevision != consentRevision) return
+            val currentStoreRevision = client.performanceConsentRevision() ?: return resetHealthBaselinesLocked()
+            if (currentStoreRevision != startStoreRevision) {
+                if (healthBaselineStoreRevision != currentStoreRevision) resetHealthBaselinesLocked()
                 return
             }
             val heap = ManagementFactory.getMemoryMXBean().heapMemoryUsage
@@ -376,6 +359,7 @@ internal class PerformanceMonitor(
             val delta = gcDelta(healthGcBaseline ?: totals, totals).also { healthGcBaseline = totals }
             val processCpu = runCatching { processCpuReader() }.getOrNull()
             val threadCpu = threadGroupCpu.sample()
+            healthBaselineStoreRevision = currentStoreRevision
             client.recordSessionHealth(
                 state.fps,
                 state.frameMaxMs,
@@ -388,9 +372,10 @@ internal class PerformanceMonitor(
                 threadCpu?.uiPct,
                 threadCpu?.gcPct,
                 threadCpu?.networkPct,
-                memory.postGcLiveMb,
-                memory.offHeapMb,
-                memory.directBufferMb,
+                postGcLiveMb,
+                offHeapMb,
+                directBufferMb,
+                expectedConsentRevision = startStoreRevision,
             )
         }
     }
@@ -398,6 +383,7 @@ internal class PerformanceMonitor(
     private fun resetHealthBaselinesLocked() {
         healthGcBaseline = null
         threadGroupCpu.invalidate()
+        healthBaselineStoreRevision = null
     }
 
     /** A frame gap that was not drawing. Counted in telemetry only; it is not a stall event. */

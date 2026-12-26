@@ -260,6 +260,7 @@ private class WarlockCommand : CliktCommand() {
                     scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
                     preferenceLock = telemetryPreferences.lock,
                     renderer = { activeRenderer.get() },
+                    preferenceRevision = telemetryPreferences::performanceConsentRevision,
                 ),
             )
         // Filled once the window list exists; telemetry teardown runs on the way out and may see no composition.

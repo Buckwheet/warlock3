@@ -39,12 +39,18 @@ class TelemetryPreferencesStore(
     internal val lock = Any()
     private val state = MutableStateFlow(load())
 
+    @Volatile
+    internal var performanceConsentRevision: Long = 0L
+        private set
+
     val preferences: StateFlow<TelemetryPreferences> = state.asStateFlow()
 
     fun update(transform: (TelemetryPreferences) -> TelemetryPreferences) {
         synchronized(lock) {
-            val next = transform(state.value)
+            val previous = state.value
+            val next = transform(previous)
             writeAtomically(file, Json.encodeToString(Serializer, next))
+            if (next.performanceMetrics != previous.performanceMetrics) performanceConsentRevision++
             state.value = next
         }
     }
