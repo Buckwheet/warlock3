@@ -243,15 +243,21 @@ class PostHogTelemetryClientTest {
                     recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, postGcLiveMb = 42.5, offHeapMb = 100.25, directBufferMb = 3.75)
                     recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, postGcLiveMb = Double.NaN, offHeapMb = Double.POSITIVE_INFINITY)
                     recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, threadCount = 42, privateBytesMb = 123.5)
-                    recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, privateBytesMb = Double.NaN)
+                    for (bad in listOf(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
+                        recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, privateBytesMb = bad)
+                    }
                 }
             val batch = payload(live.previewNextPayload())
             assertEquals(listOf("42.5", "100.25", "3.75"), keys.map { batch.eventProps(0).pr(it).content })
             keys.forEach { assertFalse(batch.eventProps(1).containsKey(it)) }
-            with(batch.eventProps(2)) { assertEquals("123.5" to "42", pr("private_bytes_mb").content to pr("thread_count").content) }
-            assertFalse(batch.eventProps(3).containsKey("private_bytes_mb") || batch.eventProps(3).containsKey("thread_count"))
-            val off = client(File(dir, "off")).apply { recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, postGcLiveMb = 42.5) }
-            off.recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, threadCount = 42, privateBytesMb = 123.5)
+            val p2 = batch.eventProps(2)
+            assertEquals(JsonPrimitive(123.5) to JsonPrimitive(42), p2["private_bytes_mb"] to p2["thread_count"])
+            assertEquals(6, batch.events().size)
+            for (i in 3..5) assertFalse("private_bytes_mb" in batch.eventProps(i) || "thread_count" in batch.eventProps(i))
+            val offPrefs = AtomicReference(TelemetryPreferences())
+            val off = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "off")), { offPrefs.get() }, "1.2.3")
+            off.recordSessionHealth(60.0, 16.0, 100, 256, 5, 1, 2, postGcLiveMb = 42.5, threadCount = 42, privateBytesMb = 123.5)
+            offPrefs.set(TelemetryPreferences(performanceMetrics = true))
             assertEquals(emptyList(), payload(off.previewNextPayload()).events())
         }
 
@@ -820,7 +826,7 @@ class PostHogTelemetryClientTest {
             assertEquals(JsonPrimitive(42.5) to JsonPrimitive(100.25), b.eventProps(0)["post_gc_live_mb"] to b.eventProps(0)["off_heap_mb"])
             assertEquals(JsonPrimitive(3.75), b.eventProps(0)["direct_buffer_mb"])
             assertEquals(JsonPrimitive(55.5), b.eventProps(0)["private_bytes_mb"])
-            assertTrue((b.eventProps(0)["thread_count"] as JsonPrimitive).content.toInt() >= 1)
+            assertTrue((b.eventProps(0)["thread_count"] as JsonPrimitive).let { !it.isString && it.content.toInt() >= 1 })
             assertEquals(JsonPrimitive(42.5) to JsonPrimitive(100.25), b.eventProps(1)["post_gc_live_mb"] to b.eventProps(1)["off_heap_mb"])
             assertFalse(b.eventProps(1).containsKey("direct_buffer_mb"))
             assertFalse(b.eventProps(1).containsKey("private_bytes_mb"))
