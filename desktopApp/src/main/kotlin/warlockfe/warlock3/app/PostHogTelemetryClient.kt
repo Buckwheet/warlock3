@@ -283,6 +283,32 @@ class PostHogTelemetryClient(
         }
     }
 
+    fun recordProxyHandoff(
+        durationMs: Double,
+        retryCount: Int,
+        success: Boolean,
+    ) = enqueueEvent("proxy_handoff", { it.performanceMetrics }) {
+        put("duration_ms", durationMs.toTelemetryJson())
+        put("retry_count", retryCount)
+        put("success", success)
+    }
+
+    fun recordAppStartup(
+        totalMs: Double,
+        dbOpenMs: Double,
+    ) = enqueueEvent("app_startup", { it.performanceMetrics }) {
+        put("total_ms", totalMs.toTelemetryJson())
+        put("db_open_ms", dbOpenMs.toTelemetryJson())
+    }
+
+    fun recordUpdaterOutcome(
+        success: Boolean,
+        errorCategory: String? = null,
+    ) = enqueueEvent("updater_outcome", { it.performanceMetrics }) {
+        put("success", success)
+        if (errorCategory != null) put("error_category", errorCategory)
+    }
+
     private fun JsonObjectBuilder.putFinite(
         key: String,
         value: Double?,
@@ -400,6 +426,9 @@ class PostHogTelemetryClient(
                 "gc_pause_spike",
                 "stream_parse_spike",
                 "stream_queue_backlog",
+                "proxy_handoff",
+                "app_startup",
+                "updater_outcome",
                 -> {
                     if (!prefs.performanceMetrics) return@mapNotNull null
                 }

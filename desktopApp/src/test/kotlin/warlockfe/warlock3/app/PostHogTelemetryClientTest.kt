@@ -575,6 +575,107 @@ class PostHogTelemetryClientTest {
         }
 
     @Test
+    fun `proxy handoff app startup and updater events serialize every field`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
+            c.recordProxyHandoff(123.5, 2, true)
+            c.recordAppStartup(456.25, 78.5)
+            c.recordUpdaterOutcome(true)
+            c.recordUpdaterOutcome(false, "download_failed")
+            val batch = payload(c.previewNextPayload())
+            val events = batch.events()
+            assertEquals(
+                listOf("proxy_handoff", "app_startup", "updater_outcome", "updater_outcome"),
+                events.map { it.pr("event").content },
+            )
+            assertAnonymousBatch(events)
+            val proxy = batch.eventProps(0)
+            assertEquals("1.2.3", proxy.pr("app_release").content)
+            assertEquals(JsonPrimitive(123.5) to JsonPrimitive(2), proxy["duration_ms"] to proxy["retry_count"])
+            assertEquals(JsonPrimitive(true), proxy["success"])
+            assertEquals(
+                setOf("\$process_person_profile", "app_release", "duration_ms", "retry_count", "success", "\$geoip_disable"),
+                proxy.keys,
+            )
+            val startup = batch.eventProps(1)
+            assertEquals("1.2.3", startup.pr("app_release").content)
+            assertEquals(JsonPrimitive(456.25) to JsonPrimitive(78.5), startup["total_ms"] to startup["db_open_ms"])
+            assertEquals(
+                setOf("\$process_person_profile", "app_release", "total_ms", "db_open_ms", "\$geoip_disable"),
+                startup.keys,
+            )
+            val okUpdater = batch.eventProps(2)
+            assertEquals(JsonPrimitive(true), okUpdater["success"])
+            assertEquals(setOf("\$process_person_profile", "app_release", "success", "\$geoip_disable"), okUpdater.keys)
+            val failedUpdater = batch.eventProps(3)
+            assertEquals(JsonPrimitive(false), failedUpdater["success"])
+            assertEquals("download_failed", failedUpdater.pr("error_category").content)
+            assertEquals(
+                setOf("\$process_person_profile", "app_release", "success", "error_category", "\$geoip_disable"),
+                failedUpdater.keys,
+            )
+        }
+
+    @Test
+    fun `proxy handoff app startup and updater events are dropped without consent and scrub updater errors`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(systemProfile = true))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
+            c.recordProxyHandoff(123.5, 2, true)
+            c.recordAppStartup(456.25, 78.5)
+            c.recordUpdaterOutcome(false, "download_failed")
+            assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+            // Events recorded without consent must not resurface after a later opt-in.
+            prefs.set(TelemetryPreferences(performanceMetrics = true))
+            assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+
+            val livePrefs = AtomicReference(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
+            val live = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "live")), { livePrefs.get() }, "1.2.3")
+            val secrets =
+                listOf(
+                    "C:\\Users\\alice\\updater.log",
+                    "/Users/alice/Library/Caches/warlock/update.zip",
+                    "--proxy http://UpdaterHost.invalid:8080",
+                    "-H UpdaterHost.invalid",
+                )
+            secrets.forEach { live.recordUpdaterOutcome(false, it) }
+            live.recordProxyHandoff(123.5, 2, true)
+            live.recordAppStartup(456.25, 78.5)
+            val payloadText = live.previewNextPayload()
+            val events = payload(payloadText).events()
+            assertEquals(secrets.size + 2, events.size)
+            assertAnonymousBatch(events)
+            val updater = events.filter { it.pr("event").content == "updater_outcome" }
+            assertEquals(secrets.size, updater.size)
+            updater.forEach { event ->
+                assertEquals(
+                    FILTERED_TEXT,
+                    event
+                        .getValue("properties")
+                        .jsonObject
+                        .pr("error_category")
+                        .content,
+                )
+            }
+            events.forEach { event ->
+                val props = event.getValue("properties").jsonObject
+                assertTrue(props.pr("os_name").content.isNotBlank() && props.pr("renderer").content.isNotBlank())
+            }
+            listOf("alice", "UpdaterHost", "C:\\Users", "update.zip").forEach {
+                assertFalse(payloadText.contains(it), "payload leaked $it")
+            }
+
+            livePrefs.set(TelemetryPreferences(performanceMetrics = true, systemProfile = false))
+            payload(live.previewNextPayload()).events().forEach { event ->
+                val props = event.getValue("properties").jsonObject
+                assertFalse(props.containsKey("os_name") || props.containsKey("renderer"))
+            }
+            livePrefs.set(TelemetryPreferences(performanceMetrics = false, systemProfile = true))
+            assertEquals(emptyList(), payload(live.previewNextPayload()).events())
+        }
+
+    @Test
     fun `session health includes scrollback depth bucket only when supplied`() =
         withDir { dir ->
             val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
