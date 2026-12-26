@@ -240,6 +240,90 @@ class PostHogTelemetryClientTest {
         }
 
     @Test
+    fun `window frame metrics anonymize known kinds and never reveal custom titles`() =
+        withDir { dir ->
+            assertEquals("main", anonymizeWindowKind("main"))
+            assertEquals("main", anonymizeWindowKind("story"))
+            assertEquals("thoughts", anonymizeWindowKind("thoughts"))
+            assertEquals("room", anonymizeWindowKind("room"))
+            assertEquals("group_hud", anonymizeWindowKind("group_hud"))
+            assertEquals("panel", anonymizeWindowKind("panel"))
+            assertEquals("other", anonymizeWindowKind("SecretCharacterChat"))
+            assertEquals("other", anonymizeWindowKind(""))
+            assertEquals("other", anonymizeWindowKind(null))
+
+            val title = "SecretCharacterChat"
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
+            c.recordWindowFrameMetrics(title, 12.5, 30.0, 4, 100, 3)
+            val payloadText = c.previewNextPayload()
+            val props = payload(payloadText).props()
+            assertEquals(
+                "window_frame_metrics",
+                payload(payloadText)
+                    .events()
+                    .single()
+                    .pr("event")
+                    .content,
+            )
+            assertEquals("other", props.pr("window_kind").content)
+            assertFalse(payloadText.contains(title), "payload leaked custom window title")
+        }
+
+    @Test
+    fun `window frame metrics are dropped unless performance metrics is on`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(interactionTiming = true, systemProfile = true))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
+            c.recordWindowFrameMetrics("main", 12.5, 30.0, 4, 100, 3)
+            assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+            // An event recorded without consent must not resurface after a later opt-in.
+            prefs.set(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
+            assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+
+            // A queued event honors a later opt-out and strips system profile fields when disabled.
+            val livePrefs = AtomicReference(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
+            val live = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "live")), { livePrefs.get() }, "1.2.3")
+            live.recordWindowFrameMetrics("thoughts", 8.0, 20.0, 2, 50, 1)
+            val profiled =
+                payload(live.previewNextPayload())
+                    .events()
+                    .single()
+                    .getValue("properties")
+                    .jsonObject
+            assertTrue(profiled.pr("os_name").content.isNotBlank() && profiled.pr("renderer").content.isNotBlank())
+            livePrefs.set(TelemetryPreferences(performanceMetrics = true, systemProfile = false))
+            val stripped =
+                payload(live.previewNextPayload())
+                    .events()
+                    .single()
+                    .getValue("properties")
+                    .jsonObject
+            assertFalse(stripped.containsKey("os_name") || stripped.containsKey("renderer"))
+            livePrefs.set(TelemetryPreferences(performanceMetrics = false, systemProfile = true))
+            assertEquals(emptyList(), payload(live.previewNextPayload()).events())
+        }
+
+    @Test
+    fun `window frame metrics serialize every numeric field accurately`() =
+        withDir { dir ->
+            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
+            c.recordWindowFrameMetrics("group_hud", 16.75, 42.5, 7, 1234, 9)
+            val event = payload(c.previewNextPayload()).events().single()
+            assertAnonymousBatch(listOf(event))
+            val props = event.getValue("properties").jsonObject
+            assertEquals("window_frame_metrics" to "1.2.3", event.pr("event").content to props.pr("app_release").content)
+            assertEquals("group_hud", props.pr("window_kind").content)
+            assertEquals(JsonPrimitive(16.75) to JsonPrimitive(42.5), props["frame_p95_ms"] to props["frame_max_ms"])
+            assertEquals(
+                listOf(7, 1234, 9),
+                listOf("recompose_count", "line_count", "measured_heights_count").map { props.pr(it).content.toInt() },
+            )
+            assertFalse(props.containsKey("os_name") || props.containsKey("renderer"))
+        }
+
+    @Test
     fun `disabled performance telemetry performs zero CPU reads on construction or health recording`() =
         withDir { dir ->
             var sourceCalls = 0

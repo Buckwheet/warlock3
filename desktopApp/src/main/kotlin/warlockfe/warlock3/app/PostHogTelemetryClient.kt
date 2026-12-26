@@ -36,6 +36,16 @@ internal const val POSTHOG_HOST = "https://us.i.posthog.com"
 internal const val POSTHOG_API_KEY = "phc_snMgoDEM3dEDGLNwVw3yACAxjq5kNBcTr5SUSJXGWGS9"
 internal const val POSTHOG_BUG_REPORT_EVENT = "bug_report"
 
+private val KNOWN_WINDOW_KINDS = setOf("main", "thoughts", "room", "group_hud", "panel")
+
+internal fun anonymizeWindowKind(rawName: String?): String {
+    val normalized = rawName?.trim()?.lowercase() ?: return "other"
+    return when (normalized) {
+        "main", "story" -> "main"
+        else -> normalized.takeIf { it in KNOWN_WINDOW_KINDS } ?: "other"
+    }
+}
+
 // Every event is anonymous and sets $geoip_disable; PostHog still sees the connection IP on upload
 // unless the receiving project enables Settings -> Project -> "Discard client IP data".
 
@@ -187,6 +197,22 @@ class PostHogTelemetryClient(
         putFinite("direct_buffer_mb", directBufferMb)
     }
 
+    fun recordWindowFrameMetrics(
+        windowName: String?,
+        frameP95Ms: Double,
+        frameMaxMs: Double,
+        recomposeCount: Int,
+        lineCount: Int,
+        measuredHeightsCount: Int,
+    ) = enqueueEvent("window_frame_metrics", { it.performanceMetrics }) {
+        put("window_kind", anonymizeWindowKind(windowName))
+        put("frame_p95_ms", frameP95Ms.toTelemetryJson())
+        put("frame_max_ms", frameMaxMs.toTelemetryJson())
+        put("recompose_count", recomposeCount)
+        put("line_count", lineCount)
+        put("measured_heights_count", measuredHeightsCount)
+    }
+
     private fun JsonObjectBuilder.putFinite(
         key: String,
         value: Double?,
@@ -285,9 +311,17 @@ class PostHogTelemetryClient(
         return events.mapNotNull { event ->
             val props = event["properties"] as? JsonObject
             when ((event["event"] as? JsonPrimitive)?.content) {
-                "interaction_timing" -> if (!prefs.interactionTiming) return@mapNotNull null
-                "ui_stall", "session_health", "connection_outcome" -> if (!prefs.performanceMetrics) return@mapNotNull null
-                "app_session_start", "app_session_end" -> if (!prefs.systemProfile) return@mapNotNull null
+                "interaction_timing" -> {
+                    if (!prefs.interactionTiming) return@mapNotNull null
+                }
+
+                "ui_stall", "session_health", "connection_outcome", "window_frame_metrics" -> {
+                    if (!prefs.performanceMetrics) return@mapNotNull null
+                }
+
+                "app_session_start", "app_session_end" -> {
+                    if (!prefs.systemProfile) return@mapNotNull null
+                }
             }
             if (prefs.systemProfile ||
                 props == null
