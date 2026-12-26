@@ -289,14 +289,11 @@ fun GeneralSettingsView(
                     ).padding(8.dp)
                     .fillMaxWidth(),
             ) {
-                ListItem(
-                    headlineContent = { Text(viewModel.defaultScriptDir) },
-                )
+                ListItem {
+                    Text(viewModel.defaultScriptDir)
+                }
                 scriptDirs.forEach { scriptDir ->
                     ListItem(
-                        headlineContent = {
-                            Text(scriptDir)
-                        },
                         trailingContent = {
                             IconButton(
                                 onClick = { viewModel.deleteScriptDir(scriptDir) },
@@ -307,7 +304,9 @@ fun GeneralSettingsView(
                                 )
                             }
                         },
-                    )
+                    ) {
+                        Text(scriptDir)
+                    }
                 }
             }
 
