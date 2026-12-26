@@ -2,6 +2,7 @@ package warlockfe.warlock3.app
 
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.NonRestartableComposable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -40,6 +41,8 @@ internal fun GroupHudWindow(
     titleBarContent: @Composable DecoratedWindowScope.() -> Unit = {
         WarlockTitleBar { Text("Group HUD", modifier = Modifier.align(Alignment.Start).padding(start = 12.dp)) }
     },
+    onWindowContentCompose: () -> Unit = {},
+    inlineBody: Boolean = false,
 ) {
     val windowState = remember { WindowState(width = 980.dp, height = 260.dp) }
     val currentOnCloseRequest = rememberUpdatedState(onCloseRequest)
@@ -52,8 +55,9 @@ internal fun GroupHudWindow(
         }
 
     val windowContent: @Composable DecoratedWindowScope.() -> Unit = {
+        onWindowContentCompose()
         titleBarContent()
-        GroupHudBody(group = group, controls = controls)
+        if (inlineBody) GroupHudBodyContent(group, controls) else GroupHudBody(group, controls)
     }
 
     if (windowHost != null) {
@@ -78,6 +82,13 @@ internal fun GroupHudWindow(
  */
 @Composable
 private fun GroupHudBody(
+    group: GameWindowGroup,
+    controls: GroupHudWindowControls,
+) = GroupHudBodyContent(group, controls)
+
+@Composable
+@NonRestartableComposable
+private fun GroupHudBodyContent(
     group: GameWindowGroup,
     controls: GroupHudWindowControls,
 ) {
@@ -119,17 +130,8 @@ private fun GroupHudBody(
     GroupHudView(
         members = members,
         visibleColumns = visibleColumns,
-        onToggleColumn = { col ->
-            visibleColumns =
-                if (col in visibleColumns) {
-                    visibleColumns - col
-                } else {
-                    visibleColumns + col
-                }
-        },
-        onSelectMember = { id ->
-            tabById[id]?.let { group.selectTab(it) }
-        },
+        onToggleColumn = { col -> visibleColumns = if (col in visibleColumns) visibleColumns - col else visibleColumns + col },
+        onSelectMember = { id -> tabById[id]?.let(group::selectTab) },
         alwaysOnTop = controls.alwaysOnTop,
         onToggleAlwaysOnTop = controls::toggleAlwaysOnTop,
         onMinimize = controls::minimize,

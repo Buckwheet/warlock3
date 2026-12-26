@@ -97,14 +97,19 @@ class InteractionProfilingWiringTest {
     }
 
     @Test
-    fun `group hud window records panel recomposition without recomposing chrome`() =
+    fun `group hud window records panel recomposition without recomposing chrome`() {
+        assertEquals(1, runGroupHudPanelEmission(inlineBody = false), "window content must not recompose for member flow ticks")
+        assertEquals(2, runGroupHudPanelEmission(inlineBody = true), "window content probe must trip when body is inlined")
+    }
+
+    private fun runGroupHudPanelEmission(inlineBody: Boolean): Int {
+        var windowContentCompositions = 0
         runComposeUiTest {
             val first = GameState()
             val second = GameState()
             val firstSource = FakePanelSource("A")
             val group = groupOf(first, second, GameState(), sources = mutableMapOf(first to firstSource, second to FakePanelSource("B")))
             val samples = mutableListOf<InteractionSample>()
-            var chromeCompositions = 0
             val scope =
                 object : DecoratedWindowScope {
                     override val state = DecoratedWindowState.of()
@@ -119,13 +124,13 @@ class InteractionProfilingWiringTest {
                         onCloseRequest = {},
                         windowHost = { content -> scope.content() },
                         // Stands in for WarlockTitleBar, whose Tao window the test has no native chrome for.
-                        titleBarContent = {
-                            chromeCompositions++
-                            BasicText("Group HUD")
-                        },
+                        titleBarContent = { BasicText("Group HUD") },
+                        onWindowContentCompose = { windowContentCompositions++ },
+                        inlineBody = inlineBody,
                     )
                 }
                 waitForIdle()
+                assertEquals(1, windowContentCompositions)
                 assertEquals("group_hud_recompose" to 2, samples.single().let { it.name to it.itemCount })
                 assertTrue(samples.single().durationMs >= 0.0)
                 onNodeWithText("Group HUD").assertIsDisplayed()
@@ -134,7 +139,6 @@ class InteractionProfilingWiringTest {
                 onNodeWithText("45%").assertIsDisplayed()
                 assertTrue(samples.size > 1)
                 assertEquals("group_hud_recompose" to 2, samples.last().let { it.name to it.itemCount })
-                assertEquals(1, chromeCompositions, "window chrome must not recompose for member flow ticks")
             } finally {
                 InteractionProfiling.enabled = false
                 InteractionProfiling.onInteraction = null
@@ -144,6 +148,8 @@ class InteractionProfilingWiringTest {
                 }
             }
         }
+        return windowContentCompositions
+    }
 
     private fun healthPanel(text: String) =
         PanelObject.ProgressBar("health", null, null, null, null, null, null, null, null, Percentage(45), text)

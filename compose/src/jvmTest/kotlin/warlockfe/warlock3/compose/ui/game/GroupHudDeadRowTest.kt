@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.InternalComposeTracingApi
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.tooling.RecompositionTracer
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.PixelMap
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -35,17 +36,14 @@ class GroupHudDeadRowTest {
 
     private fun livingMember() = GroupHudMember(id = "tab-2", name = "Rial", health = HudVitalBar(50, "50%"), isDead = false)
 
-    private fun PixelMap.changedPixelsInBand(
+    private fun PixelMap.changedPixelsIn(
         other: PixelMap,
-        top: Int,
-        bottom: Int,
+        bounds: Rect,
     ): Int {
         if (width != other.width || height != other.height) return -1
         var changed = 0
-        for (y in top.coerceAtLeast(0) until bottom.coerceAtMost(height)) {
-            for (x in 0 until width) {
-                if (this[x, y] != other[x, y]) changed++
-            }
+        for (y in floor(bounds.top).toInt().coerceAtLeast(0) until ceil(bounds.bottom).toInt().coerceAtMost(height)) {
+            for (x in 0 until width) if (this[x, y] != other[x, y]) changed++
         }
         return changed
     }
@@ -104,10 +102,6 @@ class GroupHudDeadRowTest {
                 waitForIdle()
                 val deadBounds = onNodeWithText("Prisym", substring = true).fetchSemanticsNode().boundsInRoot
                 val livingBounds = onNodeWithText("Rial", substring = true).fetchSemanticsNode().boundsInRoot
-                val deadTop = floor(deadBounds.top).toInt()
-                val deadBottom = ceil(deadBounds.bottom).toInt()
-                val livingTop = floor(livingBounds.top).toInt()
-                val livingBottom = ceil(livingBounds.bottom).toInt()
                 val first = onRoot().captureToImage().toPixelMap()
 
                 recompositions = 0
@@ -116,20 +110,9 @@ class GroupHudDeadRowTest {
                 waitForIdle()
                 val second = onRoot().captureToImage().toPixelMap()
 
-                assertTrue(
-                    first.changedPixelsInBand(second, deadTop, deadBottom) > 0,
-                    "dead row pulse should repaint its background as the animation advances",
-                )
-                assertEquals(
-                    0,
-                    first.changedPixelsInBand(second, livingTop, livingBottom),
-                    "the living sibling row should not repaint while the dead row pulses",
-                )
-                assertEquals(
-                    0,
-                    recompositions,
-                    "animation frames must only invalidate drawing, not recompose the column, rows or sibling",
-                )
+                assertTrue(first.changedPixelsIn(second, deadBounds) > 0, "dead row pulse should repaint its background")
+                assertEquals(0, first.changedPixelsIn(second, livingBounds), "living sibling row should not repaint")
+                assertEquals(0, recompositions, "animation frames must only invalidate drawing, not recompose")
 
                 // Negative control: a read state write must still be observed as a recomposition.
                 probeTick.value = 1
