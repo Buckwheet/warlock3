@@ -150,18 +150,14 @@ internal fun totalScrollbackLines(tabs: List<GameState>): Int? =
     runCatching {
         tabs.sumOf { tab ->
             val vm = (tab.screen as? GameScreen.ConnectedGameState)?.viewModel ?: return@sumOf 0
-            (vm.windowUiStates.value + vm.mainWindowUiState.value).sumOf { window ->
-                val stream = (window.data as? StreamWindowData)?.stream
-                stream?.lines?.value?.size ?: 0
+            (vm.windowUiStates.value + vm.mainWindowUiState.value).sumOf {
+                (it.data as? StreamWindowData)?.stream?.retainedLineCount ?: 0
             }
         }
     }.getOrNull()
 
 internal fun connectedTabCount(tabs: List<GameState>): Int =
-    tabs.count { tab ->
-        val vm = (tab.screen as? GameScreen.ConnectedGameState)?.viewModel ?: return@count false
-        !vm.connectionLost
-    }
+    tabs.count { !((it.screen as? GameScreen.ConnectedGameState)?.viewModel?.connectionLost ?: true) }
 
 @Composable
 internal fun StartupSessionEffect(
@@ -258,8 +254,7 @@ private class WarlockCommand(
         val groupMirror = GroupMirrorGauges(metricRegistry)
         groupMirror.attachHooks(cleanups)
         A11yGauges(metricRegistry)
-        var scrollbackProvider: () -> Int? = { null }
-        var connectedTabsProvider: () -> Int? = { null }
+        var perfEnvironment: () -> Pair<Int?, Int?> = { null to null }
         val performanceMonitor =
             PerformanceMonitor(
                 initialEnabled = profile,
@@ -271,8 +266,8 @@ private class WarlockCommand(
                         selectionStats = ::liveSelectionStats,
                     ),
                 groupMirror = groupMirror::report,
-                totalScrollbackLines = { scrollbackProvider() },
-                connectedTabs = { connectedTabsProvider() },
+                totalScrollbackLines = { perfEnvironment().first },
+                connectedTabs = { perfEnvironment().second },
                 postGcLiveReader = postGcLive::latestMb,
             )
         registerPerformanceMonitor(performanceMonitor, cleanups)
@@ -363,8 +358,7 @@ private class WarlockCommand(
             }
         val allGames by derivedStateOf { windowGroups.flatMap { it.tabs } }
         sessionCounts = { windowGroups.size to allGames.size }
-        scrollbackProvider = { totalScrollbackLines(allGames) }
-        connectedTabsProvider = { connectedTabCount(allGames) }
+        perfEnvironment = { totalScrollbackLines(allGames) to connectedTabCount(allGames) }
 
         val updater = buildUpdater(appVersion = appVersion, clientSettings = clientSettings)
         val updateSupported = updater.isUpdateSupported()

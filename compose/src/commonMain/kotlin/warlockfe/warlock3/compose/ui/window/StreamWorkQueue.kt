@@ -16,6 +16,7 @@ import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.concurrent.atomics.decrementAndFetch
 import kotlin.concurrent.atomics.incrementAndFetch
+import kotlin.concurrent.atomics.update
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.ExperimentalTime
@@ -54,15 +55,13 @@ class StreamWorkQueue(
             onBufferOverflow = BufferOverflow.SUSPEND,
         )
 
-    // Submitted-but-not-yet-started op count, maintained while profiling or backlog telemetry needs it.
-    // It is an upper bound during backpressure: a producer increments before its channel.send() may
-    // suspend, so a blocked producer is counted before its op is actually enqueued.
+    // Submitted-but-not-yet-started op count, maintained while profiling or backlog telemetry is enabled (it feeds the
+    // queue-depth metric). It is an upper bound during backpressure: a producer increments before its
+    // channel.send() may suspend, so a blocked producer is counted before its op is actually enqueued.
     private val pending = AtomicInt(0)
 
-    // Highest pending depth since the last report, for the backlog telemetry high-water mark.
+    // Highest pending depth since the last report, and the last peak reported for this overload.
     private val backlogPeak = AtomicInt(0)
-
-    // Last peak reported during the current overload; reset when the queue drains to empty.
     private var lastReportedBacklog = 0
 
     // Streams that produced output during the current drain batch and barriers waiting for it to be
@@ -215,21 +214,18 @@ class StreamWorkQueue(
     }
 
     private fun noteQueueDepth(depth: Int) {
-        while (true) {
-            val current = backlogPeak.load()
-            if (depth <= current || backlogPeak.compareAndSet(current, depth)) return
-        }
+        backlogPeak.update { maxOf(it, depth) }
     }
 
-    // Reports the overload peak once, again only on a new high-water mark; consumer-only.
+    // Reports each new overload peak once; reset only after the drained overload's final sample.
     private fun reportQueueBacklog() {
         val peak = backlogPeak.exchange(0)
-        if (!StreamDiagnostics.queueBacklogActive) {
-            lastReportedBacklog = 0
-        } else if (peak > StreamDiagnostics.QUEUE_BACKLOG_THRESHOLD && peak > lastReportedBacklog) {
+        val active = StreamDiagnostics.enabled && StreamDiagnostics.onStreamQueueBacklog != null
+        if (active && peak > StreamDiagnostics.QUEUE_BACKLOG_THRESHOLD && peak > lastReportedBacklog) {
             lastReportedBacklog = peak
-            StreamDiagnostics.recordStreamQueueBacklog(peak)
+            StreamDiagnostics.recordQueueBacklog(peak)
         }
+        if (!active || pending.load() == 0) lastReportedBacklog = 0
     }
 
     suspend fun submit(
@@ -238,10 +234,8 @@ class StreamWorkQueue(
     ) {
         // The switch and this op's run are read together, so it cannot publish into a later run.
         val session = StreamProfiling.currentSession()
-        val watchBacklog = StreamDiagnostics.queueBacklogActive
-        // Default path (profiling and backlog telemetry disabled): enqueue the op directly. No clock
-        // read, no atomic, and no wrapper allocation, so the work queue adds nothing measurable to the
-        // per-op hot path.
+        val watchBacklog = StreamDiagnostics.enabled && StreamDiagnostics.onStreamQueueBacklog != null
+        // Default path (profiling and backlog off): enqueue directly, adding no clock read, atomic, or wrapper.
         if (!session.enabled && !watchBacklog) {
             channel.send(op)
             return
@@ -250,16 +244,10 @@ class StreamWorkQueue(
         val submittedAt = if (session.enabled) TimeSource.Monotonic.markNow() else null
         val queuedDepth = pending.incrementAndFetch()
         if (watchBacklog) noteQueueDepth(queuedDepth)
-        // 0: still counted in pending, 1: consumer will decrement, 2: producer abandoned the send.
-        // Exactly one side decrements, even if cancellation races the channel delivering the op.
+        // 0: counted in pending, 1: consumer decrements, 2: producer abandoned the send; exactly one wins.
         val accounting = AtomicInt(0)
         val wrapped: suspend () -> Unit = wrapped@{
-            val depth =
-                if (accounting.compareAndSet(0, 1)) {
-                    pending.decrementAndFetch().also { if (it == 0) lastReportedBacklog = 0 }
-                } else {
-                    pending.load()
-                }
+            val depth = if (accounting.compareAndSet(0, 1)) pending.decrementAndFetch() else pending.load()
             if (submittedAt == null) {
                 op()
                 return@wrapped

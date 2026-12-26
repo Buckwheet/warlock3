@@ -52,7 +52,6 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
-import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
@@ -173,7 +172,6 @@ class ComposeTextStreamTest {
         presets: Map<String, StyleLayer> = emptyMap(),
         components: Map<String, StyledString> = emptyMap(),
         highlightIndex: HighlightIndex = HighlightIndex(emptyList()),
-        alterations: List<CompiledAlteration> = emptyList(),
         applyStyling: Boolean = false,
         onHighlighted: ((AnnotatedString) -> Unit)? = null,
     ): StreamTextLine =
@@ -186,7 +184,7 @@ class ComposeTextStreamTest {
             isPrompt = false,
             timestamp = Instant.fromEpochSeconds(0),
             highlightIndex = highlightIndex,
-            alterations = alterations,
+            alterations = emptyList(),
             presets = presets,
             monoFont = null,
             components = components,
@@ -434,6 +432,7 @@ class ComposeTextStreamTest {
                     f.stream.lines.value
                         .serials(),
                 )
+                assertEquals(2, f.stream.retainedLineCount)
             }
         }
 
@@ -1347,7 +1346,7 @@ class ComposeTextStreamTest {
         assertEquals(700, span.item.fontWeight?.weight)
         assertSame(seen, plain.text)
         val highlights = HighlightIndex(listOf(entireLineHighlight("a").copy(style = StyleLayer(entireLine = true, italic = true))))
-        val merged = matching.renderLine(mapOf("roomName" to room, "hp" to hp), variables, highlights, applyStyling = true)
+        val merged = matching.renderLine(mapOf("roomName" to room, "hp" to hp), variables, highlights, true)
         assertTrue(merged.entireLineStyle!!.let { it.entireLine && it.bold && it.italic && it.underline })
         assertEquals("a 100", merged.text?.text)
     }
@@ -1358,43 +1357,23 @@ class ComposeTextStreamTest {
         StreamDiagnostics.enabled = true
         StreamDiagnostics.onStreamParseSpike = { d, h, a -> spikes += Triple(d, h, a) }
         try {
-            val highlights = HighlightIndex(List(2) { RegexHighlight(Regex("a+"), emptyMap(), null) })
-            val alterations = List(3) { replaceAlteration("z$it", "x") }
-            // Controlled clock: the live transform takes 30 ms, the diagnostic retry only 5 ms.
-            val deltas =
-                listOf(
-                    0.milliseconds,
-                    6.milliseconds,
-                    6.milliseconds,
-                    6.milliseconds,
-                    6.milliseconds,
-                    6.milliseconds,
-                    0.milliseconds,
-                    1.milliseconds,
-                    1.milliseconds,
-                    1.milliseconds,
-                    1.milliseconds,
-                    1.milliseconds,
-                ).iterator()
-            var elapsed = Duration.ZERO
+            val marks = listOf(0, 6, 12, 18, 24, 30, 0, 1, 2, 3, 4, 5).map { it.milliseconds }
+            var next = 0
             StyledString("a".repeat(1000)).renderStreamLineContent(
                 streamName = "main",
                 showTimestamp = false,
                 ignoreWhenBlank = false,
                 serialNumber = 1,
                 timestamp = Instant.fromEpochSeconds(0),
-                highlightIndex = highlights,
-                alterations = alterations,
+                highlightIndex = HighlightIndex(List(2) { RegexHighlight(Regex("a+"), emptyMap(), null) }),
+                alterations = List(3) { replaceAlteration("z$it", "x") },
                 presets = emptyMap(),
                 monoFont = null,
                 components = emptyMap(),
                 actionHandler = {},
                 markLinks = false,
                 applyStyling = true,
-                now = {
-                    elapsed += deltas.next()
-                    elapsed
-                },
+                now = { marks[next++] },
             )
             assertEquals(Triple(30.0, 2, 3), spikes.single())
         } finally {

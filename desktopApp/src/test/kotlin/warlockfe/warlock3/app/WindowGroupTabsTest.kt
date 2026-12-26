@@ -2100,7 +2100,7 @@ class WindowGroupTabsTest {
         }
 
     @Test
-    fun `a live connection is not reported lost`() =
+    fun `a live connection is not reported lost and keeps its hidden scrollback`() =
         runComposeUiTest {
             Dispatchers.setMain(Edt)
             withGameApp("warlock-group-single") { container ->
@@ -2110,36 +2110,16 @@ class WindowGroupTabsTest {
                 runBlocking { container.gameViewModelFactory.start(GameConnection(client, registry, "key", null), tab) }
                 val model = assertIs<GameScreen.ConnectedGameState>(tab.screen).viewModel
                 assertFalse(model.connectionLost)
-            }
-        }
-
-    @Test
-    fun `a lost tab leaves the connected count but keeps its retained scrollback`() =
-        runComposeUiTest {
-            Dispatchers.setMain(Edt)
-            withGameApp("warlock-telemetry-scrollback") { container ->
-                val registry = container.windowRegistryFactory.create()
-                val client = LossyClient(container.warlockClientFactory.createClient(registry, NetworkSocket(Dispatchers.Default)))
-                val tab = GameState()
-                val model = connectTab(container, tab, registry, client)
-                try {
-                    val stream = assertIs<StreamWindowData>(model.mainWindowUiState.value.data).stream
-                    runBlocking {
-                        stream.appendLine(StyledString("one"), ignoreWhenBlank = false, showWhenClosed = null)
-                        stream.appendLine(StyledString("two"), ignoreWhenBlank = false, showWhenClosed = null)
-                        withTimeout(5_000) { stream.lines.first { it.size == 2 } }
-                    }
-                    assertEquals(2, totalScrollbackLines(listOf(tab)) ?: -1)
-                    assertEquals(1, connectedTabCount(listOf(tab)))
-                    client.lost.value = true
-                    assertTrue(model.connectionLost)
-                    assertIs<GameScreen.ConnectedGameState>(tab.screen)
-                    assertEquals(0, connectedTabCount(listOf(tab)))
-                    assertEquals(2, totalScrollbackLines(listOf(tab)) ?: -1)
-                } finally {
-                    runCatching { model.close() }
-                    runCatching { client.close() }
+                val stream = assertIs<StreamWindowData>(model.mainWindowUiState.value.data).stream
+                runBlocking {
+                    stream.appendLine(StyledString("one"), ignoreWhenBlank = false, showWhenClosed = null)
+                    withTimeout(5_000) { stream.lines.first { it.isNotEmpty() } }
+                    stream.setNameFilter(true)
+                    withTimeout(5_000) { stream.lines.first { it.isEmpty() } }
                 }
+                assertEquals(listOf(1, 1), listOf(connectedTabCount(listOf(tab)), totalScrollbackLines(listOf(tab)) ?: -1))
+                client.lost.value = true
+                assertEquals(listOf(0, 1), listOf(connectedTabCount(listOf(tab)), totalScrollbackLines(listOf(tab)) ?: -1))
             }
         }
 

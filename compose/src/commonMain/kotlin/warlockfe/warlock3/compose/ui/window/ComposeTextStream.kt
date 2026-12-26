@@ -75,6 +75,11 @@ class ComposeTextStream(
     private val cacheLines = ArrayDeque<CachedLine?>(initialBufferCapacity(maxLines))
     private val finishedLines = ArrayDeque<StreamLine>(initialBufferCapacity(maxLines))
 
+    // Retained buffer size including lines hidden by display filters, readable from any thread.
+    @Volatile private var retainedCount = 0
+
+    val retainedLineCount: Int get() = retainedCount
+
     // Seeded with an (empty) OffsetList rather than emptyList() so every value this flow ever holds
     // shares OffsetList's referential equality. emptyList() compares by content, which would make the
     // first published OffsetList equal to it (both empty) and let StateFlow swallow that emission.
@@ -245,6 +250,7 @@ class ComposeTextStream(
     override suspend fun clear() {
         workQueue.submit("clear") {
             finishedLines.clear()
+            retainedCount = 0
             partialLine = null
             componentLocations.clear()
             components = emptyMap()
@@ -338,6 +344,7 @@ class ComposeTextStream(
             removedLines++
             evicted = true
         }
+        retainedCount = finishedLines.size
         if (evicted) {
             pruneComponentLocations()
         }
@@ -1035,9 +1042,8 @@ internal fun StyledString.renderStreamLineContent(
 
     val rendered = render(onHighlighted)
     if (rendered.total >= SLOW_LINE_THRESHOLD) {
-        // The live transform's own duration is what the user waited for: report it even if the
-        // diagnostic retry comes back fast.
-        StreamDiagnostics.recordStreamParseSpike(
+        // Report the live pass's duration even if the diagnostic retry comes back fast.
+        StreamDiagnostics.recordParseSpike(
             rendered.total.inWholeMicroseconds / 1000.0,
             highlightIndex.highlights.size,
             alterations.size,

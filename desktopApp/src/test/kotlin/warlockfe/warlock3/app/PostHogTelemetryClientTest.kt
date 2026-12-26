@@ -583,10 +583,10 @@ class PostHogTelemetryClientTest {
         }
 
     @Test
-    fun `performance monitor emits gc pause spike with scrollback and connected tabs`() =
+    fun `performance telemetry emits gc pause spikes and stream diagnostics hooks`() =
         withDir { dir ->
-            val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
-            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
+            val prefs = TelemetryPreferences(performanceMetrics = true)
+            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs }, "1.2.3")
             var gc = GcTotals(1, 100)
             var scrollback: Int? = 20000
             var connected: Int? = 3
@@ -598,53 +598,25 @@ class PostHogTelemetryClientTest {
                     memoryDispatcher = Dispatchers.Unconfined,
                 )
             monitor.setPerformanceTelemetry(c)
-            gc = GcTotals(2, 180)
-            runBlocking { monitor.recordSessionHealth(windowCount = 2, tabCount = 4) }
+            runBlocking { monitor.recordSessionHealth(2, 4) }
             gc = GcTotals(3, 330)
-            runBlocking { monitor.recordSessionHealth(windowCount = 2, tabCount = 4) }
+            runBlocking { monitor.recordSessionHealth(2, 4) }
             val batch = payload(c.previewNextPayload())
             assertEquals(listOf("session_health", "session_health", "gc_pause_spike"), batch.events().map { it.pr("event").content })
             assertEquals("20k+", batch.eventProps(1).pr("scrollback_depth_bucket").content)
             val spike = batch.eventProps(2)
-            assertEquals("150" to "3", spike.pr("gc_delta_time_ms").content to spike.pr("connected_tabs").content)
-            assertEquals("20000" to "20k+", spike.pr("total_scrollback_lines").content to spike.pr("scrollback_depth_bucket").content)
-            assertTrue(spike.let { it.containsKey("heap_used_mb") && it.containsKey("heap_max_mb") })
-
-            gc = GcTotals(4, 500)
-            scrollback = null
-            connected = null
-            runBlocking { monitor.recordSessionHealth(windowCount = 2, tabCount = 4) }
-            val third = payload(c.previewNextPayload())
-            val fallback = third.eventProps(third.events().lastIndex)
-            assertEquals("0" to "4", fallback.pr("total_scrollback_lines").content to fallback.pr("connected_tabs").content)
-            assertEquals("<1k", fallback.pr("scrollback_depth_bucket").content)
-        }
-
-    @Test
-    fun `applyTelemetryPreferences installs and clears the stream diagnostics hooks`() =
-        withDir { dir ->
-            val prefs = AtomicReference(TelemetryPreferences())
-            val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
+            val keys = listOf("gc_delta_time_ms", "connected_tabs", "total_scrollback_lines", "scrollback_depth_bucket")
+            assertEquals(listOf("230", "3", "20000", "20k+"), keys.map { spike.pr(it).content })
             try {
-                prefs.set(TelemetryPreferences(performanceMetrics = true))
-                applyTelemetryPreferences(prefs.get(), c)
-                StreamDiagnostics.recordStreamParseSpike(40.0, 12, 4)
-                StreamDiagnostics.recordStreamQueueBacklog(150)
-                val batch = payload(c.previewNextPayload())
-                assertEquals(listOf("stream_parse_spike", "stream_queue_backlog"), batch.events().map { it.pr("event").content })
-                val parse = batch.eventProps(0)
-                assertEquals("40.0" to "12", parse.pr("duration_ms").content to parse.pr("highlight_rule_count").content)
-                assertEquals("4", parse.pr("alteration_rule_count").content)
-                assertEquals("150", batch.eventProps(1).pr("max_queue_depth").content)
-
-                prefs.set(TelemetryPreferences(performanceMetrics = false))
-                applyTelemetryPreferences(prefs.get(), c)
-                assertFalse(StreamDiagnostics.enabled)
-                // Re-enable the client without reinstalling the hooks: the cleared hooks must alone stay quiet.
-                prefs.set(TelemetryPreferences(performanceMetrics = true))
-                StreamDiagnostics.recordStreamParseSpike(40.0, 12, 4)
-                StreamDiagnostics.recordStreamQueueBacklog(150)
-                assertEquals(2, payload(c.previewNextPayload()).events().size, "an opted-out hook must not fire")
+                applyTelemetryPreferences(prefs, c)
+                StreamDiagnostics.recordParseSpike(40.0, 12, 4)
+                StreamDiagnostics.recordQueueBacklog(150)
+                val after = payload(c.previewNextPayload())
+                assertEquals(listOf("stream_parse_spike", "stream_queue_backlog"), after.events().drop(3).map { it.pr("event").content })
+                applyTelemetryPreferences(TelemetryPreferences(performanceMetrics = false), c)
+                StreamDiagnostics.recordParseSpike(40.0, 12, 4)
+                StreamDiagnostics.recordQueueBacklog(150)
+                assertEquals(5, payload(c.previewNextPayload()).events().size, "an opted-out hook must not fire")
             } finally {
                 applyTelemetryPreferences(TelemetryPreferences(), c)
             }

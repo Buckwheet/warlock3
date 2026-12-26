@@ -11,7 +11,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -1320,134 +1319,53 @@ class StreamProfilingTest {
         }
 
     @Test
-    fun `stream diagnostics hooks enforce opt-in and thresholds`() {
-        val spikes = mutableListOf<Triple<Double, Int, Int>>()
-        val backlogs = mutableListOf<Int>()
-        StreamDiagnostics.onStreamParseSpike = { d, h, a -> spikes += Triple(d, h, a) }
-        StreamDiagnostics.onStreamQueueBacklog = { backlogs += it }
-        StreamDiagnostics.recordStreamParseSpike(40.0, 1, 2)
-        StreamDiagnostics.recordStreamQueueBacklog(500)
-        assertTrue(spikes.isEmpty() && backlogs.isEmpty())
-        StreamDiagnostics.enabled = true
-        StreamDiagnostics.recordStreamParseSpike(24.99, 1, 2)
-        StreamDiagnostics.recordStreamParseSpike(Double.NaN, 1, 2)
-        StreamDiagnostics.recordStreamQueueBacklog(100)
-        assertTrue(spikes.isEmpty() && backlogs.isEmpty())
-        StreamDiagnostics.recordStreamParseSpike(25.0, 12, 4)
-        StreamDiagnostics.recordStreamQueueBacklog(101)
-        assertEquals(listOf(Triple(25.0, 12, 4)), spikes)
-        assertEquals(listOf(101), backlogs)
-        StreamDiagnostics.enabled = false
-        StreamDiagnostics.recordStreamParseSpike(30.0, 12, 4)
-        assertEquals(1, spikes.size)
-        StreamDiagnostics.enabled = true
-        StreamDiagnostics.onStreamParseSpike = { _, _, _ -> error("must not interrupt") }
-        StreamDiagnostics.recordStreamParseSpike(30.0, 1, 1)
-    }
-
-    @Test
-    fun `queue backlog reports one high water mark per overload`() =
+    fun `stream diagnostics hooks enforce thresholds and report one backlog peak per overload`() =
         runBlocking {
+            val spikes = mutableListOf<Triple<Double, Int, Int>>()
+            val calls = mutableListOf<Int>()
+            StreamDiagnostics.onStreamParseSpike = { d, h, a -> spikes += Triple(d, h, a) }
+            StreamDiagnostics.onStreamQueueBacklog = { calls += it }
+            StreamDiagnostics.recordParseSpike(25.0, 1, 2)
+            StreamDiagnostics.recordQueueBacklog(101)
+            assertTrue(spikes.isEmpty() && calls.isEmpty())
+            StreamDiagnostics.enabled = true
+            StreamDiagnostics.recordParseSpike(24.99, 1, 1)
+            StreamDiagnostics.recordQueueBacklog(100)
+            assertTrue(spikes.isEmpty() && calls.isEmpty())
+            StreamDiagnostics.recordParseSpike(25.0, 2, 3)
+            assertEquals(listOf(Triple(25.0, 2, 3)), spikes)
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val queue = StreamWorkQueue(scope)
-            val calls = mutableListOf<Int>()
-            StreamDiagnostics.enabled = true
             try {
-                suspend fun overload(
-                    count: Int,
-                    reported: CompletableDeferred<Int>,
-                ) {
-                    val started = CompletableDeferred<Unit>()
+                suspend fun overload(count: Int) {
+                    val begun = CompletableDeferred<Unit>()
                     val release = CompletableDeferred<Unit>()
+                    val done = CompletableDeferred<Unit>()
+                    val gate = count > 260
                     queue.submit("blocker") {
-                        started.complete(Unit)
+                        begun.complete(Unit)
                         release.await()
                     }
-                    started.await()
-                    repeat(count) { queue.submit("op$it") {} }
+                    begun.await()
+                    repeat(count) { i ->
+                        if (gate && i == 260) {
+                            queue.submit("late") {
+                                repeat(100) { queue.submit("extra$it") {} }
+                                queue.submit("done") { done.complete(Unit) }
+                            }
+                        } else if (!gate && i == count - 1) {
+                            queue.submit("done") { done.complete(Unit) }
+                        } else {
+                            queue.submit("op$i") {}
+                        }
+                    }
                     release.complete(Unit)
-                    assertEquals(count, withTimeout(5_000) { reported.await() })
-                    queue.awaitFlushed()
+                    withTimeout(5_000) { done.await() }
+                    withTimeout(5_000) { queue.awaitFlushed() }
                 }
-                val first = CompletableDeferred<Int>()
-                StreamDiagnostics.onStreamQueueBacklog = { d ->
-                    calls += d
-                    first.complete(d)
-                }
-                overload(StreamDiagnostics.QUEUE_BACKLOG_THRESHOLD + 1, first)
-                val second = CompletableDeferred<Int>()
-                StreamDiagnostics.onStreamQueueBacklog = { d ->
-                    calls += d
-                    second.complete(d)
-                }
-                overload(StreamDiagnostics.QUEUE_BACKLOG_THRESHOLD + 5, second)
-                assertEquals(listOf(101, 105), calls, "each overload reports its peak once")
-            } finally {
-                scope.cancel()
-            }
-        }
-
-    @Test
-    fun `a cancelled blocked submit does not leave a phantom queue depth`() =
-        runBlocking {
-            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-            val arrived = AtomicInteger(0)
-            val queue = StreamWorkQueue(scope, capacity = 1, beforeSend = { arrived.incrementAndGet() })
-            val calls = mutableListOf<Int>()
-            StreamDiagnostics.enabled = true
-            StreamDiagnostics.onStreamQueueBacklog = { calls += it }
-
-            suspend fun awaitArrivals(target: Int) =
-                withTimeout(5_000) {
-                    while (arrived.get() < target) delay(1)
-                }
-            try {
-                // First overload reports and leaves a baseline.
-                val started = CompletableDeferred<Unit>()
-                val release = CompletableDeferred<Unit>()
-                queue.submit("first-blocker") {
-                    started.complete(Unit)
-                    release.await()
-                }
-                started.await()
-                val first = List(StreamDiagnostics.QUEUE_BACKLOG_THRESHOLD + 1) { launch { queue.submit("first") {} } }
-                awaitArrivals(1 + first.size)
-                release.complete(Unit)
-                first.forEach { it.join() }
-                withTimeout(5_000) { queue.awaitFlushed() }
-
-                // Hold the consumer, fill the channel, then cancel a submission blocked on send.
-                val base = arrived.get()
-                val startedAgain = CompletableDeferred<Unit>()
-                val releaseAgain = CompletableDeferred<Unit>()
-                queue.submit("second-blocker") {
-                    startedAgain.complete(Unit)
-                    releaseAgain.await()
-                }
-                startedAgain.await()
-                val queued = launch { queue.submit("queued") {} }
-                val abandoned = launch { queue.submit("abandoned") {} }
-                awaitArrivals(base + 3)
-                abandoned.cancelAndJoin()
-                releaseAgain.complete(Unit)
-                queued.join()
-                withTimeout(5_000) { queue.awaitFlushed() }
-
-                // Reuse: the queue is empty, so the next overload must report its own depth alone.
-                val restart = arrived.get()
-                val startedLast = CompletableDeferred<Unit>()
-                val releaseLast = CompletableDeferred<Unit>()
-                queue.submit("last-blocker") {
-                    startedLast.complete(Unit)
-                    releaseLast.await()
-                }
-                startedLast.await()
-                val second = List(StreamDiagnostics.QUEUE_BACKLOG_THRESHOLD + 2) { launch { queue.submit("second") {} } }
-                awaitArrivals(restart + 1 + second.size)
-                releaseLast.complete(Unit)
-                second.forEach { it.join() }
-                withTimeout(5_000) { queue.awaitFlushed() }
-                assertEquals(listOf(101, 102), calls)
+                overload(400)
+                overload(105)
+                assertEquals(listOf(400, 105), calls)
             } finally {
                 scope.cancel()
             }

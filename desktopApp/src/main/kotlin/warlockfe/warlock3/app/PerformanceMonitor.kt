@@ -120,7 +120,6 @@ internal class PerformanceMonitor(
     private val afterCsvSample: () -> Unit = {},
     private val telemetry: TelemetrySink = TelemetrySink.Off,
     private val groupMirror: () -> GroupMirrorReport? = { null },
-    // Read on the health sample's caller thread; null when unavailable.
     private val totalScrollbackLines: () -> Int? = { null },
     private val connectedTabs: () -> Int? = { null },
     // Injectable so tests can supply deterministic CPU readings without real collectors.
