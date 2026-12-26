@@ -2,6 +2,7 @@ package warlockfe.warlock3.app
 
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -16,6 +17,7 @@ import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowState
 import dev.nucleusframework.application.DecoratedWindow
+import dev.nucleusframework.window.DecoratedWindowScope
 import org.jetbrains.jewel.ui.component.Text
 import warlockfe.warlock3.compose.desktop.theme.WarlockTitleBar
 import warlockfe.warlock3.compose.model.GameState
@@ -33,7 +35,11 @@ internal fun GroupHudWindow(
     group: GameWindowGroup,
     appIcon: Painter,
     onCloseRequest: () -> Unit,
-    windowHost: (@Composable (@Composable () -> Unit) -> Unit)? = null,
+    // Test renderers for the native window chrome, which needs a Tao window: the host supplies the
+    // window scope and title bar, while the chrome/body wiring below is production's own.
+    windowHost: (@Composable (content: @Composable DecoratedWindowScope.() -> Unit) -> Unit)? = null,
+    titleBarContent: (@Composable () -> Unit)? = null,
+    onChromeCompose: (() -> Unit)? = null,
 ) {
     val windowState = remember { WindowState(width = 980.dp, height = 260.dp) }
     val currentOnCloseRequest = rememberUpdatedState(onCloseRequest)
@@ -45,8 +51,20 @@ internal fun GroupHudWindow(
             )
         }
 
+    val windowContent: @Composable DecoratedWindowScope.() -> Unit = {
+        if (onChromeCompose != null) {
+            SideEffect { onChromeCompose() }
+        }
+        if (titleBarContent != null) {
+            titleBarContent()
+        } else {
+            WarlockTitleBar { Text("Group HUD", modifier = Modifier.align(Alignment.Start).padding(start = 12.dp)) }
+        }
+        GroupHudBody(group = group, controls = controls)
+    }
+
     if (windowHost != null) {
-        windowHost { GroupHudBody(group = group, controls = controls) }
+        windowHost(windowContent)
     } else {
         DecoratedWindow(
             title = "Warlock - Group HUD",
@@ -56,8 +74,7 @@ internal fun GroupHudWindow(
             minimumSize = DpSize(420.dp, 140.dp),
             alwaysOnTop = controls.alwaysOnTop,
         ) {
-            WarlockTitleBar { Text("Group HUD", modifier = Modifier.align(Alignment.Start).padding(start = 12.dp)) }
-            GroupHudBody(group = group, controls = controls)
+            windowContent()
         }
     }
 }
