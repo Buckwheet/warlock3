@@ -60,6 +60,7 @@ import warlockfe.warlock3.telnet.gmcp.vitalsPanelObjects
 import warlockfe.warlock3.telnet.protocol.StreamingTextDecoder
 import warlockfe.warlock3.telnet.protocol.TelnetDecoder
 import warlockfe.warlock3.telnet.protocol.TelnetEvent
+import kotlin.concurrent.Volatile
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -173,6 +174,7 @@ class TelnetClient(
     private var partialShown = false
 
     // Set while the server echoes (a password prompt): what the user types is not shown.
+    @Volatile
     private var serverEcho = false
 
     private val windows = mutableMapOf<String, TelnetWindow>()
@@ -219,13 +221,31 @@ class TelnetClient(
                     disconnected()
                     break
                 }
-                for (event in telnet.decode(buffer, count)) {
-                    when (event) {
-                        is TelnetEvent.Data -> lineMutex.withLock { handleSpans(ansi.parse(text.decode(event.bytes))) }
-                        TelnetEvent.Prompt -> lineMutex.withLock { promptReceived() }
-                        is TelnetEvent.Echo -> serverEcho = event.serverEcho
-                        is TelnetEvent.Reply -> socket.write(event.bytes)
-                        is TelnetEvent.Gmcp -> handleGmcp(event)
+                val events = telnet.decode(buffer, count)
+                for (index in events.indices) {
+                    when (val event = events[index]) {
+                        is TelnetEvent.Data -> {
+                            lineMutex.withLock { handleSpans(ansi.parse(text.decode(event.bytes))) }
+                        }
+
+                        TelnetEvent.Prompt -> {
+                            lineMutex.withLock { promptReceived() }
+                        }
+
+                        is TelnetEvent.Echo -> {
+                            serverEcho = event.serverEcho
+                        }
+
+                        is TelnetEvent.Reply -> {
+                            // Publish echo changes across dispatchers before sending DO/DONT ECHO
+                            // so a command submitted right after the acknowledgement sees it.
+                            (events.getOrNull(index + 1) as? TelnetEvent.Echo)?.let { serverEcho = it.serverEcho }
+                            socket.write(event.bytes)
+                        }
+
+                        is TelnetEvent.Gmcp -> {
+                            handleGmcp(event)
+                        }
                     }
                 }
                 // A line the server leaves hanging is a prompt, or as good as one: the input line
@@ -498,11 +518,16 @@ class TelnetClient(
 
     override suspend fun sendCommandDirect(command: String) {
         withContext(writeContext) {
+            // Read before the write: the server's answer to a password usually ends the hiding.
+            val hidden = serverEcho
             try {
-                logger.d { "Writing command: $command" }
+                logger.d { if (hidden) "Writing hidden input" else "Writing command: $command" }
                 socket.write("$command\r\n".encodeToByteArray())
-                logSimple { ">$command" }
-                logComplete { ">$command" }
+                // What the server asked us not to show is a password, so it stays out of the logs too.
+                if (!hidden) {
+                    logSimple { ">$command" }
+                    logComplete { ">$command" }
+                }
             } catch (e: IOException) {
                 print(StyledString("Could not send command: ${e.message}", WarlockStyle.Error))
             }

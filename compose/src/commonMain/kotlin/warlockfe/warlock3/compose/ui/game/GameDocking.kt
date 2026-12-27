@@ -49,7 +49,6 @@ import com.seanproctor.docking.state.DockingEvent
 import com.seanproctor.docking.state.DockingSettings
 import com.seanproctor.docking.state.EmptyAnchorVisibility
 import com.seanproctor.docking.ui.platformDockCapabilities
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
@@ -85,6 +84,7 @@ import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.compose.ui.window.WindowView
 import warlockfe.warlock3.compose.util.LocalBaseStyle
 import warlockfe.warlock3.core.text.toStyleDefinition
+import warlockfe.warlock3.core.util.runCatchingCancellable
 import warlockfe.warlock3.core.window.WindowLocation
 import kotlin.time.Duration.Companion.seconds
 
@@ -1108,9 +1108,8 @@ internal suspend fun loadSavedLayout(
     cachedLayout: PersistedApplicationLayout?,
 ): String? = if (cachedLayout == null) readDockState(loadLayout).getOrNull() else null
 
-/** [block]'s result, or failure when it throws; cancellation rethrows so an unmounted tab cannot publish. */
-private suspend fun <T> readDockState(block: suspend () -> T): Result<T> =
-    runCatching { block() }.onFailure { if (it is CancellationException) throw it }
+/** [block]'s result, or failure when it throws; cancellation propagates so an unmounted tab cannot publish. */
+private suspend fun <T> readDockState(block: suspend () -> T): Result<T> = runCatchingCancellable { block() }
 
 /**
  * Where closed windows were, saved alongside the character's arrangement.

@@ -24,7 +24,7 @@ import kotlin.time.Duration
  * runs the bytes through the telnet decoder and then the text decoder itself.
  */
 @OptIn(ExperimentalAtomicApi::class)
-class TelnetSocket(
+open class TelnetSocket(
     ioDispatcher: CoroutineDispatcher,
     selectorManager: SelectorManager? = null,
 ) {
@@ -94,7 +94,7 @@ class TelnetSocket(
         } ?: (readChannel.availableForRead > 0 || readChannel.isClosedForRead)
     }
 
-    suspend fun write(bytes: ByteArray) {
+    open suspend fun write(bytes: ByteArray) {
         val writeChannel = channel().writeChannel
         writeChannel.writeFully(bytes)
         writeChannel.flush()

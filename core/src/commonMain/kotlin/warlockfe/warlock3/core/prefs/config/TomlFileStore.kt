@@ -63,18 +63,23 @@ internal class TomlFileStore<T>(
         }
     }
 
-    suspend fun mutate(transform: (T) -> T) {
+    /** Applies [transform] and persists the result; false when the file could not be written. */
+    suspend fun mutate(transform: (T) -> T): Boolean = mutateWithKeys { current, _ -> transform(current) }
+
+    internal suspend fun mutateWithKeys(transform: (T, Set<String>) -> T): Boolean {
+        var persisted = false
         writeMutex.withLock {
             fileSystem.ensureParentDir(path)
             withFileLock(lockFile()) {
                 val onDisk = readFile()
                 if (onDisk != null) template = onDisk.first
                 val base = onDisk?.second ?: state.value
-                val updated = transform(base)
+                val updated = transform(base, onDisk?.first?.keys ?: emptySet())
                 state.value = updated
-                persist(updated)
+                persisted = persist(updated)
             }
         }
+        return persisted
     }
 
     /** True when [changed] is this store's file, so a watcher can dispatch reloads. */
@@ -120,7 +125,7 @@ internal class TomlFileStore<T>(
         }.getOrNull()
     }
 
-    private fun persist(config: T) {
+    private fun persist(config: T): Boolean =
         runCatching {
             fileSystem.ensureParentDir(path)
             val text = toml.encodeWithTemplate(serializer, config, template, elementKey)
@@ -128,8 +133,7 @@ internal class TomlFileStore<T>(
             template = toml.parseToTomlTable(text)
         }.onFailure {
             Logger.e(it) { "Failed to write config file $path" }
-        }
-    }
+        }.isSuccess
 
     private fun lockFile(): Path = Path(path.parent ?: path, path.name + ".lock")
 }

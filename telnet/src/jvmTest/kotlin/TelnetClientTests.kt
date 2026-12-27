@@ -9,6 +9,7 @@ import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.writeFully
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -65,6 +66,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration
@@ -100,55 +102,57 @@ class TelnetClientTests {
         }
 
     /** Makes a client, connects it to the server, and takes the server's end of the connection. */
-    private suspend fun connectClient(acceptScripts: Boolean) =
-        coroutineScope {
-            val port = (server.localAddress as InetSocketAddress).port
+    private suspend fun connectClient(
+        acceptScripts: Boolean,
+        socketFactory: () -> TelnetSocket = { TelnetSocket(Dispatchers.IO) },
+    ) = coroutineScope {
+        val port = (server.localAddress as InetSocketAddress).port
 
-            val configStore = ClientConfigStore(dir.toString(), SystemFileSystem).also { it.load() }
-            val clientSettings =
-                ClientSettingRepository(
-                    clientSettingDao = UnusedClientSettingDao,
-                    clientConfigStore = configStore,
-                    warlockDirs =
-                        WarlockDirs(
-                            homeDir = dir.toString(),
-                            dataDir = dir.toString(),
-                            configDir = dir.toString(),
-                            logDir = Path(dir, "logs").toString(),
-                        ),
-                    settingsProblems = SettingsProblems(dir.toString()),
-                )
-            registry = FakeWindowRegistry()
-            val socket = TelnetSocket(Dispatchers.IO)
-            client =
-                TelnetClient(
-                    gameCode = "mud.example",
-                    character = "Bob",
-                    acceptScripts = acceptScripts,
-                    characterRepository = CharacterRepository(configStore),
-                    windowRegistry = registry,
-                    fileLogging = LoggingRepository(clientSettings, scope).also { fileLoggings += it },
-                    ioDispatcher = Dispatchers.IO,
-                    socket = socket,
-                )
-            // Subscribed before connect, as the game screen is: eventFlow has no replay.
-            scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                client.eventFlow.collect { synchronized(events) { events += it } }
-            }
-            // Subscribed before anything is sent: stream lines are only published to a collector.
-            for (stream in listOf("main", "debug")) {
-                scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    client.streamLines(stream).collect { synchronized(streamLines) { streamLines += it } }
-                }
-            }
-
-            val accepted = async { server.accept() }
-            socket.connect("127.0.0.1", port, tls = false)
-            peer = accepted.await()
-            fromClient = peer.openReadChannel()
-            toClient = peer.openWriteChannel(autoFlush = true)
-            client.connect("")
+        val configStore = ClientConfigStore(dir.toString(), SystemFileSystem).also { it.load() }
+        val clientSettings =
+            ClientSettingRepository(
+                clientSettingDao = UnusedClientSettingDao,
+                clientConfigStore = configStore,
+                warlockDirs =
+                    WarlockDirs(
+                        homeDir = dir.toString(),
+                        dataDir = dir.toString(),
+                        configDir = dir.toString(),
+                        logDir = Path(dir, "logs").toString(),
+                    ),
+                settingsProblems = SettingsProblems(dir.toString()),
+            )
+        registry = FakeWindowRegistry()
+        val socket = socketFactory()
+        client =
+            TelnetClient(
+                gameCode = "mud.example",
+                character = "Bob",
+                acceptScripts = acceptScripts,
+                characterRepository = CharacterRepository(configStore),
+                windowRegistry = registry,
+                fileLogging = LoggingRepository(clientSettings, scope).also { fileLoggings += it },
+                ioDispatcher = Dispatchers.IO,
+                socket = socket,
+            )
+        // Subscribed before connect, as the game screen is: eventFlow has no replay.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            client.eventFlow.collect { synchronized(events) { events += it } }
         }
+        // Subscribed before anything is sent: stream lines are only published to a collector.
+        for (stream in listOf("main", "debug")) {
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                client.streamLines(stream).collect { synchronized(streamLines) { streamLines += it } }
+            }
+        }
+
+        val accepted = async { server.accept() }
+        socket.connect("127.0.0.1", port, tls = false)
+        peer = accepted.await()
+        fromClient = peer.openReadChannel()
+        toClient = peer.openWriteChannel(autoFlush = true)
+        client.connect("")
+    }
 
     @OptIn(kotlin.io.path.ExperimentalPathApi::class)
     @AfterTest
@@ -296,6 +300,69 @@ class TelnetClientTests {
             val line = await("response") { mainCalls().filterIsInstance<StreamCall.Line>().firstOrNull() }
             assertEquals("You see nothing special.", line.text.toText())
         }
+
+    @Test
+    fun whileTheServerEchoesTheCommandIsNotLogged() =
+        runBlocking<Unit> {
+            send(byteArrayOf(0xFF.toByte(), 0xFB.toByte(), 1)) // IAC WILL ECHO
+            receive(3)
+            client.sendCommand("hunter2")
+            receive("hunter2\r\n".length)
+            send(byteArrayOf(0xFF.toByte(), 0xFC.toByte(), 1)) // IAC WONT ECHO
+            receive(3)
+            client.sendCommand("look")
+
+            // Commands are logged in order, so once the second is there the first would be too.
+            val log = await("the log") { logText().takeIf { ">look" in it } }
+            assertFalse("hunter2" in log, log)
+        }
+
+    @Test
+    fun echoStateIsPublishedBeforeAcknowledgementIsSent() =
+        runBlocking<Unit> {
+            client.close()
+            peer.close()
+            val doEcho = byteArrayOf(0xFF.toByte(), 0xFD.toByte(), 1)
+            val doEchoWriteStarted = CompletableDeferred<Unit>()
+            val allowDoEchoWriteFinish = CompletableDeferred<Unit>()
+            val gatedSocket =
+                object : TelnetSocket(Dispatchers.IO) {
+                    override suspend fun write(bytes: ByteArray) {
+                        if (bytes.contentEquals(doEcho)) {
+                            doEchoWriteStarted.complete(Unit)
+                            allowDoEchoWriteFinish.await()
+                        }
+                        super.write(bytes)
+                    }
+                }
+            connectClient(acceptScripts = true) { gatedSocket }
+
+            try {
+                send(byteArrayOf(0xFF.toByte(), 0xFB.toByte(), 1)) // IAC WILL ECHO
+                withTimeout(5.seconds) { doEchoWriteStarted.await() }
+                // Submitted while DO ECHO is being sent (before readLoop moves to the Echo event).
+                client.sendCommand("hunter2")
+                assertContentEquals("hunter2\r\n".encodeToByteArray(), receive("hunter2\r\n".length))
+            } finally {
+                allowDoEchoWriteFinish.complete(Unit)
+            }
+
+            assertContentEquals(doEcho, receive(3))
+            send(byteArrayOf(0xFF.toByte(), 0xFC.toByte(), 1)) // IAC WONT ECHO
+            assertContentEquals(byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 1), receive(3))
+            client.sendCommand("look")
+
+            val log = await("the log") { logText().takeIf { ">look" in it } }
+            assertFalse("hunter2" in log, log)
+            assertTrue(eventsSnapshot().none { it is ClientTextEvent && it.text == "hunter2" })
+        }
+
+    private fun logText(): String =
+        java.io
+            .File(dir.toString(), "logs")
+            .walk()
+            .filter { it.isFile }
+            .joinToString("\n") { it.readText() }
 
     @Test
     fun whileTheServerEchoesTheCommandIsNotShown() =

@@ -12,6 +12,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -208,6 +210,34 @@ class SgeClientImplTest {
     fun rejectsCarriageReturnBeforeResponseTerminator() = rejectsMalformedResponse("$READY_RESPONSE\r")
 
     @Test
+    fun rejectsCarriageReturnInIdleResponse() =
+        runBlocking {
+            withClient(
+                handler = { line ->
+                    when {
+                        line.startsWith("A\t") -> LOGIN_RESPONSE
+                        line.startsWith("L\t") -> "$READY_RESPONSE\r"
+                        else -> null
+                    }
+                },
+                challengeTerminator = ByteArray(0),
+                responseTerminator = "",
+            ) { client, port, events, _ ->
+                assertTrue(
+                    withTimeout(TIMEOUT) {
+                        client.connect(SgeSettings("127.0.0.1", port, ByteArray(0), secure = false))
+                    },
+                )
+                client.login("Example", TEST_PASSWORD)
+                assertIs<SgeEvent.SgeLoginSucceededEvent>(withTimeout(TIMEOUT) { events.receive() })
+                client.selectCharacter("Example")
+                val event = withTimeout(TIMEOUT) { events.receive() }
+                assertIs<SgeEvent.SgeErrorEvent>(event)
+                assertEquals(SgeError.UNKNOWN_ERROR, event.errorCode)
+            }
+        }
+
+    @Test
     fun rejectsEveryMalformedResponseVariant() {
         for (response in malformedResponses) {
             rejectsMalformedResponse(response)
@@ -360,6 +390,49 @@ class SgeClientImplTest {
         }
 
     @Test
+    fun readsResponsesThatArriveInPiecesWhole() =
+        runBlocking {
+            val readChannel = ControlledReadChannel()
+            withControlledClient(readChannel) { client, events ->
+                val connect =
+                    async {
+                        client.connect(SgeSettings("127.0.0.1", 0, ByteArray(0), secure = false))
+                    }
+                readChannel.awaitReaderWaiting()
+                assertFalse(connect.isCompleted)
+                readChannel.deliver(ByteArray(32))
+                assertTrue(withTimeout(TIMEOUT) { connect.await() })
+                // The challenge is consumed exactly, so the reader parks waiting for a response.
+                readChannel.awaitReaderWaiting()
+                assertNull(events.tryReceive().getOrNull())
+
+                client.login("Example", TEST_PASSWORD)
+                val loginSplit = LOGIN_RESPONSE.indexOf("\tOK")
+                readChannel.deliver(
+                    LOGIN_RESPONSE.substring(0, loginSplit).toByteArray(Charsets.ISO_8859_1),
+                )
+                readChannel.awaitReaderWaiting()
+                readChannel.deliver(
+                    LOGIN_RESPONSE.substring(loginSplit).toByteArray(Charsets.ISO_8859_1),
+                )
+                assertIs<SgeEvent.SgeLoginSucceededEvent>(withTimeout(TIMEOUT) { events.receive() })
+
+                client.selectCharacter("Example")
+                val splitIndex = READY_RESPONSE.indexOf("\tCHARACTER=Example")
+                readChannel.deliver(
+                    READY_RESPONSE.substring(0, splitIndex).toByteArray(Charsets.ISO_8859_1),
+                )
+                readChannel.awaitReaderWaiting()
+                readChannel.deliver(
+                    READY_RESPONSE.substring(splitIndex).toByteArray(Charsets.ISO_8859_1),
+                )
+                val event = withTimeout(TIMEOUT) { events.receive() }
+                assertIs<SgeEvent.SgeReadyToPlayEvent>(event)
+                assertLaunchCredentials(event.credentials)
+            }
+        }
+
+    @Test
     fun rejectsLaunchFieldWithoutEqualsAndClosesConnection() =
         runBlocking {
             val malformed = READY_RESPONSE.replace("GAMEPORT=4900", "GAMEPORT")
@@ -413,11 +486,35 @@ class SgeClientImplTest {
         }
 
     @Test
+    fun readsCrlfChallengeTerminatorSplitAcrossReads() =
+        runBlocking {
+            val readChannel = ControlledReadChannel()
+            withControlledClient(readChannel) { client, events ->
+                val connect =
+                    async {
+                        client.connect(SgeSettings("127.0.0.1", 0, ByteArray(0), secure = false))
+                    }
+                readChannel.awaitReaderWaiting()
+                readChannel.deliver(ByteArray(32) + byteArrayOf('\r'.code.toByte()))
+                readChannel.awaitReaderWaiting()
+                assertFalse(connect.isCompleted)
+                readChannel.deliver(byteArrayOf('\n'.code.toByte()))
+                assertTrue(withTimeout(TIMEOUT) { connect.await() })
+                readChannel.awaitReaderWaiting()
+                assertNull(events.tryReceive().getOrNull())
+
+                client.login("Example", TEST_PASSWORD)
+                readChannel.deliver((LOGIN_RESPONSE + "\n").toByteArray(Charsets.ISO_8859_1))
+                assertIs<SgeEvent.SgeLoginSucceededEvent>(withTimeout(TIMEOUT) { events.receive() })
+            }
+        }
+
+    @Test
     fun closesConnectionWhenChallengeTerminatorIsRejected() =
         runBlocking {
             withClient(
                 handler = { null },
-                challengeTerminator = 'X'.code.toByte(),
+                challengeTerminator = byteArrayOf('X'.code.toByte()),
             ) { client, port, events, server ->
                 assertFalse(
                     withTimeout(TIMEOUT) {
@@ -426,6 +523,23 @@ class SgeClientImplTest {
                 )
                 // The client is still open; only closing the socket on handshake failure lets the
                 // peer observe EOF before fixture teardown.
+                server.awaitPeerClosed()
+                assertNull(events.tryReceive().getOrNull())
+            }
+        }
+
+    @Test
+    fun closesConnectionWhenCrlfChallengeTerminatorIsMalformed() =
+        runBlocking {
+            withClient(
+                handler = { null },
+                challengeTerminator = byteArrayOf('\r'.code.toByte(), 'X'.code.toByte()),
+            ) { client, port, events, server ->
+                assertFalse(
+                    withTimeout(TIMEOUT) {
+                        client.connect(SgeSettings("127.0.0.1", port, ByteArray(0), secure = false))
+                    },
+                )
                 server.awaitPeerClosed()
                 assertNull(events.tryReceive().getOrNull())
             }
@@ -464,6 +578,87 @@ class SgeClientImplTest {
                 val event = withTimeout(TIMEOUT) { events.receive() }
                 assertIs<SgeEvent.SgeErrorEvent>(event)
                 assertEquals(SgeError.UNKNOWN_ERROR, event.errorCode)
+            }
+        }
+
+    @Test
+    fun readsChallengeSplitAcrossReads() =
+        runBlocking {
+            val readChannel = ControlledReadChannel()
+            withControlledClient(readChannel) { client, events ->
+                val connect =
+                    async {
+                        client.connect(SgeSettings("127.0.0.1", 0, ByteArray(0), secure = false))
+                    }
+                readChannel.awaitReaderWaiting()
+                assertFalse(connect.isCompleted)
+                readChannel.deliver(ByteArray(20))
+                // Parked waiting for the rest of the challenge: connect must not complete on a
+                // partial challenge.
+                readChannel.awaitReaderWaiting()
+                assertFalse(connect.isCompleted)
+                readChannel.deliver(ByteArray(12))
+                assertTrue(withTimeout(TIMEOUT) { connect.await() })
+                // The challenge was consumed exactly, so the response reader starts clean and
+                // waits for server data.
+                readChannel.awaitReaderWaiting()
+                assertNull(events.tryReceive().getOrNull())
+            }
+        }
+
+    private fun rejectsTruncatedLaunchResponse(terminate: ControlledReadChannel.() -> Unit) =
+        runBlocking {
+            val readChannel = ControlledReadChannel()
+            withControlledClient(readChannel) { client, events ->
+                val connect =
+                    async {
+                        client.connect(SgeSettings("127.0.0.1", 0, ByteArray(0), secure = false))
+                    }
+                readChannel.awaitReaderWaiting()
+                readChannel.deliver(ByteArray(32))
+                assertTrue(withTimeout(TIMEOUT) { connect.await() })
+                readChannel.awaitReaderWaiting()
+
+                client.login("Example", TEST_PASSWORD)
+                readChannel.deliver(LOGIN_RESPONSE.toByteArray(Charsets.ISO_8859_1))
+                assertIs<SgeEvent.SgeLoginSucceededEvent>(withTimeout(TIMEOUT) { events.receive() })
+                readChannel.awaitReaderWaiting()
+
+                client.selectCharacter("Example")
+                // A valid-looking prefix with every required field, but the rest is still in transit.
+                val prefix = READY_RESPONSE.substringBefore("\tCHARACTER=Example")
+                readChannel.deliver(prefix.toByteArray(Charsets.ISO_8859_1))
+                readChannel.awaitReaderWaiting()
+                readChannel.terminate()
+
+                val event = withTimeout(TIMEOUT) { events.receive() }
+                assertIs<SgeEvent.SgeErrorEvent>(event)
+                assertEquals(SgeError.UNKNOWN_ERROR, event.errorCode)
+                assertNull(events.tryReceive().getOrNull(), "a truncated response must not launch")
+            }
+        }
+
+    @Test
+    fun anInterruptedLaunchResponseIsRejected() = rejectsTruncatedLaunchResponse { fail(IOException("connection reset")) }
+
+    @Test
+    fun anOrderlyClosedLaunchResponseIsRejected() = rejectsTruncatedLaunchResponse { cancel(null) }
+
+    @Test
+    fun closesConnectionWhenTheChallengeEndsEarly() =
+        runBlocking {
+            val readChannel = ControlledReadChannel()
+            withControlledClient(readChannel) { client, events ->
+                val connect =
+                    async {
+                        client.connect(SgeSettings("127.0.0.1", 0, ByteArray(0), secure = false))
+                    }
+                readChannel.awaitReaderWaiting()
+                readChannel.deliver(ByteArray(10))
+                readChannel.awaitReaderWaiting()
+                readChannel.cancel(null)
+                assertFalse(withTimeout(TIMEOUT) { connect.await() })
+                assertNull(events.tryReceive().getOrNull())
             }
         }
 }
@@ -522,7 +717,8 @@ private fun assertNoSecretsInLogs(
 private suspend fun CoroutineScope.withClient(
     handler: (String) -> String?,
     writeResponse: ((OutputStream, String) -> Unit)? = null,
-    challengeTerminator: Byte = '\n'.code.toByte(),
+    challengeTerminator: ByteArray = byteArrayOf('\n'.code.toByte()),
+    responseTerminator: String = "\n",
     block: suspend (
         client: SgeClientImpl,
         port: Int,
@@ -530,7 +726,7 @@ private suspend fun CoroutineScope.withClient(
         server: FakeSgeServer,
     ) -> Unit,
 ) {
-    FakeSgeServer(handler, writeResponse, challengeTerminator).use { server ->
+    FakeSgeServer(handler, writeResponse, challengeTerminator, responseTerminator).use { server ->
         val client = SgeClientImpl(Dispatchers.IO)
         val events = Channel<SgeEvent>(Channel.UNLIMITED)
         val collector =
@@ -584,25 +780,46 @@ private suspend fun CoroutineScope.withControlledClient(
 @OptIn(InternalAPI::class)
 private class ControlledReadChannel : ByteReadChannel {
     private val buffer = Buffer()
+    private val lock = Any()
     private val fragments = Channel<ByteArray>(Channel.UNLIMITED)
-    private val waitingForMore = Channel<Unit>(Channel.UNLIMITED)
+    private var currentGeneration = 0L
+    private val parkedGeneration = MutableStateFlow(-1L)
     private var closed = false
+    private var failure: Throwable? = null
 
-    override val closedCause: Throwable? = null
-    override val isClosedForRead: Boolean get() = closed
+    override val closedCause: Throwable? get() = failure
+    override val isClosedForRead: Boolean get() = closed || failure != null
     override val readBuffer: Source get() = buffer
 
     override suspend fun awaitContent(min: Int): Boolean {
-        if (!buffer.exhausted()) return true
-        if (closed) return false
-        val ready = fragments.tryReceive()
-        if (ready.isSuccess) {
-            val bytes = ready.getOrThrow()
-            buffer.write(bytes, 0, bytes.size)
+        if (!buffer.exhausted()) {
+            failure?.let { throw it }
             return true
         }
-        waitingForMore.send(Unit)
-        val next = fragments.receiveCatching()
+        val gen =
+            synchronized(lock) {
+                failure?.let { throw it }
+                if (closed) return false
+                val ready = fragments.tryReceive()
+                if (ready.isSuccess) {
+                    val bytes = ready.getOrThrow()
+                    buffer.write(bytes, 0, bytes.size)
+                    return true
+                }
+                if (ready.isClosed) {
+                    closed = true
+                    return false
+                }
+                currentGeneration
+            }
+        parkedGeneration.value = gen
+        val next =
+            try {
+                fragments.receiveCatching()
+            } finally {
+                parkedGeneration.value = -1L
+            }
+        failure?.let { throw it }
         if (next.isClosed) {
             closed = true
             return false
@@ -613,24 +830,37 @@ private class ControlledReadChannel : ByteReadChannel {
     }
 
     override fun cancel(cause: Throwable?) {
-        closed = true
-        fragments.close()
-        waitingForMore.close()
+        synchronized(lock) {
+            closed = true
+            fragments.close()
+        }
     }
 
     fun deliver(bytes: ByteArray) {
-        check(fragments.trySend(bytes).isSuccess) { "Controlled read channel is closed" }
+        synchronized(lock) {
+            currentGeneration++
+            check(fragments.trySend(bytes).isSuccess) { "Controlled read channel is closed" }
+        }
+    }
+
+    fun fail(cause: Throwable) {
+        synchronized(lock) {
+            failure = cause
+            fragments.close()
+        }
     }
 
     suspend fun awaitReaderWaiting() {
-        withTimeout(TIMEOUT) { waitingForMore.receive() }
+        val targetGen = synchronized(lock) { currentGeneration }
+        withTimeout(TIMEOUT) { parkedGeneration.first { it == targetGen } }
     }
 }
 
 private class FakeSgeServer(
     private val handler: (String) -> String?,
     private val writeResponse: ((OutputStream, String) -> Unit)? = null,
-    private val challengeTerminator: Byte = '\n'.code.toByte(),
+    private val challengeTerminator: ByteArray = byteArrayOf('\n'.code.toByte()),
+    private val responseTerminator: String = "\n",
 ) : AutoCloseable {
     private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     val port: Int = server.localPort
@@ -653,7 +883,7 @@ private class FakeSgeServer(
                     val output = socket.getOutputStream()
                     // The client asks for the password hash with a K request.
                     readLine(input) ?: return@use
-                    output.write(ByteArray(32) + byteArrayOf(challengeTerminator))
+                    output.write(ByteArray(32) + challengeTerminator)
                     output.flush()
                     while (true) {
                         val line = readLine(input)
@@ -665,7 +895,7 @@ private class FakeSgeServer(
                         if (writeResponse != null) {
                             writeResponse(output, response)
                         } else {
-                            output.write((response + "\n").toByteArray(Charsets.ISO_8859_1))
+                            output.write((response + responseTerminator).toByteArray(Charsets.ISO_8859_1))
                             output.flush()
                         }
                     }

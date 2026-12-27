@@ -37,9 +37,11 @@ import warlockfe.warlock3.core.sge.StoredConnection
 import warlockfe.warlock3.core.util.decodeWindows1252
 import warlockfe.warlock3.core.util.encodeWindows1252
 import kotlin.math.min
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
-private const val PASSWORD_HASH_LENGTH = 32
+// How long the server has to be silent before what it has sent so far counts as a whole response.
+private val RESPONSE_GAP = 100.milliseconds
 
 class SgeClientImpl(
     private val ioDispatcher: CoroutineDispatcher,
@@ -62,6 +64,7 @@ class SgeClientImpl(
     private var bufferLength = 0
     private val lineBuffer = StringBuilder()
     private val passwordHash: ByteArray = ByteArray(32)
+    private var terminated = false
     private var username: String? = null
     private var secure: Boolean = true
 
@@ -108,6 +111,7 @@ class SgeClientImpl(
                 bufferPosition = 0
                 bufferLength = 0
                 lineBuffer.clear()
+                terminated = false
                 send("K\n")
 
                 if (!readPasswordHash()) {
@@ -119,7 +123,7 @@ class SgeClientImpl(
                 scope.launch {
                     try {
                         while (true) {
-                            val line = readline()
+                            val line = readResponse()
                             if (line != null) {
                                 handleData(line)
                             } else {
@@ -286,14 +290,23 @@ class SgeClientImpl(
         }
     }
 
-    // The K response is a fixed-length password hash followed by a line terminator. Consume both
-    // before starting to read responses so a split terminator cannot surface as an empty line.
+    // The K response is a fixed-length password hash followed either by an LF/CRLF terminator
+    // (handled by consuming it before reading responses) or by silence (the upstream idle-gap
+    // protocol). Consume any terminator now so it cannot surface as an extra or prefixed reply.
     private suspend fun readPasswordHash(): Boolean {
-        for (index in 0 until PASSWORD_HASH_LENGTH) {
+        for (index in passwordHash.indices) {
             val next = nextByte()
             if (next < 0) return false
             passwordHash[index] = next.toByte()
         }
+        if (bufferPosition >= bufferLength) {
+            val more = withTimeoutOrNull(RESPONSE_GAP) { receiveChannel.awaitContent() }
+            if (more != true) {
+                terminated = false
+                return true
+            }
+        }
+        terminated = true
         return when (nextByte()) {
             '\n'.code -> true
             '\r'.code -> nextByte() == '\n'.code
@@ -339,6 +352,22 @@ class SgeClientImpl(
             }
             bufferPosition = 0
             bufferLength = len
+        }
+    }
+
+    private suspend fun readResponse(): String? {
+        if (terminated) return readline()
+        val response = StringBuilder()
+        while (true) {
+            val length = receiveChannel.readAvailable(buffer)
+            if (length <= 0) {
+                if (response.isEmpty()) return null
+                throw IOException("SGE connection closed with an incomplete response")
+            }
+            response.append(buffer.decodeWindows1252(0, length))
+            // Only the wait is timed, not the read, so a timeout cannot drop data already taken.
+            val more = withTimeoutOrNull(RESPONSE_GAP) { receiveChannel.awaitContent() } ?: return response.toString()
+            if (!more) throw IOException("SGE connection closed with an incomplete response")
         }
     }
 

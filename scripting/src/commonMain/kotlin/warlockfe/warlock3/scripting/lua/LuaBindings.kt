@@ -651,16 +651,74 @@ private val WARLOCK_BOOTSTRAP =
     __checkStatus = nil
     __keepAlive = nil
 
-    -- Kept here so a script that reassigns these globals cannot break the dispatchers.
-    local ipairs, pcall, error, type, select = ipairs, pcall, error, type, select
+    -- Stopping a script raises an error in it, which must reach the top. Everything that catches
+    -- errors is wrapped to raise it again, or a script that carries on after any error could
+    -- never be stopped.
+    local rawPcall, rawXpcall, rawLoad = pcall, xpcall, load
+    local rawResume, rawCreate, rawClose = coroutine.resume, coroutine.create, coroutine.close
+    local status, sethook = coroutine.status, debug.sethook
+    local type, select = type, select
     local lower, sub, match = string.lower, string.sub, string.match
-    local pack, unpack = table.pack, table.unpack
+
+    local function passStop(ok, ...)
+        if not ok then
+            checkStatus()
+        end
+        return ok, ...
+    end
+
+    function pcall(...)
+        return passStop(rawPcall(...))
+    end
+
+    function xpcall(f, handler, ...)
+        local function handle(...)
+            -- The watchdog does not run in here, so a stopped script does not get to run its handler.
+            if not rawPcall(checkStatus) then
+                return ...
+            end
+            return handler(...)
+        end
+        return passStop(rawXpcall(f, handle, ...))
+    end
+
+    local function resume(...)
+        return passStop(rawResume(...))
+    end
+    coroutine.resume = resume
+
+    function coroutine.close(...)
+        return passStop(rawClose(...))
+    end
+
+    -- A hook covers one coroutine, so each needs the watchdog of its own.
+    local function create(f)
+        local co = rawCreate(f)
+        sethook(co, checkStatus, "", 10000)
+        return co
+    end
+    coroutine.create = create
+
+    function coroutine.wrap(f)
+        local co = create(f)
+        local function results(ok, ...)
+            if not ok then
+                if status(co) == "dead" then
+                    rawClose(co)
+                end
+                error((...), 0)
+            end
+            return ...
+        end
+        return function(...)
+            return results(resume(co, ...))
+        end
+    end
 
     -- load() accepts precompiled binary bytecode by default, which can crash the VM or escape
     -- the sandbox; force text-only chunks. The dispatchers below keep this local wrapper so a
     -- script that reassigns the global `load` cannot break them.
-    local raw_load = load
-    local function textLoad(chunk, chunkname, mode, ...)
+    function load(chunk, chunkname, mode, ...)
         if mode ~= nil and mode ~= "t" then
             return nil, "binary bytecode loading is disabled"
         end
@@ -669,11 +727,14 @@ private val WARLOCK_BOOTSTRAP =
         end
         -- An omitted env lets the loaded chunk use the globals; don't turn omission into nil.
         if select("#", ...) == 0 then
-            return raw_load(chunk, chunkname, "t")
+            return passStop(rawLoad(chunk, chunkname, "t"))
         end
-        return raw_load(chunk, chunkname, "t", ...)
+        return passStop(rawLoad(chunk, chunkname, "t", ...))
     end
-    load = textLoad
+
+    -- Kept here so a script that reassigns these globals cannot break the dispatchers.
+    local load, ipairs, pcall, error = load, ipairs, pcall, error
+    local pack, unpack = table.pack, table.unpack
 
     -- Reads and writes go straight to the character's stored variables.
     variables = setmetatable({}, {
@@ -785,7 +846,7 @@ private val WARLOCK_BOOTSTRAP =
         local data = nil
         if literal ~= nil then
             -- The literal is a table constructor of constants, so it gets no environment.
-            data = textLoad("return " .. literal, "=gmcp", "t", {})()
+            data = load("return " .. literal, "=gmcp", "t", {})()
         end
         local lowered = lower(name)
         local calls = {}
@@ -830,7 +891,7 @@ private val WARLOCK_BOOTSTRAP =
 
     -- Watchdog: surface stop/suspend even in scripts that never call a binding (the same job
     -- Rhino's instruction observer did). Installed via debug, which is then removed.
-    debug.sethook(checkStatus, "", 10000)
+    sethook(checkStatus, "", 10000)
     debug = nil
 
     -- The base library can read files; keep scripts inside the client sandbox.
