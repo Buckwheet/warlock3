@@ -1,13 +1,10 @@
 package warlockfe.warlock3.compose.ui.window
 
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
-import androidx.compose.foundation.hoverable
-import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.foundation.defaultScrollbarStyle
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -18,7 +15,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -30,12 +26,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -53,6 +44,7 @@ import org.jetbrains.jewel.ui.component.Text
 import org.jetbrains.jewel.ui.component.separator
 import warlockfe.warlock3.compose.desktop.ui.game.gameChrome
 import warlockfe.warlock3.compose.desktop.ui.window.DesktopPanelContent
+import warlockfe.warlock3.compose.desktop.ui.window.MeasuredScrollbarAdapter
 import warlockfe.warlock3.compose.shim.WarlockNavMenuItem
 import warlockfe.warlock3.compose.shim.WarlockScrollableColumn
 import warlockfe.warlock3.compose.util.toColor
@@ -147,7 +139,50 @@ actual fun WindowView(
                 onCloseClick = onCloseClick,
             )
         },
-        listContainer = { _, heightModel, content -> DesktopWindowListContainer(heightModel, content) },
+        listContainer = { _, heightModel, content ->
+            // The stock lazy-list scrollbar (Jewel's VerticallyScrollableContainer) extrapolates the
+            // content size from the average height of the visible lines, so its thumb jumps when
+            // lines wrap to different heights. Drive a native scrollbar from a custom adapter backed
+            // by per-line measured heights instead; the LazyColumn still handles wheel scrolling.
+            Box(Modifier.fillMaxSize()) {
+                content()
+                val adapter = remember(heightModel) { MeasuredScrollbarAdapter(heightModel) }
+                val scrollbar = scrollbarSkinColors
+                // Share an interaction source with the scrollbar so the track gutter follows the
+                // thumb's own state: VerticalScrollbar drives its highlight from this same source
+                // (hoverable + DragInteraction), so the gutter fades in (to its skin alpha) exactly
+                // when the thumb does and stays hidden while idle. canScroll keeps the lane clear when
+                // content fits.
+                val interactionSource = remember { MutableInteractionSource() }
+                val hovered by interactionSource.collectIsHoveredAsState()
+                val dragged by interactionSource.collectIsDraggedAsState()
+                // Derived so the list container's own scope is only invalidated when the lane's
+                // visibility flips, not on every scroll or appended line measured by the model.
+                val canScroll by remember(heightModel) {
+                    derivedStateOf { heightModel.contentSize > heightModel.viewportSize }
+                }
+                val gutterAlpha by animateFloatAsState(
+                    targetValue = if (canScroll && (hovered || dragged)) 0.1f else 0f,
+                    label = "scrollbarGutter",
+                )
+                VerticalScrollbar(
+                    adapter = adapter,
+                    interactionSource = interactionSource,
+                    modifier =
+                        Modifier
+                            .align(Alignment.CenterEnd)
+                            .fillMaxHeight()
+                            .background(scrollbar.gutter.copy(alpha = gutterAlpha))
+                            .padding(top = 2.dp, bottom = 4.dp),
+                    style =
+                        defaultScrollbarStyle().copy(
+                            minimalHeight = 24.dp,
+                            unhoverColor = scrollbar.thumb,
+                            hoverColor = scrollbar.thumb,
+                        ),
+                )
+            }
+        },
         actionContextMenu = { offset, menu, onDismiss ->
             ActionContextMenu(offset = offset, menuData = menu, onDismiss = onDismiss)
         },
@@ -183,133 +218,6 @@ actual fun WindowView(
                 }
             }
         },
-    )
-}
-
-private const val SCROLLBAR_THICKNESS_DP = 16
-private const val SCROLLBAR_MIN_THUMB_DP = 24
-
-@Composable
-internal fun DesktopWindowListContainer(
-    heightModel: LazyListMeasuredScrollModel,
-    content: @Composable () -> Unit,
-) {
-    Box(Modifier.fillMaxSize()) {
-        content()
-        val interactionSource = remember { MutableInteractionSource() }
-        val hovered by interactionSource.collectIsHoveredAsState()
-        val dragged by interactionSource.collectIsDraggedAsState()
-        val canScroll by remember(heightModel) {
-            derivedStateOf { heightModel.contentSize > heightModel.viewportSize }
-        }
-        val gutterAlpha by animateFloatAsState(
-            targetValue = if (canScroll && (hovered || dragged)) 0.1f else 0f,
-            label = "scrollbarGutter",
-        )
-        val scrollbar = scrollbarSkinColors
-        Box(
-            Modifier
-                .align(Alignment.CenterEnd)
-                .fillMaxHeight()
-                .width(SCROLLBAR_THICKNESS_DP.dp)
-                .background(scrollbar.gutter.copy(alpha = gutterAlpha)),
-        ) {
-            MeasuredScrollbar(
-                heightModel = heightModel,
-                interactionSource = interactionSource,
-                thumbColor = scrollbar.thumb,
-                modifier = Modifier.fillMaxSize().padding(top = 2.dp, bottom = 4.dp),
-            )
-        }
-    }
-}
-
-private class ScrollbarMetrics(
-    val viewport: Double,
-    val scrollOffset: Double,
-    val maxScroll: Double,
-    val thumbTop: Float,
-    val thumbSize: Float,
-    val canScroll: Boolean,
-) {
-    val thumbEnd: Float get() = thumbTop + thumbSize
-}
-
-private fun scrollbarMetrics(
-    heightModel: LazyListMeasuredScrollModel,
-    trackHeight: Float,
-    minThumbHeight: Float,
-): ScrollbarMetrics {
-    val content = heightModel.contentSize
-    val viewport = heightModel.viewportSize
-    val scrollOffset = heightModel.scrollOffset
-    val maxScroll = (content - viewport).coerceAtLeast(0.0)
-    val visiblePart = if (content > 0.0) (viewport / content).coerceIn(0.0, 1.0) else 1.0
-    val thumb = (trackHeight * visiblePart).toFloat().coerceIn(minThumbHeight.coerceAtMost(trackHeight), trackHeight)
-    val travel = (trackHeight - thumb).coerceAtLeast(0f)
-    val top = if (maxScroll > 0.0) (scrollOffset / maxScroll).coerceIn(0.0, 1.0).toFloat() * travel else 0f
-    return ScrollbarMetrics(viewport, scrollOffset, maxScroll, top, thumb, content > viewport)
-}
-
-@Composable
-private fun MeasuredScrollbar(
-    heightModel: LazyListMeasuredScrollModel,
-    interactionSource: MutableInteractionSource,
-    thumbColor: Color,
-    modifier: Modifier = Modifier,
-) {
-    val scope = rememberCoroutineScope()
-    Box(
-        modifier
-            .hoverable(interactionSource)
-            .drawBehind {
-                val metrics = scrollbarMetrics(heightModel, size.height.toFloat(), SCROLLBAR_MIN_THUMB_DP.dp.toPx())
-                if (!metrics.canScroll || metrics.thumbSize >= size.height) return@drawBehind
-                drawRoundRect(
-                    color = thumbColor,
-                    topLeft = Offset(0f, metrics.thumbTop),
-                    size = Size(size.width, metrics.thumbSize),
-                    cornerRadius = CornerRadius(4.dp.toPx()),
-                )
-            }.pointerInput(heightModel, interactionSource) {
-                val minThumb = SCROLLBAR_MIN_THUMB_DP.dp.toPx()
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    val metrics = scrollbarMetrics(heightModel, size.height.toFloat(), minThumb)
-                    if (!metrics.canScroll || metrics.thumbSize >= size.height) {
-                        waitForUpOrCancellation()
-                        return@awaitEachGesture
-                    }
-                    if (down.position.y !in metrics.thumbTop..metrics.thumbEnd) {
-                        down.consume()
-                        val step = if (down.position.y < metrics.thumbTop) -metrics.viewport else metrics.viewport
-                        val target = (metrics.scrollOffset + step).coerceIn(0.0, metrics.maxScroll)
-                        scope.launch { heightModel.scrollTo(target) }
-                        waitForUpOrCancellation()
-                        return@awaitEachGesture
-                    }
-                    down.consume()
-                    val drag = DragInteraction.Start()
-                    interactionSource.tryEmit(drag)
-                    try {
-                        val grab = down.position.y - metrics.thumbTop
-                        while (true) {
-                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                            if (!change.pressed) {
-                                change.consume()
-                                break
-                            }
-                            val current = scrollbarMetrics(heightModel, size.height.toFloat(), minThumb)
-                            val travel = (size.height - current.thumbSize).coerceAtLeast(1f)
-                            val top = (change.position.y - grab).coerceIn(0f, travel)
-                            scope.launch { heightModel.scrollTo(top / travel * current.maxScroll) }
-                            change.consume()
-                        }
-                    } finally {
-                        interactionSource.tryEmit(DragInteraction.Stop(drag))
-                    }
-                }
-            },
     )
 }
 

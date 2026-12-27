@@ -68,6 +68,7 @@ import coil3.compose.rememberAsyncImagePainter
 import coil3.request.ImageRequest
 import coil3.size.Size
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import warlockfe.warlock3.compose.util.ClearContextMenuItemKey
@@ -125,9 +126,9 @@ internal fun WindowViewScaffold(
         onAction: (WarlockAction) -> Unit,
     ) -> Unit,
     modifier: Modifier = Modifier,
-    scrollState: LazyListState = rememberLazyListState(),
 ) {
     val window by uiState.windowInfo
+    val scrollState = rememberLazyListState()
 
     val title = (window?.title ?: uiState.name) + (window?.subtitle ?: "")
     val currentOnSelect by rememberUpdatedState(onSelect)
@@ -267,10 +268,6 @@ private fun WindowViewContent(
         frameStart.heights = measuredHeights
         WindowFrameTelemetry.record(frameStart, null)
     }
-    LaunchedEffect(frameStart, linesState) {
-        // Keep the frame telemetry's line count current without invalidating this composition.
-        snapshotFlow { linesState.value.size }.collect { frameStart.lineCount = it }
-    }
 
     val findController = LocalWindowFindController.current
     val findUiState by findController.state.collectAsState()
@@ -405,6 +402,7 @@ private fun WindowViewContent(
                         // Read in the list's item-provider lambda so a new line updates the rows
                         // here without recomposing the window body that hosts this list.
                         val lines = linesState.value
+                        frameStart.lineCount = lines.size
                         // A local capture, not a state read in the key lambda: the lambda must use
                         // the modulus that matches the `lines` snapshot it closes over, or prefetch
                         // through an old item provider could pair old serials with a new modulus and
@@ -557,6 +555,7 @@ private fun WindowViewContent(
     LaunchedEffect(linesState, scrollState, rowPins) {
         // Collected rather than read as effect keys so appending a line never recomposes this
         // scope: only the list's item provider and this scroll follow-up run.
+        var followJob: Job? = null
         snapshotFlow { linesState.value.lastOrNull()?.serialNumber }
             .filterNotNull()
             .collect { lastSerial ->
@@ -568,9 +567,12 @@ private fun WindowViewContent(
                 ) {
                     val lastIndex = linesState.value.lastIndex
                     if (lastIndex > -1 && linesState.value.lastOrNull()?.serialNumber == lastSerial) {
-                        // A child job so a user scroll (higher mutation priority) cancelling this
-                        // scroll cannot cancel the collector and stop following future lines.
-                        launch { scrollState.scrollToItem(lastIndex) }
+                        // Replace the previous follow: a burst before layout settles must leave only
+                        // the latest target pending, not a queue of stale scrolls. A child job so a
+                        // user scroll (higher mutation priority) cancelling this scroll cannot cancel
+                        // the collector and stop following future lines.
+                        followJob?.cancel()
+                        followJob = launch { scrollState.scrollToItem(lastIndex) }
                     }
                 }
             }
