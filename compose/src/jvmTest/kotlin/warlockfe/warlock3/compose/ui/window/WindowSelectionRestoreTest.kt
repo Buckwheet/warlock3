@@ -1,18 +1,19 @@
 package warlockfe.warlock3.compose.ui.window
 
-import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.InternalComposeTracingApi
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.tooling.RecompositionTracer
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
@@ -25,12 +26,16 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import warlockfe.warlock3.compose.util.HighlightIndex
 import warlockfe.warlock3.core.text.StyleDefinition
 import warlockfe.warlock3.core.text.StyledString
@@ -173,10 +178,10 @@ class WindowSelectionRestoreTest {
                             header++
                             Box(Modifier.height(24.dp))
                         },
-                        listContainer = { _, _, content ->
+                        listContainer = { _, model, content ->
                             tick
                             container++
-                            Box(Modifier.fillMaxSize()) { content() }
+                            DesktopWindowListContainer(model, content)
                         },
                     )
                 }
@@ -242,6 +247,195 @@ class WindowSelectionRestoreTest {
                 scope.cancel()
             }
         }
+
+    @OptIn(ExperimentalTestApi::class, InternalComposeTracingApi::class)
+    @Test
+    fun `desktop scrollbar does not recompose when appending to a scrollable list`() =
+        runComposeUiTest {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val probe = ScrollbarRecompositionProbe()
+            val tracing = RecompositionTracer(probe).installTracing(Dispatchers.Unconfined)
+            try {
+                val stream = stream(scope)
+                val uiState = WindowUiState("main", mutableStateOf(null), StyleDefinition(), data = StreamWindowData(stream))
+                lateinit var scrollState: LazyListState
+                setContent {
+                    TestWindow(
+                        uiState = uiState,
+                        listContainer = { state, model, content ->
+                            scrollState = state
+                            DesktopWindowListContainer(model, content)
+                        },
+                    )
+                }
+                runBlocking {
+                    repeat(80) { stream.appendLine(StyledString("line $it")) }
+                    stream.lines.first { it.size == 80 }
+                }
+                waitUntil(timeoutMillis = 5_000) {
+                    scrollState.firstVisibleItemIndex > 0 &&
+                        !scrollState.canScrollForward &&
+                        onAllNodesWithText("line 79", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                waitForIdle()
+                assertTrue(probe.scrollbarFlows.isNotEmpty(), "probe should identify the desktop scrollbar's state reads")
+                probe.recompositions = 0
+                runBlocking {
+                    stream.appendLine(StyledString("another line"))
+                    stream.lines.first { it.size == 81 }
+                }
+                waitUntil(timeoutMillis = 5_000) {
+                    onAllNodesWithText("another line", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                waitForIdle()
+                assertEquals(0, probe.recompositions, "appending to a scrollable list recomposed the desktop scrollbar")
+                // Negative control: clearing flips the scrollability the scrollbar observes.
+                runBlocking {
+                    stream.clear()
+                    stream.lines.first { it.isEmpty() }
+                }
+                waitUntil(timeoutMillis = 5_000) {
+                    onAllNodesWithText("another line", useUnmergedTree = true).fetchSemanticsNodes().isEmpty()
+                }
+                assertTrue(probe.recompositions > 0, "the probe should observe the scrollbar when scrollability flips")
+            } finally {
+                tracing.cancel()
+                scope.cancel()
+            }
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `a newer line cancels a pending follow before checking follow eligibility`() =
+        runComposeUiTest {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val stream = stream(scope)
+                val uiState = WindowUiState("main", mutableStateOf(null), StyleDefinition(), data = StreamWindowData(stream))
+                val findState = MutableStateFlow<WindowFindUiState?>(null)
+                val findController =
+                    object : WindowFindController {
+                        override val state = findState
+                        override val focused = MutableStateFlow(false)
+
+                        override fun setQuery(query: String) {}
+
+                        override fun next() {}
+
+                        override fun previous() {}
+
+                        override fun close() {}
+
+                        override fun setFocused(focused: Boolean) {}
+                    }
+                lateinit var scrollState: LazyListState
+                setContent {
+                    CompositionLocalProvider(LocalWindowFindController provides findController) {
+                        TestWindow(
+                            uiState = uiState,
+                            listContainer = { state, _, content ->
+                                scrollState = state
+                                Box(Modifier.fillMaxSize()) { content() }
+                            },
+                        )
+                    }
+                }
+                runBlocking {
+                    repeat(80) { stream.appendLine(StyledString("line $it")) }
+                    stream.lines.first { it.size == 80 }
+                }
+                waitUntil(timeoutMillis = 5_000) {
+                    scrollState.firstVisibleItemIndex > 0 && !scrollState.canScrollForward
+                }
+                waitForIdle()
+                val bottomIndex = scrollState.firstVisibleItemIndex
+                val held = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                var blockerJob: Job? = null
+                val blocker =
+                    scope.launch {
+                        scrollState.scroll {
+                            blockerJob = currentCoroutineContext()[Job]
+                            held.complete(Unit)
+                            withContext(NonCancellable) { release.await() }
+                        }
+                    }
+                try {
+                    runBlocking { held.await() }
+                    // This line launches a follow scroll, superseding the held mutation while it
+                    // waits for the mutex to be released.
+                    runBlocking {
+                        stream.appendLine(StyledString("pending follow"))
+                        stream.lines.first { it.size == 81 }
+                    }
+                    waitForIdle()
+                    waitUntil(timeoutMillis = 5_000) { blockerJob?.isCancelled == true }
+                    // Suppress the next line's replacement follow (active find), leaving only the
+                    // superseded follow from the previous line that could still move the viewport.
+                    findState.value =
+                        WindowFindUiState(
+                            windowName = "main",
+                            query = "",
+                            totalMatches = 0,
+                            currentNumber = 0,
+                            matchRangesBySerial = emptyMap(),
+                            currentSerial = null,
+                            currentRange = null,
+                        )
+                    waitUntil(timeoutMillis = 5_000) {
+                        onAllNodesWithText("Find in window", useUnmergedTree = true)
+                            .fetchSemanticsNodes()
+                            .isNotEmpty()
+                    }
+                    waitForIdle()
+                    runBlocking {
+                        stream.appendLine(StyledString("suppressed line"))
+                        stream.lines.first { it.size == 82 }
+                    }
+                    waitForIdle()
+                    release.complete(Unit)
+                    runBlocking { blocker.join() }
+                    waitForIdle()
+                    assertEquals(
+                        bottomIndex,
+                        scrollState.firstVisibleItemIndex,
+                        "the superseded follow moved the viewport",
+                    )
+                } finally {
+                    release.complete(Unit)
+                }
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @OptIn(InternalComposeTracingApi::class)
+    private class ScrollbarRecompositionProbe : RecompositionTracer.TraceCollector {
+        val scrollbarFlows =
+            java.util.concurrent.ConcurrentHashMap
+                .newKeySet<Long>()
+        var recompositions = 0
+
+        override fun beginSection(
+            sectionName: String,
+            flowIds: List<Long>,
+        ) {
+            if (flowIds.any { it in scrollbarFlows }) recompositions++
+        }
+
+        override fun endSection() {}
+
+        override fun instantEvent(
+            sectionName: String,
+            stackTrace: List<StackTraceElement>,
+            id: Int,
+            flowIds: List<Long>,
+        ) {
+            if (stackTrace.any { it.fileName == "WindowView.jvm.kt" }) scrollbarFlows += flowIds
+        }
+
+        override fun isEnabled() = true
+    }
 
     private fun stream(scope: CoroutineScope) =
         ComposeTextStream(

@@ -557,9 +557,14 @@ private fun WindowViewContent(
         // scope: only the list's item provider and this scroll follow-up run.
         var followJob: Job? = null
         snapshotFlow { linesState.value.lastOrNull()?.serialNumber }
-            .filterNotNull()
             .collect { lastSerial ->
-                if (shouldFollowLatest(
+                // A newer line supersedes any follow still pending, even when this line is
+                // suppressed (drag/find) or the buffer is empty: otherwise the older scroll could
+                // later resume and move the viewport away from what the user selected.
+                followJob?.cancel()
+                followJob = null
+                if (lastSerial != null &&
+                    shouldFollowLatest(
                         sticky = sticky,
                         hasActiveFind = currentActiveFind.value != null,
                         dragging = rowPins.dragging,
@@ -567,11 +572,8 @@ private fun WindowViewContent(
                 ) {
                     val lastIndex = linesState.value.lastIndex
                     if (lastIndex > -1 && linesState.value.lastOrNull()?.serialNumber == lastSerial) {
-                        // Replace the previous follow: a burst before layout settles must leave only
-                        // the latest target pending, not a queue of stale scrolls. A child job so a
-                        // user scroll (higher mutation priority) cancelling this scroll cannot cancel
-                        // the collector and stop following future lines.
-                        followJob?.cancel()
+                        // A child job so a user scroll (higher mutation priority) cancelling this
+                        // scroll cannot cancel the collector and stop following future lines.
                         followJob = launch { scrollState.scrollToItem(lastIndex) }
                     }
                 }
