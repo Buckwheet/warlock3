@@ -125,9 +125,9 @@ internal fun WindowViewScaffold(
         onAction: (WarlockAction) -> Unit,
     ) -> Unit,
     modifier: Modifier = Modifier,
+    scrollState: LazyListState = rememberLazyListState(),
 ) {
     val window by uiState.windowInfo
-    val scrollState = rememberLazyListState()
 
     val title = (window?.title ?: uiState.name) + (window?.subtitle ?: "")
     val currentOnSelect by rememberUpdatedState(onSelect)
@@ -568,7 +568,9 @@ private fun WindowViewContent(
                 ) {
                     val lastIndex = linesState.value.lastIndex
                     if (lastIndex > -1 && linesState.value.lastOrNull()?.serialNumber == lastSerial) {
-                        scrollState.scrollToItem(lastIndex)
+                        // A child job so a user scroll (higher mutation priority) cancelling this
+                        // scroll cannot cancel the collector and stop following future lines.
+                        launch { scrollState.scrollToItem(lastIndex) }
                     }
                 }
             }
