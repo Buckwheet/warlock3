@@ -6,7 +6,10 @@ import co.touchlab.kermit.Logger
 import kotlinx.collections.immutable.PersistentList
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toPersistentList
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.launchIn
@@ -120,11 +123,15 @@ class ComposeTextStream(
     // queue coalesces this into a single publish per drain batch (see publishLines/flush).
     private var pendingPublish = false
 
-    // Appends are batched before the queue: consecutive updates join the open batch, whose one queued
-    // op drains them. [submitMutex] orders enqueueing against intervening ops; [batchLock] guards list edits.
+    // Consecutive appends join the open batch until another submit, a full batch, or the drain seals it.
+    private val logger = Logger.withTag("ComposeTextStream")
     private val submitMutex = Mutex()
     private val batchLock = RenderLock()
-    private var openBatch: PendingBatch? = null
+    private var openBatch: ArrayDeque<() -> Unit>? = null
+    private var openBatchSeq = 0
+
+    // Test seam: runs before each batched update on the consumer.
+    @Volatile internal var beforeUpdate: (() -> Unit)? = null
 
     @Volatile private var applyStyling: Boolean = true
 
@@ -178,7 +185,7 @@ class ComposeTextStream(
         names
             .onEach {
                 if (nameFilter) {
-                    submitStreamOp("namefilter") {
+                    workQueue.submit("namefilter") {
                         linesUpdated()
                     }
                 }
@@ -189,7 +196,7 @@ class ComposeTextStream(
         // the merge() below. Lines stay in the buffer, so editing an ignore restores hidden lines.
         ignores
             .onEach {
-                submitStreamOp("ignorefilter") {
+                workQueue.submit("ignorefilter") {
                     linesUpdated()
                 }
             }.launchIn(scope)
@@ -207,7 +214,7 @@ class ComposeTextStream(
             highlights.map { },
             alterations.map { },
         ).onEach {
-            submitStreamOp("rerender") {
+            workQueue.submit("rerender") {
                 refreshSoundHighlights(highlights.value)
                 rerenderAllLines()
             }
@@ -218,37 +225,38 @@ class ComposeTextStream(
         text: StyledString,
         isPrompt: Boolean,
     ) {
-        enqueueUpdate(PendingUpdate.Partial(text, isPrompt))
+        enqueueUpdate { doAppendPartial(text, isPrompt) }
     }
 
     override suspend fun appendPartialAndEol(text: StyledString) {
-        enqueueUpdate(PendingUpdate.PartialAndEol(text))
+        enqueueUpdate {
+            doAppendPartial(text, isPrompt = false)
+            partialLine = null
+        }
     }
 
     // Adds to the open batch, or starts one and enqueues its single op before returning so later ops
     // and barriers see it first; while that op waits, compatible updates join it instead of enqueueing.
-    private suspend fun enqueueUpdate(update: PendingUpdate) {
+    private suspend fun enqueueUpdate(update: () -> Unit) {
         submitMutex.withLock {
-            val existing =
+            val joined =
                 batchLock.withLock {
                     val batch = openBatch
-                    if (batch != null && batch.updates.size < MAX_UPDATES_PER_BATCH) {
-                        batch.updates.addLast(update)
-                        batch
+                    if (batch != null && batch.size < MAX_UPDATES_PER_BATCH && openBatchSeq == workQueue.submissionSeq) {
+                        batch.addLast(update)
+                        true
                     } else {
-                        // A full batch is closed; its already-queued op keeps what it collected.
                         if (batch != null) openBatch = null
-                        null
+                        false
                     }
                 }
-            if (existing != null) return
-            val batch = PendingBatch()
-            batch.updates.addLast(update)
+            if (joined) return
+            val batch = ArrayDeque<() -> Unit>().apply { addLast(update) }
             batchLock.withLock { openBatch = batch }
+            val seqBefore = workQueue.submissionSeq
             try {
-                workQueue.submit("append") {
-                    runPendingBatch(batch)
-                }
+                workQueue.submit("append", countBoundary = false) { runPendingBatch(batch) }
+                batchLock.withLock { if (openBatch === batch) openBatchSeq = seqBefore }
             } catch (e: Throwable) {
                 batchLock.withLock { if (openBatch === batch) openBatch = null }
                 throw e
@@ -256,54 +264,21 @@ class ComposeTextStream(
         }
     }
 
-    // Enqueues a stream op in order with append batches by closing the open batch first.
-    private suspend fun submitStreamOp(
-        label: String,
-        op: suspend () -> Unit,
-    ) {
-        submitMutex.withLock {
-            batchLock.withLock { openBatch = null }
-            workQueue.submit(label, op)
-        }
-    }
-
-    // Runs one batch on the consumer, taking updates as they arrive until it is empty, then detaches it.
-    private fun runPendingBatch(batch: PendingBatch) {
+    // Seals the batch so concurrent appends open a fresh one, then drains this op's bounded slice with
+    // per-update failure isolation.
+    private suspend fun runPendingBatch(batch: ArrayDeque<() -> Unit>) {
+        batchLock.withLock { if (openBatch === batch) openBatch = null }
         while (true) {
-            val update =
-                batchLock.withLock {
-                    if (batch.updates.isEmpty()) {
-                        // Leave a newer open batch alone; only clear the one this op owns.
-                        if (openBatch === batch) openBatch = null
-                        null
-                    } else {
-                        batch.updates.removeFirst()
-                    }
-                } ?: return
-            when (update) {
-                is PendingUpdate.Partial -> {
-                    doAppendPartial(update.text, update.isPrompt)
-                }
-
-                is PendingUpdate.PartialAndEol -> {
-                    doAppendPartial(update.text, isPrompt = false)
-                    partialLine = null
-                }
-
-                is PendingUpdate.Line -> {
-                    // It's possible a component is added that is set prior
-                    // I don't think this happens in DR, so it's probably OK that we don't handle that case.
-                    partialLine = null
-                    doAppendLine(update.text, update.ignoreWhenBlank, update.showWhenClosed, isPrompt = false)
-                }
+            currentCoroutineContext().ensureActive()
+            val update = batch.removeFirstOrNull() ?: return
+            try {
+                beforeUpdate?.invoke()
+                update()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                logger.e(e) { "Stream update threw" }
             }
-        }
-    }
-
-    // Closes the open batch before an external queue op, so later updates start a batch behind it.
-    internal suspend fun closePendingBatch() {
-        submitMutex.withLock {
-            batchLock.withLock { openBatch = null }
         }
     }
 
@@ -333,7 +308,7 @@ class ComposeTextStream(
     }
 
     override suspend fun clear() {
-        submitStreamOp("clear") {
+        workQueue.submit("clear") {
             finishedLines.clear()
             retainedCount = 0
             partialLine = null
@@ -355,7 +330,12 @@ class ComposeTextStream(
         ignoreWhenBlank: Boolean,
         showWhenClosed: String?,
     ) {
-        enqueueUpdate(PendingUpdate.Line(text, ignoreWhenBlank, showWhenClosed))
+        enqueueUpdate {
+            // It's possible a component is added that is set prior
+            // I don't think this happens in DR, so it's probably OK that we don't handle that case.
+            partialLine = null
+            doAppendLine(text, ignoreWhenBlank, showWhenClosed, isPrompt = false)
+        }
     }
 
     // Must be called from main thread
@@ -467,10 +447,10 @@ class ComposeTextStream(
     }
 
     override suspend fun appendResource(url: String) {
-        submitStreamOp("resource") {
+        workQueue.submit("resource") {
             // Images must be on their own line
             partialLine = null
-            if (!showImages) return@submitStreamOp
+            if (!showImages) return@submit
             cacheLines.add(null)
             val line =
                 StreamImageLine(
@@ -487,7 +467,7 @@ class ComposeTextStream(
         name: String,
         value: StyledString,
     ) {
-        submitStreamOp("component") {
+        workQueue.submit("component") {
             updateComponentSync(name, value)
         }
     }
@@ -778,7 +758,7 @@ class ComposeTextStream(
     }
 
     suspend fun setMaxLines(maxLines: Int) {
-        submitStreamOp("maxlines") {
+        workQueue.submit("maxlines") {
             this@ComposeTextStream.maxLines = maxLines
             removeLines()
             linesUpdated()
@@ -808,7 +788,7 @@ class ComposeTextStream(
     // Re-run the filter and rebuild the displayed list on the work queue. Callable from any thread.
     private fun scheduleRelayout() {
         scope.launch {
-            submitStreamOp("relayout") {
+            workQueue.submit("relayout") {
                 linesUpdated()
             }
         }
@@ -858,7 +838,7 @@ class ComposeTextStream(
     // presets/highlights/alterations. Callable from any thread.
     private fun scheduleRerender() {
         scope.launch {
-            submitStreamOp("rerender") {
+            workQueue.submit("rerender") {
                 rerenderAllLines()
             }
         }
@@ -871,30 +851,7 @@ class ComposeTextStream(
     }
 }
 
-private sealed interface PendingUpdate {
-    class Partial(
-        val text: StyledString,
-        val isPrompt: Boolean,
-    ) : PendingUpdate
-
-    class PartialAndEol(
-        val text: StyledString,
-    ) : PendingUpdate
-
-    class Line(
-        val text: StyledString,
-        val ignoreWhenBlank: Boolean,
-        val showWhenClosed: String?,
-    ) : PendingUpdate
-}
-
-// Only touched under ComposeTextStream.batchLock.
-private class PendingBatch {
-    val updates = ArrayDeque<PendingUpdate>()
-}
-
-// Joining skips the per-update channel send and its backpressure, so a full batch closes and the next
-// update submits a fresh op, letting a full queue suspend the producer again.
+// A full batch closes and the next update submits a fresh op, so a full queue can suspend the producer.
 private const val MAX_UPDATES_PER_BATCH = 64
 
 @OptIn(ExperimentalTime::class)
@@ -1065,7 +1022,7 @@ internal fun StyledString.renderStreamLineContent(
     markLinks: Boolean,
     applyStyling: Boolean,
     onHighlighted: ((AnnotatedString) -> Unit)? = null,
-    now: () -> Duration = monotonicNow,
+    now: () -> Duration = monotonicClock(),
 ): StreamLineContent {
     val source = this
 
@@ -1173,12 +1130,10 @@ internal fun StyledString.renderStreamLineContent(
     return rendered.content
 }
 
-// Shared clock for per-line timing: one origin mark and closure for the whole process instead of a
-// new mark and lambda on every line render.
-private val monotonicNow: () -> Duration =
-    TimeSource.Monotonic.markNow().let { origin ->
-        { origin.elapsedNow() }
-    }
+private fun monotonicClock(): () -> Duration {
+    val origin = TimeSource.Monotonic.markNow()
+    return { origin.elapsedNow() }
+}
 
 // Warn about a reproducibly slow line with a per-stage timing breakdown and the inputs that drive the
 // cost. [first] is the (possibly inflated) first pass; [steady] is the re-run whose per-stage numbers

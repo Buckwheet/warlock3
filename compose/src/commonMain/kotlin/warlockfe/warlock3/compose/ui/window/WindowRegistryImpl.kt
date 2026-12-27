@@ -357,9 +357,6 @@ class WindowRegistryImpl(
         name: String,
         value: StyledString,
     ) {
-        // Close each stream's pending append batch first so text updates arriving after this call
-        // start a batch behind this op instead of joining one queued ahead of it.
-        streams.load().values.forEach { it.closePendingBatch() }
         workQueue.submit("component") {
             streams.load().values.forEach { it.updateComponentSync(name, value) }
         }

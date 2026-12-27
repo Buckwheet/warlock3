@@ -83,6 +83,11 @@ class StreamWorkQueue(
     // where work actually enters the queue.
     @Volatile internal var onSubmit: ((label: String) -> Unit)? = null
 
+    // Every accepted submit increments this so an open append batch closes when another op queues.
+    private val submissions = AtomicInt(0)
+
+    internal val submissionSeq: Int get() = submissions.load()
+
     // Completed telemetry is published off the consumer: a blocked writer or sink cannot stall it.
     private fun enqueueTelemetry(item: StreamTelemetry) {
         val handoff =
@@ -234,6 +239,7 @@ class StreamWorkQueue(
 
     suspend fun submit(
         label: String = "?",
+        countBoundary: Boolean = true,
         op: suspend () -> Unit,
     ) {
         // The switch and this op's run are read together, so it cannot publish into a later run.
@@ -242,6 +248,7 @@ class StreamWorkQueue(
         // Default path (profiling and backlog off): enqueue directly, adding no clock read, atomic, or wrapper.
         if (!session.enabled && !watchBacklog) {
             channel.send(op)
+            if (countBoundary) submissions.incrementAndFetch()
             onSubmit?.invoke(label)
             return
         }
@@ -286,6 +293,7 @@ class StreamWorkQueue(
             if (accounting.compareAndSet(0, 2)) pending.decrementAndFetch()
             throw e
         }
+        if (countBoundary) submissions.incrementAndFetch()
         onSubmit?.invoke(label)
     }
 

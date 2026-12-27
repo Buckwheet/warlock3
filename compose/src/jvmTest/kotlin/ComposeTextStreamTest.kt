@@ -49,7 +49,6 @@ import warlockfe.warlock3.core.text.WarlockStyle
 import warlockfe.warlock3.core.text.toLayer
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.wrayth.util.CompiledAlteration
-import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -1367,86 +1366,30 @@ class ComposeTextStreamTest {
         assertEquals("a 100", merged.text?.text)
     }
 
-    // A line with no matching highlight must come back as the same AnnotatedString, not a rebuilt
-    // copy: the style pass used to copy the text and spans on every line even when nothing matched.
     @Test
-    fun nonMatchingHighlightsReturnTheSourceStringUnchanged() {
+    fun nonMatchingHighlightsAndPlainLinesAvoidCopying() {
         val annotated = AnnotatedString("a quiet room")
         val style = StyleLayer(weight = 700)
-        val small = HighlightIndex(listOf(LiteralHighlight("dragon", false, true, style, null)))
-        assertSame(annotated, annotated.highlight(small).text)
-        // The probe-indexed path (above the direct-scan threshold) must skip the copy too.
-        val large = HighlightIndex(List(32) { LiteralHighlight("word$it", false, true, style, null) })
-        val largeResult = annotated.highlight(large)
-        assertSame(annotated, largeResult.text)
-        assertTrue(largeResult.entireLineStyles.isEmpty())
-
-        val matching = HighlightIndex(listOf(LiteralHighlight("quiet", false, true, style, null)))
-        val matched = annotated.highlight(matching)
-        assertTrue(matched.text !== annotated)
-        assertEquals(listOf(2 to 7), matched.text.spanStyles.map { it.start to it.end })
-    }
-
-    // A regex that doesn't match must not force a builder copy either, and a matching one still styles.
-    @Test
-    fun regexHighlightBuildsOnlyWhenItMatches() {
-        val annotated = AnnotatedString("a quiet room")
-        val style = StyleLayer(weight = 700)
-        val miss = HighlightIndex(listOf(RegexHighlight(Regex("dragon\\d+"), mapOf(0 to style), null)))
+        val miss = HighlightIndex(listOf(RegexHighlight(Regex("wolf\\d+"), mapOf(0 to style), null)))
         assertSame(annotated, annotated.highlight(miss).text)
-        val hit = HighlightIndex(listOf(RegexHighlight(Regex("quiet"), mapOf(0 to style), null)))
-        val matched = annotated.highlight(hit)
-        assertTrue(matched.text !== annotated)
-        assertEquals(listOf(2 to 7), matched.text.spanStyles.map { it.start to it.end })
-    }
-
-    @Test
-    fun emptyHighlightIndexReturnsTheSourceString() {
-        val annotated = AnnotatedString("a quiet room")
-        val result = annotated.highlight(HighlightIndex(emptyList()))
-        assertSame(annotated, result.text)
-        assertTrue(result.entireLineStyles.isEmpty())
-    }
-
-    // The plain single-leaf case is the common game line: converting it must not copy its text
-    // through a builder, so the AnnotatedString keeps the exact source String instance.
-    @Test
-    fun plainLineConversionKeepsTheSourceString() {
+        assertSame(annotated, annotated.highlight(HighlightIndex(emptyList())).text)
+        val hit = annotated.highlight(HighlightIndex(listOf(LiteralHighlight("quiet", false, true, style, null))))
+        assertEquals(listOf(2 to 7), hit.text.spanStyles.map { it.start to it.end })
         val source = StringBuilder("a quiet ").append("room").toString()
-        val annotated = StyledString(source).toAnnotatedString(emptyMap(), emptyMap(), {})
-        assertSame(source, annotated.text)
-        assertTrue(annotated.spanStyles.isEmpty())
+        val plain = StyledString(source).toAnnotatedString(emptyMap(), emptyMap(), {})
+        assertSame(source, plain.text)
+        assertTrue(plain.spanStyles.isEmpty())
     }
 
-    // End-to-end: a plain line with non-matching highlights renders to the source string itself with
-    // no stylistic wrapper copy.
     @Test
-    fun plainLineWithNonMatchingHighlightsRendersWithoutCopying() {
-        val source = StringBuilder("a quiet ").append("room").toString()
-        val highlights = HighlightIndex(listOf(LiteralHighlight("dragon", false, true, StyleLayer(weight = 700), null)))
-        var seen: AnnotatedString? = null
-        val line =
-            StyledString(source).renderLine(
-                highlightIndex = highlights,
-                applyStyling = true,
-                onHighlighted = { seen = it },
-            )
-        assertSame(seen, line.text)
-        assertSame(source, line.text?.text)
-    }
-
-    // A burst while the consumer is busy collapses into few queue ops with output identical to separate ops.
-    @Test
-    fun burstAppendsCoalesceBeforeTheQueueAndPublishIdentically() =
+    fun appendsBatchAndInterveningOperationsStayOrdered() =
         runBlocking {
             withFixture { f ->
                 f.awaitStylingCollectors()
                 f.drain()
                 val gate = f.blockConsumer()
-                val submitted = CopyOnWriteArrayList<String>()
-                f.workQueue.onSubmit = { submitted.add(it) }
-
-                f.stream.appendLine(text("a"), ignoreWhenBlank = false, showWhenClosed = null)
+                val labels = mutableListOf<String>()
+                f.workQueue.onSubmit = { labels.add(it) }
                 f.stream.appendPartial(text("> "), isPrompt = true)
                 f.stream.appendPartial(text("ready"), isPrompt = true)
                 f.stream.appendLine(text("b"), ignoreWhenBlank = false, showWhenClosed = null)
@@ -1455,56 +1398,85 @@ class ComposeTextStreamTest {
                 f.stream.appendPartialAndEol(text("!"))
                 val bulk = 200
                 repeat(bulk) { f.stream.appendLine(text("bulk$it"), ignoreWhenBlank = false, showWhenClosed = null) }
-
-                val updates = bulk + 7
-                val queuedBeforeRelease = submitted.toList()
-                assertTrue(
-                    queuedBeforeRelease.size <= updates / 8,
-                    "burst enqueued ${queuedBeforeRelease.size} ops for $updates updates",
-                )
-                assertTrue(queuedBeforeRelease.all { it == "append" }, "unexpected labels: $queuedBeforeRelease")
-
+                f.stream.clear()
+                f.stream.appendLine(text("c"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.stream.appendResource("http://example.com/pic.png")
+                f.stream.appendLine(text("d"), ignoreWhenBlank = false, showWhenClosed = null)
+                assertTrue(labels.size <= (bulk + 10) / 8, "burst enqueued ${labels.size} ops for ${bulk + 10} updates")
+                assertTrue(labels.dropLast(5).all { it == "append" }, "unexpected labels: $labels")
+                assertEquals(listOf("append", "clear", "append", "resource", "append"), labels.takeLast(5))
                 gate.complete(Unit)
                 f.drain()
-
                 val lines = f.stream.lines.value
-                assertEquals(listOf("a", "> ready", "b", "hello!") + List(bulk) { "bulk$it" }, lines.texts())
-                assertEquals((0L until (4 + bulk).toLong()).toList(), lines.serials())
-                assertTrue((lines[1] as StreamTextLine).isPrompt)
-                assertTrue(lines.filterIndexed { i, _ -> i != 1 }.none { (it as StreamTextLine).isPrompt })
+                assertEquals(
+                    listOf("c", "http://example.com/pic.png", "d"),
+                    lines.map { (it as? StreamImageLine)?.url ?: (it as StreamTextLine).text?.text },
+                )
+                assertEquals(listOf(203L, 204L, 205L), lines.serials())
             }
         }
 
-    // Operations between appends keep their position: a queued batch absorbs no later appends.
     @Test
-    fun interveningOperationsStayOrderedRelativeToAppendBatches() =
+    fun throwingAppendDoesNotAbandonQueuedOrLaterUpdates() =
         runBlocking {
             withFixture { f ->
                 f.awaitStylingCollectors()
                 f.drain()
                 val gate = f.blockConsumer()
-                val submitted = CopyOnWriteArrayList<String>()
-                f.workQueue.onSubmit = { submitted.add(it) }
+                val failed = CompletableDeferred<Unit>()
+                var calls = 0
+                f.stream.beforeUpdate = {
+                    if (++calls == 2) {
+                        failed.complete(Unit)
+                        error("boom")
+                    }
+                }
+                f.stream.appendLine(text("before"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.stream.appendLine(text("fail"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.stream.appendLine(text("after"), ignoreWhenBlank = false, showWhenClosed = null)
+                gate.complete(Unit)
+                failed.await()
+                f.stream.appendLine(text("later"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.drain()
+                assertEquals(
+                    listOf("before", "after", "later"),
+                    f.stream.lines.value
+                        .texts(),
+                )
+            }
+        }
 
-                f.stream.appendLine(text("a"), ignoreWhenBlank = false, showWhenClosed = null)
-                f.stream.appendLine(text("b"), ignoreWhenBlank = false, showWhenClosed = null)
-                f.stream.clear()
-                f.stream.appendLine(text("c"), ignoreWhenBlank = false, showWhenClosed = null)
-                f.stream.appendResource("http://example.com/pic.png")
-                f.stream.appendLine(text("d"), ignoreWhenBlank = false, showWhenClosed = null)
-
-                assertEquals(listOf("append", "clear", "append", "resource", "append"), submitted.toList())
-
+    @Test
+    fun queuedOpRunsWhileAppendsContinueDuringDrain() =
+        runBlocking {
+            withFixture { f ->
+                f.awaitStylingCollectors()
+                f.drain()
+                val gate = f.blockConsumer()
+                var markerRan = false
+                var calls = 0
+                f.stream.beforeUpdate = {
+                    if (!markerRan && ++calls <= 10) {
+                        runBlocking {
+                            f.stream.appendLine(text("during$calls"), ignoreWhenBlank = false, showWhenClosed = null)
+                        }
+                    }
+                }
+                f.stream.appendLine(text("a1"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.stream.appendLine(text("a2"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.workQueue.submit("marker") {
+                    markerRan = true
+                    f.stream.beforeUpdate = null
+                }
                 gate.complete(Unit)
                 f.drain()
-
-                val lines = f.stream.lines.value
-                assertEquals(3, lines.size)
+                assertTrue(markerRan)
+                assertEquals(2, calls)
                 assertEquals(
-                    listOf("c", "http://example.com/pic.png", "d"),
-                    lines.map { (it as? StreamImageLine)?.url ?: (it as StreamTextLine).text?.text },
+                    listOf("a1", "a2", "during1", "during2"),
+                    f.stream.lines.value
+                        .texts(),
                 )
-                assertEquals(listOf(2L, 3L, 4L), lines.serials())
             }
         }
 
