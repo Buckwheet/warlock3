@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -155,7 +156,11 @@ actual fun WindowView(
                 val interactionSource = remember { MutableInteractionSource() }
                 val hovered by interactionSource.collectIsHoveredAsState()
                 val dragged by interactionSource.collectIsDraggedAsState()
-                val canScroll = heightModel.contentSize > heightModel.viewportSize
+                // Derived so a layout/scrolling tick that leaves the scrollability unchanged does not
+                // recompose the list container and scrollbar on every frame of a stream.
+                val canScroll by remember(heightModel) {
+                    derivedStateOf { heightModel.contentSize > heightModel.viewportSize }
+                }
                 val gutterAlpha by animateFloatAsState(
                     targetValue = if (canScroll && (hovered || dragged)) 0.1f else 0f,
                     label = "scrollbarGutter",
