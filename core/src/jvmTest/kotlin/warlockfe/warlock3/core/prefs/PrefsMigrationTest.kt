@@ -1,6 +1,8 @@
 package warlockfe.warlock3.core.prefs
 
 import androidx.room3.Room
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteDriver
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
 import kotlinx.coroutines.runBlocking
@@ -10,12 +12,15 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.io.path.ExperimentalPathApi
 import kotlin.io.path.deleteRecursively
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 /**
  * Runs MIGRATION_20_21 against a real SQLite database built from the exported v20 schema. A
@@ -123,5 +128,60 @@ class PrefsMigrationTest {
             )
         return candidates.firstOrNull { it.exists() }
             ?: error("Exported Room schema $name not found relative to ${File(".").absolutePath}")
+    }
+
+    @Test
+    fun `bounded SQLite connections stay capped after Room opens a file database`() =
+        runBlocking {
+            val opened = CopyOnWriteArrayList<SQLiteConnection>()
+            val starter =
+                object : SQLiteDriver {
+                    override fun open(fileName: String): SQLiteConnection {
+                        val c = BundledSQLiteDriver().open(fileName)
+                        c.execSQL("PRAGMA cache_size = -100") // non-default caps, so an unset PRAGMA shows
+                        c.execSQL("PRAGMA mmap_size = 1048576")
+                        return c.also { opened += it }
+                    }
+                }
+            val database =
+                Room
+                    .databaseBuilder<PrefsDatabase>(name = File(dir.toFile(), "bounded.db").absolutePath)
+                    .setDriver(BoundedSqliteDriver(starter))
+                    .build()
+            try {
+                database.clientSettingDao().getAll()
+                assertTrue(opened.isNotEmpty(), "Room opened no connection")
+                for ((pragma, value) in listOf("cache_size" to -2000L, "mmap_size" to 0L)) {
+                    opened.forEach { c ->
+                        c.prepare("PRAGMA $pragma").use { s ->
+                            assertTrue(s.step())
+                            assertEquals(value, s.getLong(0), pragma)
+                        }
+                    }
+                }
+            } finally {
+                database.close()
+            }
+        }
+
+    @Test
+    fun `bounded SQLite connections are closed when a pragma fails`() {
+        var closed = false
+        val failing =
+            object : SQLiteDriver {
+                override fun open(fileName: String): SQLiteConnection {
+                    val c = BundledSQLiteDriver().open(fileName)
+                    return object : SQLiteConnection by c {
+                        override fun prepare(sql: String) = if (sql == "PRAGMA mmap_size = 0") error("pragma failed") else c.prepare(sql)
+
+                        override fun close() {
+                            closed = true
+                            c.close()
+                        }
+                    }
+                }
+            }
+        assertFailsWith<IllegalStateException> { BoundedSqliteDriver(failing).open(":memory:") }
+        assertTrue(closed, "the native connection leaked after a failed pragma")
     }
 }

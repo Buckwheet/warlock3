@@ -11,7 +11,6 @@ import kotlinx.collections.immutable.toPersistentList
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
@@ -77,6 +76,7 @@ import warlockfe.warlock3.core.text.StyledString
 import warlockfe.warlock3.core.text.StyledStringVariable
 import warlockfe.warlock3.core.text.WarlockStyle
 import warlockfe.warlock3.core.text.isBlank
+import warlockfe.warlock3.core.util.SharedDispatchers
 import warlockfe.warlock3.core.util.getIgnoringCase
 import warlockfe.warlock3.core.util.replaceOrAdd
 import warlockfe.warlock3.core.webui.LichWebUiUrl
@@ -174,13 +174,12 @@ class WraythClient(
     private val streamLineFeed: StreamLineFeed = StreamLineFeed(),
     // Telemetry sinks can block, so each publisher gets its own I/O slot instead of the read loop's.
     // A test seam, to park a publisher on a chosen dispatcher.
-    private val feedPublisherDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val feedPublisherDispatcher: CoroutineDispatcher = SharedDispatchers.feed,
     // Test seams: drive the feed's window clock and idle timer without waiting out real time.
     private val feedTimeSource: TimeSource = TimeSource.Monotonic,
-    private val feedTimerDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val feedTimerDispatcher: CoroutineDispatcher = SharedDispatchers.compute,
 ) : WarlockClient {
     private val writeContext = ioDispatcher.limitedParallelism(1)
-
     private val logger = Logger.withTag("WraythClient")
 
     private val feedLogger = Logger.withTag("WraythFeed")

@@ -49,7 +49,6 @@ import dev.nucleusframework.window.tao.TaoRenderBackend
 import dev.nucleusframework.window.tao.rememberTaoGpuRenderContext
 import io.github.vinceglb.filekit.FileKit
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
@@ -94,6 +93,7 @@ import warlockfe.warlock3.core.prefs.ThemeSetting
 import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.sge.SimuGameCredentials
 import warlockfe.warlock3.core.sge.parseSalCredentials
+import warlockfe.warlock3.core.util.SharedDispatchers
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -288,7 +288,7 @@ private class WarlockCommand(
                     telemetryBatches,
                     { telemetryPreferences.preferences.value },
                     appRelease = appVersion,
-                    scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+                    scope = CoroutineScope(SupervisorJob() + SharedDispatchers.io),
                     preferenceLock = telemetryPreferences.lock,
                     renderer = { activeRenderer.get() },
                     preferenceRevision = telemetryPreferences::performanceConsentRevision,
@@ -778,7 +778,9 @@ private class WarlockCommand(
         }
 }
 
-fun main(args: Array<String>) =
+fun main(args: Array<String>) {
+    // Before any renderer or Skiko class initialises: bounds Skia's off-heap GPU resource cache.
+    applyNativeMemoryLimits()
     WarlockCommand()
         .versionOption(appVersion)
         // Nucleus packs the Linux AppImage via electron-builder, whose AppRun injects --no-sandbox
@@ -786,6 +788,7 @@ fun main(args: Array<String>) =
         // Electron binary. We're a JVM app with no sandbox to disable, so drop the flag rather than
         // abort startup on an unknown option.
         .main(args.filterNot { it == "--no-sandbox" })
+}
 
 internal fun runWithDesktopCleanups(run: (cleanups: MutableList<() -> Unit>, cleanExit: () -> Boolean) -> Unit) {
     val cleanExit = AtomicBoolean(false)

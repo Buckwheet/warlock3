@@ -13,9 +13,7 @@ import io.ktor.network.selector.SelectorManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
@@ -50,6 +48,7 @@ import warlockfe.warlock3.core.client.WarlockProxy
 import warlockfe.warlock3.core.client.WarlockSocket
 import warlockfe.warlock3.core.mudmobile.MudMobileApi
 import warlockfe.warlock3.core.mudmobile.WarlockSettingsSync
+import warlockfe.warlock3.core.prefs.BoundedSqliteDriver
 import warlockfe.warlock3.core.prefs.MIGRATION_10_11
 import warlockfe.warlock3.core.prefs.MIGRATION_14_16
 import warlockfe.warlock3.core.prefs.MIGRATION_20_21
@@ -91,6 +90,7 @@ import warlockfe.warlock3.core.script.newMudScriptHttpClient
 import warlockfe.warlock3.core.sge.SgeClient
 import warlockfe.warlock3.core.sge.SgeClientFactory
 import warlockfe.warlock3.core.text.StyleDefinition
+import warlockfe.warlock3.core.util.SharedDispatchers
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.util.WarlockDirs
 import warlockfe.warlock3.core.window.WindowRegistry
@@ -125,7 +125,7 @@ class AppPlatform(
     val soundPlayer: SoundPlayer,
     val warlockProxyFactory: WarlockProxy.Factory,
     val crashReporting: CrashReporting,
-    val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    val ioDispatcher: CoroutineDispatcher = SharedDispatchers.io,
     val parentJob: Job? = null,
     val onProxyHandoff: ((durationMs: Double, retryCount: Int, success: Boolean) -> Unit)? = null,
     val onDatabaseOpened: ((Double) -> Unit)? = null,
@@ -595,7 +595,7 @@ suspend fun openPrefsDatabase(
     fileSystem: FileSystem,
     builderFactory: (databaseFilePath: String) -> RoomDatabase.Builder<PrefsDatabase>,
 ): PrefsDatabase {
-    val sqlDriver = BundledSQLiteDriver()
+    val sqlDriver = BoundedSqliteDriver(BundledSQLiteDriver())
     // Held so the catch can close a database that was built before the failure. The snapshot work
     // can throw too -- creating the directory, seeding from an older snapshot -- and on the
     // read-only volume this is written for, that is just as fatal as the open itself.

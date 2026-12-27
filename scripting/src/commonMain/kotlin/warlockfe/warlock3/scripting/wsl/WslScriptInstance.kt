@@ -1,8 +1,6 @@
 package warlockfe.warlock3.scripting.wsl
 
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
@@ -21,6 +19,7 @@ import warlockfe.warlock3.core.script.ScriptManager
 import warlockfe.warlock3.core.script.ScriptStatus
 import warlockfe.warlock3.core.text.StyledString
 import warlockfe.warlock3.core.text.WarlockStyle
+import warlockfe.warlock3.core.util.SharedDispatchers
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.util.parseArguments
 
@@ -46,7 +45,7 @@ class WslScriptInstance(
         }
 
     private lateinit var lines: List<WslLine>
-    private val scope = CoroutineScope(Dispatchers.IO)
+    internal val scope = CoroutineScope(SharedDispatchers.scripts)
     private var job: Job? = null
 
     private val suspendedChannel = Channel<Unit>(Channel.CONFLATED)
