@@ -12,6 +12,22 @@ private const val MAX_STACK_FRAMES = 25
 // because framesOf gives package-qualified class names and the package is not verified in this repo.
 private const val IDLE_LOOP_FRAME = "NativeTaoBridge.nativeRunBlocking"
 
+/** Shared capture limiter: a capture safepoints the runtime (getAllStackTraces for the main thread, then two thread walks), so its cooldown spans every detector instance (issue #234). */
+internal class FrameStallCaptureLimiter(
+    private val cooldownNanos: Long = AlertThresholds.FRAME_STALL_CAPTURE_COOLDOWN_MS * 1_000_000L,
+) {
+    private var lastCaptureNanos: Long? = null
+
+    /** Reserves a capture if the cooldown has elapsed; the caller then walks the stacks. */
+    @Synchronized
+    fun tryCapture(now: Long): Boolean {
+        val last = lastCaptureNanos
+        if (last != null && now - last < cooldownNanos) return false
+        lastCaptureNanos = now
+        return true
+    }
+}
+
 /** One long gap between two frames. [stack] is empty when the gap ended before a capture. */
 internal data class FrameStallEvent(
     val gapMs: Double,
@@ -30,6 +46,8 @@ internal class FrameStallDetector(
     private val mainThread: () -> Thread? = { null },
     // Called once, outside the lock, for a gap longer than AlertThresholds.FRAME_IDLE_GAP_MS. No event is emitted for it.
     private val onIdleGap: () -> Unit = {},
+    // Shared across detector instances so a replaced effect still honors the process-wide capture cooldown.
+    private val captureLimiter: FrameStallCaptureLimiter = FrameStallCaptureLimiter(),
     private val clock: () -> Long,
 ) {
     private val lock = Any()
@@ -42,13 +60,15 @@ internal class FrameStallDetector(
     private var stackThreadName: String? = null
     private var mainStackThreadName: String? = null
 
-    /** Called by the watchdog. Captures the UI thread's stack at most once per gap, and only once the gap is at least the early capture threshold. */
+    /** Called by the watchdog. Captures the stacks at most once per gap, once per shared cooldown, and only once the gap is at least [FRAME_STALL_NANOS]. */
     fun poll() {
         synchronized(lock) {
             val last = lastFrameNanos ?: return
             val thread = uiThread ?: return
             val now = clock()
-            if (capturedAtNanos != null || now - last < AlertThresholds.FRAME_STALL_EARLY_CAPTURE_MS * 1_000_000L) return
+            if (capturedAtNanos != null) return
+            if (now - last < FRAME_STALL_NANOS) return
+            if (!captureLimiter.tryCapture(now)) return
             val main = mainThread()
             stack = framesOf(thread)
             stackThreadName = thread.name
