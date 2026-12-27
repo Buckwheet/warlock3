@@ -46,6 +46,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.uuid.Uuid
 
@@ -192,7 +193,7 @@ class ConfigMigrationTest {
                     characterFailure = IllegalStateException("disk I/O error"),
                 ).migrateIfNeeded()
             }
-            // What seeding the default macros does right after the migration, on every launch.
+            // A later save from the app writes client.toml; the pending marker must still force a retry.
             clientStore.mutateClient { it.copy(macroDefaultsVersion = 1) }
 
             val retry =
@@ -291,6 +292,85 @@ class ConfigMigrationTest {
             assertEquals("100", store.current(tholan.id).variables["health"])
         }
 
+    @Test
+    fun aWriteFailureLeavesTheMigrationPending_andRetriesFromDisk() =
+        runBlocking {
+            val (store, clientStore) = stores()
+            // A directory where the temp file must be written makes that one destination unwritable.
+            val characterDir = Path(Path(Path(Path(configDir), "characters"), "gs4"), "tholan")
+            val blockedTmp = Path(characterDir, "variables.toml.tmp")
+            fs.createDirectories(blockedTmp)
+
+            assertFailsWith<IllegalStateException> {
+                buildMigration(
+                    store = store,
+                    clientStore = clientStore,
+                    characters = listOf(tholan),
+                    variables = mapOf(variable(tholan, "100")),
+                ).migrateIfNeeded()
+            }
+
+            val pending = Path(Path(configDir), ".migration-pending")
+            assertTrue(fs.metadataOrNull(pending) != null, "the pending marker must survive a failed write")
+            val reopened = CharacterConfigStore(configDir, fs).also { it.load() }
+            assertTrue(reopened.current(tholan.id).variables.isEmpty(), "the failed write never reached disk")
+
+            fs.delete(blockedTmp)
+            val retryClient = ClientConfigStore(configDir, fs).also { it.load() }
+            buildMigration(
+                store = reopened,
+                clientStore = retryClient,
+                characters = listOf(tholan),
+                variables = mapOf(variable(tholan, "100")),
+            ).migrateIfNeeded()
+
+            assertNull(fs.metadataOrNull(pending))
+            val afterRetry = CharacterConfigStore(configDir, fs).also { it.load() }
+            assertEquals("100", afterRetry.current(tholan.id).variables["health"])
+        }
+
+    @Test
+    fun aRetryKeepsAUserEditAndASeededDefaultOverLegacyMacros() =
+        runBlocking {
+            val (store, clientStore) = stores()
+
+            fun migration(failure: Throwable? = null) =
+                buildMigration(
+                    store = store,
+                    clientStore = clientStore,
+                    characters = emptyList(),
+                    macros =
+                        mapOf(
+                            GLOBAL_CHARACTER_ID to
+                                listOf(
+                                    legacyMacro(GLOBAL_CHARACTER_ID, "ctrl R", "{HistoryPrev}"),
+                                    legacyMacro(GLOBAL_CHARACTER_ID, "ctrl K", "\\xkill\\r"),
+                                    legacyMacro(GLOBAL_CHARACTER_ID, "ctrl J", "\\xjump\\r"),
+                                ),
+                        ),
+                    characterFailure = failure,
+                )
+            assertFailsWith<IllegalStateException> { migration(IllegalStateException("disk I/O error")).migrateIfNeeded() }
+
+            // What a failed launch left in the file: a seeded default and a binding the user edited.
+            store.mutate(GLOBAL_CHARACTER_ID) {
+                it.copy(
+                    macros =
+                        mapOf(
+                            "ctrl R" to "{HistorySearch}",
+                            "ctrl K" to "my action",
+                        ),
+                )
+            }
+
+            migration().migrateIfNeeded()
+
+            val macros = store.current(GLOBAL_CHARACTER_ID).macros
+            assertEquals("my action", macros["ctrl K"], "the user edit must survive the retry")
+            assertEquals("{HistorySearch}", macros["ctrl R"], "the seeded default must survive the retry")
+            assertEquals("\\xjump\\r", macros["ctrl J"], "legacy bindings not already present still migrate")
+        }
+
     private fun buildMigration(
         store: CharacterConfigStore,
         clientStore: ClientConfigStore,
@@ -298,11 +378,12 @@ class ConfigMigrationTest {
         highlights: Map<String, List<PopulatedHighlight>> = emptyMap(),
         variables: Map<String, List<VariableEntity>> = emptyMap(),
         aliases: Map<String, List<AliasEntity>> = emptyMap(),
+        macros: Map<String, List<MacroEntity>> = emptyMap(),
         clientSettings: List<ClientSettingEntity> = emptyList(),
         characterFailure: Throwable? = null,
         unreadableVariables: String? = null,
     ): ConfigMigration {
-        val macroDao = FakeMacroDao()
+        val macroDao = FakeMacroDao(macros)
         return ConfigMigration(
             store = store,
             clientConfigStore = clientStore,
@@ -324,6 +405,22 @@ class ConfigMigrationTest {
         )
     }
 }
+
+@Suppress("DEPRECATION")
+private fun legacyMacro(
+    characterId: String,
+    key: String,
+    value: String,
+) = MacroEntity(
+    characterId = characterId,
+    key = key,
+    value = value,
+    keyCode = 0,
+    ctrl = false,
+    alt = false,
+    shift = false,
+    meta = false,
+)
 
 private class FakeCharacterDao(
     private val all: List<CharacterEntity>,
@@ -532,7 +629,9 @@ private class FakeConnectionDao : ConnectionDao {
     ) = error("unused")
 }
 
-private class FakeMacroDao : MacroDao {
+private class FakeMacroDao(
+    private val byCharacter: Map<String, List<MacroEntity>> = emptyMap(),
+) : MacroDao {
     override suspend fun getGlobalCount(): Int = 0
 
     override suspend fun getOldMacros(): List<MacroEntity> = emptyList()
@@ -541,7 +640,7 @@ private class FakeMacroDao : MacroDao {
 
     override fun observeByCharacter(characterId: String): Flow<List<MacroEntity>> = error("unused")
 
-    override suspend fun getByCharacter(characterId: String): List<MacroEntity> = emptyList()
+    override suspend fun getByCharacter(characterId: String): List<MacroEntity> = byCharacter[characterId] ?: emptyList()
 
     override fun observeByCharacterWithGlobals(characterId: String): Flow<List<MacroEntity>> = error("unused")
 

@@ -50,13 +50,14 @@ class ClientConfigStore(
 
     fun currentClient(): ClientConfig = clientStore.current()
 
-    suspend fun mutateClient(transform: (ClientConfig) -> ClientConfig) = clientStore.mutate(transform)
+    suspend fun mutateClient(transform: (ClientConfig) -> ClientConfig): Boolean = clientStore.mutate(transform)
 
     fun observeConnections(): Flow<ConnectionRegistryConfig> = connectionsStore.observe()
 
     fun currentConnections(): ConnectionRegistryConfig = connectionsStore.current()
 
-    suspend fun mutateConnections(transform: (ConnectionRegistryConfig) -> ConnectionRegistryConfig) = connectionsStore.mutate(transform)
+    suspend fun mutateConnections(transform: (ConnectionRegistryConfig) -> ConnectionRegistryConfig): Boolean =
+        connectionsStore.mutate(transform)
 
     suspend fun load() {
         clientStore.load()

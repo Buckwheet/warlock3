@@ -60,7 +60,11 @@ class ConfigMigration(
     private val clientConfigFile = Path(rootDir, "client.toml")
     private val pendingFile = Path(rootDir, ".migration-pending")
 
-    /** Throws whatever stopped the migration, having arranged for the next call to try again. */
+    /**
+     * Throws whatever stopped the migration, having arranged for the next call to try again. Every
+     * store write reports whether its file landed; the pending marker is only removed once all of
+     * them have, since the stores log write failures without throwing.
+     */
     suspend fun migrateIfNeeded() {
         if (fileSystem.metadataOrNull(clientConfigFile) != null && fileSystem.metadataOrNull(pendingFile) == null) return
         fileSystem.ensureParentDir(pendingFile)
@@ -71,12 +75,19 @@ class ConfigMigration(
         val clientSettings = clientSettingDao.getAll().associate { it.key to it.value }
         val connections = connectionDao.getAllWithSettings().map { it.toConnectionConfig() }
 
-        configs.forEach { writeCharacter(it) }
-        writeClientSettings(clientSettings)
-        writeConnectionsAndCharacters(
-            connections = connections,
-            characters = characters.map { CharacterEntry(id = it.id, gameCode = it.gameCode, name = it.name) },
-        )
+        var written = true
+        for (config in configs) {
+            if (!writeCharacter(config)) written = false
+        }
+        if (!writeClientSettings(clientSettings)) written = false
+        if (!writeConnectionsAndCharacters(
+                connections = connections,
+                characters = characters.map { CharacterEntry(id = it.id, gameCode = it.gameCode, name = it.name) },
+            )
+        ) {
+            written = false
+        }
+        check(written) { "Failed to write one or more migrated settings files" }
         fileSystem.delete(pendingFile)
     }
 
@@ -141,18 +152,18 @@ class ConfigMigration(
         )
     }
 
-    private suspend fun writeCharacter(legacy: CharacterConfig) {
-        if (legacy == CharacterConfig(character = legacy.character)) return
-        store.mutate(legacy.character) { current ->
+    private suspend fun writeCharacter(legacy: CharacterConfig): Boolean {
+        if (legacy == CharacterConfig(character = legacy.character)) return true
+        return store.mutate(legacy.character) { current ->
             current.copy(
                 highlights = current.highlights.plusMissing(legacy.highlights) { it.id },
                 names = current.names.plusMissing(legacy.names) { it.id },
                 variables = legacy.variables + current.variables,
                 aliases = current.aliases.plusMissing(legacy.aliases) { it.id },
                 alterations = current.alterations.plusMissing(legacy.alterations) { it.id },
-                // The other way around: the defaults are seeded whether or not the migration worked,
-                // and must not take a key the user had bound to something else.
-                macros = current.macros + legacy.macros,
+                // What is already in the file wins: a user edit, or a default another launch seeded
+                // before this migration finished, must not be taken over by the legacy row.
+                macros = legacy.macros + current.macros,
                 presets = legacy.presets + current.presets,
                 progressBars = legacy.progressBars + current.progressBars,
                 windows = legacy.windows + current.windows,
@@ -165,12 +176,12 @@ class ConfigMigration(
         }
     }
 
-    private suspend fun writeClientSettings(legacy: Map<String, String?>) {
+    private suspend fun writeClientSettings(legacy: Map<String, String?>): Boolean {
         val defaults = ClientConfig()
 
         // Always write (even when there's nothing to migrate) so client.toml exists afterward and
         // acts as the "already migrated" guard on the next launch.
-        clientConfigStore.mutateClient { current ->
+        return clientConfigStore.mutateClient { current ->
             // These have no "unset" to tell a choice from the default by, only a different value.
             fun flag(
                 key: String,
@@ -194,9 +205,9 @@ class ConfigMigration(
     private suspend fun writeConnectionsAndCharacters(
         connections: List<ConnectionConfig>,
         characters: List<CharacterEntry>,
-    ) {
-        if (connections.isEmpty() && characters.isEmpty()) return
-        clientConfigStore.mutateConnections { current ->
+    ): Boolean {
+        if (connections.isEmpty() && characters.isEmpty()) return true
+        return clientConfigStore.mutateConnections { current ->
             current.copy(
                 characters = current.characters.plusMissing(characters) { it.id },
                 connections = current.connections.plusMissing(connections) { it.id },

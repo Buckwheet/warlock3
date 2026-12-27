@@ -417,6 +417,39 @@ class SgeClientImplTest {
         }
 
     @Test
+    fun anInterruptedLaunchResponseIsRejected() =
+        runBlocking {
+            val readChannel = ControlledReadChannel()
+            withControlledClient(readChannel) { client, events ->
+                val connect =
+                    async {
+                        client.connect(SgeSettings("127.0.0.1", 0, ByteArray(0), secure = false))
+                    }
+                readChannel.awaitReaderWaiting()
+                readChannel.deliver(ByteArray(32))
+                assertTrue(withTimeout(TIMEOUT) { connect.await() })
+                readChannel.awaitReaderWaiting()
+
+                client.login("Example", TEST_PASSWORD)
+                readChannel.deliver(LOGIN_RESPONSE.toByteArray(Charsets.ISO_8859_1))
+                assertIs<SgeEvent.SgeLoginSucceededEvent>(withTimeout(TIMEOUT) { events.receive() })
+                readChannel.awaitReaderWaiting()
+
+                client.selectCharacter("Example")
+                // A valid-looking prefix with every required field, but the rest is still in transit.
+                val prefix = READY_RESPONSE.substringBefore("\tCHARACTER=Example")
+                readChannel.deliver(prefix.toByteArray(Charsets.ISO_8859_1))
+                readChannel.awaitReaderWaiting()
+                readChannel.fail(IOException("connection reset"))
+
+                val event = withTimeout(TIMEOUT) { events.receive() }
+                assertIs<SgeEvent.SgeErrorEvent>(event)
+                assertEquals(SgeError.UNKNOWN_ERROR, event.errorCode)
+                assertNull(events.tryReceive().getOrNull(), "an interrupted response must not launch")
+            }
+        }
+
+    @Test
     fun closesConnectionWhenTheChallengeEndsEarly() =
         runBlocking {
             val readChannel = ControlledReadChannel()
@@ -553,13 +586,18 @@ private class ControlledReadChannel : ByteReadChannel {
     private val fragments = Channel<ByteArray>(Channel.UNLIMITED)
     private val waitingForMore = Channel<Unit>(Channel.UNLIMITED)
     private var closed = false
+    private var failure: Throwable? = null
 
-    override val closedCause: Throwable? = null
-    override val isClosedForRead: Boolean get() = closed
+    override val closedCause: Throwable? get() = failure
+    override val isClosedForRead: Boolean get() = closed || failure != null
     override val readBuffer: Source get() = buffer
 
     override suspend fun awaitContent(min: Int): Boolean {
-        if (!buffer.exhausted()) return true
+        if (!buffer.exhausted()) {
+            failure?.let { throw it }
+            return true
+        }
+        failure?.let { throw it }
         if (closed) return false
         val ready = fragments.tryReceive()
         if (ready.isSuccess) {
@@ -569,6 +607,7 @@ private class ControlledReadChannel : ByteReadChannel {
         }
         waitingForMore.send(Unit)
         val next = fragments.receiveCatching()
+        failure?.let { throw it }
         if (next.isClosed) {
             closed = true
             return false
@@ -586,6 +625,11 @@ private class ControlledReadChannel : ByteReadChannel {
 
     fun deliver(bytes: ByteArray) {
         check(fragments.trySend(bytes).isSuccess) { "Controlled read channel is closed" }
+    }
+
+    fun fail(cause: Throwable) {
+        failure = cause
+        fragments.close()
     }
 
     suspend fun awaitReaderWaiting() {

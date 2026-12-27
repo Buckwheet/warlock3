@@ -167,11 +167,18 @@ class CharacterConfigStore(
         }
     }
 
+    /**
+     * Applies [transform] to the current on-disk config and persists the changed sections. Returns
+     * false when a section that needed saving could not be written (the failure is logged, and the
+     * in-memory value is still updated), so callers that must know every write landed -- like the
+     * settings migration -- can leave their work pending rather than treat it as done.
+     */
     suspend fun mutate(
         characterId: String,
         transform: (CharacterConfig) -> CharacterConfig,
-    ) {
+    ): Boolean {
         val dir = dirForCharacter(characterId)
+        var persisted = true
         writeMutex.withLock {
             ensureDir(charactersDir)
             withFileLock(lockFileFor(characterId)) {
@@ -187,11 +194,15 @@ class CharacterConfigStore(
                 state.value = state.value + (characterId to updated)
                 for (section in Section.entries) {
                     if (section.get(base) == section.get(updated)) continue
-                    if (section in onDisk.unreadable && !setAside(Path(dir, section.fileName))) continue
-                    persistSection(characterId, dir, section, updated)
+                    if (section in onDisk.unreadable && !setAside(Path(dir, section.fileName))) {
+                        persisted = false
+                        continue
+                    }
+                    if (!persistSection(characterId, dir, section, updated)) persisted = false
                 }
             }
         }
+        return persisted
     }
 
     /**
@@ -382,22 +393,24 @@ class CharacterConfigStore(
             Logger.e(it) { "Failed to set aside the unreadable $file; not saving over it" }
         }.isSuccess
 
+    /** Writes [config]'s section file; false when the write could not be completed. */
     private fun persistSection(
         characterId: String,
         dir: Path,
         section: Section,
         config: CharacterConfig,
-    ) {
+    ): Boolean {
         val target = Path(dir, section.fileName)
         if (isSectionEmpty(section, config)) {
             // Nothing to store: drop the file (and its template) rather than leave an empty one behind.
-            runCatching {
-                if (fileSystem.metadataOrNull(target) != null) fileSystem.delete(target)
-            }.onFailure { Logger.e(it) { "Failed to delete config file $target" } }
-            templates[characterId]?.remove(section)
-            return
+            val deleted =
+                runCatching {
+                    if (fileSystem.metadataOrNull(target) != null) fileSystem.delete(target)
+                }.onFailure { Logger.e(it) { "Failed to delete config file $target" } }.isSuccess
+            if (deleted) templates[characterId]?.remove(section)
+            return deleted
         }
-        runCatching {
+        return runCatching {
             ensureDir(dir)
             // Re-encode against the previously parsed document when we have one so existing comments are
             // carried over (matched to list entries by their `id` so a comment follows an entry across
@@ -409,7 +422,7 @@ class CharacterConfigStore(
             templates.getOrPut(characterId) { mutableMapOf() }[section] = toml.parseToTomlTable(text)
         }.onFailure {
             Logger.e(it) { "Failed to write config file $target" }
-        }
+        }.isSuccess
     }
 
     private fun isSectionEmpty(

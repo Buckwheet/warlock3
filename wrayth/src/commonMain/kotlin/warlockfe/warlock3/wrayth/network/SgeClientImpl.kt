@@ -286,7 +286,9 @@ class SgeClientImpl(
      *
      * Nothing marks where a response ends: the server sends no newline after it, and no length
      * before it. One read is not it either, since a long list can arrive in pieces. But the server
-     * only speaks when spoken to, so a response is over once nothing more follows it.
+     * only speaks when spoken to, so a response is over once nothing more follows it. A failed read
+     * is not that silence: it propagates so an interrupted response is rejected rather than used
+     * as if it were complete.
      */
     private suspend fun readResponse(): String? {
         val response = StringBuilder()
@@ -299,14 +301,8 @@ class SgeClientImpl(
     }
 
     private suspend fun moreFollows(): Boolean =
-        try {
-            // Only the wait is timed, not the read, so a timeout cannot drop data already taken.
-            withTimeoutOrNull(RESPONSE_GAP) { receiveChannel.awaitContent() } ?: false
-        } catch (e: IOException) {
-            // The response came before the connection failed, so it still counts.
-            logger.d { "SGE connection failed after a response: ${e.message}" }
-            false
-        }
+        // Only the wait is timed, not the read, so a timeout cannot drop data already taken.
+        withTimeoutOrNull(RESPONSE_GAP) { receiveChannel.awaitContent() } ?: false
 
     private suspend fun send(string: String) {
         withContext(ioDispatcher) {
