@@ -49,6 +49,7 @@ import warlockfe.warlock3.core.text.WarlockStyle
 import warlockfe.warlock3.core.text.toLayer
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.wrayth.util.CompiledAlteration
+import java.util.Collections
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -90,7 +91,7 @@ class ComposeTextStreamTest {
         soundPlayer: SoundPlayer = SilentSoundPlayer,
         dispatcher: CoroutineDispatcher = Dispatchers.Default,
     ) {
-        private val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
         val workQueue = StreamWorkQueue(scope)
 
         val namesFlow = MutableStateFlow(names)
@@ -1392,16 +1393,16 @@ class ComposeTextStreamTest {
                 f.workQueue.onSubmit = { labels.add(it) }
                 f.stream.appendPartial(text("> "), isPrompt = true)
                 f.stream.appendPartial(text("ready"), isPrompt = true)
-                f.stream.appendLine(text("b"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.stream.append("b")
                 f.stream.appendPartial(text("hel"), isPrompt = false)
                 f.stream.appendPartial(text("lo"), isPrompt = false)
                 f.stream.appendPartialAndEol(text("!"))
                 val bulk = 200
-                repeat(bulk) { f.stream.appendLine(text("bulk$it"), ignoreWhenBlank = false, showWhenClosed = null) }
+                repeat(bulk) { f.stream.append("bulk$it") }
                 f.stream.clear()
-                f.stream.appendLine(text("c"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.stream.append("c")
                 f.stream.appendResource("http://example.com/pic.png")
-                f.stream.appendLine(text("d"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.stream.append("d")
                 assertTrue(labels.size <= (bulk + 10) / 8, "burst enqueued ${labels.size} ops for ${bulk + 10} updates")
                 assertTrue(labels.dropLast(5).all { it == "append" }, "unexpected labels: $labels")
                 assertEquals(listOf("append", "clear", "append", "resource", "append"), labels.takeLast(5))
@@ -1431,12 +1432,12 @@ class ComposeTextStreamTest {
                         error("boom")
                     }
                 }
-                f.stream.appendLine(text("before"), ignoreWhenBlank = false, showWhenClosed = null)
-                f.stream.appendLine(text("fail"), ignoreWhenBlank = false, showWhenClosed = null)
-                f.stream.appendLine(text("after"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.stream.append("before")
+                f.stream.append("fail")
+                f.stream.append("after")
                 gate.complete(Unit)
                 failed.await()
-                f.stream.appendLine(text("later"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.stream.append("later")
                 f.drain()
                 assertEquals(
                     listOf("before", "after", "later"),
@@ -1446,37 +1447,114 @@ class ComposeTextStreamTest {
             }
         }
 
+    private suspend fun ComposeTextStream.append(value: String) = appendLine(text(value), ignoreWhenBlank = false, showWhenClosed = null)
+
     @Test
-    fun queuedOpRunsWhileAppendsContinueDuringDrain() =
+    fun appendDuringDrainEntersSeparateQueueOperation() =
         runBlocking {
             withFixture { f ->
                 f.awaitStylingCollectors()
                 f.drain()
                 val gate = f.blockConsumer()
-                var markerRan = false
+                val labels = Collections.synchronizedList(mutableListOf<String>())
+                f.workQueue.onSubmit = { labels.add(it) }
+                val duringSubmitted = CompletableDeferred<Unit>()
                 var calls = 0
                 f.stream.beforeUpdate = {
-                    if (!markerRan && ++calls <= 10) {
-                        runBlocking {
-                            f.stream.appendLine(text("during$calls"), ignoreWhenBlank = false, showWhenClosed = null)
-                        }
+                    if (++calls == 1) {
+                        runBlocking { f.stream.append("during") }
+                        duringSubmitted.complete(Unit)
                     }
                 }
-                f.stream.appendLine(text("a1"), ignoreWhenBlank = false, showWhenClosed = null)
-                f.stream.appendLine(text("a2"), ignoreWhenBlank = false, showWhenClosed = null)
-                f.workQueue.submit("marker") {
-                    markerRan = true
-                    f.stream.beforeUpdate = null
-                }
+                f.stream.append("a1")
+                f.stream.append("a2")
+                assertEquals(listOf("append"), labels.toList())
                 gate.complete(Unit)
+                withTimeout(5.seconds) { duringSubmitted.await() }
                 f.drain()
-                assertTrue(markerRan)
-                assertEquals(2, calls)
+                assertEquals(listOf("append", "append", "await-flush"), labels.toList())
                 assertEquals(
-                    listOf("a1", "a2", "during1", "during2"),
+                    listOf("a1", "a2", "during"),
                     f.stream.lines.value
                         .texts(),
                 )
+            }
+        }
+
+    @Test
+    fun interleavedStreamsAndInterveningOpDoNotJoinNonTailBatch() =
+        runBlocking {
+            withFixture { f ->
+                val other =
+                    ComposeTextStream(
+                        "other",
+                        1000,
+                        false,
+                        true,
+                        false,
+                        false,
+                        f.highlightsFlow,
+                        f.namesFlow,
+                        f.ignores,
+                        f.alterationsFlow,
+                        f.presetsFlow,
+                        f.monoFontFlow,
+                        SilentSoundPlayer,
+                        f.workQueue,
+                        f.scope,
+                    )
+                f.awaitStylingCollectors()
+                f.drain()
+                val gate = f.blockConsumer()
+                val labels = Collections.synchronizedList(mutableListOf<String>())
+                val order = Collections.synchronizedList(mutableListOf<String>())
+                f.workQueue.onSubmit = { labels.add(it) }
+                f.stream.beforeUpdate = { order.add("A") }
+                other.beforeUpdate = { order.add("B") }
+                f.stream.append("A1")
+                f.stream.append("A2")
+                other.append("B1")
+                f.stream.append("A3")
+                f.workQueue.submit("marker") { order.add("M") }
+                f.stream.append("A4")
+                f.stream.clear()
+                f.stream.append("A5")
+                assertEquals(listOf("append", "append", "append", "marker", "append", "clear", "append"), labels.toList())
+                gate.complete(Unit)
+                f.drain()
+                assertEquals(listOf("A", "A", "B", "A", "M", "A", "A"), order.toList())
+                assertEquals(
+                    listOf("A5"),
+                    f.stream.lines.value
+                        .texts(),
+                )
+                assertEquals(listOf("B1"), other.lines.value.texts())
+            }
+        }
+
+    @Test
+    fun batchedBurstPublishesSnapshotWhileWorkRemainsQueued() =
+        runBlocking {
+            withFixture { f ->
+                f.awaitStylingCollectors()
+                f.drain()
+                val gate = f.blockConsumer()
+                val midBurst = CompletableDeferred<Int>()
+                val resumeBurst = CompletableDeferred<Unit>()
+                var calls = 0
+                f.stream.beforeUpdate = {
+                    if (++calls == 257) {
+                        midBurst.complete(f.stream.lines.value.size)
+                        runBlocking { withTimeout(5.seconds) { resumeBurst.await() } }
+                    }
+                }
+                repeat(350) { f.stream.append("line$it") }
+                gate.complete(Unit)
+                val publishedMidBurst = withTimeout(5.seconds) { midBurst.await() }
+                assertTrue(publishedMidBurst in 255..256, "expected periodic flush before burst finished, got $publishedMidBurst")
+                resumeBurst.complete(Unit)
+                f.drain()
+                assertEquals(350, f.stream.lines.value.size)
             }
         }
 

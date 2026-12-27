@@ -9,6 +9,8 @@ import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.concurrent.Volatile
@@ -49,11 +51,13 @@ class StreamWorkQueue(
         fun flush()
     }
 
-    private val channel =
-        Channel<suspend () -> Unit>(
-            capacity = capacity,
-            onBufferOverflow = BufferOverflow.SUSPEND,
-        )
+    // Queue entries sit in an ArrayDeque guarded by [queueLock] so tail-batch joining and queue
+    // ordering are atomic. [slots] enforces bounded backpressure outside the lock; [available] wakes
+    // the single consumer whenever a new entry is appended.
+    private val queueLock = RenderLock()
+    private val queue = ArrayDeque<QueueEntry>()
+    private val slots = Channel<Unit>(capacity = capacity, onBufferOverflow = BufferOverflow.SUSPEND)
+    private val available = Channel<Unit>(Channel.CONFLATED)
 
     // Submitted-but-not-yet-started op count, maintained while profiling or backlog telemetry is enabled (it feeds the
     // queue-depth metric). It is an upper bound during backpressure: a producer increments before its
@@ -71,6 +75,8 @@ class StreamWorkQueue(
 
     // Only touched by the single consumer coroutine below, so no synchronization is needed.
     private val stats = ProfileStats()
+    private var sinceFlush = 0
+    private var flushOverheadInOp = Duration.ZERO
 
     // Created on first use, so a queue that never reports allocates no channel and no coroutine.
     @Volatile private var telemetry: TelemetryHandoff? = null
@@ -82,11 +88,6 @@ class StreamWorkQueue(
     // Test seam: fires when an op is accepted at the enqueue boundary, so tests can measure batching
     // where work actually enters the queue.
     @Volatile internal var onSubmit: ((label: String) -> Unit)? = null
-
-    // Every accepted submit increments this so an open append batch closes when another op queues.
-    private val submissions = AtomicInt(0)
-
-    internal val submissionSeq: Int get() = submissions.load()
 
     // Completed telemetry is published off the consumer: a blocked writer or sink cannot stall it.
     private fun enqueueTelemetry(item: StreamTelemetry) {
@@ -143,35 +144,41 @@ class StreamWorkQueue(
     init {
         val consumer =
             scope.launch(Dispatchers.Default) {
-                for (firstOp in channel) {
-                    runOp(firstOp)
-                    // Greedily run whatever else is already queued without publishing between ops, so a
-                    // burst's many line updates collapse into a single published snapshot per stream.
-                    var sinceFlush = 1
+                for (signal in available) {
+                    // Greedily drain whatever is queued without publishing between ops, flushing
+                    // whenever the work budget is reached or the queue empties.
+                    sinceFlush = 0
                     while (true) {
-                        val next = channel.tryReceive().getOrNull() ?: break
-                        runOp(next)
-                        if (++sinceFlush >= MAX_OPS_BETWEEN_FLUSHES) {
-                            flushAll()
-                            reportQueueBacklog()
-                            sinceFlush = 0
-                        }
+                        val entry = queueLock.withLock { queue.removeFirstOrNull() } ?: break
+                        slots.tryReceive()
+                        runOp(entry.op)
+                        if (entry.updates == null) stepFlushBudget()
                     }
-                    // Channel drained: publish the coalesced output, then release anyone awaiting it.
-                    flushAll()
-                    reportQueueBacklog()
-                    completeBarriers()
+                    if (sinceFlush > 0 || pendingFlushes.isNotEmpty() || pendingBarriers.isNotEmpty()) {
+                        flushAll()
+                        reportQueueBacklog()
+                        completeBarriers()
+                    }
                 }
             }
         // If the consumer stops (its scope is cancelled) while barriers are still pending, fail their
         // awaiters instead of leaving awaitFlushed() suspended forever.
         consumer.invokeOnCompletion { cause ->
             telemetry?.close()
+            val stopCause = cause ?: CancellationException("StreamWorkQueue stopped")
+            slots.close(stopCause)
+            available.close(stopCause)
             while (pendingBarriers.isNotEmpty()) {
-                pendingBarriers.removeFirst().completeExceptionally(
-                    cause ?: CancellationException("StreamWorkQueue stopped"),
-                )
+                pendingBarriers.removeFirst().completeExceptionally(stopCause)
             }
+        }
+    }
+
+    private fun stepFlushBudget() {
+        if (++sinceFlush >= MAX_OPS_BETWEEN_FLUSHES) {
+            flushAll()
+            reportQueueBacklog()
+            sinceFlush = 0
         }
     }
 
@@ -206,6 +213,7 @@ class StreamWorkQueue(
         pendingFlushes.clear()
         if (session == null || mark == null || StreamProfiling.currentSession() != session) return
         val flushDuration = mark.elapsedNow()
+        flushOverheadInOp += flushDuration
         stats.recordFlush(flushDuration)
         if (flushDuration >= StreamProfiling.stallThreshold) {
             val endedAt = Clock.System.now()
@@ -239,7 +247,44 @@ class StreamWorkQueue(
 
     suspend fun submit(
         label: String = "?",
-        countBoundary: Boolean = true,
+        op: suspend () -> Unit,
+    ) {
+        enqueueOp(label = label, owner = null, maxBatchSize = 0, update = null, op = op)
+    }
+
+    internal suspend fun submitBatched(
+        owner: Any,
+        label: String = "append",
+        maxBatchSize: Int,
+        beforeUpdate: (() -> Unit)?,
+        onUpdateError: (Throwable) -> Unit,
+        update: () -> Unit,
+    ) {
+        if (queueLock.withLock { tryJoinTailLocked(owner, update) }) return
+        val updates = ArrayDeque<() -> Unit>().apply { addLast(update) }
+        enqueueOp(label = label, owner = owner, maxBatchSize = maxBatchSize, update = update, updates = updates) {
+            while (updates.isNotEmpty()) {
+                currentCoroutineContext().ensureActive()
+                val item = updates.removeFirst()
+                try {
+                    beforeUpdate?.invoke()
+                    item()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    onUpdateError(e)
+                }
+                stepFlushBudget()
+            }
+        }
+    }
+
+    private suspend fun enqueueOp(
+        label: String,
+        owner: Any?,
+        maxBatchSize: Int,
+        update: (() -> Unit)?,
+        updates: ArrayDeque<() -> Unit>? = null,
         op: suspend () -> Unit,
     ) {
         // The switch and this op's run are read together, so it cannot publish into a later run.
@@ -247,9 +292,7 @@ class StreamWorkQueue(
         val watchBacklog = StreamDiagnostics.enabled && StreamDiagnostics.onStreamQueueBacklog != null
         // Default path (profiling and backlog off): enqueue directly, adding no clock read, atomic, or wrapper.
         if (!session.enabled && !watchBacklog) {
-            channel.send(op)
-            if (countBoundary) submissions.incrementAndFetch()
-            onSubmit?.invoke(label)
+            if (pushOrJoin(owner, maxBatchSize, update, updates, op)) onSubmit?.invoke(label)
             return
         }
         // Profiling enabled: wrap the op so the consumer records its queue-wait, exec time, and depth.
@@ -278,24 +321,72 @@ class StreamWorkQueue(
             }
             // Start the window before the op, so a first op longer than the interval still reports.
             if (StreamProfiling.currentSession() == session) stats.startRunIfNeeded(session.runId)
+            flushOverheadInOp = Duration.ZERO
             val execMark = TimeSource.Monotonic.markNow()
             op()
             // The op always runs, but a run that was replaced must not reset a newer run's window.
             if (StreamProfiling.currentSession() != session) return@wrapped
-            stats.record(label = label, waited = waited, exec = execMark.elapsedNow(), depth = depth, runId = session.runId)
+            val exec = (execMark.elapsedNow() - flushOverheadInOp).coerceAtLeast(Duration.ZERO)
+            stats.record(label = label, waited = waited, exec = exec, depth = depth, runId = session.runId)
             // An op that leaves output to flush must not close the window before that flush runs: the post-drain flushAll() records it then.
             if (pendingFlushes.isEmpty()) stats.maybeReport(tag, ::enqueueTelemetry)
         }
         try {
             beforeSend?.invoke()
-            channel.send(wrapped)
+            if (pushOrJoin(owner, maxBatchSize, update, updates, wrapped)) {
+                onSubmit?.invoke(label)
+            } else if (accounting.compareAndSet(0, 2)) {
+                pending.decrementAndFetch()
+            }
         } catch (e: Throwable) {
             if (accounting.compareAndSet(0, 2)) pending.decrementAndFetch()
             throw e
         }
-        if (countBoundary) submissions.incrementAndFetch()
-        onSubmit?.invoke(label)
     }
+
+    private fun tryJoinTailLocked(
+        owner: Any?,
+        update: (() -> Unit)?,
+    ): Boolean {
+        val tail = if (owner != null) queue.lastOrNull() else null
+        if (tail == null || tail.owner !== owner || update == null || tail.updates!!.size >= tail.maxSize) return false
+        tail.updates.addLast(update)
+        return true
+    }
+
+    private suspend fun pushOrJoin(
+        owner: Any?,
+        maxBatchSize: Int,
+        update: (() -> Unit)?,
+        updates: ArrayDeque<() -> Unit>?,
+        op: suspend () -> Unit,
+    ): Boolean {
+        slots.send(Unit)
+        val joined =
+            try {
+                queueLock.withLock {
+                    tryJoinTailLocked(owner, update).also { joined ->
+                        if (!joined) queue.addLast(QueueEntry(op, owner, maxBatchSize, updates))
+                    }
+                }
+            } catch (e: Throwable) {
+                slots.tryReceive()
+                throw e
+            }
+        if (joined) {
+            slots.tryReceive()
+            return false
+        }
+        available.trySend(Unit)
+        return true
+    }
+
+    private class QueueEntry(
+        val op: suspend () -> Unit,
+        val owner: Any?,
+        val maxSize: Int,
+        val updates: ArrayDeque<() -> Unit>?,
+    )
 
     // Suspend until everything submitted so far has run and its coalesced output has been published.
     // The barrier op registers a completion that the consumer fires only after the post-drain flush,

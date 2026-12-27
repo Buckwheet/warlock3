@@ -6,10 +6,7 @@ import co.touchlab.kermit.Logger
 import kotlinx.collections.immutable.PersistentList
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toPersistentList
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.launchIn
@@ -17,8 +14,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import warlockfe.warlock3.compose.model.LiteralHighlight
 import warlockfe.warlock3.compose.model.RegexHighlight
 import warlockfe.warlock3.compose.model.ViewHighlight
@@ -123,15 +118,11 @@ class ComposeTextStream(
     // queue coalesces this into a single publish per drain batch (see publishLines/flush).
     private var pendingPublish = false
 
-    // Consecutive appends join the open batch until another submit, a full batch, or the drain seals it.
     private val logger = Logger.withTag("ComposeTextStream")
-    private val submitMutex = Mutex()
-    private val batchLock = RenderLock()
-    private var openBatch: ArrayDeque<() -> Unit>? = null
-    private var openBatchSeq = 0
 
     // Test seam: runs before each batched update on the consumer.
     @Volatile internal var beforeUpdate: (() -> Unit)? = null
+    private val runBeforeUpdate: () -> Unit = { beforeUpdate?.invoke() }
 
     @Volatile private var applyStyling: Boolean = true
 
@@ -235,51 +226,17 @@ class ComposeTextStream(
         }
     }
 
-    // Adds to the open batch, or starts one and enqueues its single op before returning so later ops
-    // and barriers see it first; while that op waits, compatible updates join it instead of enqueueing.
+    // Coalesce consecutive appends into the queue's open tail batch for this stream so bursts
+    // don't flood the queue, while intervening ops or other streams seal the tail atomically.
     private suspend fun enqueueUpdate(update: () -> Unit) {
-        submitMutex.withLock {
-            val joined =
-                batchLock.withLock {
-                    val batch = openBatch
-                    if (batch != null && batch.size < MAX_UPDATES_PER_BATCH && openBatchSeq == workQueue.submissionSeq) {
-                        batch.addLast(update)
-                        true
-                    } else {
-                        if (batch != null) openBatch = null
-                        false
-                    }
-                }
-            if (joined) return
-            val batch = ArrayDeque<() -> Unit>().apply { addLast(update) }
-            batchLock.withLock { openBatch = batch }
-            val seqBefore = workQueue.submissionSeq
-            try {
-                workQueue.submit("append", countBoundary = false) { runPendingBatch(batch) }
-                batchLock.withLock { if (openBatch === batch) openBatchSeq = seqBefore }
-            } catch (e: Throwable) {
-                batchLock.withLock { if (openBatch === batch) openBatch = null }
-                throw e
-            }
-        }
-    }
-
-    // Seals the batch so concurrent appends open a fresh one, then drains this op's bounded slice with
-    // per-update failure isolation.
-    private suspend fun runPendingBatch(batch: ArrayDeque<() -> Unit>) {
-        batchLock.withLock { if (openBatch === batch) openBatch = null }
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            val update = batch.removeFirstOrNull() ?: return
-            try {
-                beforeUpdate?.invoke()
-                update()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                logger.e(e) { "Stream update threw" }
-            }
-        }
+        workQueue.submitBatched(
+            owner = this,
+            label = "append",
+            maxBatchSize = MAX_UPDATES_PER_BATCH,
+            beforeUpdate = runBeforeUpdate,
+            onUpdateError = { e -> logger.e(e) { "Stream update threw" } },
+            update = update,
+        )
     }
 
     private fun doAppendPartial(
