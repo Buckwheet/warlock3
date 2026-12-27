@@ -306,7 +306,7 @@ private fun WindowViewContent(
                 serialAt = { lines.getOrNull(it)?.serialNumber },
             )
         }
-    val keyModulusState = remember { KeyModulusState() }
+    val savedKeyModulus = remember { longArrayOf(0L) }
 
     Box(
         modifier.fillMaxSize().frameTiming(frameStart).onPress(PointerEventPass.Initial) { event ->
@@ -399,15 +399,14 @@ private fun WindowViewContent(
                                 },
                         state = scrollState,
                     ) {
-                        // Read in the list's item-provider lambda so a new line updates the rows
-                        // here without recomposing the window body that hosts this list.
                         val lines = linesState.value
                         frameStart.lineCount = lines.size
-                        // A local capture, not a state read in the key lambda: the lambda must use
-                        // the modulus that matches the `lines` snapshot it closes over, or prefetch
-                        // through an old item provider could pair old serials with a new modulus and
-                        // produce duplicate keys.
-                        val keyModulus = keyModulusState.next(lines.serialSpan(), rowPins.dragging)
+                        val span = lines.serialSpan()
+                        val keyModulus =
+                            nextKeyModulus(savedKeyModulus[0].takeIf { it > 0L } ?: lazyItemKeyModulus(span), span, rowPins.dragging).also {
+                                savedKeyModulus[0] =
+                                    it
+                            }
                         // Compose never evicts LazyLayoutItemContentFactory's per-key cache, so
                         // ever-increasing serials retained an entry per line displayed - ~45k a
                         // minute under a heavy stream. Keys only have to be unique among the rows
@@ -553,43 +552,29 @@ private fun WindowViewContent(
     var sticky by remember { mutableStateOf(true) }
     val currentActiveFind = rememberUpdatedState(activeFind)
     LaunchedEffect(linesState, scrollState, rowPins) {
-        // Collected rather than read as effect keys so appending a line never recomposes this
-        // scope: only the list's item provider and this scroll follow-up run.
         var followJob: Job? = null
-        snapshotFlow { linesState.value.lastOrNull()?.serialNumber }
-            .collect { lastSerial ->
-                // A newer line supersedes any follow still pending, even when this line is
-                // suppressed (drag/find) or the buffer is empty: otherwise the older scroll could
-                // later resume and move the viewport away from what the user selected.
-                followJob?.cancel()
-                followJob = null
-                if (lastSerial != null &&
-                    shouldFollowLatest(
-                        sticky = sticky,
-                        hasActiveFind = currentActiveFind.value != null,
-                        dragging = rowPins.dragging,
-                    )
-                ) {
-                    val lastIndex = linesState.value.lastIndex
-                    if (lastIndex > -1 && linesState.value.lastOrNull()?.serialNumber == lastSerial) {
-                        // A child job so a user scroll (higher mutation priority) cancelling this
-                        // scroll cannot cancel the collector and stop following future lines.
-                        followJob = launch { scrollState.scrollToItem(lastIndex) }
-                    }
+        snapshotFlow { linesState.value.lastOrNull()?.serialNumber }.collect { lastSerial ->
+            // Supersede any pending follow before checking eligibility so a suppressed line cannot resume an old scroll.
+            followJob?.cancel()
+            followJob = null
+            if (lastSerial != null && shouldFollowLatest(sticky, currentActiveFind.value != null, rowPins.dragging)) {
+                val lastIndex = linesState.value.lastIndex
+                if (lastIndex > -1 && linesState.value.lastOrNull()?.serialNumber == lastSerial) {
+                    followJob = launch { scrollState.scrollToItem(lastIndex) }
                 }
             }
+        }
     }
     LaunchedEffect(scrollState) {
         // If the user scrolled back and they can scroll forward, stop being sticky
         // if the window can't be scrolled forward, be sticky again
-        snapshotFlow { scrollState.lastScrolledBackward to scrollState.canScrollForward }
-            .collect { (scrolledBackward, canScrollForward) ->
-                if (scrolledBackward && canScrollForward) {
-                    sticky = false
-                } else if (!canScrollForward) {
-                    sticky = true
-                }
+        snapshotFlow { scrollState.lastScrolledBackward to scrollState.canScrollForward }.collect { (back, forward) ->
+            if (back && forward) {
+                sticky = false
+            } else if (!forward) {
+                sticky = true
             }
+        }
     }
 }
 
@@ -752,23 +737,6 @@ internal fun lazyItemKeyModulus(serialSpan: Long): Long {
 
 // Comfortably above the default scrollback, so the common case never re-keys after warmup.
 private const val MIN_LAZY_ITEM_KEY_MODULUS = 4096L
-
-/**
- * Holds the lazy item key modulus between updates of the item provider. A plain holder rather than
- * snapshot state: the provider reads and advances it while rebuilding the rows, and that must not
- * invalidate the composition that hosts the list.
- */
-private class KeyModulusState {
-    private var modulus: Long? = null
-
-    fun next(
-        serialSpan: Long,
-        dragging: Boolean,
-    ): Long {
-        val current = modulus ?: lazyItemKeyModulus(serialSpan)
-        return nextKeyModulus(current, serialSpan, dragging).also { modulus = it }
-    }
-}
 
 /**
  * The modulus to key the lazy list with now, given the one it was keyed with before. While the user
