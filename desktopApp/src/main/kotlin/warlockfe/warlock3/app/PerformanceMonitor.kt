@@ -143,8 +143,7 @@ internal class PerformanceMonitor(
     private val frameStallEvents = ArrayDeque<FrameStallEvent>()
     private val sampleHistory = ArrayDeque<PerformanceSample>()
 
-    // One per monitor (in production, the process): every frame-timing effect shares it across window
-    // handoff and profiling restarts, since a stack capture safepoints the whole runtime (issue #234).
+    // One per monitor (in production, the process): every frame-timing effect shares it across window handoff and profiling restarts (issue #234).
     internal val frameStallCaptureLimiter = FrameStallCaptureLimiter()
 
     // Protects only the lightweight UI interaction buffer so recordInteraction never waits on [lock].

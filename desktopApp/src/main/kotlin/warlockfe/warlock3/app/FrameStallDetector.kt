@@ -12,37 +12,19 @@ private const val MAX_STACK_FRAMES = 25
 // because framesOf gives package-qualified class names and the package is not verified in this repo.
 private const val IDLE_LOOP_FRAME = "NativeTaoBridge.nativeRunBlocking"
 
-/**
- * Shared capture limiter: a capture safepoints the runtime (getAllStackTraces for the main thread,
- * then two thread walks), so its cooldown spans every detector instance in the process (issue #234).
- * It also keeps the last main-thread idle classification so a throttled walk cannot turn a
- * native-loop idle gap into a stall.
- */
+/** Shared capture limiter: a capture safepoints the runtime (getAllStackTraces for the main thread, then two thread walks), so its cooldown spans every detector instance (issue #234). */
 internal class FrameStallCaptureLimiter(
     private val cooldownNanos: Long = AlertThresholds.FRAME_STALL_CAPTURE_COOLDOWN_MS * 1_000_000L,
 ) {
     private var lastCaptureNanos: Long? = null
-    private var mainIdle = false
 
-    /** Reserves a capture if the cooldown has elapsed; the caller then walks the stacks and records their classification. */
+    /** Reserves a capture if the cooldown has elapsed; the caller then walks the stacks. */
     @Synchronized
     fun tryCapture(now: Long): Boolean {
         val last = lastCaptureNanos
         if (last != null && now - last < cooldownNanos) return false
         lastCaptureNanos = now
         return true
-    }
-
-    @Synchronized
-    fun recordMainIdle(idle: Boolean) {
-        mainIdle = idle
-    }
-
-    /** The last capture's classification, while its cooldown is what prevents a fresh walk. */
-    @Synchronized
-    fun isMainIdle(now: Long): Boolean {
-        val last = lastCaptureNanos ?: return false
-        return now - last < cooldownNanos && mainIdle
     }
 }
 
@@ -92,7 +74,6 @@ internal class FrameStallDetector(
             stackThreadName = thread.name
             mainStack = main?.let { framesOf(it) } ?: emptyList()
             mainStackThreadName = main?.name
-            captureLimiter.recordMainIdle(mainStack.firstOrNull()?.endsWith(IDLE_LOOP_FRAME) == true)
             capturedAtNanos = now
         }
     }
@@ -110,7 +91,7 @@ internal class FrameStallDetector(
                 val now = clock()
                 val last = lastFrameNanos
                 val gap = if (last == null) 0L else now - last
-                val mainIdle = captureLimiter.isMainIdle(now)
+                val mainIdle = mainStack.firstOrNull()?.endsWith(IDLE_LOOP_FRAME) == true
                 val event =
                     if (last != null && (gap > AlertThresholds.FRAME_IDLE_GAP_MS * 1_000_000L || (gap >= FRAME_STALL_NANOS && mainIdle))) {
                         idle = true

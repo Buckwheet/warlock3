@@ -542,7 +542,7 @@ class FrameStallDetectorTest {
     }
 
     @Test
-    fun `an idle gap inside the capture cooldown is still idle`() {
+    fun `each gap is classified from its own capture`() {
         var now = 0L
         var idle = 0
         var calls = 0
@@ -560,15 +560,24 @@ class FrameStallDetectorTest {
         now = 260_000_000L
         assertNull(detector.onFrame(Thread.currentThread(), null))
         assertEquals(1, idle)
-        now = 400_000_000L
-        assertNull(detector.onFrame(Thread.currentThread(), null))
-        // This new gap reaches the stall threshold at 650 ms, well inside the 5 s cooldown.
-        now = 650_000_000L
+        // A later gap inside the cooldown has no capture of its own, so it is reported as a stall.
+        now = 510_000_000L
         detector.poll()
-        now = 700_000_000L
-        assertNull(detector.onFrame(Thread.currentThread(), null))
-        assertEquals(2, idle)
+        now = 600_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(340.0, event.gapMs, 0.001)
+        assertEquals(emptyList(), event.mainStack)
+        assertEquals(1, idle)
         assertEquals(1, calls)
+        // An idle gap whose own capture happened before the cooldown still ends as idle after it.
+        val slow = FrameStallDetector(mainThread = { IdleLoopThread() }, onIdleGap = { idle++ }) { now }
+        slow.onFrame(Thread.currentThread(), null)
+        now += 250_000_000L
+        slow.poll()
+        now += AlertThresholds.FRAME_STALL_CAPTURE_COOLDOWN_MS * 1_000_000L
+        assertNull(slow.onFrame(Thread.currentThread(), null))
+        assertEquals(2, idle)
     }
 
     @Test
@@ -690,41 +699,49 @@ class FrameStallDetectorTest {
     }
 
     @Test
-    fun `a replacement detector honors the previous capture cooldown`() {
+    fun `a replacement detector built from the monitor honors the previous capture cooldown`() {
         var now = 0L
         var calls = 0
-        val limiter = FrameStallCaptureLimiter()
+        val monitor = PerformanceMonitor()
+        try {
+            monitor.setEnabled(true)
+            val runId = monitor.state.value.runId
+            val main = {
+                calls++
+                FakeThread("main", 3)
+            }
 
-        fun detector() =
-            FrameStallDetector(
-                mainThread = {
-                    calls++
-                    FakeThread("main", 3)
-                },
-                captureLimiter = limiter,
-            ) { now }
-        val first = detector()
-        first.onFrame(Thread.currentThread(), null)
-        now = 250_000_000L
-        first.poll()
-        now = 300_000_000L
-        assertNotNull(first.onFrame(Thread.currentThread(), null))
-        assertEquals(1, calls)
-        val replacement = detector()
-        replacement.onFrame(Thread.currentThread(), null)
-        now = 550_000_000L
-        replacement.poll()
-        now = 650_000_000L
-        val event = replacement.onFrame(Thread.currentThread(), null)
-        assertNotNull(event)
-        assertEquals(350.0, event.gapMs, 0.001)
-        assertEquals(emptyList(), event.stack)
-        assertNull(event.stackAtMs)
-        assertEquals(1, calls)
-        // Once the shared cooldown expires, the replacement captures again.
-        now = AlertThresholds.FRAME_STALL_CAPTURE_COOLDOWN_MS * 1_000_000L + 250_000_000L
-        replacement.poll()
-        assertEquals(2, calls)
+            fun emit(detector: FrameStallDetector): FrameStallEvent? =
+                detector.onFrame(Thread.currentThread(), null)?.also { monitor.recordFrameStall(it, runId) }
+            val first = frameStallDetector(monitor, runId, main) { now }
+            first.onFrame(Thread.currentThread(), null)
+            now = 250_000_000L
+            first.poll()
+            now = 300_000_000L
+            assertNotNull(emit(first))
+            assertEquals(1, calls)
+            val replacement = frameStallDetector(monitor, runId, main) { now }
+            replacement.onFrame(Thread.currentThread(), null)
+            now = 550_000_000L
+            replacement.poll()
+            now = 650_000_000L
+            val event = emit(replacement)
+            assertNotNull(event)
+            assertEquals(350.0, event.gapMs, 0.001)
+            assertEquals(emptyList(), event.stack)
+            assertNull(event.stackAtMs)
+            assertEquals(1, calls)
+            val gaps =
+                monitor.state.value.frameStalls
+                    .map { it.gapMs }
+            assertEquals(listOf(300.0, 350.0), gaps)
+            // Once the shared cooldown expires, the replacement captures again.
+            now = AlertThresholds.FRAME_STALL_CAPTURE_COOLDOWN_MS * 1_000_000L + 250_000_000L
+            replacement.poll()
+            assertEquals(2, calls)
+        } finally {
+            monitor.setEnabled(false)
+        }
     }
 
     private class IdleLoopThread : Thread("main") {

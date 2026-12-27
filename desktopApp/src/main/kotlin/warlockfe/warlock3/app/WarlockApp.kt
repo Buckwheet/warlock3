@@ -84,13 +84,7 @@ internal fun FrameTimingEffect(
     val mainThreadFinder = rememberUpdatedState(mainThread)
     LaunchedEffect(monitor, runId) {
         var last = frame.value()
-        val detector =
-            FrameStallDetector(
-                mainThread = { mainThreadFinder.value() },
-                onIdleGap = { monitor.recordIdleGap(runId) },
-                captureLimiter = monitor.frameStallCaptureLimiter,
-                clock = { stallClock.value() },
-            )
+        val detector = frameStallDetector(monitor, runId, { mainThreadFinder.value() }, { stallClock.value() })
         // The baseline frame goes to the detector too, so it sees the same frame sequence as recordFrameNanos.
         detector.onFrame(Thread.currentThread(), focused.value)
         // The one watchdog. It only reads the clock until a gap crosses the stall threshold,
@@ -109,6 +103,14 @@ internal fun FrameTimingEffect(
         }
     }
 }
+
+// The run's stall detector, on the monitor-owned capture limiter so a restarted effect honors the last capture.
+internal fun frameStallDetector(
+    monitor: PerformanceMonitor,
+    runId: Long,
+    mainThread: () -> Thread?,
+    clock: () -> Long,
+) = FrameStallDetector(mainThread, { monitor.recordIdleGap(runId) }, monitor.frameStallCaptureLimiter, clock)
 
 // The process main thread: it can hold a stall that the AWT frame thread does not show, so it is sampled too.
 internal fun findProcessMainThread(): Thread? = Thread.getAllStackTraces().keys.firstOrNull { it.name == "main" }
