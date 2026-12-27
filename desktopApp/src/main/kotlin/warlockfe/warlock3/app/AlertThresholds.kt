@@ -80,6 +80,9 @@ internal object AlertThresholds {
     /** ASSUMED (issue #16): a frame gap this long gets its stack captured, before it is known to be a stall */
     const val FRAME_STALL_EARLY_CAPTURE_MS = 150L
 
+    /** ASSUMED (issue #234): minimum spacing between stack captures, since walking every thread's stack safepoints the runtime */
+    const val FRAME_STALL_CAPTURE_COOLDOWN_MS = 5_000L
+
     /** ASSUMED (issue #16 decision 7) */
     const val TELEMETRY_OVERHEAD_FRACTION = 0.01
 

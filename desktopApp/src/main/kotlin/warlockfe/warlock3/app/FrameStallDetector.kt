@@ -8,6 +8,10 @@ internal const val FRAME_STALL_POLL_MS = 50L
 
 private const val MAX_STACK_FRAMES = 25
 
+// A capture safepoints the runtime (getAllStackTraces for the main thread, then two thread walks),
+// so it is throttled across gaps rather than once per stall (issue #234).
+private val CAPTURE_COOLDOWN_NANOS = AlertThresholds.FRAME_STALL_CAPTURE_COOLDOWN_MS * 1_000_000L
+
 // The innermost main-thread frame while the process sits in the native event loop (issue #14). A suffix match,
 // because framesOf gives package-qualified class names and the package is not verified in this repo.
 private const val IDLE_LOOP_FRAME = "NativeTaoBridge.nativeRunBlocking"
@@ -37,24 +41,29 @@ internal class FrameStallDetector(
     private var lastFocused: Boolean? = null
     private var uiThread: Thread? = null
     private var capturedAtNanos: Long? = null
+    private var lastCaptureNanos: Long? = null
     private var stack: List<String> = emptyList()
     private var mainStack: List<String> = emptyList()
     private var stackThreadName: String? = null
     private var mainStackThreadName: String? = null
 
-    /** Called by the watchdog. Captures the UI thread's stack at most once per gap, and only once the gap is at least the early capture threshold. */
+    /** Called by the watchdog. Captures the UI thread's stack at most once per gap and once per cooldown, and only once the gap is at least the early capture threshold. */
     fun poll() {
         synchronized(lock) {
             val last = lastFrameNanos ?: return
             val thread = uiThread ?: return
             val now = clock()
-            if (capturedAtNanos != null || now - last < AlertThresholds.FRAME_STALL_EARLY_CAPTURE_MS * 1_000_000L) return
+            if (capturedAtNanos != null) return
+            if (now - last < AlertThresholds.FRAME_STALL_EARLY_CAPTURE_MS * 1_000_000L) return
+            val lastCapture = lastCaptureNanos
+            if (lastCapture != null && now - lastCapture < CAPTURE_COOLDOWN_NANOS) return
             val main = mainThread()
             stack = framesOf(thread)
             stackThreadName = thread.name
             mainStack = main?.let { framesOf(it) } ?: emptyList()
             mainStackThreadName = main?.name
             capturedAtNanos = now
+            lastCaptureNanos = now
         }
     }
 

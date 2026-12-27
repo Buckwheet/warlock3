@@ -574,6 +574,94 @@ class FrameStallDetectorTest {
         assertEquals(200.0, event.stackAtMs!!, 0.001)
     }
 
+    @Test
+    fun `a stall inside the capture cooldown skips the stack walk but still emits`() {
+        var now = 0L
+        var calls = 0
+        val detector =
+            FrameStallDetector(mainThread = {
+                calls++
+                FakeThread("main", 3)
+            }) { now }
+        detector.onFrame(Thread.currentThread(), true)
+        now = 250_000_000L
+        detector.poll()
+        now = 300_000_000L
+        val first = detector.onFrame(Thread.currentThread(), false)
+        assertNotNull(first)
+        assertEquals(1, calls)
+        now = 400_000_000L
+        assertNull(detector.onFrame(Thread.currentThread(), false))
+        // This new gap reaches the early capture threshold at 550 ms, well inside the 5 s cooldown.
+        now = 550_000_000L
+        detector.poll()
+        now = 700_000_000L
+        val second = detector.onFrame(Thread.currentThread(), false)
+        assertNotNull(second)
+        assertEquals(300.0, second.gapMs, 0.001)
+        assertEquals(emptyList(), second.stack)
+        assertNull(second.stackAtMs)
+        assertEquals(emptyList(), second.mainStack)
+        assertNull(second.stackThreadName)
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun `a poll one millisecond before the cooldown ends captures nothing`() {
+        var now = 0L
+        var calls = 0
+        val detector =
+            FrameStallDetector(mainThread = {
+                calls++
+                FakeThread("main", 3)
+            }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 300_000_000L
+        assertNotNull(detector.onFrame(Thread.currentThread(), null))
+        now = 400_000_000L
+        assertNull(detector.onFrame(Thread.currentThread(), null))
+        now = AlertThresholds.FRAME_STALL_CAPTURE_COOLDOWN_MS * 1_000_000L + 249_000_000L
+        detector.poll()
+        now += 11_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(emptyList(), event.stack)
+        assertNull(event.stackAtMs)
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun `a poll after the capture cooldown captures a new stack`() {
+        var now = 0L
+        var calls = 0
+        val detector =
+            FrameStallDetector(mainThread = {
+                calls++
+                FakeThread("main", 3)
+            }) { now }
+        detector.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        detector.poll()
+        now = 300_000_000L
+        assertNotNull(detector.onFrame(Thread.currentThread(), null))
+        now = 400_000_000L
+        assertNull(detector.onFrame(Thread.currentThread(), null))
+        // Polls inside the cooldown leave the gap uncaptured, so a later poll in the same gap captures.
+        now = 550_000_000L
+        detector.poll()
+        now = AlertThresholds.FRAME_STALL_CAPTURE_COOLDOWN_MS * 1_000_000L + 250_000_000L
+        detector.poll()
+        now += 50_000_000L
+        val event = detector.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(4850.0, event.stackAtMs!!, 0.001)
+        assertTrue(event.stack.isNotEmpty())
+        assertTrue(event.mainStack.isNotEmpty())
+        assertEquals(2, calls)
+    }
+
     private class IdleLoopThread : Thread("main") {
         override fun getStackTrace(): Array<StackTraceElement> =
             arrayOf(
