@@ -8,6 +8,7 @@ import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import kotlinx.io.readLine
 import kotlinx.io.writeString
+import warlockfe.warlock3.core.util.bestEffort
 
 /**
  * The command list a server sends in response to `_menu update`, kept between runs.
@@ -115,7 +116,7 @@ class CommandListStore(
         } catch (e: Exception) {
             // Same again: failing to cache costs a re-send next time, nothing more.
             logger.w(e) { "Could not write the cached command list for $listName" }
-            runCatching { SystemFileSystem.delete(partial, mustExist = false) }
+            bestEffort("delete $partial") { SystemFileSystem.delete(partial, mustExist = false) }
         }
     }
 

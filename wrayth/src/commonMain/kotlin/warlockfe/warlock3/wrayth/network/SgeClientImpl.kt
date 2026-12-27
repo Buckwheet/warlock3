@@ -22,6 +22,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.IOException
+import warlockfe.warlock3.core.network.SocketConnection
 import warlockfe.warlock3.core.network.openPlainSocket
 import warlockfe.warlock3.core.network.openTLSSocket
 import warlockfe.warlock3.core.sge.AutoConnectResult
@@ -36,9 +37,11 @@ import warlockfe.warlock3.core.sge.StoredConnection
 import warlockfe.warlock3.core.util.decodeWindows1252
 import warlockfe.warlock3.core.util.encodeWindows1252
 import kotlin.math.min
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
-private const val PASSWORD_HASH_LENGTH = 32
+// How long the server has to be silent before what it has sent so far counts as a whole response.
+private val RESPONSE_GAP = 100.milliseconds
 
 class SgeClientImpl(
     private val ioDispatcher: CoroutineDispatcher,
@@ -50,13 +53,18 @@ class SgeClientImpl(
     // had to create its own closes it.
     private val ownsSelectorManager = selectorManager == null
     val selectorManager: SelectorManager = selectorManager ?: SelectorManager(ioDispatcher)
+    internal var connectionFactoryForTest: (suspend (SgeSettings) -> SocketConnection)? = null
     private var closeConnection: (() -> Unit)? = null
     private lateinit var receiveChannel: ByteReadChannel
     private lateinit var sendChannel: ByteWriteChannel
     private val _eventFlow = MutableSharedFlow<SgeEvent>()
     override val eventFlow = _eventFlow.asSharedFlow()
     private val buffer = ByteArray(8192)
+    private var bufferPosition = 0
+    private var bufferLength = 0
+    private val lineBuffer = StringBuilder()
     private val passwordHash: ByteArray = ByteArray(32)
+    private var terminated = false
     private var username: String? = null
     private var secure: Boolean = true
 
@@ -78,8 +86,8 @@ class SgeClientImpl(
         return withContext(ioDispatcher) {
             try {
                 logger.d { "connecting..." }
-                if (secure) {
-                    val conn =
+                val conn =
+                    connectionFactoryForTest?.invoke(settings) ?: if (secure) {
                         openTLSSocket(
                             selectorManager = selectorManager,
                             host = settings.host,
@@ -87,44 +95,43 @@ class SgeClientImpl(
                             certificate = settings.certificate,
                             coroutineContext = scope.coroutineContext,
                         )
-                    receiveChannel = conn.readChannel
-                    sendChannel = conn.writeChannel
-                    closeConnection = conn.close
-                } else {
-                    val conn =
+                    } else {
                         openPlainSocket(
                             selectorManager = selectorManager,
                             host = settings.host,
                             port = settings.port,
                             coroutineContext = scope.coroutineContext,
                         )
-                    receiveChannel = conn.readChannel
-                    sendChannel = conn.writeChannel
-                    closeConnection = conn.close
-                }
+                    }
+                receiveChannel = conn.readChannel
+                sendChannel = conn.writeChannel
+                closeConnection = conn.close
 
                 // request password hash
+                bufferPosition = 0
+                bufferLength = 0
+                lineBuffer.clear()
+                terminated = false
                 send("K\n")
 
-                val hashLength = receiveChannel.readAvailable(buffer)
-                if (hashLength <= 0) {
+                if (!readPasswordHash()) {
                     logger.e { "Error reading password hash" }
+                    closeActiveConnection()
                     return@withContext false
                 }
-                buffer.copyInto(passwordHash, endIndex = min(hashLength, PASSWORD_HASH_LENGTH))
 
                 scope.launch {
                     try {
                         while (true) {
-                            val line = readline()
+                            val line = readResponse()
                             if (line != null) {
                                 handleData(line)
                             } else {
                                 break
                             }
                         }
-                    } catch (e: IOException) {
-                        logger.d { "SGE exception: ${e.message}" }
+                    } catch (_: IOException) {
+                        logger.d { "SGE read failed" }
                         _eventFlow.emit(SgeEvent.SgeErrorEvent(SgeError.UNKNOWN_ERROR))
                     } finally {
                         logger.d { "Closing connection" }
@@ -132,15 +139,16 @@ class SgeClientImpl(
                     }
                 }
                 true
-            } catch (e: Exception) {
-                logger.d(e) { "SGE exception: ${e.message}" }
+            } catch (_: Exception) {
+                logger.d { "SGE connection failed" }
+                closeActiveConnection()
                 false
             }
         }
     }
 
     private suspend fun handleData(line: String) {
-        logger.d { "SGE receive: $line" }
+        logger.d { "Received SGE response" }
 
         when (val response = parseServerResponse(line)) {
             is SgeResponse.SgeErrorResponse -> {
@@ -172,28 +180,39 @@ class SgeClientImpl(
             }
 
             is SgeResponse.SgeReadyToPlayResponse -> {
-                closeConnection?.invoke()
-                closeConnection = null
-                val properties = response.properties
-                val credentials =
-                    SimuGameCredentials(
-                        host = properties["GAMEHOST"]!!,
-                        port = properties["GAMEPORT"]!!.toInt(),
-                        key = properties["KEY"]!!,
-                    )
-                _eventFlow.emit(SgeEvent.SgeReadyToPlayEvent(credentials))
+                logger.d { "Received SGE launch response" }
+                closeActiveConnection()
+                val credentials = SimuGameCredentials.fromSgeProperties(response.properties)
+                if (credentials == null) {
+                    logger.d { "Invalid SGE launch properties" }
+                    _eventFlow.emit(SgeEvent.SgeErrorEvent(SgeError.UNKNOWN_ERROR))
+                } else {
+                    logger.d { "SGE launch credentials validated" }
+                    _eventFlow.emit(SgeEvent.SgeReadyToPlayEvent(credentials))
+                }
+            }
+
+            SgeResponse.SgeInvalidLaunchResponse -> {
+                logger.d { "Invalid SGE launch properties" }
+                closeActiveConnection()
+                _eventFlow.emit(SgeEvent.SgeErrorEvent(SgeError.UNKNOWN_ERROR))
             }
 
             SgeResponse.SgeUnrecognizedResponse -> {
                 // Don't leave the login flow waiting on data we can't interpret; report it.
-                logger.w { "Unrecognized SGE response, treating as error: $line" }
+                logger.w { "Unrecognized SGE response, treating as error" }
                 _eventFlow.emit(SgeEvent.SgeErrorEvent(SgeError.UNKNOWN_ERROR))
             }
         }
     }
 
+    private fun closeActiveConnection() {
+        closeConnection?.invoke()
+        closeConnection = null
+    }
+
     private fun parseServerResponse(line: String): SgeResponse =
-        when (line[0]) {
+        when (line.firstOrNull()) {
             'A' -> parseLoginResponse(line)
 
             'M' -> parseGameList(line)
@@ -213,14 +232,6 @@ class SgeClientImpl(
         }
 
     private fun parseLoginResponse(line: String): SgeResponse {
-        logger.d { "A line ($line)" }
-        logger.d {
-            val bytes =
-                line
-                    .toByteArray()
-                    .map { it.toInt().toString(radix = 16).padStart(2, '0') }
-            "as bytes: $bytes"
-        }
         val tokens = line.split('\t')
         return when {
             tokens.size < 3 -> SgeResponse.SgeErrorResponse(SgeError.UNKNOWN_ERROR)
@@ -256,12 +267,15 @@ class SgeClientImpl(
     private fun parseReadyToPlay(line: String): SgeResponse {
         // status\tproperties
         val tokens = line.split("\t")
-        return when (tokens[1]) {
+        return when (tokens.getOrNull(1)) {
             "OK" -> {
                 val properties = mutableMapOf<String, String>()
                 for (element in tokens.drop(2)) {
-                    val property = element.split("=")
-                    properties[property[0]] = property[1]
+                    val separator = element.indexOf('=')
+                    if (separator <= 0) {
+                        return SgeResponse.SgeInvalidLaunchResponse
+                    }
+                    properties[element.substring(0, separator)] = element.substring(separator + 1)
                 }
                 SgeResponse.SgeReadyToPlayResponse(properties)
             }
@@ -276,26 +290,97 @@ class SgeClientImpl(
         }
     }
 
+    // The K response is a fixed-length password hash followed either by an LF/CRLF terminator
+    // (handled by consuming it before reading responses) or by silence (the upstream idle-gap
+    // protocol). Consume any terminator now so it cannot surface as an extra or prefixed reply.
+    private suspend fun readPasswordHash(): Boolean {
+        for (index in passwordHash.indices) {
+            val next = nextByte()
+            if (next < 0) return false
+            passwordHash[index] = next.toByte()
+        }
+        if (bufferPosition >= bufferLength) {
+            val more = withTimeoutOrNull(RESPONSE_GAP) { receiveChannel.awaitContent() }
+            if (more != true) {
+                terminated = false
+                return true
+            }
+        }
+        terminated = true
+        return when (nextByte()) {
+            '\n'.code -> true
+            '\r'.code -> nextByte() == '\n'.code
+            else -> false
+        }
+    }
+
+    private suspend fun nextByte(): Int {
+        if (bufferPosition >= bufferLength) {
+            val len = receiveChannel.readAvailable(buffer)
+            if (len <= 0) {
+                bufferPosition = 0
+                bufferLength = 0
+                return -1
+            }
+            bufferPosition = 0
+            bufferLength = len
+        }
+        return buffer[bufferPosition++].toInt() and 0xFF
+    }
+
     private suspend fun readline(): String? {
-        // TODO: should we implement readline for this?
-        val len = receiveChannel.readAvailable(buffer)
-        return if (len > 0) {
-            buffer.decodeWindows1252(0, len)
-        } else {
-            null
+        while (true) {
+            val newlineIndex = lineBuffer.indexOf('\n')
+            if (newlineIndex >= 0) {
+                // Only the LF is a line terminator; a CR before it is part of the line content.
+                val line = lineBuffer.substring(0, newlineIndex)
+                lineBuffer.deleteRange(0, newlineIndex + 1)
+                return line
+            }
+            if (bufferPosition < bufferLength) {
+                lineBuffer.append(buffer.decodeWindows1252(bufferPosition, bufferLength - bufferPosition))
+                bufferPosition = bufferLength
+                continue
+            }
+            val len = receiveChannel.readAvailable(buffer)
+            if (len <= 0) {
+                if (lineBuffer.isEmpty()) {
+                    return null
+                }
+                // An unterminated line at EOF is a truncated response, not a complete message.
+                throw IOException("SGE connection closed with an incomplete response")
+            }
+            bufferPosition = 0
+            bufferLength = len
+        }
+    }
+
+    private suspend fun readResponse(): String? {
+        if (terminated) return readline()
+        val response = StringBuilder()
+        while (true) {
+            val length = receiveChannel.readAvailable(buffer)
+            if (length <= 0) {
+                if (response.isEmpty()) return null
+                throw IOException("SGE connection closed with an incomplete response")
+            }
+            response.append(buffer.decodeWindows1252(0, length))
+            // Only the wait is timed, not the read, so a timeout cannot drop data already taken.
+            val more = withTimeoutOrNull(RESPONSE_GAP) { receiveChannel.awaitContent() } ?: return response.toString()
+            if (!more) throw IOException("SGE connection closed with an incomplete response")
         }
     }
 
     private suspend fun send(string: String) {
         withContext(ioDispatcher) {
-            logger.d { "SGE send: $string" }
+            logger.d { "Sending SGE request" }
             sendChannel.writeByteArray(string.encodeWindows1252())
         }
     }
 
     private suspend fun send(bytes: ByteArray) {
         withContext(ioDispatcher) {
-            logger.d { "SGE send: ${bytes.decodeToString()}" }
+            logger.d { "Sending SGE login request" }
             sendChannel.writeByteArray(bytes)
         }
     }
@@ -432,6 +517,8 @@ sealed class SgeResponse {
     ) : SgeResponse()
 
     data object SgeUnrecognizedResponse : SgeResponse()
+
+    data object SgeInvalidLaunchResponse : SgeResponse()
 
     data class SgeErrorResponse(
         val error: SgeError,

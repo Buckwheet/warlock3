@@ -93,6 +93,8 @@ import warlockfe.warlock3.core.text.StyleDefinition
 import warlockfe.warlock3.core.util.SharedDispatchers
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.util.WarlockDirs
+import warlockfe.warlock3.core.util.bestEffort
+import warlockfe.warlock3.core.util.runCatchingCancellable
 import warlockfe.warlock3.core.window.WindowRegistry
 import warlockfe.warlock3.scripting.ScriptManagerFactoryImpl
 import warlockfe.warlock3.scripting.WarlockScriptEngineRepositoryImpl
@@ -264,8 +266,9 @@ class AppContainer private constructor(
                 )
         }
         // The rest is best-effort: a migration or a macro seed that fails leaves the user's settings
-        // as they were, so it is logged rather than fatal.
-        runCatching {
+        // as they were, so it is logged rather than fatal. A failed migration is tried again on the
+        // next launch.
+        val migration =
             ConfigMigration(
                 store = characterConfigStore,
                 clientConfigStore = clientConfigStore,
@@ -284,15 +287,19 @@ class AppContainer private constructor(
                 macroRepository = macroRepository,
                 fileSystem = fileSystem,
                 configDirectory = warlockDirs.configDir,
-            ).migrateIfNeeded()
-            // Seed default global macros on first run and merge in newly added defaults on upgrade,
-            // after migration so any migrated macros win.
-            macroRepository.seedAndMigrateDefaultMacros(clientSettings)
-        }.onFailure {
-            // Cancellation is not a migration failure; logging it as one is noise in the report of a
-            // real problem.
-            if (it is CancellationException) throw it
-            Logger.e(it) { "Failed to initialize config stores" }
+            )
+        val migrated =
+            runCatchingCancellable { migration.migrateIfNeeded() }
+                .onFailure { Logger.e(it) { "Failed to migrate settings to config files" } }
+                .isSuccess
+        if (migrated) {
+            runCatchingCancellable {
+                // Seed default global macros on first run and merge in newly added defaults on upgrade,
+                // after migration so any migrated macros win. Defer while migration is pending.
+                macroRepository.seedAndMigrateDefaultMacros(clientSettings)
+            }.onFailure {
+                Logger.e(it) { "Failed to set up the default macros" }
+            }
         }
         // Pick up external edits and writes from other app instances for the app's life.
         characterConfigStore.startWatching(externalScope)
@@ -543,7 +550,7 @@ class AppContainer private constructor(
                     // Nobody will have this container: stop what its scope already runs, and let go
                     // of the database.
                     container.externalScope.cancel()
-                    runCatching { database.close() }
+                    bestEffort("close the database") { database.close() }
                     throw e
                 }
                 container
@@ -623,7 +630,7 @@ suspend fun openPrefsDatabase(
         throw e
     } catch (e: Throwable) {
         snapshotLogger.e(e) { "Could not open the preferences database" }
-        runCatching { built?.close() }
+        bestEffort("close the database") { built?.close() }
         throw SettingsUnreadableException(
             SettingsProblem.unreadable(
                 what = "your settings database",
