@@ -33,6 +33,8 @@ import warlockfe.warlock3.compose.ui.window.renderStreamLineContent
 import warlockfe.warlock3.compose.ui.window.toStreamLineWithObserver
 import warlockfe.warlock3.compose.util.HighlightIndex
 import warlockfe.warlock3.compose.util.getEntireLineStyles
+import warlockfe.warlock3.compose.util.highlight
+import warlockfe.warlock3.compose.util.toAnnotatedString
 import warlockfe.warlock3.core.prefs.models.AlterationEntity
 import warlockfe.warlock3.core.prefs.models.IgnoreMatchMode
 import warlockfe.warlock3.core.text.FontConfig
@@ -1349,6 +1351,74 @@ class ComposeTextStreamTest {
         val merged = matching.renderLine(mapOf("roomName" to room, "hp" to hp), variables, highlights, true)
         assertTrue(merged.entireLineStyle!!.let { it.entireLine && it.bold && it.italic && it.underline })
         assertEquals("a 100", merged.text?.text)
+    }
+
+    // A line with no matching highlight must come back as the same AnnotatedString, not a rebuilt
+    // copy: the style pass used to copy the text and spans on every line even when nothing matched.
+    @Test
+    fun nonMatchingHighlightsReturnTheSourceStringUnchanged() {
+        val annotated = AnnotatedString("a quiet room")
+        val style = StyleLayer(weight = 700)
+        val small = HighlightIndex(listOf(LiteralHighlight("dragon", false, true, style, null)))
+        assertSame(annotated, annotated.highlight(small).text)
+        // The probe-indexed path (above the direct-scan threshold) must skip the copy too.
+        val large = HighlightIndex(List(32) { LiteralHighlight("word$it", false, true, style, null) })
+        val largeResult = annotated.highlight(large)
+        assertSame(annotated, largeResult.text)
+        assertTrue(largeResult.entireLineStyles.isEmpty())
+
+        val matching = HighlightIndex(listOf(LiteralHighlight("quiet", false, true, style, null)))
+        val matched = annotated.highlight(matching)
+        assertTrue(matched.text !== annotated)
+        assertEquals(listOf(2 to 7), matched.text.spanStyles.map { it.start to it.end })
+    }
+
+    // A regex that doesn't match must not force a builder copy either, and a matching one still styles.
+    @Test
+    fun regexHighlightBuildsOnlyWhenItMatches() {
+        val annotated = AnnotatedString("a quiet room")
+        val style = StyleLayer(weight = 700)
+        val miss = HighlightIndex(listOf(RegexHighlight(Regex("dragon\\d+"), mapOf(0 to style), null)))
+        assertSame(annotated, annotated.highlight(miss).text)
+        val hit = HighlightIndex(listOf(RegexHighlight(Regex("quiet"), mapOf(0 to style), null)))
+        val matched = annotated.highlight(hit)
+        assertTrue(matched.text !== annotated)
+        assertEquals(listOf(2 to 7), matched.text.spanStyles.map { it.start to it.end })
+    }
+
+    @Test
+    fun emptyHighlightIndexReturnsTheSourceString() {
+        val annotated = AnnotatedString("a quiet room")
+        val result = annotated.highlight(HighlightIndex(emptyList()))
+        assertSame(annotated, result.text)
+        assertTrue(result.entireLineStyles.isEmpty())
+    }
+
+    // The plain single-leaf case is the common game line: converting it must not copy its text
+    // through a builder, so the AnnotatedString keeps the exact source String instance.
+    @Test
+    fun plainLineConversionKeepsTheSourceString() {
+        val source = StringBuilder("a quiet ").append("room").toString()
+        val annotated = StyledString(source).toAnnotatedString(emptyMap(), emptyMap(), {})
+        assertSame(source, annotated.text)
+        assertTrue(annotated.spanStyles.isEmpty())
+    }
+
+    // End-to-end: a plain line with non-matching highlights renders to the source string itself with
+    // no stylistic wrapper copy.
+    @Test
+    fun plainLineWithNonMatchingHighlightsRendersWithoutCopying() {
+        val source = StringBuilder("a quiet ").append("room").toString()
+        val highlights = HighlightIndex(listOf(LiteralHighlight("dragon", false, true, StyleLayer(weight = 700), null)))
+        var seen: AnnotatedString? = null
+        val line =
+            StyledString(source).renderLine(
+                highlightIndex = highlights,
+                applyStyling = true,
+                onHighlighted = { seen = it },
+            )
+        assertSame(seen, line.text)
+        assertSame(source, line.text?.text)
     }
 
     @Test

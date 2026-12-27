@@ -31,10 +31,20 @@ fun StyledString.toAnnotatedString(
     styleMap: Map<String, StyleLayer>,
     actionHandler: (WarlockAction) -> Unit,
     monoFont: FontConfig? = null,
-): AnnotatedString =
-    buildAnnotatedString {
+): AnnotatedString {
+    // The common case: one plain substring with no styles, links, or monospace flag. Build the
+    // AnnotatedString straight from its text instead of round-tripping through a Builder's
+    // StringBuilder, which would copy the string on every line render.
+    if (substrings.size == 1) {
+        val only = substrings[0]
+        if (only is StyledStringSubstring && only.styles.isEmpty() && !only.monospace) {
+            return AnnotatedString(only.text)
+        }
+    }
+    return buildAnnotatedString {
         appendStyledString(this@toAnnotatedString, variables, styleMap, actionHandler, monoFont)
     }
+}
 
 /**
  * Converts a resolved style to a [SpanStyle]. A span only carries the font sub-attributes the resolved
@@ -83,6 +93,8 @@ private fun AnnotatedString.Builder.appendStyledString(
     }
 }
 
+private val MonospaceLayer = StyleLayer(monospace = true)
+
 private fun AnnotatedString.Builder.appendStyledStringLeaf(
     leaf: StyledStringLeaf,
     variables: Map<String, StyledString>,
@@ -92,12 +104,13 @@ private fun AnnotatedString.Builder.appendStyledStringLeaf(
 ) {
     // Resolve the leaf's named styles (most-specific first, matching the old earliest-wins flatten) plus
     // the leaf-level monospace flag. An empty stack means the leaf has no style and gets no span, exactly
-    // as before.
-    val layers =
-        leaf.styles.map { it.toStyleLayer(styleMap) } +
-            if (leaf.monospace) listOf(StyleLayer(monospace = true)) else emptyList()
-    val stylePushed = layers.isNotEmpty()
-    if (stylePushed) {
+    // as before. Plain leaves (the common case) skip the layer list entirely instead of allocating empty
+    // lists for the map and concatenation.
+    val styled = leaf.styles.isNotEmpty() || leaf.monospace
+    if (styled) {
+        val layers = ArrayList<StyleLayer>(leaf.styles.size + if (leaf.monospace) 1 else 0)
+        for (style in leaf.styles) layers.add(style.toStyleLayer(styleMap))
+        if (leaf.monospace) layers.add(MonospaceLayer)
         pushStyle(resolve(layers).toSpanStyle(monoFont))
     }
 
@@ -132,7 +145,7 @@ private fun AnnotatedString.Builder.appendStyledStringLeaf(
             }
         }
     }
-    if (stylePushed) {
+    if (styled) {
         pop()
     }
     repeat(linksPushed) { pop() }

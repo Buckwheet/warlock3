@@ -959,7 +959,7 @@ internal fun StyledString.renderStreamLineContent(
     markLinks: Boolean,
     applyStyling: Boolean,
     onHighlighted: ((AnnotatedString) -> Unit)? = null,
-    now: () -> Duration = monotonicClock(),
+    now: () -> Duration = monotonicNow,
 ): StreamLineContent {
     val source = this
 
@@ -1067,10 +1067,12 @@ internal fun StyledString.renderStreamLineContent(
     return rendered.content
 }
 
-private fun monotonicClock(): () -> Duration {
-    val origin = TimeSource.Monotonic.markNow()
-    return { origin.elapsedNow() }
-}
+// Shared clock for per-line timing: one origin mark and closure for the whole process instead of a
+// new mark and lambda on every line render.
+private val monotonicNow: () -> Duration =
+    TimeSource.Monotonic.markNow().let { origin ->
+        { origin.elapsedNow() }
+    }
 
 // Warn about a reproducibly slow line with a per-stage timing breakdown and the inputs that drive the
 // cost. [first] is the (possibly inflated) first pass; [steady] is the re-run whose per-stage numbers
