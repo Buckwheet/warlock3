@@ -1,21 +1,11 @@
 package warlockfe.warlock3.scripting.wsl
 
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.withTimeout
-import kotlinx.io.files.SystemFileSystem
-import warlockfe.warlock3.core.prefs.repositories.VariableRepository
-import warlockfe.warlock3.core.util.SharedDispatchers
 import warlockfe.warlock3.scripting.deleteTestTempPaths
-import kotlin.coroutines.ContinuationInterceptor
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertSame
-import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Duration.Companion.seconds
 
 /**
  * End-to-end coverage of whole scripts: each test parses a small example script, runs it through
@@ -177,42 +167,4 @@ class WslScriptTest {
             )
             assertEquals(listOf("result is 21"), client.printed.map { it.toText() })
         }
-
-    @Test
-    fun scriptInstancesShareTheBoundedScriptDispatcher() =
-        runTest {
-            val context = buildTestContext(backgroundScope)
-            assertSame(SharedDispatchers.scripts, context.scriptInstance.scope.coroutineContext[ContinuationInterceptor])
-        }
-
-    @Test
-    fun repeatedWslSuspensionsLeaveTheLuaWorkersUntouched() {
-        val issuedBefore = SharedDispatchers.scriptSlotsIssued
-        val client = FakeWarlockClient()
-        val script =
-            buildString {
-                repeat(24) { appendLine("delay 0.001") }
-                appendLine("echo done")
-            }
-        val instance =
-            WslScriptInstance(
-                id = 1L,
-                name = "delays",
-                file = null,
-                variableRepository = VariableRepository(newTestConfigStore()),
-                highlightRepository = FakeHighlightRepository(),
-                nameRepository = FakeNameRepository(),
-                scriptManager = FakeScriptManager(),
-                soundPlayer = FakeSoundPlayer(),
-                fileSystem = SystemFileSystem,
-                content = script,
-            )
-        runBlocking {
-            instance.start(client, "", onStop = {}, commandHandler = { client.sendCommand(it) })
-            withTimeout(10.seconds) {
-                while (client.printed.none { it.toText() == "done" }) delay(10.milliseconds)
-            }
-        }
-        assertEquals(issuedBefore, SharedDispatchers.scriptSlotsIssued, "WSL dispatches assigned a Lua worker slot")
-    }
 }

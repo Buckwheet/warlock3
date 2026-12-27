@@ -34,7 +34,6 @@ import warlockfe.warlock3.scripting.wsl.FakeScriptManager
 import warlockfe.warlock3.scripting.wsl.FakeSoundPlayer
 import warlockfe.warlock3.scripting.wsl.FakeWarlockClient
 import warlockfe.warlock3.scripting.wsl.newTestConfigStore
-import kotlin.coroutines.ContinuationInterceptor
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -42,7 +41,6 @@ import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
-import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -81,10 +79,7 @@ class LuaScriptInstanceTest {
         )
 
     /** An instance run from the string itself, as an action button's script or the MUD's is. */
-    private fun createInlineInstance(
-        script: String,
-        dispatcher: CoroutineDispatcher = SharedDispatchers.scriptThread(),
-    ): LuaScriptInstance =
+    private fun createInlineInstance(script: String): LuaScriptInstance =
         LuaScriptInstance(
             id = 1L,
             name = "inline",
@@ -94,7 +89,6 @@ class LuaScriptInstanceTest {
             soundPlayer = FakeSoundPlayer(),
             scriptManager = FakeScriptManager(),
             fileSystem = SystemFileSystem,
-            dispatcher = dispatcher,
         )
 
     /** Emits [event] every 50ms until [done] holds, since the script subscribes asynchronously. */
@@ -453,40 +447,30 @@ class LuaScriptInstanceTest {
     }
 
     @Test
-    fun idleHandlersReleaseTheirScriptSlot() {
-        val engine = LuaEngine(VariableRepository(newTestConfigStore()), FakeSoundPlayer(), SystemFileSystem)
-        val manager = FakeScriptManager()
-        val clients = List(SharedDispatchers.SCRIPT_PARALLELISM + 1) { FakeWarlockClient() }
-        val script = """onLine(function(line) echo("heard " .. line) end); echo("ready")"""
-        val instances =
-            clients.indices.map { index ->
-                val text = if (index == clients.lastIndex) """echo("late")""" else script
-                engine.createStringInstance(index.toLong(), "s-$index", text, manager) as LuaScriptInstance
-            }
-        val slots = instances.map { it.scope.coroutineContext[ContinuationInterceptor] as CoroutineDispatcher }
-        assertEquals(SharedDispatchers.SCRIPT_PARALLELISM, slots.toSet().size, "instances escaped the bounded slots")
-        assertSame(slots.first(), slots.last(), "the extra instance did not reuse a slot")
-        val handlers = instances.dropLast(1)
+    fun aNullReturningBindingRunsOnce() {
+        val instance = createInlineInstance("")
+        var runs = 0
+        val result: String? = instance.blocking { (runs++).let { null } }
+        assertNull(result)
+        assertEquals(1, runs)
+    }
+
+    @Test
+    fun sequentialScriptSessionsReuseWorkers() {
+        val createdBefore = SharedDispatchers.scriptSlotsIssued
         runBlocking {
-            handlers.forEachIndexed { index, instance ->
-                instance.start(clients[index], "", onStop = {}, commandHandler = { SendCommandType.COMMAND })
+            repeat(SharedDispatchers.SCRIPT_PARALLELISM + 4) {
+                val client = FakeWarlockClient()
+                val instance = createInlineInstance("""echo("ran")""")
+                instance.start(client, "", onStop = {}, commandHandler = { SendCommandType.COMMAND })
+                instance.awaitStopped(10.seconds)
+                assertContains(client.printedText(), "ran")
             }
-            withTimeout(30.seconds) { while (!clients.dropLast(1).all { "ready" in it.printedText() }) delay(20.milliseconds) }
-            // Every script slot holds an idle handler; the script sharing a slot still runs.
-            instances.last().start(clients.last(), "", onStop = {}, commandHandler = { SendCommandType.COMMAND })
-            instances.last().awaitStopped(10.seconds)
-            assertContains(clients.last().printedText(), "late")
-            handlers.forEach { assertEquals(ScriptStatus.Running, it.status) }
-            // Events still reach each interpreter on its own thread.
-            withTimeout(10.seconds) {
-                while (!clients.dropLast(1).all { "heard ping" in it.printedText() }) {
-                    clients.dropLast(1).forEach { it.emit(ClientTextEvent("ping", "main")) }
-                    delay(20.milliseconds)
-                }
-            }
-            handlers.forEach { it.stop() }
         }
-        clients.forEach { assertFalse(it.printedText().any { text -> text.contains("Script error") }, it.printedText().toString()) }
+        assertTrue(
+            SharedDispatchers.scriptSlotsIssued <= createdBefore + 1,
+            "sequential script sessions created ${SharedDispatchers.scriptSlotsIssued - createdBefore} workers",
+        )
     }
 
     @Test
@@ -847,38 +831,36 @@ class LuaScriptInstanceTest {
     }
 
     @Test
-    fun aScriptWaitingForAPromptReleasesItsSharedWorker() {
-        val slot = SharedDispatchers.scriptThread()
-        val waitingClient = FakeWarlockClient()
-        val otherClient = FakeWarlockClient()
-        val waiting =
-            createInlineInstance(
-                """
-                echo("waiting")
-                waitForPrompt()
-                waitForNav()
-                echo("resumed")
-                """.trimIndent(),
-                dispatcher = slot,
-            )
-        val other = createInlineInstance("""echo("done")""", dispatcher = slot)
+    fun scriptWaitsResumeAndStopIndependently() {
+        val parkedClient = FakeWarlockClient()
+        val resumingClient = FakeWarlockClient()
+        val stoppingClient = FakeWarlockClient()
+        val parked = createInlineInstance("""waitForNav(); echo("parked done")""")
+        val resuming = createInlineInstance("""waitForPrompt(); echo("resumed")""")
+        val stopping = createInlineInstance("""waitForPrompt(); echo("never")""")
         runBlocking {
-            waiting.start(waitingClient, "", onStop = {}, commandHandler = { waitingClient.sendCommand(it) })
-            // The prompt wait has subscribed, so the first script is parked in the host function.
-            withTimeout(10.seconds) { waitingClient.eventFlow.subscriptionCount.first { it == 1 } }
-            assertContains(waitingClient.printedText(), "waiting")
-            // A second script on the same slot runs to completion while the first is still parked.
-            other.start(otherClient, "", onStop = {}, commandHandler = { otherClient.sendCommand(it) })
-            other.awaitStopped(10.seconds)
-            assertContains(otherClient.printedText(), "done")
-            assertEquals(ScriptStatus.Running, waiting.status)
-            waitingClient.emit(ClientPromptEvent)
-            // Resume the script's second wait, a navigation event, the same way it parked.
-            waitingClient.emitUntil(ClientNavEvent) { waiting.status == ScriptStatus.Stopped }
+            listOf(parked to parkedClient, resuming to resumingClient, stopping to stoppingClient).forEach { (script, client) ->
+                script.start(client, "", onStop = {}, commandHandler = { client.sendCommand(it) })
+            }
+            withTimeout(10.seconds) {
+                while (listOf(parkedClient, resumingClient, stoppingClient).any { it.eventFlow.subscriptionCount.value < 1 }) {
+                    delay(20.milliseconds)
+                }
+            }
+            resumingClient.emit(ClientPromptEvent)
+            resuming.awaitStopped(10.seconds)
+            assertContains(resumingClient.printedText(), "resumed")
+            assertEquals(ScriptStatus.Running, parked.status)
+            stopping.stop()
+            withTimeout(10.seconds) { stoppingClient.eventFlow.subscriptionCount.first { it == 0 } }
+            assertEquals(ScriptStatus.Running, parked.status)
+            parkedClient.emit(ClientNavEvent)
+            parked.awaitStopped(10.seconds)
+            assertContains(parkedClient.printedText(), "parked done")
         }
-        assertContains(waitingClient.printedText(), "resumed")
-        assertFalse(waitingClient.printedText().any { it.contains("Script error") }, waitingClient.printedText().toString())
-        assertFalse(otherClient.printedText().any { it.contains("Script error") }, otherClient.printedText().toString())
+        listOf(parkedClient, resumingClient, stoppingClient).forEach {
+            assertFalse(it.printedText().any { text -> "never" in text || "Script error" in text }, it.printedText().toString())
+        }
     }
 
     @Test

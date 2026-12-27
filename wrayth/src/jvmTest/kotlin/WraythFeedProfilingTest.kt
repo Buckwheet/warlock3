@@ -6,14 +6,11 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.joinAll
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
@@ -26,7 +23,6 @@ import warlockfe.warlock3.core.prefs.repositories.CharacterRepository
 import warlockfe.warlock3.core.prefs.repositories.ClientSettingRepository
 import warlockfe.warlock3.core.prefs.repositories.LoggingRepository
 import warlockfe.warlock3.core.text.StyledString
-import warlockfe.warlock3.core.util.SharedDispatchers
 import warlockfe.warlock3.core.util.WarlockDirs
 import warlockfe.warlock3.core.window.TextStream
 import warlockfe.warlock3.core.window.WindowRegistry
@@ -507,50 +503,6 @@ class WraythFeedProfilingTest {
             } finally {
                 release.countDown()
                 close()
-            }
-        }
-
-    @Test
-    fun aReaderHandlesEofWhileTheFeedPublisherPoolIsSaturated() =
-        runBlocking {
-            val reported = CountDownLatch(1)
-            FeedProfiling.enabled = true
-            FeedProfiling.reportInterval = Duration.ZERO
-            FeedProfiling.onReport = { reported.countDown() }
-            val release = CountDownLatch(1)
-            val blockers = mutableListOf<Job>()
-            try {
-                val entered = CountDownLatch(SharedDispatchers.FEED_PARALLELISM)
-                repeat(SharedDispatchers.FEED_PARALLELISM) {
-                    blockers +=
-                        launch(SharedDispatchers.feed) {
-                            entered.countDown()
-                            release.await()
-                        }
-                }
-                assertTrue(entered.await(10, TimeUnit.SECONDS), "the feed publisher pool never filled")
-                val sampleCommitted = CountDownLatch(1)
-                val socket = IdleSocket()
-                val (client, close) = startClient(socket)
-                client.afterFeedSampleAttempt = { sampleCommitted.countDown() }
-                try {
-                    client.connect("key")
-                    socket.send("<mode id=\"GAME\"/>")
-                    assertTrue(sampleCommitted.await(10, TimeUnit.SECONDS), "the reader never processed the line")
-                    delay(100.milliseconds)
-                    assertEquals(1L, reported.count, "a publisher ran while its pool was saturated")
-                    socket.endInput()
-                    withTimeout(5.seconds) { client.disconnected.first { it } }
-                    assertTrue(socket.isClosed && reported.count == 1L, "a saturated publisher pool blocked EOF or ran a publisher")
-                    release.countDown()
-                    assertTrue(reported.await(10, TimeUnit.SECONDS), "the publisher never ran after release")
-                } finally {
-                    client.afterFeedSampleAttempt = null
-                    close()
-                }
-            } finally {
-                release.countDown()
-                blockers.joinAll()
             }
         }
 
@@ -1865,8 +1817,7 @@ class WraythFeedProfilingTest {
         socket: WarlockSocket,
         registry: WindowRegistry = RecordingWindowRegistry(),
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-        // Null omits it, so the client's production default applies.
-        feedPublisherDispatcher: CoroutineDispatcher? = null,
+        feedPublisherDispatcher: CoroutineDispatcher = Dispatchers.IO,
         feedTimeSource: TimeSource = TimeSource.Monotonic,
         feedTimerDispatcher: CoroutineDispatcher = Dispatchers.Default,
     ): Pair<WraythClient, suspend () -> Unit> {

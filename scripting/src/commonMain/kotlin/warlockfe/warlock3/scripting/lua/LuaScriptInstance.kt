@@ -7,6 +7,7 @@ import com.seanproctor.lua.LuaValue
 import com.seanproctor.lua.StdLib
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,7 +26,6 @@ import warlockfe.warlock3.core.script.ScriptManager
 import warlockfe.warlock3.core.script.ScriptStatus
 import warlockfe.warlock3.core.text.StyledString
 import warlockfe.warlock3.core.text.WarlockStyle
-import warlockfe.warlock3.core.util.ScriptSlot
 import warlockfe.warlock3.core.util.SharedDispatchers
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.util.parseArguments
@@ -47,7 +47,9 @@ class LuaScriptInstance(
     private val soundPlayer: SoundPlayer,
     private val scriptManager: ScriptManager,
     private val fileSystem: FileSystem,
-    dispatcher: CoroutineDispatcher = SharedDispatchers.scriptThread(),
+    // Where the script runs and waits; null leases a dedicated worker thread, returned when the
+    // script ends. Only a test has reason to pass another.
+    dispatcher: CoroutineDispatcher? = null,
     auxDispatcher: CoroutineDispatcher = SharedDispatchers.compute,
 ) : ScriptInstance {
     internal val statusFlow = MutableStateFlow(ScriptStatus.NotStarted)
@@ -56,8 +58,9 @@ class LuaScriptInstance(
         get() = statusFlow.value
 
     internal val job = Job()
-    private val slot: ScriptSlot? = dispatcher as? ScriptSlot
-    internal val scope = CoroutineScope(job + dispatcher)
+    private val ownedWorker: ExecutorCoroutineDispatcher? =
+        if (dispatcher == null) SharedDispatchers.scriptThread() else null
+    internal val scope = CoroutineScope(job + (dispatcher ?: ownedWorker!!))
     internal val auxScope = CoroutineScope(job + auxDispatcher)
 
     override fun start(
@@ -101,9 +104,12 @@ class LuaScriptInstance(
                     client.print(StyledString("Script error: ${e.message}", style = WarlockStyle.Error))
                 }
             } finally {
+                scope.cancel()
+                // Give the worker to the next script before reporting Stopped, so a replacement
+                // can reuse it as soon as observers see this one finished.
+                ownedWorker?.let { SharedDispatchers.releaseScriptThread(it) }
                 setStatus(ScriptStatus.Stopped)
                 onStop()
-                scope.cancel()
             }
         }
     }
@@ -128,11 +134,10 @@ class LuaScriptInstance(
     }
 
     /**
-     * Runs a binding's suspend block to completion. On a Lua slot it pumps the slot while the
-     * block waits, so another script sharing the worker can run; off a slot (a test dispatcher)
-     * it falls back to plain [runBlocking].
+     * Runs a binding's suspend block to completion on the script's own thread. Stopping the script
+     * cancels [job], which aborts the block and unwinds the script as a Lua error.
      */
-    internal fun <T> blocking(block: suspend CoroutineScope.() -> T): T = slot?.block(job, block) ?: runBlocking(job) { block() }
+    internal fun <T> blocking(block: suspend CoroutineScope.() -> T): T = runBlocking(job) { block() }
 
     /**
      * Called from the bindings on the script's thread: blocks while the script is suspended and
