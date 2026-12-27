@@ -11,6 +11,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
@@ -23,6 +25,7 @@ import warlockfe.warlock3.core.prefs.repositories.CharacterRepository
 import warlockfe.warlock3.core.prefs.repositories.ClientSettingRepository
 import warlockfe.warlock3.core.prefs.repositories.LoggingRepository
 import warlockfe.warlock3.core.text.StyledString
+import warlockfe.warlock3.core.util.SharedDispatchers
 import warlockfe.warlock3.core.util.WarlockDirs
 import warlockfe.warlock3.core.window.TextStream
 import warlockfe.warlock3.core.window.WindowRegistry
@@ -502,6 +505,52 @@ class WraythFeedProfilingTest {
                 assertEquals(1L, release.count, "the socket closed only after the report returned")
             } finally {
                 release.countDown()
+                close()
+            }
+        }
+
+    @Test
+    fun aReaderHandlesEofWhileTheFeedPublisherPoolIsSaturated() =
+        runBlocking {
+            val reports = Collections.synchronizedList(mutableListOf<FeedProfileSnapshot>())
+            FeedProfiling.enabled = true
+            FeedProfiling.reportInterval = Duration.ZERO
+            FeedProfiling.onReport = { reports += it }
+            val entered = CountDownLatch(SharedDispatchers.FEED_PARALLELISM)
+            val release = CountDownLatch(1)
+            val blockers =
+                (1..SharedDispatchers.FEED_PARALLELISM).map {
+                    launch(SharedDispatchers.feed) {
+                        entered.countDown()
+                        release.await()
+                    }
+                }
+            assertTrue(entered.await(10, TimeUnit.SECONDS), "the feed publisher pool never filled")
+            val sampleCommitted = CountDownLatch(1)
+            val socket = IdleSocket()
+            val (client, close) =
+                startClient(
+                    socket,
+                    ioDispatcher = SharedDispatchers.io,
+                    feedPublisherDispatcher = SharedDispatchers.feed,
+                )
+            client.afterFeedSampleAttempt = { sampleCommitted.countDown() }
+            try {
+                client.connect("key")
+                socket.send("<mode id=\"GAME\"/>")
+                assertTrue(sampleCommitted.await(10, TimeUnit.SECONDS), "the reader never processed the line")
+                socket.endInput()
+                withTimeout(5.seconds) { while (!socket.isClosed) delay(10.milliseconds) }
+                withTimeout(5.seconds) { client.disconnected.first { it } }
+                assertTrue(socket.isClosed, "a saturated publisher pool held the socket open")
+                assertTrue(client.disconnected.value, "a saturated publisher pool left the close unpublished")
+                assertTrue(reports.isEmpty(), "a publisher ran while its pool was saturated")
+                release.countDown()
+                withTimeout(10.seconds) { while (reports.isEmpty()) delay(10.milliseconds) }
+            } finally {
+                client.afterFeedSampleAttempt = null
+                release.countDown()
+                blockers.joinAll()
                 close()
             }
         }

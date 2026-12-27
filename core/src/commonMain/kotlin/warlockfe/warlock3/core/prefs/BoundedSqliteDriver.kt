@@ -17,12 +17,22 @@ class BoundedSqliteDriver(
         require(pageCacheKiB > 0) { "pageCacheKiB must be positive" }
     }
 
-    override fun open(fileName: String): SQLiteConnection =
-        delegate.open(fileName).also { connection ->
+    override fun open(fileName: String): SQLiteConnection {
+        val connection = delegate.open(fileName)
+        try {
             connection.execSQL("PRAGMA cache_size = -$pageCacheKiB")
             connection.execSQL("PRAGMA mmap_size = 0")
             connection.execSQL("PRAGMA temp_store = FILE")
+            return connection
+        } catch (e: Throwable) {
+            try {
+                connection.close()
+            } catch (closeFailure: Throwable) {
+                if (closeFailure !== e) e.addSuppressed(closeFailure)
+            }
+            throw e
         }
+    }
 
     companion object {
         /** 2 MiB page cache per connection. */

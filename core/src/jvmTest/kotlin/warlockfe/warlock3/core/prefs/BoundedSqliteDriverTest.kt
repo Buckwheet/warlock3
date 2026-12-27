@@ -1,6 +1,8 @@
 package warlockfe.warlock3.core.prefs
 
 import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteDriver
+import androidx.sqlite.SQLiteStatement
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
 import java.io.File
@@ -9,6 +11,8 @@ import kotlin.io.path.ExperimentalPathApi
 import kotlin.io.path.deleteRecursively
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class BoundedSqliteDriverTest {
@@ -34,6 +38,37 @@ class BoundedSqliteDriverTest {
             }
         } finally {
             dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a connection is closed when a pragma fails`() {
+        val failure = IllegalStateException("pragma failed")
+        var real: SQLiteConnection? = null
+        var closed = false
+        val driver =
+            object : SQLiteDriver {
+                override fun open(fileName: String): SQLiteConnection {
+                    val connection = BundledSQLiteDriver().open(fileName).also { real = it }
+                    return object : SQLiteConnection by connection {
+                        override fun prepare(sql: String): SQLiteStatement {
+                            if (sql == "PRAGMA mmap_size = 0") throw failure
+                            return connection.prepare(sql)
+                        }
+
+                        override fun close() {
+                            closed = true
+                            connection.close()
+                        }
+                    }
+                }
+            }
+        try {
+            val thrown = assertFailsWith<IllegalStateException> { BoundedSqliteDriver(driver).open(":memory:") }
+            assertSame(failure, thrown, "the pragma failure was replaced")
+            assertTrue(closed, "the native connection leaked after a failed pragma")
+        } finally {
+            if (!closed) real?.close()
         }
     }
 

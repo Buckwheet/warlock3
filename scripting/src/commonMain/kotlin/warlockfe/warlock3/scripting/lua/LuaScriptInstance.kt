@@ -7,6 +7,7 @@ import com.seanproctor.lua.LuaValue
 import com.seanproctor.lua.StdLib
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -47,13 +48,24 @@ class LuaScriptInstance(
     private val fileSystem: FileSystem,
     // Where the script runs and waits; only a test has reason to choose another.
     dispatcher: CoroutineDispatcher = SharedDispatchers.scripts,
+    // Where handler collectors and fire-and-forget binding work run, off [dispatcher]'s slots.
+    auxDispatcher: CoroutineDispatcher = SharedDispatchers.compute,
 ) : ScriptInstance {
     internal val statusFlow = MutableStateFlow(ScriptStatus.NotStarted)
 
     override val status: ScriptStatus
         get() = statusFlow.value
 
-    internal val scope = CoroutineScope(dispatcher)
+    private val job = Job()
+
+    internal val scope = CoroutineScope(job + dispatcher)
+
+    // A script waiting for its handlers holds an interpreter slot, so the collectors that feed it
+    // and the work its bindings launch must not need one of their own.
+    internal val auxScope = CoroutineScope(job + auxDispatcher)
+
+    // Binding waits keep the script's cancellation; runBlocking supplies the event loop itself.
+    internal val blockingContext: Job = job
 
     override fun start(
         client: WarlockClient,

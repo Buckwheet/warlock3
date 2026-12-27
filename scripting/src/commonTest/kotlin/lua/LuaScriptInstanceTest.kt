@@ -25,6 +25,7 @@ import warlockfe.warlock3.core.prefs.repositories.VariableRepository
 import warlockfe.warlock3.core.script.ScriptStatus
 import warlockfe.warlock3.core.text.StyledString
 import warlockfe.warlock3.core.text.WarlockColor
+import warlockfe.warlock3.core.util.SharedDispatchers
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.scripting.deleteTestTempPaths
 import warlockfe.warlock3.scripting.testTempPath
@@ -442,6 +443,51 @@ class LuaScriptInstanceTest {
             instance.awaitStopped()
         }
         assertEquals(listOf(1, 1), subscribers)
+    }
+
+    @Test
+    fun handlersAreServedWhileEveryScriptSlotIsBusy() {
+        val script =
+            """
+            echo("ready")
+            onLine(function(line)
+                echo("heard " .. line)
+                exit()
+            end)
+            """.trimIndent()
+        // More scripts than interpreter slots: while they wait on handlers every slot is held,
+        // so a collector sharing those slots could never connect them to their events.
+        val clients = List(SharedDispatchers.SCRIPT_PARALLELISM + 4) { FakeWarlockClient() }
+        val instances =
+            clients.mapIndexed { index, _ ->
+                LuaScriptInstance(
+                    id = index.toLong(),
+                    name = "busy-$index",
+                    file = null,
+                    content = script,
+                    variableRepository = VariableRepository(newTestConfigStore()),
+                    soundPlayer = FakeSoundPlayer(),
+                    scriptManager = FakeScriptManager(),
+                    fileSystem = SystemFileSystem,
+                )
+            }
+        runBlocking {
+            instances.forEachIndexed { index, instance ->
+                instance.start(clients[index], "", onStop = {}, commandHandler = { clients[index].sendCommand(it) })
+            }
+            withTimeout(30.seconds) {
+                while (!clients.all { "heard ping" in it.printedText() }) {
+                    clients.forEach { it.emit(ClientTextEvent("ping", "main")) }
+                    delay(20.milliseconds)
+                }
+            }
+            instances.forEach { it.awaitStopped(10.seconds) }
+        }
+        clients.forEach { client ->
+            assertContains(client.printedText(), "ready")
+            assertContains(client.printedText(), "heard ping")
+            assertFalse(client.printedText().any { it.contains("Script error") }, client.printedText().toString())
+        }
     }
 
     @Test

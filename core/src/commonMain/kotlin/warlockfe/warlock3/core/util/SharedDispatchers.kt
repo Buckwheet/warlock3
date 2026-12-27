@@ -16,6 +16,7 @@ object SharedDispatchers {
     const val IO_PARALLELISM: Int = 24
     const val SCRIPT_PARALLELISM: Int = 16
     const val COMPUTE_PARALLELISM: Int = 8
+    const val FEED_PARALLELISM: Int = 4
 
     /** App-wide IO work (network, logging, file work). */
     val io: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(IO_PARALLELISM)
@@ -25,4 +26,7 @@ object SharedDispatchers {
 
     /** Off-UI coroutine work (flow collectors, cleanup, timers). */
     val compute: CoroutineDispatcher = Dispatchers.Default.limitedParallelism(COMPUTE_PARALLELISM)
+
+    /** Telemetry feed publishers, kept apart from [io] so blocked sinks cannot starve socket readers. */
+    val feed: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(FEED_PARALLELISM)
 }

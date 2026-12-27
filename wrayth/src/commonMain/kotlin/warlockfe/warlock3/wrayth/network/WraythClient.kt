@@ -184,7 +184,7 @@ class WraythClient(
     private val streamLineFeed: StreamLineFeed = StreamLineFeed(),
     // Telemetry sinks can block, so each publisher gets its own I/O slot instead of the read loop's.
     // A test seam, to park a publisher on a chosen dispatcher.
-    private val feedPublisherDispatcher: CoroutineDispatcher = SharedDispatchers.io,
+    private val feedPublisherDispatcher: CoroutineDispatcher = SharedDispatchers.feed,
     // Test seams: drive the feed's window clock and idle timer without waiting out real time.
     private val feedTimeSource: TimeSource = TimeSource.Monotonic,
     private val feedTimerDispatcher: CoroutineDispatcher = SharedDispatchers.compute,
