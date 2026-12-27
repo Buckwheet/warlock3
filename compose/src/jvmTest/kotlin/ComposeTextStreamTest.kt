@@ -122,9 +122,9 @@ class ComposeTextStreamTest {
         // The merge() collector re-renders the buffer whenever a styling flow replays its current
         // value at subscription, so wait for every styling collector to subscribe (and drain those
         // replays) before a test measures cache state.
-        suspend fun awaitStylingCollectors() {
-            listOf(presetsFlow, monoFontFlow, highlightsFlow, alterationsFlow).forEach { flow ->
-                flow.subscriptionCount.first { it > 0 }
+        suspend fun awaitStylingCollectors(expectedSubscribers: Int = 1) {
+            listOf(presetsFlow, monoFontFlow, highlightsFlow, alterationsFlow, ignores).forEach { flow ->
+                flow.subscriptionCount.first { it >= expectedSubscribers }
             }
         }
 
@@ -1503,7 +1503,7 @@ class ComposeTextStreamTest {
                         f.workQueue,
                         f.scope,
                     )
-                f.awaitStylingCollectors()
+                f.awaitStylingCollectors(expectedSubscribers = 2)
                 f.drain()
                 val gate = f.blockConsumer()
                 val labels = Collections.synchronizedList(mutableListOf<String>())

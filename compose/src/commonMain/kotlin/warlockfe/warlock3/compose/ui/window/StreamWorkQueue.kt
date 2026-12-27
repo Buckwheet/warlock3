@@ -168,6 +168,7 @@ class StreamWorkQueue(
             val stopCause = cause ?: CancellationException("StreamWorkQueue stopped")
             slots.close(stopCause)
             available.close(stopCause)
+            queueLock.withLock { queue.clear() }
             while (pendingBarriers.isNotEmpty()) {
                 pendingBarriers.removeFirst().completeExceptionally(stopCause)
             }
