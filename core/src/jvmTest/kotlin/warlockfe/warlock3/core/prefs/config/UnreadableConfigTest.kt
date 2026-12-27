@@ -1,6 +1,7 @@
 package warlockfe.warlock3.core.prefs.config
 
 import kotlinx.coroutines.runBlocking
+import kotlinx.io.IOException
 import kotlinx.io.buffered
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
@@ -16,6 +17,9 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /**
  * A config file that is on disk but cannot be read must stop the launch, not be mistaken for one
@@ -202,6 +206,61 @@ class UnreadableConfigTest {
             assertEquals(broken, read(path))
             assertEquals(listOf("kobold"), store.current("global").highlights.map { it.pattern })
             assertEquals(setOf("highlights.toml", "variables.toml"), fs.list(path.parent!!).map { it.name }.toSet())
+        }
+
+    @Test
+    fun aFailedWriteLeavesTheUnreadableSectionInPlaceForALaterSave() =
+        runBlocking {
+            val path = highlightsFor("global")
+            val store = storeWithATypo(path)
+            val broken = read(path)
+            val blockedTmp = Path(path.parent!!, "highlights.toml.tmp")
+            fs.createDirectories(blockedTmp)
+
+            assertFalse(store.mutate("global") { it.copy(highlights = it.highlights + HighlightConfig(id = "2", pattern = "troll")) })
+            assertEquals(broken, read(path))
+            assertNull(fs.metadataOrNull(Path(path.parent!!, "highlights.toml.unreadable")))
+
+            // A later save on another section must still see highlights.toml on disk as unreadable
+            // rather than missing, so it keeps the in-memory highlights instead of clearing them.
+            assertTrue(store.mutate("global") { it.copy(variables = mapOf("target" to "kobold")) })
+            assertEquals(listOf("kobold", "troll"), store.current("global").highlights.map { it.pattern })
+
+            fs.delete(blockedTmp)
+            assertTrue(store.mutate("global") { it.copy(highlights = it.highlights + HighlightConfig(id = "3", pattern = "orc")) })
+
+            val saved = CharacterConfigStore(dir.toString(), fs).also { it.load() }
+            assertEquals(listOf("kobold", "troll", "orc"), saved.current("global").highlights.map { it.pattern })
+            assertContains(read(path), "# my kobolds")
+            assertEquals(broken, read(Path(path.parent!!, "highlights.toml.unreadable")))
+        }
+
+    @Test
+    fun aFailedInstallRestoresTheUnreadableSectionForALaterSave() =
+        runBlocking {
+            val path = highlightsFor("global")
+            val store = storeWithATypo(path)
+            val broken = read(path)
+            var failInstall = true
+            store.installFileForTest = { _, _ ->
+                if (failInstall) throw IOException("simulated install failure")
+            }
+
+            assertFalse(store.mutate("global") { it.copy(highlights = it.highlights + HighlightConfig(id = "2", pattern = "troll")) })
+            assertEquals(broken, read(path))
+            assertNull(fs.metadataOrNull(Path(path.parent!!, "highlights.toml.unreadable")))
+
+            assertTrue(store.mutate("global") { it.copy(variables = mapOf("target" to "kobold")) })
+            assertEquals(listOf("kobold", "troll"), store.current("global").highlights.map { it.pattern })
+
+            failInstall = false
+            store.installFileForTest = null
+            assertTrue(store.mutate("global") { it.copy(highlights = it.highlights + HighlightConfig(id = "3", pattern = "orc")) })
+
+            val saved = CharacterConfigStore(dir.toString(), fs).also { it.load() }
+            assertEquals(listOf("kobold", "troll", "orc"), saved.current("global").highlights.map { it.pattern })
+            assertContains(read(path), "# my kobolds")
+            assertEquals(broken, read(Path(path.parent!!, "highlights.toml.unreadable")))
         }
 
     @Test

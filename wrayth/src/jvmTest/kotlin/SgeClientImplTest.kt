@@ -12,6 +12,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -416,8 +418,7 @@ class SgeClientImplTest {
             }
         }
 
-    @Test
-    fun anInterruptedLaunchResponseIsRejected() =
+    private fun rejectsTruncatedLaunchResponse(terminate: ControlledReadChannel.() -> Unit) =
         runBlocking {
             val readChannel = ControlledReadChannel()
             withControlledClient(readChannel) { client, events ->
@@ -440,14 +441,20 @@ class SgeClientImplTest {
                 val prefix = READY_RESPONSE.substringBefore("\tCHARACTER=Example")
                 readChannel.deliver(prefix.toByteArray(Charsets.ISO_8859_1))
                 readChannel.awaitReaderWaiting()
-                readChannel.fail(IOException("connection reset"))
+                readChannel.terminate()
 
                 val event = withTimeout(TIMEOUT) { events.receive() }
                 assertIs<SgeEvent.SgeErrorEvent>(event)
                 assertEquals(SgeError.UNKNOWN_ERROR, event.errorCode)
-                assertNull(events.tryReceive().getOrNull(), "an interrupted response must not launch")
+                assertNull(events.tryReceive().getOrNull(), "a truncated response must not launch")
             }
         }
+
+    @Test
+    fun anInterruptedLaunchResponseIsRejected() = rejectsTruncatedLaunchResponse { fail(IOException("connection reset")) }
+
+    @Test
+    fun anOrderlyClosedLaunchResponseIsRejected() = rejectsTruncatedLaunchResponse { cancel(null) }
 
     @Test
     fun closesConnectionWhenTheChallengeEndsEarly() =
@@ -583,8 +590,10 @@ private suspend fun CoroutineScope.withControlledClient(
 @OptIn(InternalAPI::class)
 private class ControlledReadChannel : ByteReadChannel {
     private val buffer = Buffer()
+    private val lock = Any()
     private val fragments = Channel<ByteArray>(Channel.UNLIMITED)
-    private val waitingForMore = Channel<Unit>(Channel.UNLIMITED)
+    private var currentGeneration = 0L
+    private val parkedGeneration = MutableStateFlow(-1L)
     private var closed = false
     private var failure: Throwable? = null
 
@@ -597,16 +606,29 @@ private class ControlledReadChannel : ByteReadChannel {
             failure?.let { throw it }
             return true
         }
-        failure?.let { throw it }
-        if (closed) return false
-        val ready = fragments.tryReceive()
-        if (ready.isSuccess) {
-            val bytes = ready.getOrThrow()
-            buffer.write(bytes, 0, bytes.size)
-            return true
-        }
-        waitingForMore.send(Unit)
-        val next = fragments.receiveCatching()
+        val gen =
+            synchronized(lock) {
+                failure?.let { throw it }
+                if (closed) return false
+                val ready = fragments.tryReceive()
+                if (ready.isSuccess) {
+                    val bytes = ready.getOrThrow()
+                    buffer.write(bytes, 0, bytes.size)
+                    return true
+                }
+                if (ready.isClosed) {
+                    closed = true
+                    return false
+                }
+                currentGeneration
+            }
+        parkedGeneration.value = gen
+        val next =
+            try {
+                fragments.receiveCatching()
+            } finally {
+                parkedGeneration.value = -1L
+            }
         failure?.let { throw it }
         if (next.isClosed) {
             closed = true
@@ -618,22 +640,29 @@ private class ControlledReadChannel : ByteReadChannel {
     }
 
     override fun cancel(cause: Throwable?) {
-        closed = true
-        fragments.close()
-        waitingForMore.close()
+        synchronized(lock) {
+            closed = true
+            fragments.close()
+        }
     }
 
     fun deliver(bytes: ByteArray) {
-        check(fragments.trySend(bytes).isSuccess) { "Controlled read channel is closed" }
+        synchronized(lock) {
+            currentGeneration++
+            check(fragments.trySend(bytes).isSuccess) { "Controlled read channel is closed" }
+        }
     }
 
     fun fail(cause: Throwable) {
-        failure = cause
-        fragments.close()
+        synchronized(lock) {
+            failure = cause
+            fragments.close()
+        }
     }
 
     suspend fun awaitReaderWaiting() {
-        withTimeout(TIMEOUT) { waitingForMore.receive() }
+        val targetGen = synchronized(lock) { currentGeneration }
+        withTimeout(TIMEOUT) { parkedGeneration.first { it == targetGen } }
     }
 }
 

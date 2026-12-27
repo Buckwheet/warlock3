@@ -18,12 +18,14 @@ import kotlinx.io.buffered
 import kotlinx.io.files.FileSystem
 import kotlinx.io.files.Path
 import kotlinx.io.readString
+import kotlinx.io.writeString
 import warlockfe.warlock3.core.prefs.SettingsProblem
 import warlockfe.warlock3.core.prefs.SettingsUnreadableException
 import warlockfe.warlock3.core.prefs.describeForUser
 import warlockfe.warlock3.core.text.Background
 import warlockfe.warlock3.core.text.FontConfig
 import warlockfe.warlock3.core.text.StyleLayer
+import warlockfe.warlock3.core.util.bestEffort
 import kotlin.uuid.Uuid
 
 const val GLOBAL_CHARACTER_ID = "global"
@@ -57,6 +59,7 @@ class CharacterConfigStore(
 
     private val writeMutex = Mutex()
     private val state = MutableStateFlow<Map<String, CharacterConfig>>(emptyMap())
+    internal var installFileForTest: ((Path, Path) -> Unit)? = null
 
     // The last-parsed TOML document for each (character, section), used as the comment/formatting
     // template when we re-encode on save so hand-written comments survive the rewrite. Only touched
@@ -194,11 +197,9 @@ class CharacterConfigStore(
                 state.value = state.value + (characterId to updated)
                 for (section in Section.entries) {
                     if (section.get(base) == section.get(updated)) continue
-                    if (section in onDisk.unreadable && !setAside(Path(dir, section.fileName))) {
+                    if (!persistSection(characterId, dir, section, updated, setAsideOriginal = section in onDisk.unreadable)) {
                         persisted = false
-                        continue
                     }
-                    if (!persistSection(characterId, dir, section, updated)) persisted = false
                 }
             }
         }
@@ -379,19 +380,22 @@ class CharacterConfigStore(
 
     /**
      * Moves a section file we could not read out of the way of the one about to be saved in its
-     * place, so what the user wrote in it is still there to be fixed. Returns false if it could not
-     * be moved, in which case it must not be written over.
+     * place, so what the user wrote in it is still there to be fixed. Returns the backup path, or
+     * null if it could not be moved.
      */
-    private fun setAside(file: Path): Boolean =
+    private fun setAside(file: Path): Path? =
         runCatching {
-            val taken = fileSystem.entryNames(checkNotNull(file.parent), failOnUnreadable = true)
+            val parent = checkNotNull(file.parent)
+            val taken = fileSystem.entryNames(parent, failOnUnreadable = true)
             val name = "${file.name}.unreadable"
             val free = if (name !in taken) name else generateSequence(2) { it + 1 }.map { "$name$it" }.first { it !in taken }
-            fileSystem.atomicMove(file, Path(checkNotNull(file.parent), free))
-            Logger.w { "Kept the unreadable $file as $free" }
+            Path(parent, free).also { backup ->
+                fileSystem.atomicMove(file, backup)
+                Logger.w { "Kept the unreadable $file as $free" }
+            }
         }.onFailure {
             Logger.e(it) { "Failed to set aside the unreadable $file; not saving over it" }
-        }.isSuccess
+        }.getOrNull()
 
     /** Writes [config]'s section file; false when the write could not be completed. */
     private fun persistSection(
@@ -399,16 +403,21 @@ class CharacterConfigStore(
         dir: Path,
         section: Section,
         config: CharacterConfig,
+        setAsideOriginal: Boolean = false,
     ): Boolean {
         val target = Path(dir, section.fileName)
         if (isSectionEmpty(section, config)) {
-            // Nothing to store: drop the file (and its template) rather than leave an empty one behind.
-            val deleted =
-                runCatching {
-                    if (fileSystem.metadataOrNull(target) != null) fileSystem.delete(target)
-                }.onFailure { Logger.e(it) { "Failed to delete config file $target" } }.isSuccess
-            if (deleted) templates[characterId]?.remove(section)
-            return deleted
+            // Nothing to store: drop the file (or set it aside if unreadable) and its template.
+            val cleared =
+                if (setAsideOriginal) {
+                    setAside(target) != null
+                } else {
+                    runCatching {
+                        if (fileSystem.metadataOrNull(target) != null) fileSystem.delete(target)
+                    }.onFailure { Logger.e(it) { "Failed to delete config file $target" } }.isSuccess
+                }
+            if (cleared) templates[characterId]?.remove(section)
+            return cleared
         }
         return runCatching {
             ensureDir(dir)
@@ -417,7 +426,26 @@ class CharacterConfigStore(
             // reorders). Brand-new files have no template and just encode fresh.
             val template = templates[characterId]?.get(section)
             val text = section.encode(toml, config, template)
-            fileSystem.writeTextAtomically(target, text)
+            if (setAsideOriginal) {
+                // Stage the replacement before moving the original so a failed write leaves the
+                // original in place; restore it if installing the replacement fails.
+                val tmp = Path(dir, "${section.fileName}.tmp")
+                fileSystem.sink(tmp).buffered().use { it.writeString(text) }
+                val backup =
+                    setAside(target) ?: run {
+                        bestEffort("delete $tmp") { fileSystem.delete(tmp) }
+                        return false
+                    }
+                try {
+                    installFileForTest?.invoke(tmp, target) ?: fileSystem.atomicMove(tmp, target)
+                } catch (e: Throwable) {
+                    bestEffort("restore $target") { fileSystem.atomicMove(backup, target) }
+                    bestEffort("delete $tmp") { fileSystem.delete(tmp) }
+                    throw e
+                }
+            } else {
+                fileSystem.writeTextAtomically(target, text)
+            }
             // Refresh the template from what we just wrote so the next save builds on current comments.
             templates.getOrPut(characterId) { mutableMapOf() }[section] = toml.parseToTomlTable(text)
         }.onFailure {

@@ -299,7 +299,7 @@ class AppContainer private constructor(
         // The rest is best-effort: a migration or a macro seed that fails leaves the user's settings
         // as they were, so it is logged rather than fatal. A failed migration is tried again on the
         // next launch.
-        runCatchingCancellable {
+        val migration =
             ConfigMigration(
                 store = characterConfigStore,
                 clientConfigStore = clientConfigStore,
@@ -318,16 +318,19 @@ class AppContainer private constructor(
                 macroRepository = macroRepository,
                 fileSystem = fileSystem,
                 configDirectory = warlockDirs.configDir,
-            ).migrateIfNeeded()
-        }.onFailure {
-            Logger.e(it) { "Failed to migrate settings to config files" }
-        }
-        runCatchingCancellable {
-            // Seed default global macros on first run and merge in newly added defaults on upgrade,
-            // after migration so any migrated macros win.
-            macroRepository.seedAndMigrateDefaultMacros(clientSettings)
-        }.onFailure {
-            Logger.e(it) { "Failed to set up the default macros" }
+            )
+        val migrated =
+            runCatchingCancellable { migration.migrateIfNeeded() }
+                .onFailure { Logger.e(it) { "Failed to migrate settings to config files" } }
+                .isSuccess
+        if (migrated) {
+            runCatchingCancellable {
+                // Seed default global macros on first run and merge in newly added defaults on upgrade,
+                // after migration so any migrated macros win. Defer while migration is pending.
+                macroRepository.seedAndMigrateDefaultMacros(clientSettings)
+            }.onFailure {
+                Logger.e(it) { "Failed to set up the default macros" }
+            }
         }
         // Pick up external edits and writes from other app instances for the app's life.
         characterConfigStore.startWatching(externalScope)

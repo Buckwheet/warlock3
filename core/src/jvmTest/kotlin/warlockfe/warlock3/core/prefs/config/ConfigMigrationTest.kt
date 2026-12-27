@@ -330,7 +330,7 @@ class ConfigMigrationTest {
         }
 
     @Test
-    fun aRetryKeepsAUserEditAndASeededDefaultOverLegacyMacros() =
+    fun aRetryKeepsAUserEditOverLegacyMacros() =
         runBlocking {
             val (store, clientStore) = stores()
 
@@ -352,22 +352,15 @@ class ConfigMigrationTest {
                 )
             assertFailsWith<IllegalStateException> { migration(IllegalStateException("disk I/O error")).migrateIfNeeded() }
 
-            // What a failed launch left in the file: a seeded default and a binding the user edited.
             store.mutate(GLOBAL_CHARACTER_ID) {
-                it.copy(
-                    macros =
-                        mapOf(
-                            "ctrl R" to "{HistorySearch}",
-                            "ctrl K" to "my action",
-                        ),
-                )
+                it.copy(macros = mapOf("ctrl K" to "my action"))
             }
 
             migration().migrateIfNeeded()
 
             val macros = store.current(GLOBAL_CHARACTER_ID).macros
             assertEquals("my action", macros["ctrl K"], "the user edit must survive the retry")
-            assertEquals("{HistorySearch}", macros["ctrl R"], "the seeded default must survive the retry")
+            assertEquals("{HistoryPrev}", macros["ctrl R"], "customized legacy bindings must migrate")
             assertEquals("\\xjump\\r", macros["ctrl J"], "legacy bindings not already present still migrate")
         }
 

@@ -292,17 +292,18 @@ class SgeClientImpl(
      */
     private suspend fun readResponse(): String? {
         val response = StringBuilder()
-        do {
+        while (true) {
             val length = receiveChannel.readAvailable(buffer)
-            if (length <= 0) break
+            if (length <= 0) {
+                if (response.isEmpty()) return null
+                throw IOException("SGE connection closed with an incomplete response")
+            }
             response.append(buffer.decodeWindows1252(0, length))
-        } while (moreFollows())
-        return response.toString().ifEmpty { null }
+            // Only the wait is timed, not the read, so a timeout cannot drop data already taken.
+            val more = withTimeoutOrNull(RESPONSE_GAP) { receiveChannel.awaitContent() } ?: return response.toString()
+            if (!more) throw IOException("SGE connection closed with an incomplete response")
+        }
     }
-
-    private suspend fun moreFollows(): Boolean =
-        // Only the wait is timed, not the read, so a timeout cannot drop data already taken.
-        withTimeoutOrNull(RESPONSE_GAP) { receiveChannel.awaitContent() } ?: false
 
     private suspend fun send(string: String) {
         withContext(ioDispatcher) {
