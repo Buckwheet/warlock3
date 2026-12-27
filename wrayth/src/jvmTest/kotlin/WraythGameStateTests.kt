@@ -3,6 +3,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -11,6 +12,7 @@ import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.core.client.ClientEvent
 import warlockfe.warlock3.core.client.ClientOpenWindowEvent
 import warlockfe.warlock3.core.client.ClientWindowInfoEvent
+import warlockfe.warlock3.core.client.PanelObject
 import warlockfe.warlock3.core.prefs.SettingsProblems
 import warlockfe.warlock3.core.prefs.config.ClientConfigStore
 import warlockfe.warlock3.core.prefs.repositories.CharacterRepository
@@ -20,6 +22,7 @@ import warlockfe.warlock3.core.util.WarlockDirs
 import warlockfe.warlock3.core.window.WindowLocation
 import warlockfe.warlock3.core.window.WindowType
 import warlockfe.warlock3.wrayth.network.WraythClient
+import warlockfe.warlock3.wrayth.util.TIMERS_WINDOW
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -98,6 +101,51 @@ class WraythGameStateTests {
         assertTrue(pulse.manaNext)
     }
 
+    @Test
+    fun closingTheClientLeavesBothTimersWaiting() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val tempDir = Files.createTempDirectory("wrayth-timers").toString()
+            val configStore = ClientConfigStore(tempDir, SystemFileSystem)
+            configStore.mutateClient { it.copy(logType = "NONE") }
+            val dirs = WarlockDirs(homeDir = tempDir, dataDir = tempDir, configDir = tempDir, logDir = tempDir)
+            val settings = ClientSettingRepository(InMemoryClientSettingDao(), configStore, dirs, SettingsProblems(tempDir))
+            val registry = RecordingWindowRegistry()
+            val client =
+                WraythClient(
+                    characterRepository = CharacterRepository(configStore),
+                    windowRegistry = registry,
+                    fileLogging = LoggingRepository(settings, scope),
+                    ioDispatcher = Dispatchers.IO,
+                    // Keep the connection open: a server EOF would finalize the rows on its own.
+                    socket =
+                        ScriptedSocket(
+                            listOf("<mode id=\"GAME\"/>", "<pulse mana=\"1\" min=\"30\" max=\"60\"/>"),
+                            closeAfterLines = false,
+                        ),
+                    commandListStore = null,
+                )
+            try {
+                client.connect("key")
+                withTimeout(10.seconds) {
+                    while (true) {
+                        val labels = registry.timerLabels()
+                        if (labels.size == 2 && labels.none { it == "Waiting" }) break
+                        delay(10)
+                    }
+                }
+                assertEquals(2, registry.timerLabels().count { it != "Waiting" }, "the countdown is live")
+
+                client.closeAndAwait()
+
+                assertEquals(listOf("Waiting", "Waiting"), registry.timerLabels())
+                assertEquals(listOf(0, 0), registry.timerPercents())
+            } finally {
+                runCatching { client.close() }
+                scope.cancel()
+            }
+        }
+
     // Lab-verified against Wrayth: a scroll='manual' window stays where it is as text arrives, while
     // scroll='auto' and a window with no scroll attribute both follow the newest line.
     @Test
@@ -156,6 +204,22 @@ class WraythGameStateTests {
 
     private fun opened(events: MutableList<ClientEvent>): List<String> =
         synchronized(events) { events.filterIsInstance<ClientOpenWindowEvent>().map { it.name } }
+
+    private fun RecordingWindowRegistry.timerLabels(): List<String> =
+        panels[TIMERS_WINDOW]
+            .orEmpty()
+            .values
+            .filterIsInstance<PanelObject.Label>()
+            .sortedBy { it.id }
+            .mapNotNull { it.value }
+
+    private fun RecordingWindowRegistry.timerPercents(): List<Int> =
+        panels[TIMERS_WINDOW]
+            .orEmpty()
+            .values
+            .filterIsInstance<PanelObject.ProgressBar>()
+            .sortedBy { it.id }
+            .map { it.value.value }
 
     @Test
     fun objectivesAreGatheredBatchByBatch() {

@@ -305,6 +305,9 @@ class WraythClient(
 
     private var timersWindowOpened = false
 
+    @Volatile
+    private var timersJob: Job? = null
+
     private val _objectives = MutableStateFlow<List<Objective>>(emptyList())
     override val objectives = _objectives.asStateFlow()
 
@@ -502,7 +505,7 @@ class WraythClient(
             ),
         ).forEach { addWindow(it) }
         announceTimersWindow()
-        scope.launch { keepTimersCurrent() }
+        timersJob = scope.launch { keepTimersCurrent() }
         val protocolHandler = WraythProtocolHandler()
 
         class FeedStats {
@@ -1785,21 +1788,38 @@ class WraythClient(
     /** Counts the Timers window's rows down, on the last pulse's own second boundaries. */
     private suspend fun keepTimersCurrent() {
         val panel = windowRegistry.getOrCreatePanel(TIMERS_WINDOW)
-        combine(_lastPulse, _disconnected) { pulse, disconnected -> pulse.takeUnless { disconnected } }
-            .collectLatest { pulse ->
-                // Timed from here rather than from the pulse's own time: that is on the game's
-                // clock, which getCurrentTime() corrects as prompts come in, and a correction would
-                // move the countdown.
-                val received = TimeSource.Monotonic.markNow()
-                do {
-                    val sincePulse = received.elapsedNow()
-                    pulseTimerObjects(pulse, sincePulse).forEach { panel.setObject(it) }
+        var waiting = false
+        try {
+            combine(_lastPulse, _disconnected) { pulse, disconnected -> pulse.takeUnless { disconnected } }
+                .collectLatest { pulse ->
+                    if (pulse != null) waiting = false
+                    // Timed from here rather than from the pulse's own time: that is on the game's
+                    // clock, which getCurrentTime() corrects as prompts come in, and a correction would
+                    // move the countdown.
+                    val received = TimeSource.Monotonic.markNow()
+                    do {
+                        val sincePulse = received.elapsedNow()
+                        pulseTimerObjects(pulse, sincePulse).forEach { panel.setObject(it) }
+                        panel.updateState()
+                        if (pulse == null) {
+                            waiting = true
+                            break
+                        }
+                        delay((1000L - sincePulse.inWholeMilliseconds.mod(1000L)).milliseconds)
+                        // Past two pulses' time neither row changes any more.
+                    } while (sincePulse <= (pulse.minSeconds * 2).seconds)
+                }
+        } finally {
+            // A local close cancels this collector before the transport publishes _disconnected, so
+            // the combine never sees it. Stop here: once the countdown writes are done, leave the
+            // rows waiting instead of frozen on their last countdown.
+            if (!waiting) {
+                withContext(NonCancellable) {
+                    pulseTimerObjects(pulse = null, sincePulse = Duration.ZERO).forEach { panel.setObject(it) }
                     panel.updateState()
-                    if (pulse == null) break
-                    delay((1000L - sincePulse.inWholeMilliseconds.mod(1000L)).milliseconds)
-                    // Past two pulses' time neither row changes any more.
-                } while (sincePulse <= (pulse.minSeconds * 2).seconds)
+                }
             }
+        }
     }
 
     override fun getComponents(): Map<String, StyledString> = components
@@ -1808,7 +1828,13 @@ class WraythClient(
 
     override suspend fun closeAndAwait() {
         // An awaited close is the explicit exit path: its transport handshake may sync remote state.
+        val timers = timersJob
         close(cleanShutdown = true)
+        // close() cancelled the timer collector; wait for it to leave the panel waiting before
+        // teardown returns, even when the caller itself is cancelled.
+        withContext(NonCancellable) {
+            timers?.join()
+        }
         try {
             socket.closeAndAwait()
         } catch (e: CancellationException) {

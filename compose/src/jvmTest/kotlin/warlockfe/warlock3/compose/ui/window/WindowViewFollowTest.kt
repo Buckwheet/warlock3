@@ -67,6 +67,40 @@ class WindowViewFollowTest {
             assertEquals(1, keysSeen)
         }
 
+    @Test
+    fun draggingTheThumbBackPastAViewportLeavesNewTextForTheButton() =
+        withView { scope ->
+            val uiState = window("main", scope, lineCount = 90)
+            window = uiState
+            frames(5)
+            assertFalse(scrollState.canScrollForward, "the window starts at the bottom")
+
+            // One thumb drag from the bottom to the top: further than a viewport, so the measured
+            // model snaps rather than scrolling by, which leaves Compose's direction flag alone.
+            scrollThumbTo(0.0)
+            frames(5)
+            assertTrue(scrollState.canScrollForward, "the thumb drag scrolls back")
+            val held = scrollState.firstVisibleItemIndex
+
+            val stream = (uiState.data as StreamWindowData).stream
+            runBlocking {
+                stream.appendLine(StyledString("new line"), ignoreWhenBlank = false, showWhenClosed = null)
+                withTimeout(10.seconds) { stream.lines.first { it.size == 91 } }
+            }
+            frames(5)
+            assertEquals(held, scrollState.firstVisibleItemIndex, "the new line yanked the view down")
+
+            click(Offset(264f, 172f))
+            frames(5)
+            assertFalse(scrollState.canScrollForward, "the button goes to the newest line")
+            assertEquals(
+                scrollState.layoutInfo.totalItemsCount - 1,
+                scrollState.layoutInfo.visibleItemsInfo
+                    .last()
+                    .index,
+            )
+        }
+
     // The phone shows every tab through one WindowView, handing it another window's state.
     @Test
     fun aManualWindowOpensAtTheTopAfterAnotherTab() =
@@ -120,6 +154,7 @@ class WindowViewFollowTest {
         var window by mutableStateOf<WindowUiState?>(null)
         var keysSeen = 0
         lateinit var scrollState: LazyListState
+        var heightModel: LazyListMeasuredScrollModel? = null
         private var frameTime = 0L
 
         fun frames(count: Int) =
@@ -143,6 +178,8 @@ class WindowViewFollowTest {
             frames(1)
             pointer(PointerEventType.Release, position, button = PointerButton.Primary)
         }
+
+        fun scrollThumbTo(offset: Double) = call { runBlocking { heightModel!!.scrollTo(offset) } }
 
         fun pressKey() = call { scene.sendKeyEvent(KeyEvent(Key.A, KeyEventType.KeyDown)) }
     }
@@ -182,8 +219,9 @@ class WindowViewFollowTest {
                                 defaultFontSize = 14.sp,
                                 surface = { modifier, content -> Box(modifier) { content() } },
                                 header = { _, _ -> },
-                                listContainer = { scrollState, _, content ->
+                                listContainer = { scrollState, heightModel, content ->
                                     view.scrollState = scrollState
+                                    view.heightModel = heightModel
                                     content()
                                 },
                                 actionContextMenu = { _, _, _ -> },

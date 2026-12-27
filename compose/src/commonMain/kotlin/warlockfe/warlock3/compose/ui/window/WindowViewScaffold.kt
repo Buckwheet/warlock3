@@ -372,7 +372,7 @@ private fun WindowViewContent(
                 }
                 val currentOpenWindows = rememberUpdatedState(openWindows)
                 val heightModel =
-                    remember(measuredHeights) {
+                    remember(measuredHeights, follower) {
                         LazyListMeasuredScrollModel(
                             state = scrollState,
                             itemCount = { linesState.value.size },
@@ -383,6 +383,7 @@ private fun WindowViewContent(
                                     list.rendersContent(index, currentOpenWindows.value)
                             },
                             measuredHeights = measuredHeights,
+                            onUserScrollBackward = { follower.isFollowing = false },
                         )
                     }
                 // Drop heights for lines that have left the buffer: otherwise the map grows an
