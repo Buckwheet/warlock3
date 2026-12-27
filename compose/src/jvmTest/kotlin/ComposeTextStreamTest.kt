@@ -35,6 +35,7 @@ import warlockfe.warlock3.compose.ui.window.toStreamLineWithObserver
 import warlockfe.warlock3.compose.util.HighlightIndex
 import warlockfe.warlock3.compose.util.getEntireLineStyles
 import warlockfe.warlock3.compose.util.highlight
+import warlockfe.warlock3.compose.util.highlightWithObserver
 import warlockfe.warlock3.compose.util.toAnnotatedString
 import warlockfe.warlock3.core.prefs.models.AlterationEntity
 import warlockfe.warlock3.core.prefs.models.IgnoreMatchMode
@@ -1587,5 +1588,62 @@ class ComposeTextStreamTest {
             StreamDiagnostics.enabled = false
             StreamDiagnostics.onStreamParseSpike = null
         }
+    }
+
+    @Test
+    fun regexOnlyHighlightsSkipTokenScanAndPreserveRuleOrder() {
+        val wideStyle = StyleLayer(italic = true)
+        val narrowStyle = StyleLayer(weight = 700)
+        val missStyle = StyleLayer(underline = true)
+        val regexIndex =
+            HighlightIndex(
+                listOf(
+                    RegexHighlight(Regex("greater orc"), mapOf(0 to wideStyle), null),
+                    RegexHighlight(Regex("orc"), mapOf(0 to narrowStyle), null),
+                    RegexHighlight(Regex("dragon\\d+"), mapOf(0 to missStyle), null),
+                ),
+            )
+        var scans = 0
+        val hit = AnnotatedString("a greater orc appears").highlightWithObserver(regexIndex) { scans++ }
+        assertEquals(0, scans, "regex-only highlights must not scan line word tokens")
+        assertEquals(listOf(2 to 13, 10 to 13), hit.text.spanStyles.map { it.start to it.end })
+        assertTrue(
+            hit.text.spanStyles[0]
+                .item.fontStyle != null,
+        )
+        assertEquals(
+            700,
+            hit.text.spanStyles[1]
+                .item.fontWeight
+                ?.weight,
+        )
+
+        val plain = AnnotatedString("a quiet room")
+        val miss = plain.highlightWithObserver(regexIndex) { scans++ }
+        assertEquals(0, scans)
+        assertSame(plain, miss.text)
+
+        val mixedNoTokenIndex =
+            HighlightIndex(
+                listOf(
+                    RegexHighlight(Regex("orc"), mapOf(0 to narrowStyle), null),
+                    LiteralHighlight("cat", matchPartialWord = true, ignoreCase = true, style = wideStyle, sound = null),
+                    LiteralHighlight("/", matchPartialWord = false, ignoreCase = false, style = missStyle, sound = null),
+                ),
+            )
+        val mixedHit = AnnotatedString("foo/bar category orc").highlightWithObserver(mixedNoTokenIndex) { scans++ }
+        assertEquals(0, scans)
+        assertEquals(listOf(17 to 20, 8 to 11, 3 to 4), mixedHit.text.spanStyles.map { it.start to it.end })
+
+        val tokenFilteredIndex =
+            HighlightIndex(
+                listOf(
+                    RegexHighlight(Regex("orc"), mapOf(0 to narrowStyle), null),
+                    LiteralHighlight("greater", matchPartialWord = false, ignoreCase = true, style = wideStyle, sound = null),
+                ),
+            )
+        val filteredHit = AnnotatedString("a greater orc").highlightWithObserver(tokenFilteredIndex) { scans++ }
+        assertEquals(1, scans)
+        assertEquals(listOf(10 to 13, 2 to 9), filteredHit.text.spanStyles.map { it.start to it.end })
     }
 }

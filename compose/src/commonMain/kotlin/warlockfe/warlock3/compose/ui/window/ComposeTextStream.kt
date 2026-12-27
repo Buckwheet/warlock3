@@ -18,7 +18,6 @@ import warlockfe.warlock3.compose.model.LiteralHighlight
 import warlockfe.warlock3.compose.model.RegexHighlight
 import warlockfe.warlock3.compose.model.ViewHighlight
 import warlockfe.warlock3.compose.model.ViewIgnore
-import warlockfe.warlock3.compose.model.wordTokensOf
 import warlockfe.warlock3.compose.util.AnnotatedStringHighlightResult
 import warlockfe.warlock3.compose.util.HighlightIndex
 import warlockfe.warlock3.compose.util.getEntireLineStyles
@@ -1111,7 +1110,7 @@ private fun logSlowLine(
     // How many of the highlights the index actually checked this line (the rest were excluded by
     // probe token). Separates real highlight-matching cost from the total, which on word-rich lines
     // pulls more candidates than a short line does.
-    val candidates = highlightIndex.candidateCount(wordTokensOf(first.content.text?.text ?: ""))
+    val candidates = highlightIndex.candidateCount(first.content.text?.text ?: "")
     streamLineLogger.w {
         val before = source.toText().take(200).replace("\n", "\\n")
         val after =

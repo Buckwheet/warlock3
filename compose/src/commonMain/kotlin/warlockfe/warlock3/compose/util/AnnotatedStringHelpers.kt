@@ -16,13 +16,26 @@ import warlockfe.warlock3.core.text.resolve
 fun AnnotatedString.highlight(
     index: HighlightIndex,
     monoFont: FontConfig? = null,
+): AnnotatedStringHighlightResult = highlightWithObserver(index, monoFont, onTokenScan = null)
+
+internal fun AnnotatedString.highlightWithObserver(
+    index: HighlightIndex,
+    monoFont: FontConfig? = null,
+    onTokenScan: (() -> Unit)? = null,
 ): AnnotatedStringHighlightResult {
     if (index.highlights.isEmpty()) return AnnotatedStringHighlightResult(this, emptyList())
     val sourceText = this.text
-    // The set of the line's lowercased word tokens, computed once. The index uses it to pick out the
-    // highlights that could possibly match, and applyLiteralHighlight reuses it as a per-highlight filter.
-    val lineWords = wordTokensOf(sourceText)
-    val candidates = index.candidatesFor(lineWords)
+    // Only tokenize and rebuild candidate lists when at least one rule uses word-token filtering;
+    // regex-only / partial-word configs reuse the configured order directly.
+    val lineWords: Set<String>?
+    val candidates: List<ViewHighlight>
+    if (index.needsTokenFilter) {
+        lineWords = wordTokensOf(sourceText, onTokenScan)
+        candidates = index.candidatesFor(lineWords)
+    } else {
+        lineWords = null
+        candidates = index.highlights
+    }
     // Nothing can match: return the source (and an empty list) without copying its spans.
     if (candidates.isEmpty()) return AnnotatedStringHighlightResult(this, emptyList())
     val applier = HighlightApplier(this, monoFont)
@@ -66,6 +79,9 @@ class HighlightIndex(
     // Whole-word literals filed under their probe token.
     private val byProbeToken = HashMap<String, MutableList<Indexed>>()
 
+    internal val needsTokenFilter: Boolean
+        get() = byProbeToken.isNotEmpty()
+
     init {
         highlights.forEachIndexed { order, highlight ->
             val probe = (highlight as? LiteralHighlight)?.takeIf { !it.matchPartialWord }?.probeToken
@@ -93,14 +109,14 @@ class HighlightIndex(
         return matched.map { it.highlight }
     }
 
-    // For diagnostics: how many highlights a line with these word tokens is actually checked against
+    // For diagnostics: how many highlights a line with this text is actually checked against
     // (the rest are excluded by probe token). Lean — no list/sort allocation, since slow-line logging
     // calls it on the hot path's behalf.
-    internal fun candidateCount(lineWords: Set<String>): Int {
+    internal fun candidateCount(text: String): Int {
+        if (!needsTokenFilter) return highlights.size
+        val lineWords = wordTokensOf(text)
         var count = unindexed.size
-        if (byProbeToken.isNotEmpty()) {
-            for (word in lineWords) count += byProbeToken[word]?.size ?: 0
-        }
+        for (word in lineWords) count += byProbeToken[word]?.size ?: 0
         return count
     }
 }
@@ -108,7 +124,7 @@ class HighlightIndex(
 private fun HighlightApplier.applyLiteralHighlight(
     highlight: LiteralHighlight,
     text: String,
-    lineWords: Set<String>,
+    lineWords: Set<String>?,
 ) {
     val style = highlight.style ?: return
     val needle = highlight.literal
@@ -117,7 +133,14 @@ private fun HighlightApplier.applyLiteralHighlight(
     // non-matching highlights (often hundreds per line, including multi-word ones like "greater orc") with
     // an O(tokens) membership check instead of a case-insensitive scan of the whole line. The scan below
     // still confirms the actual match (adjacency, boundaries, and case for case-sensitive highlights).
-    if (!highlight.matchPartialWord && highlight.wordTokens.isNotEmpty() && !lineWords.containsAll(highlight.wordTokens)) return
+    if (
+        lineWords != null &&
+        !highlight.matchPartialWord &&
+        highlight.wordTokens.isNotEmpty() &&
+        !lineWords.containsAll(highlight.wordTokens)
+    ) {
+        return
+    }
     val needleLen = needle.length
     var idx = text.indexOf(needle, startIndex = 0, ignoreCase = highlight.ignoreCase)
     while (idx >= 0) {

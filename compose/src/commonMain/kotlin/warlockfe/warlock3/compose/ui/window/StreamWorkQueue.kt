@@ -51,12 +51,14 @@ class StreamWorkQueue(
         fun flush()
     }
 
-    // Queue entries sit in an ArrayDeque guarded by [queueLock] so tail-batch joining and queue
-    // ordering are atomic. [slots] enforces bounded backpressure outside the lock; [available] wakes
-    // the single consumer whenever a new entry is appended.
+    // Queue entries sit in an ArrayDeque guarded by [queueLock] so tail-batch joining, capacity
+    // backpressure, and shutdown rejection are atomic. [available] wakes the single consumer.
     private val queueLock = RenderLock()
     private val queue = ArrayDeque<QueueEntry>()
-    private val slots = Channel<Unit>(capacity = capacity, onBufferOverflow = BufferOverflow.SUSPEND)
+    private val slotWaiters = ArrayDeque<CompletableDeferred<Unit>>()
+    private val maxCapacity = capacity.coerceAtLeast(1)
+    private var stopped = false
+    private var stopCause: Throwable? = null
     private val available = Channel<Unit>(Channel.CONFLATED)
 
     // Submitted-but-not-yet-started op count, maintained while profiling or backlog telemetry is enabled (it feeds the
@@ -149,8 +151,16 @@ class StreamWorkQueue(
                     // whenever the work budget is reached or the queue empties.
                     sinceFlush = 0
                     while (true) {
-                        val entry = queueLock.withLock { queue.removeFirstOrNull() } ?: break
-                        slots.tryReceive()
+                        var waiterToWake: CompletableDeferred<Unit>? = null
+                        val entry =
+                            queueLock.withLock {
+                                queue.removeFirstOrNull()?.also {
+                                    if (!stopped && queue.size < maxCapacity) {
+                                        waiterToWake = slotWaiters.removeFirstOrNull()
+                                    }
+                                }
+                            } ?: break
+                        waiterToWake?.complete(Unit)
                         runOp(entry.op)
                         if (entry.updates == null) stepFlushBudget()
                     }
@@ -166,9 +176,15 @@ class StreamWorkQueue(
         consumer.invokeOnCompletion { cause ->
             telemetry?.close()
             val stopCause = cause ?: CancellationException("StreamWorkQueue stopped")
-            slots.close(stopCause)
+            val waitersToFail =
+                queueLock.withLock {
+                    stopped = true
+                    this.stopCause = stopCause
+                    queue.clear()
+                    slotWaiters.toList().also { slotWaiters.clear() }
+                }
+            waitersToFail.forEach { it.completeExceptionally(stopCause) }
             available.close(stopCause)
-            queueLock.withLock { queue.clear() }
             while (pendingBarriers.isNotEmpty()) {
                 pendingBarriers.removeFirst().completeExceptionally(stopCause)
             }
@@ -261,7 +277,12 @@ class StreamWorkQueue(
         onUpdateError: (Throwable) -> Unit,
         update: () -> Unit,
     ) {
-        if (queueLock.withLock { tryJoinTailLocked(owner, update) }) return
+        val joined =
+            queueLock.withLock {
+                checkNotStoppedLocked()
+                tryJoinTailLocked(owner, update)
+            }
+        if (joined) return
         val updates = ArrayDeque<() -> Unit>().apply { addLast(update) }
         enqueueOp(label = label, owner = owner, maxBatchSize = maxBatchSize, update = update, updates = updates) {
             while (updates.isNotEmpty()) {
@@ -355,6 +376,10 @@ class StreamWorkQueue(
         return true
     }
 
+    private fun checkNotStoppedLocked() {
+        if (stopped) throw stopCause ?: CancellationException("StreamWorkQueue stopped")
+    }
+
     private suspend fun pushOrJoin(
         owner: Any?,
         maxBatchSize: Int,
@@ -362,24 +387,46 @@ class StreamWorkQueue(
         updates: ArrayDeque<() -> Unit>?,
         op: suspend () -> Unit,
     ): Boolean {
-        slots.send(Unit)
-        val joined =
-            try {
+        while (true) {
+            var waiter: CompletableDeferred<Unit>? = null
+            val enqueued =
                 queueLock.withLock {
-                    tryJoinTailLocked(owner, update).also { joined ->
-                        if (!joined) queue.addLast(QueueEntry(op, owner, maxBatchSize, updates))
+                    checkNotStoppedLocked()
+                    when {
+                        tryJoinTailLocked(owner, update) -> {
+                            false
+                        }
+
+                        queue.size < maxCapacity -> {
+                            queue.addLast(QueueEntry(op, owner, maxBatchSize, updates))
+                            true
+                        }
+
+                        else -> {
+                            waiter = CompletableDeferred()
+                            slotWaiters.addLast(waiter!!)
+                            null
+                        }
                     }
                 }
+            if (enqueued != null) {
+                if (enqueued) available.trySend(Unit)
+                return enqueued
+            }
+            val pendingWaiter = waiter!!
+            try {
+                pendingWaiter.await()
             } catch (e: Throwable) {
-                slots.tryReceive()
+                var nextWaiter: CompletableDeferred<Unit>? = null
+                queueLock.withLock {
+                    if (!slotWaiters.remove(pendingWaiter) && !stopped && queue.size < maxCapacity) {
+                        nextWaiter = slotWaiters.removeFirstOrNull()
+                    }
+                }
+                nextWaiter?.complete(Unit)
                 throw e
             }
-        if (joined) {
-            slots.tryReceive()
-            return false
         }
-        available.trySend(Unit)
-        return true
     }
 
     private class QueueEntry(
