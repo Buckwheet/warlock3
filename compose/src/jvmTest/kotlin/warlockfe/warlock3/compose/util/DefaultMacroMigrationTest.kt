@@ -214,6 +214,32 @@ class DefaultMacroMigrationTest {
             assertNull(actions[MacroKeyCombo(Key.C.keyCode, ctrl = true)], "version 4 defaults are not re-added")
         }
 
+    // Version 6 binds the same scroll keys on the keypad, which the desktop reports as keys of their
+    // own when Num Lock is off.
+    @Test
+    fun upgradeFromVersion5_addsTheKeypadScrollKeys() =
+        runBlocking {
+            val characterStore = CharacterConfigStore(configDir, fs).also { it.load() }
+            val clientStore = ClientConfigStore(configDir, fs).also { it.load() }
+            val repo = newMacroRepo(characterStore)
+            val settings = newClientSettings(clientStore)
+
+            settings.putMacroDefaultsVersion(5)
+
+            repo.seedAndMigrateDefaultMacros(settings, isApple = false)
+
+            val actions = repo.observeGlobalMacros().first().associate { it.keyCombo to it.action }
+            assertEquals("{PageUp}", actions[MacroKeyCombo(Key.NumPadPageUp.keyCode)])
+            assertEquals("{PageDown}", actions[MacroKeyCombo(Key.NumPadPageDown.keyCode)])
+            assertEquals("{LineUp}", actions[MacroKeyCombo(Key.NumPadPageUp.keyCode, shift = true)])
+            assertEquals("{LineDown}", actions[MacroKeyCombo(Key.NumPadPageDown.keyCode, shift = true)])
+            assertEquals("{BufferTop}", actions[MacroKeyCombo(Key.NumPadPageUp.keyCode, ctrl = true)])
+            assertEquals("{BufferBottom}", actions[MacroKeyCombo(Key.NumPadPageDown.keyCode, ctrl = true)])
+            assertEquals("{BufferTop}", actions[MacroKeyCombo(Key.NumPadMoveHome.keyCode, ctrl = true)])
+            assertEquals("{BufferBottom}", actions[MacroKeyCombo(Key.NumPadMoveEnd.keyCode, ctrl = true)])
+            assertEquals(8, actions.size, "nothing from version 5 or earlier is re-added")
+        }
+
     @Test
     fun markerAtLatest_deletedNewDefaultNotReadded() =
         runBlocking {
@@ -253,7 +279,7 @@ class DefaultMacroMigrationTest {
             assertEquals(metaClipboardBindings.size, appleClipboardDefaults.size, "exactly the four Cmd clipboard bindings")
             assertEquals(setOf(5), appleClipboardDefaults.map { it.sinceVersion }.toSet(), "introduced in version 5")
             assertEquals(defaultGlobalMacrosFor(isApple = true).size, actions.size, "no extra or collapsed bindings")
-            assertEquals(5, settings.getMacroDefaultsVersion())
+            assertEquals(MACRO_DEFAULTS_VERSION, settings.getMacroDefaultsVersion())
         }
 
     @Test
@@ -274,7 +300,7 @@ class DefaultMacroMigrationTest {
             val actions = repo.observeGlobalMacros().first().associate { it.keyCombo to it.action }
             assertEquals(metaClipboardBindings, actions.filterKeys { it.meta }, "Cmd C/V/X/A arrive on upgrade")
             assertTrue(ctrlClipboardBindings.keys.none { it in actions }, "nothing from the version 4 wave is re-added")
-            assertEquals(5, settings.getMacroDefaultsVersion())
+            assertEquals(MACRO_DEFAULTS_VERSION, settings.getMacroDefaultsVersion())
         }
 
     @Test
@@ -291,7 +317,7 @@ class DefaultMacroMigrationTest {
             assertTrue(actions.keys.none { it.meta }, "no Command bindings on Windows/Linux/Android")
             assertEquals(ctrlClipboardBindings, actions.filterKeys { it in ctrlClipboardBindings.keys }, "Ctrl bindings remain")
             assertEquals(defaultGlobalMacrosFor(isApple = false).size, actions.size, "the non-Apple set is unchanged")
-            assertEquals(5, settings.getMacroDefaultsVersion())
+            assertEquals(MACRO_DEFAULTS_VERSION, settings.getMacroDefaultsVersion())
         }
 }
 

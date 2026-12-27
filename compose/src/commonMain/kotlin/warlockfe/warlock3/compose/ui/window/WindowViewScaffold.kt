@@ -68,7 +68,6 @@ import coil3.compose.rememberAsyncImagePainter
 import coil3.request.ImageRequest
 import coil3.size.Size
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import warlockfe.warlock3.compose.util.ClearContextMenuItemKey
@@ -128,7 +127,6 @@ internal fun WindowViewScaffold(
     modifier: Modifier = Modifier,
 ) {
     val window by uiState.windowInfo
-    val scrollState = rememberLazyListState()
 
     val title = (window?.title ?: uiState.name) + (window?.subtitle ?: "")
     val currentOnSelect by rememberUpdatedState(onSelect)
@@ -152,31 +150,37 @@ internal fun WindowViewScaffold(
 
             when (val data = uiState.data) {
                 is StreamWindowData -> {
-                    WindowViewContent(
-                        modifier =
-                            Modifier.addTextContextMenuOptions(
-                                canHide = canHide,
-                                showSettingsDialog = onOpenWindowSettings,
-                                onClearClick = clearStream,
-                                onCloseClick = onCloseClick,
-                                selectionController = LocalWindowSelectionController.current,
-                                windowName = uiState.name,
-                                actions = LocalWindowMenuActions.current,
-                                clipboard = LocalClipboard.current,
-                            ),
-                        windowName = uiState.name,
-                        stream = data.stream,
-                        scrollState = scrollState,
-                        style = uiState.style.mergeWith(defaultStyle),
-                        font = uiState.font,
-                        backgroundImage = window?.backgroundImage,
-                        openWindows = openWindows,
-                        menuData = menuData,
-                        onActionClick = onActionClick,
-                        defaultFontSize = defaultFontSize,
-                        listContainer = listContainer,
-                        actionContextMenu = actionContextMenu,
-                    )
+                    // The phone runs every tab through this one call site. Keyed, each window has its
+                    // own scroll position, following and selection; shared, those would carry into
+                    // the next tab, and point at rows that are already gone.
+                    key(uiState.name) {
+                        WindowViewContent(
+                            modifier =
+                                Modifier.addTextContextMenuOptions(
+                                    canHide = canHide,
+                                    showSettingsDialog = onOpenWindowSettings,
+                                    onClearClick = clearStream,
+                                    onCloseClick = onCloseClick,
+                                    selectionController = LocalWindowSelectionController.current,
+                                    windowName = uiState.name,
+                                    actions = LocalWindowMenuActions.current,
+                                    clipboard = LocalClipboard.current,
+                                ),
+                            windowName = uiState.name,
+                            stream = data.stream,
+                            scrollState = rememberLazyListState(),
+                            style = uiState.style.mergeWith(defaultStyle),
+                            font = uiState.font,
+                            backgroundImage = window?.backgroundImage,
+                            followsNewText = window?.followsNewText ?: true,
+                            openWindows = openWindows,
+                            menuData = menuData,
+                            onActionClick = onActionClick,
+                            defaultFontSize = defaultFontSize,
+                            listContainer = listContainer,
+                            actionContextMenu = actionContextMenu,
+                        )
+                    }
                 }
 
                 is PanelWindowData -> {
@@ -220,6 +224,7 @@ private fun WindowViewContent(
     style: StyleDefinition,
     font: FontConfig?,
     backgroundImage: ClientBackgroundImage?,
+    followsNewText: Boolean,
     openWindows: List<String>,
     menuData: WarlockMenuData?,
     onActionClick: (WarlockAction) -> Int?,
@@ -273,6 +278,8 @@ private fun WindowViewContent(
     val findUiState by findController.state.collectAsState()
     val activeFind = findUiState?.takeIf { it.windowName == windowName }
 
+    val follower = rememberBottomFollower()
+
     var clickOffset by remember { mutableStateOf<Offset?>(null) }
     var openMenuId by remember { mutableStateOf<Int?>(null) }
 
@@ -287,9 +294,7 @@ private fun WindowViewContent(
         }
     }
 
-    // Keyed because the phone runs every tab through this one call site: a shared state would
-    // carry a selection into the next window, anchored in rows that are already gone.
-    val state = key(windowName) { rememberWindowSelectionState() }
+    val state = rememberWindowSelectionState()
     // Keeps the rows a selection may be anchored in composed while it lives, and drops the
     // selection when one of them goes anyway; see [SelectionRowPins] for why Compose's own
     // pinning is not enough. The indices only line up once the list has re-measured the
@@ -340,9 +345,9 @@ private fun WindowViewContent(
         // So the scroll macros can reach this window while it is composed; see [WindowScrollController].
         val scrollController = LocalWindowScrollController.current
         val scrollScope = rememberCoroutineScope()
-        DisposableEffect(scrollController, windowName, scrollState) {
+        DisposableEffect(scrollController, windowName, scrollState, follower) {
             val handler: (ScrollEvent) -> Unit = { event ->
-                scrollScope.launch { scrollState.applyScrollEvent(event, windowName) }
+                scrollScope.launch { follower.scroll(scrollState, event, windowName) }
             }
             scrollController.register(windowName, handler)
             onDispose { scrollController.unregister(windowName, handler) }
@@ -520,6 +525,16 @@ private fun WindowViewContent(
                 }
             }
         }
+        // Not on a window the game marks scroll='manual' (bounties, spells): it reads from the top and
+        // has no newest line to go to.
+        JumpToNewest(
+            follower = follower,
+            scrollState = scrollState,
+            visible = followsNewText,
+            onJump = { scrollScope.launch { follower.scroll(scrollState, ScrollEvent.BUFFER_BOTTOM, windowName) } },
+            // Clear of the scrollbar, which runs down the right edge.
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 12.dp),
+        )
         if (activeFind != null) {
             FindOverlay(
                 state = activeFind,
@@ -537,8 +552,8 @@ private fun WindowViewContent(
         }
     }
 
-    // Jump the current find match into view. While find is active, suppress the sticky auto-scroll
-    // below so newly-arriving lines don't yank the view away from the match.
+    // Jump the current find match into view. While find is active, hold the view
+    // (see FollowTheBottom below) so newly-arriving lines don't yank the view away from the match.
     LaunchedEffect(activeFind?.currentSerial) {
         val serial = activeFind?.currentSerial
         if (serial != null) {
@@ -549,32 +564,49 @@ private fun WindowViewContent(
         }
     }
 
-    var sticky by remember { mutableStateOf(true) }
-    val currentActiveFind = rememberUpdatedState(activeFind)
-    LaunchedEffect(linesState, scrollState, rowPins) {
-        var followJob: Job? = null
-        snapshotFlow { linesState.value.lastOrNull()?.serialNumber }.collect { lastSerial ->
-            // Supersede any pending follow before checking eligibility so a suppressed line cannot resume an old scroll.
-            followJob?.cancel()
-            followJob = null
-            if (lastSerial != null && shouldFollowLatest(sticky, currentActiveFind.value != null, rowPins.dragging)) {
-                val lastIndex = linesState.value.lastIndex
-                if (lastIndex > -1 && linesState.value.lastOrNull()?.serialNumber == lastSerial) {
-                    followJob = launch { scrollState.scrollToItem(lastIndex) }
-                }
-            }
-        }
-    }
-    LaunchedEffect(scrollState) {
-        // If the user scrolled back and they can scroll forward, stop being sticky
-        // if the window can't be scrolled forward, be sticky again
-        snapshotFlow { scrollState.lastScrolledBackward to scrollState.canScrollForward }.collect { (back, forward) ->
-            if (back && forward) {
-                sticky = false
-            } else if (!forward) {
-                sticky = true
-            }
-        }
+    FollowLines(
+        follower = follower,
+        scrollState = scrollState,
+        lines = { linesState.value },
+        hasActiveFind = activeFind != null,
+        followsNewText = followsNewText,
+        rowPins = rowPins,
+    )
+}
+
+/**
+ * Reads the stream's lines in its own scope so that a new line recomposes only this call, not the
+ * whole window body, while still handing [FollowTheBottom] the latest line's key and index.
+ */
+@Composable
+private fun FollowLines(
+    follower: BottomFollower,
+    scrollState: LazyListState,
+    lines: () -> List<StreamLine>,
+    hasActiveFind: Boolean,
+    followsNewText: Boolean,
+    rowPins: SelectionRowPins,
+) {
+    val current = lines()
+    FollowTheBottom(
+        follower = follower,
+        scrollState = scrollState,
+        lastKey = current.lastOrNull()?.serialNumber,
+        lastIndex = current.lastIndex,
+        paused = !shouldFollowLatest(sticky = true, hasActiveFind = hasActiveFind, dragging = rowPins.dragging) || !followsNewText,
+    )
+}
+
+@Composable
+private fun JumpToNewest(
+    follower: BottomFollower,
+    scrollState: LazyListState,
+    visible: Boolean,
+    onJump: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (visible && !follower.isFollowing && scrollState.canScrollForward) {
+        JumpToNewestButton(onClick = onJump, modifier = modifier)
     }
 }
 
