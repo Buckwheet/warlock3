@@ -299,40 +299,35 @@ class AppContainer private constructor(
         // The rest is best-effort: a migration or a macro seed that fails leaves the user's settings
         // as they were, so it is logged rather than fatal. A failed migration is tried again on the
         // next launch.
-        val migrated =
-            runCatchingCancellable {
-                ConfigMigration(
-                    store = characterConfigStore,
-                    clientConfigStore = clientConfigStore,
-                    characterDao = database.characterDao(),
-                    highlightDao = database.highlightDao(),
-                    nameDao = database.nameDao(),
-                    variableDao = database.variableDao(),
-                    aliasDao = database.aliasDao(),
-                    alterationDao = database.alterationDao(),
-                    presetStyleDao = database.presetStyleDao(),
-                    progressBarSettingDao = database.progressBarSettingDao(),
-                    windowSettingsDao = database.windowSettingsDao(),
-                    characterSettingDao = database.characterSettingDao(),
-                    clientSettingDao = database.clientSettingDao(),
-                    connectionDao = database.connectionDao(),
-                    macroRepository = macroRepository,
-                    fileSystem = fileSystem,
-                    configDirectory = warlockDirs.configDir,
-                ).migrateIfNeeded()
-            }.onFailure {
-                Logger.e(it) { "Failed to migrate settings to config files" }
-            }.isSuccess
-        // Seed default global macros on first run and merge in newly added defaults on upgrade,
-        // after migration so any migrated macros win. While a failed migration is still pending,
-        // leave the record alone: defaults seeded now would otherwise precede the retry and hide
-        // which bindings the user edited.
-        if (migrated) {
-            runCatchingCancellable {
-                macroRepository.seedAndMigrateDefaultMacros(clientSettings)
-            }.onFailure {
-                Logger.e(it) { "Failed to set up the default macros" }
-            }
+        runCatchingCancellable {
+            ConfigMigration(
+                store = characterConfigStore,
+                clientConfigStore = clientConfigStore,
+                characterDao = database.characterDao(),
+                highlightDao = database.highlightDao(),
+                nameDao = database.nameDao(),
+                variableDao = database.variableDao(),
+                aliasDao = database.aliasDao(),
+                alterationDao = database.alterationDao(),
+                presetStyleDao = database.presetStyleDao(),
+                progressBarSettingDao = database.progressBarSettingDao(),
+                windowSettingsDao = database.windowSettingsDao(),
+                characterSettingDao = database.characterSettingDao(),
+                clientSettingDao = database.clientSettingDao(),
+                connectionDao = database.connectionDao(),
+                macroRepository = macroRepository,
+                fileSystem = fileSystem,
+                configDirectory = warlockDirs.configDir,
+            ).migrateIfNeeded()
+        }.onFailure {
+            Logger.e(it) { "Failed to migrate settings to config files" }
+        }
+        runCatchingCancellable {
+            // Seed default global macros on first run and merge in newly added defaults on upgrade,
+            // after migration so any migrated macros win.
+            macroRepository.seedAndMigrateDefaultMacros(clientSettings)
+        }.onFailure {
+            Logger.e(it) { "Failed to set up the default macros" }
         }
         // Pick up external edits and writes from other app instances for the app's life.
         characterConfigStore.startWatching(externalScope)
