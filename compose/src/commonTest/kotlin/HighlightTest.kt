@@ -104,4 +104,22 @@ class HighlightTest {
         val many = (0 until 500).map { literal("greater thing$it") } + literal("greater orc")
         assertEquals(listOf("greater orc"), matched("a greater orc appears", *many.toTypedArray()))
     }
+
+    @Test
+    fun directScanWholeWordSemanticsMatchIndexedScanAcrossThreshold() {
+        // U+212A KELVIN SIGN case-folds to 'k' on the JVM, so a case-insensitive search can find
+        // "take" in "ta\u212Ae" while ASCII tokenization splits the line into "ta" and "e".
+        val kelvinLine = "ta\u212Ae"
+        val direct = arrayOf(literal("take"))
+        // Enough unrelated highlights to push the list past the direct-scan threshold.
+        val indexed = Array(32) { literal("unrelated$it") } + literal("take")
+        assertEquals(emptyList(), matched(kelvinLine, *direct))
+        assertEquals(matched(kelvinLine, *direct), matched(kelvinLine, *indexed))
+        // Adding unrelated rules must not change an ordinary match either.
+        assertEquals(listOf("take"), matched("take care", *direct))
+        assertEquals(listOf("take"), matched("take care", *indexed))
+        // When the token occurs elsewhere on the line, both paths style every boundary match.
+        val mixed = "take $kelvinLine"
+        assertEquals(matched(mixed, *direct), matched(mixed, *indexed))
+    }
 }

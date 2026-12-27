@@ -1,6 +1,7 @@
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,6 +49,7 @@ import warlockfe.warlock3.core.text.WarlockStyle
 import warlockfe.warlock3.core.text.toLayer
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.wrayth.util.CompiledAlteration
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -90,7 +92,7 @@ class ComposeTextStreamTest {
         dispatcher: CoroutineDispatcher = Dispatchers.Default,
     ) {
         private val scope = CoroutineScope(SupervisorJob() + dispatcher)
-        private val workQueue = StreamWorkQueue(scope)
+        val workQueue = StreamWorkQueue(scope)
 
         val namesFlow = MutableStateFlow(names)
         val monoFontFlow = MutableStateFlow<FontConfig?>(null)
@@ -135,6 +137,18 @@ class ComposeTextStreamTest {
 
         suspend fun awaitLines(predicate: (List<StreamLine>) -> Boolean): List<StreamLine> =
             withTimeout(5.seconds) { stream.lines.first(predicate) }
+
+        // Holds the consumer in a blocker op so a burst's updates queue behind it; returns the gate.
+        suspend fun blockConsumer(): CompletableDeferred<Unit> {
+            val started = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            workQueue.submit("blocker") {
+                started.complete(Unit)
+                gate.await()
+            }
+            started.await()
+            return gate
+        }
 
         fun close() = scope.cancel()
     }
@@ -1420,6 +1434,79 @@ class ComposeTextStreamTest {
         assertSame(seen, line.text)
         assertSame(source, line.text?.text)
     }
+
+    // A burst while the consumer is busy collapses into few queue ops with output identical to separate ops.
+    @Test
+    fun burstAppendsCoalesceBeforeTheQueueAndPublishIdentically() =
+        runBlocking {
+            withFixture { f ->
+                f.awaitStylingCollectors()
+                f.drain()
+                val gate = f.blockConsumer()
+                val submitted = CopyOnWriteArrayList<String>()
+                f.workQueue.onSubmit = { submitted.add(it) }
+
+                f.stream.appendLine(text("a"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.stream.appendPartial(text("> "), isPrompt = true)
+                f.stream.appendPartial(text("ready"), isPrompt = true)
+                f.stream.appendLine(text("b"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.stream.appendPartial(text("hel"), isPrompt = false)
+                f.stream.appendPartial(text("lo"), isPrompt = false)
+                f.stream.appendPartialAndEol(text("!"))
+                val bulk = 200
+                repeat(bulk) { f.stream.appendLine(text("bulk$it"), ignoreWhenBlank = false, showWhenClosed = null) }
+
+                val updates = bulk + 7
+                val queuedBeforeRelease = submitted.toList()
+                assertTrue(
+                    queuedBeforeRelease.size <= updates / 8,
+                    "burst enqueued ${queuedBeforeRelease.size} ops for $updates updates",
+                )
+                assertTrue(queuedBeforeRelease.all { it == "append" }, "unexpected labels: $queuedBeforeRelease")
+
+                gate.complete(Unit)
+                f.drain()
+
+                val lines = f.stream.lines.value
+                assertEquals(listOf("a", "> ready", "b", "hello!") + List(bulk) { "bulk$it" }, lines.texts())
+                assertEquals((0L until (4 + bulk).toLong()).toList(), lines.serials())
+                assertTrue((lines[1] as StreamTextLine).isPrompt)
+                assertTrue(lines.filterIndexed { i, _ -> i != 1 }.none { (it as StreamTextLine).isPrompt })
+            }
+        }
+
+    // Operations between appends keep their position: a queued batch absorbs no later appends.
+    @Test
+    fun interveningOperationsStayOrderedRelativeToAppendBatches() =
+        runBlocking {
+            withFixture { f ->
+                f.awaitStylingCollectors()
+                f.drain()
+                val gate = f.blockConsumer()
+                val submitted = CopyOnWriteArrayList<String>()
+                f.workQueue.onSubmit = { submitted.add(it) }
+
+                f.stream.appendLine(text("a"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.stream.appendLine(text("b"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.stream.clear()
+                f.stream.appendLine(text("c"), ignoreWhenBlank = false, showWhenClosed = null)
+                f.stream.appendResource("http://example.com/pic.png")
+                f.stream.appendLine(text("d"), ignoreWhenBlank = false, showWhenClosed = null)
+
+                assertEquals(listOf("append", "clear", "append", "resource", "append"), submitted.toList())
+
+                gate.complete(Unit)
+                f.drain()
+
+                val lines = f.stream.lines.value
+                assertEquals(3, lines.size)
+                assertEquals(
+                    listOf("c", "http://example.com/pic.png", "d"),
+                    lines.map { (it as? StreamImageLine)?.url ?: (it as StreamTextLine).text?.text },
+                )
+                assertEquals(listOf(2L, 3L, 4L), lines.serials())
+            }
+        }
 
     @Test
     fun slowLineTransformReportsParseSpikeFromTheLivePass() {

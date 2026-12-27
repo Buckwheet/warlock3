@@ -79,6 +79,10 @@ class StreamWorkQueue(
     // Test seam: fires after each telemetry item is handled.
     @Volatile internal var afterTelemetryHandled: (() -> Unit)? = null
 
+    // Test seam: fires when an op is accepted at the enqueue boundary, so tests can measure batching
+    // where work actually enters the queue.
+    @Volatile internal var onSubmit: ((label: String) -> Unit)? = null
+
     // Completed telemetry is published off the consumer: a blocked writer or sink cannot stall it.
     private fun enqueueTelemetry(item: StreamTelemetry) {
         val handoff =
@@ -238,6 +242,7 @@ class StreamWorkQueue(
         // Default path (profiling and backlog off): enqueue directly, adding no clock read, atomic, or wrapper.
         if (!session.enabled && !watchBacklog) {
             channel.send(op)
+            onSubmit?.invoke(label)
             return
         }
         // Profiling enabled: wrap the op so the consumer records its queue-wait, exec time, and depth.
@@ -281,6 +286,7 @@ class StreamWorkQueue(
             if (accounting.compareAndSet(0, 2)) pending.decrementAndFetch()
             throw e
         }
+        onSubmit?.invoke(label)
     }
 
     // Suspend until everything submitted so far has run and its coalesced output has been published.

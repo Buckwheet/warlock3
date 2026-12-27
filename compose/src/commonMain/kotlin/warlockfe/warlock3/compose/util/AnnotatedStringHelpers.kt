@@ -6,6 +6,7 @@ import warlockfe.warlock3.compose.model.LiteralHighlight
 import warlockfe.warlock3.compose.model.RegexHighlight
 import warlockfe.warlock3.compose.model.ViewHighlight
 import warlockfe.warlock3.compose.model.isWordBoundary
+import warlockfe.warlock3.compose.model.isWordChar
 import warlockfe.warlock3.compose.model.wordTokensOf
 import warlockfe.warlock3.compose.ui.settings.toStyleDefinition
 import warlockfe.warlock3.core.text.FontConfig
@@ -152,28 +153,47 @@ private fun applyLiteralHighlight(
 ) {
     val style = highlight.style ?: return
     val needle = highlight.literal
+    val wordTokens = if (highlight.matchPartialWord) emptySet() else highlight.wordTokens
     // A whole-word literal can only occur in this line if every one of its word tokens is also a word
     // token of the line, so skip the scan when the line is missing any of them. This catches the common
     // non-matching highlights (often hundreds per line, including multi-word ones like "greater orc") with
     // an O(tokens) membership check instead of a case-insensitive scan of the whole line. The scan below
     // still confirms the actual match (adjacency, boundaries, and case for case-sensitive highlights).
-    // Small lists are scanned directly without computing lineWords (null).
-    if (lineWords != null && !highlight.matchPartialWord && highlight.wordTokens.isNotEmpty() &&
-        !lineWords.containsAll(highlight.wordTokens)
-    ) {
+    // Small lists are scanned directly without computing lineWords (null); for those the same check runs
+    // only if a boundary match is found, so the result cannot change when unrelated highlights are added.
+    if (lineWords != null && wordTokens.isNotEmpty() && !lineWords.containsAll(wordTokens)) {
         return
     }
+    var tokensPresent: Boolean? = if (lineWords == null && wordTokens.isNotEmpty()) null else true
     val needleLen = needle.length
     var idx = text.indexOf(needle, startIndex = 0, ignoreCase = highlight.ignoreCase)
     while (idx >= 0) {
         val end = idx + needleLen
         if (highlight.matchPartialWord || isWordBoundary(text, idx, end)) {
+            val present = tokensPresent ?: wordTokens.all { containsWordToken(text, it) }.also { tokensPresent = it }
+            if (!present) return
             applier.apply(style, idx, end)
             idx = text.indexOf(needle, startIndex = end, ignoreCase = highlight.ignoreCase)
         } else {
             idx = text.indexOf(needle, startIndex = idx + 1, ignoreCase = highlight.ignoreCase)
         }
     }
+}
+
+// True when [text] contains [token] as one of its lowercased ASCII word tokens, the same notion
+// wordTokensOf uses. A case-insensitive scan can match a non-ASCII character against an ASCII letter
+// (e.g. U+212A KELVIN SIGN against 'k'), so every matched character must also be an ASCII word character.
+private fun containsWordToken(
+    text: String,
+    token: String,
+): Boolean {
+    var idx = text.indexOf(token, startIndex = 0, ignoreCase = true)
+    while (idx >= 0) {
+        val end = idx + token.length
+        if (isWordBoundary(text, idx, end) && (idx until end).all { isWordChar(text[it]) }) return true
+        idx = text.indexOf(token, startIndex = idx + 1, ignoreCase = true)
+    }
+    return false
 }
 
 private fun applyRegexHighlight(
