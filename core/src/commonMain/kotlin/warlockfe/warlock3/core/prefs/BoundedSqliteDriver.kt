@@ -12,7 +12,6 @@ class BoundedSqliteDriver(
         try {
             connection.execSQL("PRAGMA cache_size = -2000")
             connection.execSQL("PRAGMA mmap_size = 0")
-            connection.execSQL("PRAGMA temp_store = FILE")
             return connection
         } catch (e: Throwable) {
             runCatching { connection.close() }.onFailure { if (it !== e) e.addSuppressed(it) }

@@ -25,6 +25,7 @@ import warlockfe.warlock3.core.script.ScriptManager
 import warlockfe.warlock3.core.script.ScriptStatus
 import warlockfe.warlock3.core.text.StyledString
 import warlockfe.warlock3.core.text.WarlockStyle
+import warlockfe.warlock3.core.util.ScriptSlot
 import warlockfe.warlock3.core.util.SharedDispatchers
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.util.parseArguments
@@ -55,6 +56,7 @@ class LuaScriptInstance(
         get() = statusFlow.value
 
     internal val job = Job()
+    private val slot: ScriptSlot? = dispatcher as? ScriptSlot
     internal val scope = CoroutineScope(job + dispatcher)
     internal val auxScope = CoroutineScope(job + auxDispatcher)
 
@@ -126,12 +128,19 @@ class LuaScriptInstance(
     }
 
     /**
+     * Runs a binding's suspend block to completion. On a Lua slot it pumps the slot while the
+     * block waits, so another script sharing the worker can run; off a slot (a test dispatcher)
+     * it falls back to plain [runBlocking].
+     */
+    internal fun <T> blocking(block: suspend CoroutineScope.() -> T): T = slot?.block(job, block) ?: runBlocking(job) { block() }
+
+    /**
      * Called from the bindings on the script's thread: blocks while the script is suspended and
      * throws [StopException] once it has been stopped.
      */
     internal fun checkStatus() {
         if (statusFlow.value == ScriptStatus.Suspended) {
-            runBlocking { statusFlow.first { it != ScriptStatus.Suspended } }
+            blocking { statusFlow.first { it != ScriptStatus.Suspended } }
         }
         if (statusFlow.value == ScriptStatus.Stopped) {
             throw StopException()

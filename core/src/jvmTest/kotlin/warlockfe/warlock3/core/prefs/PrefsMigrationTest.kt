@@ -12,6 +12,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.io.path.ExperimentalPathApi
 import kotlin.io.path.deleteRecursively
 import kotlin.test.AfterTest
@@ -130,9 +131,38 @@ class PrefsMigrationTest {
     }
 
     @Test
+    fun `bounded SQLite connections stay capped after Room initializes a file database`() =
+        runBlocking {
+            val dbFile = File(dir.toFile(), "bounded.db")
+            val opened = CopyOnWriteArrayList<RecordedConnection>()
+            val starter =
+                object : SQLiteDriver {
+                    override fun open(fileName: String): SQLiteConnection {
+                        val connection = BundledSQLiteDriver().open(fileName)
+                        // Start from caps the wrapper must replace; SQLite's defaults already match
+                        // them, which would hide an omitted PRAGMA.
+                        connection.execSQL("PRAGMA cache_size = -100")
+                        connection.execSQL("PRAGMA mmap_size = 1048576")
+                        return RecordedConnection(connection).also { opened += it }
+                    }
+                }
+            val database =
+                Room
+                    .databaseBuilder<PrefsDatabase>(name = dbFile.absolutePath)
+                    .setDriver(BoundedSqliteDriver(starter))
+                    .build()
+            try {
+                database.clientSettingDao().getAll()
+                val live = opened.filter { !it.closed }
+                assertTrue(live.isNotEmpty(), "Room opened no connection to inspect")
+                live.forEach { assertBounded(it) }
+            } finally {
+                database.close()
+            }
+        }
+
+    @Test
     fun `bounded SQLite connections are capped and closed when a pragma fails`() {
-        val driver = BoundedSqliteDriver(BundledSQLiteDriver())
-        repeat(2) { driver.open(":memory:").use { assertBounded(it) } }
         val failure = IllegalStateException("pragma failed")
         var closed = false
         val failing =
@@ -154,11 +184,24 @@ class PrefsMigrationTest {
     }
 
     private fun assertBounded(connection: SQLiteConnection) {
-        for ((pragma, value) in listOf("cache_size" to -2000L, "temp_store" to 1L)) {
+        for ((pragma, value) in listOf("cache_size" to -2000L, "mmap_size" to 0L)) {
             connection.prepare("PRAGMA $pragma").use { statement ->
                 assertTrue(statement.step())
                 assertEquals(value, statement.getLong(0), pragma)
             }
+        }
+    }
+
+    private class RecordedConnection(
+        private val delegate: SQLiteConnection,
+    ) : SQLiteConnection by delegate {
+        @Volatile
+        var closed: Boolean = false
+            private set
+
+        override fun close() {
+            closed = true
+            delegate.close()
         }
     }
 }

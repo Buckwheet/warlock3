@@ -13,7 +13,6 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.FileSystem
 import kotlinx.io.files.Path
@@ -526,7 +525,7 @@ internal class LuaBindings(
      * the script cancels the scope, which aborts the block and unwinds the script as a Lua error.
      */
     private fun <T> blocking(block: suspend CoroutineScope.() -> T): T {
-        val result = runBlocking(instance.job) { block() }
+        val result = instance.blocking(block)
         instance.checkStatus()
         return result
     }

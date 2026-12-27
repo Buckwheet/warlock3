@@ -18,6 +18,7 @@ import kotlinx.io.writeString
 import kotlinx.serialization.json.Json
 import warlockfe.warlock3.core.client.ClientEvent
 import warlockfe.warlock3.core.client.ClientGmcpEvent
+import warlockfe.warlock3.core.client.ClientNavEvent
 import warlockfe.warlock3.core.client.ClientPromptEvent
 import warlockfe.warlock3.core.client.ClientTextEvent
 import warlockfe.warlock3.core.client.SendCommandType
@@ -80,7 +81,10 @@ class LuaScriptInstanceTest {
         )
 
     /** An instance run from the string itself, as an action button's script or the MUD's is. */
-    private fun createInlineInstance(script: String): LuaScriptInstance =
+    private fun createInlineInstance(
+        script: String,
+        dispatcher: CoroutineDispatcher = SharedDispatchers.scriptThread(),
+    ): LuaScriptInstance =
         LuaScriptInstance(
             id = 1L,
             name = "inline",
@@ -90,6 +94,7 @@ class LuaScriptInstanceTest {
             soundPlayer = FakeSoundPlayer(),
             scriptManager = FakeScriptManager(),
             fileSystem = SystemFileSystem,
+            dispatcher = dispatcher,
         )
 
     /** Emits [event] every 50ms until [done] holds, since the script subscribes asynchronously. */
@@ -839,6 +844,41 @@ class LuaScriptInstanceTest {
             client.printedText().any { it.contains("Script error") && it.contains("only available on a telnet connection") },
             client.printedText().toString(),
         )
+    }
+
+    @Test
+    fun aScriptWaitingForAPromptReleasesItsSharedWorker() {
+        val slot = SharedDispatchers.scriptThread()
+        val waitingClient = FakeWarlockClient()
+        val otherClient = FakeWarlockClient()
+        val waiting =
+            createInlineInstance(
+                """
+                echo("waiting")
+                waitForPrompt()
+                waitForNav()
+                echo("resumed")
+                """.trimIndent(),
+                dispatcher = slot,
+            )
+        val other = createInlineInstance("""echo("done")""", dispatcher = slot)
+        runBlocking {
+            waiting.start(waitingClient, "", onStop = {}, commandHandler = { waitingClient.sendCommand(it) })
+            // The prompt wait has subscribed, so the first script is parked in the host function.
+            withTimeout(10.seconds) { waitingClient.eventFlow.subscriptionCount.first { it == 1 } }
+            assertContains(waitingClient.printedText(), "waiting")
+            // A second script on the same slot runs to completion while the first is still parked.
+            other.start(otherClient, "", onStop = {}, commandHandler = { otherClient.sendCommand(it) })
+            other.awaitStopped(10.seconds)
+            assertContains(otherClient.printedText(), "done")
+            assertEquals(ScriptStatus.Running, waiting.status)
+            waitingClient.emit(ClientPromptEvent)
+            // Resume the script's second wait, a navigation event, the same way it parked.
+            waitingClient.emitUntil(ClientNavEvent) { waiting.status == ScriptStatus.Stopped }
+        }
+        assertContains(waitingClient.printedText(), "resumed")
+        assertFalse(waitingClient.printedText().any { it.contains("Script error") }, waitingClient.printedText().toString())
+        assertFalse(otherClient.printedText().any { it.contains("Script error") }, otherClient.printedText().toString())
     }
 
     @Test
