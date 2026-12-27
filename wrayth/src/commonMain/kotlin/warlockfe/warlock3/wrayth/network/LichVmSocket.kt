@@ -22,7 +22,6 @@ import io.ktor.websocket.readText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -43,6 +42,7 @@ import warlockfe.warlock3.core.lichvm.LichVmChannel
 import warlockfe.warlock3.core.lichvm.LichVmControl
 import warlockfe.warlock3.core.lichvm.LichVmProtocol
 import warlockfe.warlock3.core.lichvm.LichVmStartRequest
+import warlockfe.warlock3.core.util.SharedDispatchers
 import warlockfe.warlock3.core.util.encodeWindows1252
 import kotlin.concurrent.Volatile
 import kotlin.concurrent.atomics.AtomicBoolean
@@ -121,7 +121,7 @@ class LichVmSocket private constructor(
     private val writeMutex = Mutex()
     private val cleanupClaimed = AtomicBoolean(false)
     private val channelFinalized = AtomicBoolean(false)
-    private val closeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val closeScope = CoroutineScope(SupervisorJob() + SharedDispatchers.compute)
 
     @Volatile
     private var reader: Job? = null

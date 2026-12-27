@@ -36,4 +36,14 @@ class AppGaugesTest {
         assertEquals(JsonPrimitive(true), registry.capabilitiesJson()["imageCache"])
         assertEquals(JsonPrimitive(true), registry.capabilitiesJson()["openLoggers"])
     }
+
+    @Test
+    fun `caps the Skia GPU cache unless an explicit limit is set`() {
+        val set = mutableMapOf<String, String>()
+        applyNativeMemoryLimits(set::get) { key, value -> set[key] = value }
+        assertEquals(mapOf(GPU_RESOURCE_CACHE_LIMIT_PROPERTY to "64M"), set)
+        val kept = mutableMapOf(GPU_RESOURCE_CACHE_LIMIT_PROPERTY to "128M")
+        applyNativeMemoryLimits(kept::get) { key, value -> kept[key] = value }
+        assertEquals(mapOf(GPU_RESOURCE_CACHE_LIMIT_PROPERTY to "128M"), kept)
+    }
 }

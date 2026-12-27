@@ -13,7 +13,6 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.FileSystem
 import kotlinx.io.files.Path
@@ -280,7 +279,7 @@ internal class LuaBindings(
             // Not the script's child, so a throw escaping it goes to the app's uncaught-exception
             // handler, which on Android ends the app: only one the runtime cannot recover from
             // is let through.
-            instance.scope.launch(NonCancellable) {
+            instance.auxScope.launch(NonCancellable) {
                 // A throw (an Error too: the audio stack can fail to load) is reported like a
                 // returned error, short of one the runtime cannot recover from.
                 val error =
@@ -424,12 +423,12 @@ internal class LuaBindings(
                 this.events = events
                 // The script is about the connection: it ends when the connection does.
                 gatherers +=
-                    instance.scope.launch {
+                    instance.auxScope.launch {
                         client.disconnected.first { it }
                         events.close()
                     }
             }
-        gatherers += instance.scope.launch(start = CoroutineStart.UNDISPATCHED) { collect(events) }
+        gatherers += instance.auxScope.launch(start = CoroutineStart.UNDISPATCHED) { collect(events) }
     }
 
     /** Gathers the main window's lines and GMCP messages, for onLine and onGmcp handlers. */
@@ -470,12 +469,12 @@ internal class LuaBindings(
      * bootstrap's dispatchers on this thread. Returns when the connection closes; stopping the
      * script unwinds out of here instead.
      */
-    fun serveHandlers() {
+    suspend fun serveHandlers() {
         val events = events ?: return
         logger.d { "serving handlers" }
         try {
             while (true) {
-                val event = blocking { events.receiveCatching() }.getOrNull() ?: break
+                val event = events.receiveCatching().getOrNull() ?: break
                 instance.checkStatus()
                 dispatch(event)
             }
@@ -526,7 +525,7 @@ internal class LuaBindings(
      * the script cancels the scope, which aborts the block and unwinds the script as a Lua error.
      */
     private fun <T> blocking(block: suspend CoroutineScope.() -> T): T {
-        val result = runBlocking(instance.scope.coroutineContext) { block() }
+        val result = instance.blocking(block)
         instance.checkStatus()
         return result
     }

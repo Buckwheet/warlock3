@@ -18,6 +18,7 @@ import kotlinx.io.writeString
 import kotlinx.serialization.json.Json
 import warlockfe.warlock3.core.client.ClientEvent
 import warlockfe.warlock3.core.client.ClientGmcpEvent
+import warlockfe.warlock3.core.client.ClientNavEvent
 import warlockfe.warlock3.core.client.ClientPromptEvent
 import warlockfe.warlock3.core.client.ClientTextEvent
 import warlockfe.warlock3.core.client.SendCommandType
@@ -25,6 +26,7 @@ import warlockfe.warlock3.core.prefs.repositories.VariableRepository
 import warlockfe.warlock3.core.script.ScriptStatus
 import warlockfe.warlock3.core.text.StyledString
 import warlockfe.warlock3.core.text.WarlockColor
+import warlockfe.warlock3.core.util.SharedDispatchers
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.scripting.deleteTestTempPaths
 import warlockfe.warlock3.scripting.testTempPath
@@ -445,6 +447,33 @@ class LuaScriptInstanceTest {
     }
 
     @Test
+    fun aNullReturningBindingRunsOnce() {
+        val instance = createInlineInstance("")
+        var runs = 0
+        val result: String? = instance.blocking { (runs++).let { null } }
+        assertNull(result)
+        assertEquals(1, runs)
+    }
+
+    @Test
+    fun sequentialScriptSessionsReuseWorkers() {
+        val createdBefore = SharedDispatchers.scriptSlotsIssued
+        runBlocking {
+            repeat(SharedDispatchers.SCRIPT_PARALLELISM + 4) {
+                val client = FakeWarlockClient()
+                val instance = createInlineInstance("""echo("ran")""")
+                instance.start(client, "", onStop = {}, commandHandler = { SendCommandType.COMMAND })
+                instance.awaitStopped(10.seconds)
+                assertContains(client.printedText(), "ran")
+            }
+        }
+        assertTrue(
+            SharedDispatchers.scriptSlotsIssued <= createdBefore + 1,
+            "sequential script sessions created ${SharedDispatchers.scriptSlotsIssued - createdBefore} workers",
+        )
+    }
+
+    @Test
     fun aScriptThatPlaysASoundAndEndsStillHasItPlayed() {
         val soundPlayer = FakeSoundPlayer()
         val instance = createInstance("""playSound("ping.wav")""", soundPlayer = soundPlayer)
@@ -799,6 +828,39 @@ class LuaScriptInstanceTest {
             client.printedText().any { it.contains("Script error") && it.contains("only available on a telnet connection") },
             client.printedText().toString(),
         )
+    }
+
+    @Test
+    fun scriptWaitsResumeAndStopIndependently() {
+        val parkedClient = FakeWarlockClient()
+        val resumingClient = FakeWarlockClient()
+        val stoppingClient = FakeWarlockClient()
+        val parked = createInlineInstance("""waitForNav(); echo("parked done")""")
+        val resuming = createInlineInstance("""waitForPrompt(); echo("resumed")""")
+        val stopping = createInlineInstance("""waitForPrompt(); echo("never")""")
+        runBlocking {
+            listOf(parked to parkedClient, resuming to resumingClient, stopping to stoppingClient).forEach { (script, client) ->
+                script.start(client, "", onStop = {}, commandHandler = { client.sendCommand(it) })
+            }
+            withTimeout(10.seconds) {
+                while (listOf(parkedClient, resumingClient, stoppingClient).any { it.eventFlow.subscriptionCount.value < 1 }) {
+                    delay(20.milliseconds)
+                }
+            }
+            resumingClient.emit(ClientPromptEvent)
+            resuming.awaitStopped(10.seconds)
+            assertContains(resumingClient.printedText(), "resumed")
+            assertEquals(ScriptStatus.Running, parked.status)
+            stopping.stop()
+            withTimeout(10.seconds) { stoppingClient.eventFlow.subscriptionCount.first { it == 0 } }
+            assertEquals(ScriptStatus.Running, parked.status)
+            parkedClient.emit(ClientNavEvent)
+            parked.awaitStopped(10.seconds)
+            assertContains(parkedClient.printedText(), "parked done")
+        }
+        listOf(parkedClient, resumingClient, stoppingClient).forEach {
+            assertFalse(it.printedText().any { text -> "never" in text || "Script error" in text }, it.printedText().toString())
+        }
     }
 
     @Test

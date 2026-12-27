@@ -2,13 +2,13 @@ package warlockfe.warlock3.core.prefs.config
 
 import co.touchlab.kermit.Logger
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
+import warlockfe.warlock3.core.util.SharedDispatchers
 import java.nio.file.ClosedWatchServiceException
 import java.nio.file.FileSystems
 import java.nio.file.Files
@@ -53,7 +53,7 @@ internal actual fun watchConfigChanges(rootDir: String): Flow<String> =
         // never happens once that dispatcher has stopped (a test's, say), and every service left
         // open holds one of the user's inotify instances until the process exits.
         val job =
-            launch(Dispatchers.IO) {
+            launch(SharedDispatchers.io) {
                 try {
                     while (isActive) {
                         // Interruptible, so cancelling the job wakes a thread blocked waiting.
