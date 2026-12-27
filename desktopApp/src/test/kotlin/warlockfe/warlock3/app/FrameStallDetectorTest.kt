@@ -92,11 +92,11 @@ class FrameStallDetectorTest {
     }
 
     @Test
-    fun `poll below the early capture threshold captures nothing`() {
+    fun `poll below the stall threshold captures nothing`() {
         var now = 0L
         val detector = FrameStallDetector { now }
         detector.onFrame(Thread.currentThread(), null)
-        now = 149_000_000L
+        now = 249_000_000L
         detector.poll()
         now = 300_000_000L
         val event = detector.onFrame(Thread.currentThread(), null)
@@ -201,7 +201,7 @@ class FrameStallDetectorTest {
                 FakeThread("main", 3)
             }) { now }
         detector.onFrame(Thread.currentThread(), null)
-        now = 149_000_000L
+        now = 249_000_000L
         detector.poll()
         assertEquals(0, calls)
         now = 300_000_000L
@@ -503,18 +503,28 @@ class FrameStallDetectorTest {
     }
 
     @Test
-    fun `a poll at the early threshold gives a later stall its stack`() {
+    fun `no stack is walked at 249 ms and both are walked at 250 ms`() {
         var now = 0L
-        val detector = FrameStallDetector { now }
+        var mainCalls = 0
+        val detector =
+            FrameStallDetector(mainThread = {
+                mainCalls++
+                FakeThread("main", 3)
+            }) { now }
         detector.onFrame(Thread.currentThread(), null)
-        now = 150_000_000L
+        now = 249_000_000L
         detector.poll()
+        assertEquals(0, mainCalls)
+        now = 250_000_000L
+        detector.poll()
+        assertEquals(1, mainCalls)
         now = 260_000_000L
         val event = detector.onFrame(Thread.currentThread(), null)
         assertNotNull(event)
         assertEquals(260.0, event.gapMs, 0.001)
-        assertEquals(150.0, event.stackAtMs!!, 0.001)
+        assertEquals(250.0, event.stackAtMs!!, 0.001)
         assertTrue(event.stack.isNotEmpty())
+        assertEquals(3, event.mainStack.size)
     }
 
     @Test
@@ -532,16 +542,33 @@ class FrameStallDetectorTest {
     }
 
     @Test
-    fun `a poll at exactly 150 ms captures`() {
+    fun `an idle gap inside the capture cooldown is still idle`() {
         var now = 0L
-        val detector = FrameStallDetector { now }
+        var idle = 0
+        var calls = 0
+        val detector =
+            FrameStallDetector(
+                mainThread = {
+                    calls++
+                    IdleLoopThread()
+                },
+                onIdleGap = { idle++ },
+            ) { now }
         detector.onFrame(Thread.currentThread(), null)
-        now = 150_000_000L
+        now = 250_000_000L
         detector.poll()
-        now = 300_000_000L
-        val event = detector.onFrame(Thread.currentThread(), null)
-        assertNotNull(event)
-        assertEquals(150.0, event.stackAtMs!!, 0.001)
+        now = 260_000_000L
+        assertNull(detector.onFrame(Thread.currentThread(), null))
+        assertEquals(1, idle)
+        now = 400_000_000L
+        assertNull(detector.onFrame(Thread.currentThread(), null))
+        // This new gap reaches the stall threshold at 650 ms, well inside the 5 s cooldown.
+        now = 650_000_000L
+        detector.poll()
+        now = 700_000_000L
+        assertNull(detector.onFrame(Thread.currentThread(), null))
+        assertEquals(2, idle)
+        assertEquals(1, calls)
     }
 
     @Test
@@ -562,16 +589,16 @@ class FrameStallDetectorTest {
     }
 
     @Test
-    fun `a 260 ms gap polled only at 200 ms gets the stack at 200 ms`() {
+    fun `a 260 ms gap polled only at 250 ms gets the stack at 250 ms`() {
         var now = 0L
         val detector = FrameStallDetector { now }
         detector.onFrame(Thread.currentThread(), null)
-        now = 200_000_000L
+        now = 250_000_000L
         detector.poll()
         now = 260_000_000L
         val event = detector.onFrame(Thread.currentThread(), null)
         assertNotNull(event)
-        assertEquals(200.0, event.stackAtMs!!, 0.001)
+        assertEquals(250.0, event.stackAtMs!!, 0.001)
     }
 
     @Test
@@ -592,8 +619,8 @@ class FrameStallDetectorTest {
         assertEquals(1, calls)
         now = 400_000_000L
         assertNull(detector.onFrame(Thread.currentThread(), false))
-        // This new gap reaches the early capture threshold at 550 ms, well inside the 5 s cooldown.
-        now = 550_000_000L
+        // This new gap reaches the stall threshold at 650 ms, well inside the 5 s cooldown.
+        now = 650_000_000L
         detector.poll()
         now = 700_000_000L
         val second = detector.onFrame(Thread.currentThread(), false)
@@ -659,6 +686,44 @@ class FrameStallDetectorTest {
         assertEquals(4850.0, event.stackAtMs!!, 0.001)
         assertTrue(event.stack.isNotEmpty())
         assertTrue(event.mainStack.isNotEmpty())
+        assertEquals(2, calls)
+    }
+
+    @Test
+    fun `a replacement detector honors the previous capture cooldown`() {
+        var now = 0L
+        var calls = 0
+        val limiter = FrameStallCaptureLimiter()
+
+        fun detector() =
+            FrameStallDetector(
+                mainThread = {
+                    calls++
+                    FakeThread("main", 3)
+                },
+                captureLimiter = limiter,
+            ) { now }
+        val first = detector()
+        first.onFrame(Thread.currentThread(), null)
+        now = 250_000_000L
+        first.poll()
+        now = 300_000_000L
+        assertNotNull(first.onFrame(Thread.currentThread(), null))
+        assertEquals(1, calls)
+        val replacement = detector()
+        replacement.onFrame(Thread.currentThread(), null)
+        now = 550_000_000L
+        replacement.poll()
+        now = 650_000_000L
+        val event = replacement.onFrame(Thread.currentThread(), null)
+        assertNotNull(event)
+        assertEquals(350.0, event.gapMs, 0.001)
+        assertEquals(emptyList(), event.stack)
+        assertNull(event.stackAtMs)
+        assertEquals(1, calls)
+        // Once the shared cooldown expires, the replacement captures again.
+        now = AlertThresholds.FRAME_STALL_CAPTURE_COOLDOWN_MS * 1_000_000L + 250_000_000L
+        replacement.poll()
         assertEquals(2, calls)
     }
 

@@ -88,11 +88,12 @@ internal fun FrameTimingEffect(
             FrameStallDetector(
                 mainThread = { mainThreadFinder.value() },
                 onIdleGap = { monitor.recordIdleGap(runId) },
+                captureLimiter = monitor.frameStallCaptureLimiter,
                 clock = { stallClock.value() },
             )
         // The baseline frame goes to the detector too, so it sees the same frame sequence as recordFrameNanos.
         detector.onFrame(Thread.currentThread(), focused.value)
-        // The one watchdog. It only reads the clock until a stall crosses the early capture threshold,
+        // The one watchdog. It only reads the clock until a gap crosses the stall threshold,
         // then walks stacks at most once per cooldown; it never awaits a frame, so the frame clock is untouched.
         launch(Dispatchers.Default) {
             while (true) {
