@@ -18,7 +18,6 @@ import warlockfe.warlock3.compose.model.LiteralHighlight
 import warlockfe.warlock3.compose.model.RegexHighlight
 import warlockfe.warlock3.compose.model.ViewHighlight
 import warlockfe.warlock3.compose.model.ViewIgnore
-import warlockfe.warlock3.compose.model.wordTokensOf
 import warlockfe.warlock3.compose.util.AnnotatedStringHighlightResult
 import warlockfe.warlock3.compose.util.HighlightIndex
 import warlockfe.warlock3.compose.util.getEntireLineStyles
@@ -118,6 +117,12 @@ class ComposeTextStream(
     // queue coalesces this into a single publish per drain batch (see publishLines/flush).
     private var pendingPublish = false
 
+    private val logger = Logger.withTag("ComposeTextStream")
+
+    // Test seam: runs before each batched update on the consumer.
+    @Volatile internal var beforeUpdate: (() -> Unit)? = null
+    private val runBeforeUpdate: () -> Unit = { beforeUpdate?.invoke() }
+
     @Volatile private var applyStyling: Boolean = true
 
     // The HighlightIndex that [hasSoundHighlights] was computed from, so an append that reaches the
@@ -210,16 +215,27 @@ class ComposeTextStream(
         text: StyledString,
         isPrompt: Boolean,
     ) {
-        workQueue.submit("partial") {
-            doAppendPartial(text, isPrompt)
-        }
+        enqueueUpdate { doAppendPartial(text, isPrompt) }
     }
 
     override suspend fun appendPartialAndEol(text: StyledString) {
-        workQueue.submit("partial") {
+        enqueueUpdate {
             doAppendPartial(text, isPrompt = false)
             partialLine = null
         }
+    }
+
+    // Coalesce consecutive appends into the queue's open tail batch for this stream so bursts
+    // don't flood the queue, while intervening ops or other streams seal the tail atomically.
+    private suspend fun enqueueUpdate(update: () -> Unit) {
+        workQueue.submitBatched(
+            owner = this,
+            label = "append",
+            maxBatchSize = MAX_UPDATES_PER_BATCH,
+            beforeUpdate = runBeforeUpdate,
+            onUpdateError = { e -> logger.e(e) { "Stream update threw" } },
+            update = update,
+        )
     }
 
     private fun doAppendPartial(
@@ -270,7 +286,7 @@ class ComposeTextStream(
         ignoreWhenBlank: Boolean,
         showWhenClosed: String?,
     ) {
-        workQueue.submit("append") {
+        enqueueUpdate {
             // It's possible a component is added that is set prior
             // I don't think this happens in DR, so it's probably OK that we don't handle that case.
             partialLine = null
@@ -791,6 +807,9 @@ class ComposeTextStream(
     }
 }
 
+// A full batch closes and the next update submits a fresh op, so a full queue can suspend the producer.
+private const val MAX_UPDATES_PER_BATCH = 64
+
 @OptIn(ExperimentalTime::class)
 data class CachedLine(
     val text: StyledString,
@@ -1091,7 +1110,7 @@ private fun logSlowLine(
     // How many of the highlights the index actually checked this line (the rest were excluded by
     // probe token). Separates real highlight-matching cost from the total, which on word-rich lines
     // pulls more candidates than a short line does.
-    val candidates = highlightIndex.candidateCount(wordTokensOf(first.content.text?.text ?: ""))
+    val candidates = highlightIndex.candidateCount(first.content.text?.text ?: "")
     streamLineLogger.w {
         val before = source.toText().take(200).replace("\n", "\\n")
         val after =

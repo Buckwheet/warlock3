@@ -16,24 +16,36 @@ import warlockfe.warlock3.core.text.resolve
 fun AnnotatedString.highlight(
     index: HighlightIndex,
     monoFont: FontConfig? = null,
+): AnnotatedStringHighlightResult = highlightWithObserver(index, monoFont, onTokenScan = null)
+
+internal fun AnnotatedString.highlightWithObserver(
+    index: HighlightIndex,
+    monoFont: FontConfig? = null,
+    onTokenScan: (() -> Unit)? = null,
 ): AnnotatedStringHighlightResult {
+    if (index.highlights.isEmpty()) return AnnotatedStringHighlightResult(this, emptyList())
     val sourceText = this.text
-    val outerSpans = this.spanStyles
-    val entireLineStyles = mutableListOf<StyleDefinition>()
-    // The set of the line's lowercased word tokens, computed once. The index uses it to pick out the
-    // highlights that could possibly match, and applyLiteralHighlight reuses it as a per-highlight filter.
-    val lineWords = wordTokensOf(sourceText)
-    val text =
-        with(AnnotatedString.Builder(this)) {
-            index.candidatesFor(lineWords).forEach { highlight ->
-                when (highlight) {
-                    is LiteralHighlight -> applyLiteralHighlight(highlight, sourceText, lineWords, outerSpans, entireLineStyles, monoFont)
-                    is RegexHighlight -> applyRegexHighlight(highlight, sourceText, outerSpans, entireLineStyles, monoFont)
-                }
-            }
-            toAnnotatedString()
+    // Only tokenize and rebuild candidate lists when at least one rule uses word-token filtering;
+    // regex-only / partial-word configs reuse the configured order directly.
+    val lineWords: Set<String>?
+    val candidates: List<ViewHighlight>
+    if (index.needsTokenFilter) {
+        lineWords = wordTokensOf(sourceText, onTokenScan)
+        candidates = index.candidatesFor(lineWords)
+    } else {
+        lineWords = null
+        candidates = index.highlights
+    }
+    // Nothing can match: return the source (and an empty list) without copying its spans.
+    if (candidates.isEmpty()) return AnnotatedStringHighlightResult(this, emptyList())
+    val applier = HighlightApplier(this, monoFont)
+    for (highlight in candidates) {
+        when (highlight) {
+            is LiteralHighlight -> applier.applyLiteralHighlight(highlight, sourceText, lineWords)
+            is RegexHighlight -> applier.applyRegexHighlight(highlight, sourceText)
         }
-    return AnnotatedStringHighlightResult(text, entireLineStyles)
+    }
+    return applier.result()
 }
 
 // Convenience for tests, benchmarks, and other non-hot-path callers: builds a throwaway index for a single
@@ -67,6 +79,9 @@ class HighlightIndex(
     // Whole-word literals filed under their probe token.
     private val byProbeToken = HashMap<String, MutableList<Indexed>>()
 
+    internal val needsTokenFilter: Boolean
+        get() = byProbeToken.isNotEmpty()
+
     init {
         highlights.forEachIndexed { order, highlight ->
             val probe = (highlight as? LiteralHighlight)?.takeIf { !it.matchPartialWord }?.probeToken
@@ -94,25 +109,22 @@ class HighlightIndex(
         return matched.map { it.highlight }
     }
 
-    // For diagnostics: how many highlights a line with these word tokens is actually checked against
+    // For diagnostics: how many highlights a line with this text is actually checked against
     // (the rest are excluded by probe token). Lean — no list/sort allocation, since slow-line logging
     // calls it on the hot path's behalf.
-    internal fun candidateCount(lineWords: Set<String>): Int {
+    internal fun candidateCount(text: String): Int {
+        if (!needsTokenFilter) return highlights.size
+        val lineWords = wordTokensOf(text)
         var count = unindexed.size
-        if (byProbeToken.isNotEmpty()) {
-            for (word in lineWords) count += byProbeToken[word]?.size ?: 0
-        }
+        for (word in lineWords) count += byProbeToken[word]?.size ?: 0
         return count
     }
 }
 
-private fun AnnotatedString.Builder.applyLiteralHighlight(
+private fun HighlightApplier.applyLiteralHighlight(
     highlight: LiteralHighlight,
     text: String,
-    lineWords: Set<String>,
-    outerSpans: List<AnnotatedString.Range<SpanStyle>>,
-    entireLineStyles: MutableList<StyleDefinition>,
-    monoFont: FontConfig?,
+    lineWords: Set<String>?,
 ) {
     val style = highlight.style ?: return
     val needle = highlight.literal
@@ -121,13 +133,20 @@ private fun AnnotatedString.Builder.applyLiteralHighlight(
     // non-matching highlights (often hundreds per line, including multi-word ones like "greater orc") with
     // an O(tokens) membership check instead of a case-insensitive scan of the whole line. The scan below
     // still confirms the actual match (adjacency, boundaries, and case for case-sensitive highlights).
-    if (!highlight.matchPartialWord && highlight.wordTokens.isNotEmpty() && !lineWords.containsAll(highlight.wordTokens)) return
+    if (
+        lineWords != null &&
+        !highlight.matchPartialWord &&
+        highlight.wordTokens.isNotEmpty() &&
+        !lineWords.containsAll(highlight.wordTokens)
+    ) {
+        return
+    }
     val needleLen = needle.length
     var idx = text.indexOf(needle, startIndex = 0, ignoreCase = highlight.ignoreCase)
     while (idx >= 0) {
         val end = idx + needleLen
         if (highlight.matchPartialWord || isWordBoundary(text, idx, end)) {
-            applyStyleAtRange(style, idx, end, outerSpans, entireLineStyles, monoFont)
+            applyStyleAtRange(style, idx, end)
             idx = text.indexOf(needle, startIndex = end, ignoreCase = highlight.ignoreCase)
         } else {
             idx = text.indexOf(needle, startIndex = idx + 1, ignoreCase = highlight.ignoreCase)
@@ -135,12 +154,9 @@ private fun AnnotatedString.Builder.applyLiteralHighlight(
     }
 }
 
-private fun AnnotatedString.Builder.applyRegexHighlight(
+private fun HighlightApplier.applyRegexHighlight(
     highlight: RegexHighlight,
     text: String,
-    outerSpans: List<AnnotatedString.Range<SpanStyle>>,
-    entireLineStyles: MutableList<StyleDefinition>,
-    monoFont: FontConfig?,
 ) {
     highlight.regex.findAll(text).forEach { result ->
         for ((index, group) in result.groups.withIndex()) {
@@ -148,23 +164,20 @@ private fun AnnotatedString.Builder.applyRegexHighlight(
                 highlight.styles[index]?.let { style ->
                     val matchStart = group.range_.first
                     val matchEnd = group.range_.last + 1
-                    applyStyleAtRange(style, matchStart, matchEnd, outerSpans, entireLineStyles, monoFont)
+                    applyStyleAtRange(style, matchStart, matchEnd)
                 }
             }
         }
     }
 }
 
-private fun AnnotatedString.Builder.applyStyleAtRange(
+private fun HighlightApplier.applyStyleAtRange(
     style: StyleLayer,
     matchStart: Int,
     matchEnd: Int,
-    outerSpans: List<AnnotatedString.Range<SpanStyle>>,
-    entireLineStyles: MutableList<StyleDefinition>,
-    monoFont: FontConfig?,
 ) {
     if (style.entireLine == true) {
-        entireLineStyles.add(style.toStyleDefinition())
+        (lineStyles ?: ArrayList<StyleDefinition>().also { lineStyles = it }).add(style.toStyleDefinition())
         addStyle(resolve(listOf(style)).toSpanStyle(monoFont), 0, length)
     } else {
         val spanStyle = resolve(listOf(style)).toSpanStyle(monoFont)
@@ -181,6 +194,29 @@ private fun AnnotatedString.Builder.applyStyleAtRange(
             }
         }
     }
+}
+
+// Lazily builds the styled AnnotatedString only once a highlight actually matches.
+private class HighlightApplier(
+    private val source: AnnotatedString,
+    val monoFont: FontConfig?,
+) {
+    private var builder: AnnotatedString.Builder? = null
+    var lineStyles: MutableList<StyleDefinition>? = null
+
+    val length: Int get() = source.length
+    val outerSpans: List<AnnotatedString.Range<SpanStyle>> get() = source.spanStyles
+
+    fun addStyle(
+        style: SpanStyle,
+        start: Int,
+        end: Int,
+    ) {
+        (builder ?: AnnotatedString.Builder(source).also { builder = it }).addStyle(style, start, end)
+    }
+
+    fun result(): AnnotatedStringHighlightResult =
+        AnnotatedStringHighlightResult(builder?.toAnnotatedString() ?: source, lineStyles ?: emptyList())
 }
 
 data class AnnotatedStringHighlightResult(

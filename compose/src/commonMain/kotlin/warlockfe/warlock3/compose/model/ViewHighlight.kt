@@ -59,7 +59,11 @@ data class RegexHighlight(
 
 // The lowercased maximal runs of word characters in [text]. highlight() compares a literal's tokens
 // against a line's tokens to pre-filter whole-word highlights, so both must tokenize identically.
-internal fun wordTokensOf(text: String): Set<String> {
+internal fun wordTokensOf(
+    text: String,
+    onScan: (() -> Unit)? = null,
+): Set<String> {
+    onScan?.invoke()
     val tokens = HashSet<String>()
     var start = -1
     for (i in text.indices) {

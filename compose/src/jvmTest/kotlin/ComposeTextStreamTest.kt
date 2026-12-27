@@ -1,6 +1,7 @@
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,6 +34,9 @@ import warlockfe.warlock3.compose.ui.window.renderStreamLineContent
 import warlockfe.warlock3.compose.ui.window.toStreamLineWithObserver
 import warlockfe.warlock3.compose.util.HighlightIndex
 import warlockfe.warlock3.compose.util.getEntireLineStyles
+import warlockfe.warlock3.compose.util.highlight
+import warlockfe.warlock3.compose.util.highlightWithObserver
+import warlockfe.warlock3.compose.util.toAnnotatedString
 import warlockfe.warlock3.core.prefs.models.AlterationEntity
 import warlockfe.warlock3.core.prefs.models.IgnoreMatchMode
 import warlockfe.warlock3.core.text.FontConfig
@@ -46,6 +50,7 @@ import warlockfe.warlock3.core.text.WarlockStyle
 import warlockfe.warlock3.core.text.toLayer
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.wrayth.util.CompiledAlteration
+import java.util.Collections
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -87,8 +92,8 @@ class ComposeTextStreamTest {
         soundPlayer: SoundPlayer = SilentSoundPlayer,
         dispatcher: CoroutineDispatcher = Dispatchers.Default,
     ) {
-        private val scope = CoroutineScope(SupervisorJob() + dispatcher)
-        private val workQueue = StreamWorkQueue(scope)
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val workQueue = StreamWorkQueue(scope)
 
         val namesFlow = MutableStateFlow(names)
         val monoFontFlow = MutableStateFlow<FontConfig?>(null)
@@ -118,9 +123,9 @@ class ComposeTextStreamTest {
         // The merge() collector re-renders the buffer whenever a styling flow replays its current
         // value at subscription, so wait for every styling collector to subscribe (and drain those
         // replays) before a test measures cache state.
-        suspend fun awaitStylingCollectors() {
-            listOf(presetsFlow, monoFontFlow, highlightsFlow, alterationsFlow).forEach { flow ->
-                flow.subscriptionCount.first { it > 0 }
+        suspend fun awaitStylingCollectors(expectedSubscribers: Int = 1) {
+            listOf(presetsFlow, monoFontFlow, highlightsFlow, alterationsFlow, ignores).forEach { flow ->
+                flow.subscriptionCount.first { it >= expectedSubscribers }
             }
         }
 
@@ -133,6 +138,18 @@ class ComposeTextStreamTest {
 
         suspend fun awaitLines(predicate: (List<StreamLine>) -> Boolean): List<StreamLine> =
             withTimeout(5.seconds) { stream.lines.first(predicate) }
+
+        // Holds the consumer in a blocker op so a burst's updates queue behind it; returns the gate.
+        suspend fun blockConsumer(): CompletableDeferred<Unit> {
+            val started = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            workQueue.submit("blocker") {
+                started.complete(Unit)
+                gate.await()
+            }
+            started.await()
+            return gate
+        }
 
         fun close() = scope.cancel()
     }
@@ -1352,6 +1369,197 @@ class ComposeTextStreamTest {
     }
 
     @Test
+    fun nonMatchingHighlightsAndPlainLinesAvoidCopying() {
+        val annotated = AnnotatedString("a quiet room")
+        val style = StyleLayer(weight = 700)
+        val miss = HighlightIndex(listOf(RegexHighlight(Regex("wolf\\d+"), mapOf(0 to style), null)))
+        assertSame(annotated, annotated.highlight(miss).text)
+        assertSame(annotated, annotated.highlight(HighlightIndex(emptyList())).text)
+        val hit = annotated.highlight(HighlightIndex(listOf(LiteralHighlight("quiet", false, true, style, null))))
+        assertEquals(listOf(2 to 7), hit.text.spanStyles.map { it.start to it.end })
+        val source = StringBuilder("a quiet ").append("room").toString()
+        val plain = StyledString(source).toAnnotatedString(emptyMap(), emptyMap(), {})
+        assertSame(source, plain.text)
+        assertTrue(plain.spanStyles.isEmpty())
+    }
+
+    @Test
+    fun appendsBatchAndInterveningOperationsStayOrdered() =
+        runBlocking {
+            withFixture { f ->
+                f.awaitStylingCollectors()
+                f.drain()
+                val gate = f.blockConsumer()
+                val labels = mutableListOf<String>()
+                f.workQueue.onSubmit = { labels.add(it) }
+                f.stream.appendPartial(text("> "), isPrompt = true)
+                f.stream.appendPartial(text("ready"), isPrompt = true)
+                f.stream.append("b")
+                f.stream.appendPartial(text("hel"), isPrompt = false)
+                f.stream.appendPartial(text("lo"), isPrompt = false)
+                f.stream.appendPartialAndEol(text("!"))
+                val bulk = 200
+                repeat(bulk) { f.stream.append("bulk$it") }
+                f.stream.clear()
+                f.stream.append("c")
+                f.stream.appendResource("http://example.com/pic.png")
+                f.stream.append("d")
+                assertTrue(labels.size <= (bulk + 10) / 8, "burst enqueued ${labels.size} ops for ${bulk + 10} updates")
+                assertTrue(labels.dropLast(5).all { it == "append" }, "unexpected labels: $labels")
+                assertEquals(listOf("append", "clear", "append", "resource", "append"), labels.takeLast(5))
+                gate.complete(Unit)
+                f.drain()
+                val lines = f.stream.lines.value
+                assertEquals(
+                    listOf("c", "http://example.com/pic.png", "d"),
+                    lines.map { (it as? StreamImageLine)?.url ?: (it as StreamTextLine).text?.text },
+                )
+                assertEquals(listOf(203L, 204L, 205L), lines.serials())
+            }
+        }
+
+    @Test
+    fun throwingAppendDoesNotAbandonQueuedOrLaterUpdates() =
+        runBlocking {
+            withFixture { f ->
+                f.awaitStylingCollectors()
+                f.drain()
+                val gate = f.blockConsumer()
+                val failed = CompletableDeferred<Unit>()
+                var calls = 0
+                f.stream.beforeUpdate = {
+                    if (++calls == 2) {
+                        failed.complete(Unit)
+                        error("boom")
+                    }
+                }
+                f.stream.append("before")
+                f.stream.append("fail")
+                f.stream.append("after")
+                gate.complete(Unit)
+                failed.await()
+                f.stream.append("later")
+                f.drain()
+                assertEquals(
+                    listOf("before", "after", "later"),
+                    f.stream.lines.value
+                        .texts(),
+                )
+            }
+        }
+
+    private suspend fun ComposeTextStream.append(value: String) = appendLine(text(value), ignoreWhenBlank = false, showWhenClosed = null)
+
+    @Test
+    fun appendDuringDrainEntersSeparateQueueOperation() =
+        runBlocking {
+            withFixture { f ->
+                f.awaitStylingCollectors()
+                f.drain()
+                val gate = f.blockConsumer()
+                val labels = Collections.synchronizedList(mutableListOf<String>())
+                f.workQueue.onSubmit = { labels.add(it) }
+                val duringSubmitted = CompletableDeferred<Unit>()
+                var calls = 0
+                f.stream.beforeUpdate = {
+                    if (++calls == 1) {
+                        runBlocking { f.stream.append("during") }
+                        duringSubmitted.complete(Unit)
+                    }
+                }
+                f.stream.append("a1")
+                f.stream.append("a2")
+                assertEquals(listOf("append"), labels.toList())
+                gate.complete(Unit)
+                withTimeout(5.seconds) { duringSubmitted.await() }
+                f.drain()
+                assertEquals(listOf("append", "append", "await-flush"), labels.toList())
+                assertEquals(
+                    listOf("a1", "a2", "during"),
+                    f.stream.lines.value
+                        .texts(),
+                )
+            }
+        }
+
+    @Test
+    fun interleavedStreamsAndInterveningOpDoNotJoinNonTailBatch() =
+        runBlocking {
+            withFixture { f ->
+                val other =
+                    ComposeTextStream(
+                        "other",
+                        1000,
+                        false,
+                        true,
+                        false,
+                        false,
+                        f.highlightsFlow,
+                        f.namesFlow,
+                        f.ignores,
+                        f.alterationsFlow,
+                        f.presetsFlow,
+                        f.monoFontFlow,
+                        SilentSoundPlayer,
+                        f.workQueue,
+                        f.scope,
+                    )
+                f.awaitStylingCollectors(expectedSubscribers = 2)
+                f.drain()
+                val gate = f.blockConsumer()
+                val labels = Collections.synchronizedList(mutableListOf<String>())
+                val order = Collections.synchronizedList(mutableListOf<String>())
+                f.workQueue.onSubmit = { labels.add(it) }
+                f.stream.beforeUpdate = { order.add("A") }
+                other.beforeUpdate = { order.add("B") }
+                f.stream.append("A1")
+                f.stream.append("A2")
+                other.append("B1")
+                f.stream.append("A3")
+                f.workQueue.submit("marker") { order.add("M") }
+                f.stream.append("A4")
+                f.stream.clear()
+                f.stream.append("A5")
+                assertEquals(listOf("append", "append", "append", "marker", "append", "clear", "append"), labels.toList())
+                gate.complete(Unit)
+                f.drain()
+                assertEquals(listOf("A", "A", "B", "A", "M", "A", "A"), order.toList())
+                assertEquals(
+                    listOf("A5"),
+                    f.stream.lines.value
+                        .texts(),
+                )
+                assertEquals(listOf("B1"), other.lines.value.texts())
+            }
+        }
+
+    @Test
+    fun batchedBurstPublishesSnapshotWhileWorkRemainsQueued() =
+        runBlocking {
+            withFixture { f ->
+                f.awaitStylingCollectors()
+                f.drain()
+                val gate = f.blockConsumer()
+                val midBurst = CompletableDeferred<Int>()
+                val resumeBurst = CompletableDeferred<Unit>()
+                var calls = 0
+                f.stream.beforeUpdate = {
+                    if (++calls == 257) {
+                        midBurst.complete(f.stream.lines.value.size)
+                        runBlocking { withTimeout(5.seconds) { resumeBurst.await() } }
+                    }
+                }
+                repeat(350) { f.stream.append("line$it") }
+                gate.complete(Unit)
+                val publishedMidBurst = withTimeout(5.seconds) { midBurst.await() }
+                assertTrue(publishedMidBurst in 255..256, "expected periodic flush before burst finished, got $publishedMidBurst")
+                resumeBurst.complete(Unit)
+                f.drain()
+                assertEquals(350, f.stream.lines.value.size)
+            }
+        }
+
+    @Test
     fun slowLineTransformReportsParseSpikeFromTheLivePass() {
         val spikes = mutableListOf<Triple<Double, Int, Int>>()
         StreamDiagnostics.enabled = true
@@ -1380,5 +1588,62 @@ class ComposeTextStreamTest {
             StreamDiagnostics.enabled = false
             StreamDiagnostics.onStreamParseSpike = null
         }
+    }
+
+    @Test
+    fun regexOnlyHighlightsSkipTokenScanAndPreserveRuleOrder() {
+        val wideStyle = StyleLayer(italic = true)
+        val narrowStyle = StyleLayer(weight = 700)
+        val missStyle = StyleLayer(underline = true)
+        val regexIndex =
+            HighlightIndex(
+                listOf(
+                    RegexHighlight(Regex("greater orc"), mapOf(0 to wideStyle), null),
+                    RegexHighlight(Regex("orc"), mapOf(0 to narrowStyle), null),
+                    RegexHighlight(Regex("dragon\\d+"), mapOf(0 to missStyle), null),
+                ),
+            )
+        var scans = 0
+        val hit = AnnotatedString("a greater orc appears").highlightWithObserver(regexIndex) { scans++ }
+        assertEquals(0, scans, "regex-only highlights must not scan line word tokens")
+        assertEquals(listOf(2 to 13, 10 to 13), hit.text.spanStyles.map { it.start to it.end })
+        assertTrue(
+            hit.text.spanStyles[0]
+                .item.fontStyle != null,
+        )
+        assertEquals(
+            700,
+            hit.text.spanStyles[1]
+                .item.fontWeight
+                ?.weight,
+        )
+
+        val plain = AnnotatedString("a quiet room")
+        val miss = plain.highlightWithObserver(regexIndex) { scans++ }
+        assertEquals(0, scans)
+        assertSame(plain, miss.text)
+
+        val mixedNoTokenIndex =
+            HighlightIndex(
+                listOf(
+                    RegexHighlight(Regex("orc"), mapOf(0 to narrowStyle), null),
+                    LiteralHighlight("cat", matchPartialWord = true, ignoreCase = true, style = wideStyle, sound = null),
+                    LiteralHighlight("/", matchPartialWord = false, ignoreCase = false, style = missStyle, sound = null),
+                ),
+            )
+        val mixedHit = AnnotatedString("foo/bar category orc").highlightWithObserver(mixedNoTokenIndex) { scans++ }
+        assertEquals(0, scans)
+        assertEquals(listOf(17 to 20, 8 to 11, 3 to 4), mixedHit.text.spanStyles.map { it.start to it.end })
+
+        val tokenFilteredIndex =
+            HighlightIndex(
+                listOf(
+                    RegexHighlight(Regex("orc"), mapOf(0 to narrowStyle), null),
+                    LiteralHighlight("greater", matchPartialWord = false, ignoreCase = true, style = wideStyle, sound = null),
+                ),
+            )
+        val filteredHit = AnnotatedString("a greater orc").highlightWithObserver(tokenFilteredIndex) { scans++ }
+        assertEquals(1, scans)
+        assertEquals(listOf(10 to 13, 2 to 9), filteredHit.text.spanStyles.map { it.start to it.end })
     }
 }
