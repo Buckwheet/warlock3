@@ -64,7 +64,9 @@ internal class TomlFileStore<T>(
     }
 
     /** Applies [transform] and persists the result; false when the file could not be written. */
-    suspend fun mutate(transform: (T) -> T): Boolean {
+    suspend fun mutate(transform: (T) -> T): Boolean = mutateWithKeys { current, _ -> transform(current) }
+
+    internal suspend fun mutateWithKeys(transform: (T, Set<String>) -> T): Boolean {
         var persisted = false
         writeMutex.withLock {
             fileSystem.ensureParentDir(path)
@@ -72,7 +74,7 @@ internal class TomlFileStore<T>(
                 val onDisk = readFile()
                 if (onDisk != null) template = onDisk.first
                 val base = onDisk?.second ?: state.value
-                val updated = transform(base)
+                val updated = transform(base, onDisk?.first?.keys ?: emptySet())
                 state.value = updated
                 persisted = persist(updated)
             }

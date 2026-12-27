@@ -52,6 +52,9 @@ class ClientConfigStore(
 
     suspend fun mutateClient(transform: (ClientConfig) -> ClientConfig): Boolean = clientStore.mutate(transform)
 
+    internal suspend fun mutateClientWithKeys(transform: (ClientConfig, Set<String>) -> ClientConfig): Boolean =
+        clientStore.mutateWithKeys(transform)
+
     fun observeConnections(): Flow<ConnectionRegistryConfig> = connectionsStore.observe()
 
     fun currentConnections(): ConnectionRegistryConfig = connectionsStore.current()

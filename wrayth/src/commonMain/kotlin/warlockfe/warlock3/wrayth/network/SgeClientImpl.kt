@@ -7,7 +7,6 @@ import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.ClosedWriteChannelException
 import io.ktor.utils.io.core.toByteArray
 import io.ktor.utils.io.readAvailable
-import io.ktor.utils.io.readFully
 import io.ktor.utils.io.writeByteArray
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -41,8 +40,6 @@ import kotlin.math.min
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
-private const val PASSWORD_HASH_LENGTH = 32
-
 // How long the server has to be silent before what it has sent so far counts as a whole response.
 private val RESPONSE_GAP = 100.milliseconds
 
@@ -63,7 +60,11 @@ class SgeClientImpl(
     private val _eventFlow = MutableSharedFlow<SgeEvent>()
     override val eventFlow = _eventFlow.asSharedFlow()
     private val buffer = ByteArray(8192)
-    private val passwordHash: ByteArray = ByteArray(PASSWORD_HASH_LENGTH)
+    private var bufferPosition = 0
+    private var bufferLength = 0
+    private val lineBuffer = StringBuilder()
+    private val passwordHash: ByteArray = ByteArray(32)
+    private var terminated = false
     private var username: String? = null
     private var secure: Boolean = true
 
@@ -107,16 +108,24 @@ class SgeClientImpl(
                 closeConnection = conn.close
 
                 // request password hash
+                bufferPosition = 0
+                bufferLength = 0
+                lineBuffer.clear()
+                terminated = false
                 send("K\n")
 
-                receiveChannel.readFully(passwordHash)
+                if (!readPasswordHash()) {
+                    logger.e { "Error reading password hash" }
+                    closeActiveConnection()
+                    return@withContext false
+                }
 
                 scope.launch {
                     try {
                         while (true) {
-                            val response = readResponse()
-                            if (response != null) {
-                                handleData(response)
+                            val line = readResponse()
+                            if (line != null) {
+                                handleData(line)
                             } else {
                                 break
                             }
@@ -281,16 +290,73 @@ class SgeClientImpl(
         }
     }
 
-    /**
-     * The server's next response, or null once it has closed the connection.
-     *
-     * Nothing marks where a response ends: the server sends no newline after it, and no length
-     * before it. One read is not it either, since a long list can arrive in pieces. But the server
-     * only speaks when spoken to, so a response is over once nothing more follows it. A failed read
-     * is not that silence: it propagates so an interrupted response is rejected rather than used
-     * as if it were complete.
-     */
+    // The K response is a fixed-length password hash followed either by an LF/CRLF terminator
+    // (handled by consuming it before reading responses) or by silence (the upstream idle-gap
+    // protocol). Consume any terminator now so it cannot surface as an extra or prefixed reply.
+    private suspend fun readPasswordHash(): Boolean {
+        for (index in passwordHash.indices) {
+            val next = nextByte()
+            if (next < 0) return false
+            passwordHash[index] = next.toByte()
+        }
+        if (bufferPosition >= bufferLength) {
+            val more = withTimeoutOrNull(RESPONSE_GAP) { receiveChannel.awaitContent() }
+            if (more != true) {
+                terminated = false
+                return true
+            }
+        }
+        terminated = true
+        return when (nextByte()) {
+            '\n'.code -> true
+            '\r'.code -> nextByte() == '\n'.code
+            else -> false
+        }
+    }
+
+    private suspend fun nextByte(): Int {
+        if (bufferPosition >= bufferLength) {
+            val len = receiveChannel.readAvailable(buffer)
+            if (len <= 0) {
+                bufferPosition = 0
+                bufferLength = 0
+                return -1
+            }
+            bufferPosition = 0
+            bufferLength = len
+        }
+        return buffer[bufferPosition++].toInt() and 0xFF
+    }
+
+    private suspend fun readline(): String? {
+        while (true) {
+            val newlineIndex = lineBuffer.indexOf('\n')
+            if (newlineIndex >= 0) {
+                // Only the LF is a line terminator; a CR before it is part of the line content.
+                val line = lineBuffer.substring(0, newlineIndex)
+                lineBuffer.deleteRange(0, newlineIndex + 1)
+                return line
+            }
+            if (bufferPosition < bufferLength) {
+                lineBuffer.append(buffer.decodeWindows1252(bufferPosition, bufferLength - bufferPosition))
+                bufferPosition = bufferLength
+                continue
+            }
+            val len = receiveChannel.readAvailable(buffer)
+            if (len <= 0) {
+                if (lineBuffer.isEmpty()) {
+                    return null
+                }
+                // An unterminated line at EOF is a truncated response, not a complete message.
+                throw IOException("SGE connection closed with an incomplete response")
+            }
+            bufferPosition = 0
+            bufferLength = len
+        }
+    }
+
     private suspend fun readResponse(): String? {
+        if (terminated) return readline()
         val response = StringBuilder()
         while (true) {
             val length = receiveChannel.readAvailable(buffer)

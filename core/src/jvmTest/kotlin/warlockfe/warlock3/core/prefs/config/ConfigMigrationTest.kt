@@ -5,8 +5,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
+import kotlinx.io.buffered
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
+import kotlinx.io.writeString
 import warlockfe.warlock3.core.prefs.dao.AliasDao
 import warlockfe.warlock3.core.prefs.dao.AlterationDao
 import warlockfe.warlock3.core.prefs.dao.CharacterDao
@@ -362,6 +364,44 @@ class ConfigMigrationTest {
             assertEquals("my action", macros["ctrl K"], "the user edit must survive the retry")
             assertEquals("{HistoryPrev}", macros["ctrl R"], "customized legacy bindings must migrate")
             assertEquals("\\xjump\\r", macros["ctrl J"], "legacy bindings not already present still migrate")
+        }
+
+    @Test
+    fun aRetryKeepsAnExplicitlySavedDefaultFlag_andMigratesOmittedFlags() =
+        runBlocking {
+            val (store, clientStore) = stores()
+
+            fun migration(failure: Throwable? = null) =
+                buildMigration(
+                    store = store,
+                    clientStore = clientStore,
+                    characters = listOf(tholan),
+                    clientSettings =
+                        listOf(
+                            ClientSettingEntity("theme", "DARK"),
+                            ClientSettingEntity("markLinks", "false"),
+                            ClientSettingEntity("showImages", "false"),
+                            ClientSettingEntity("logTimestamps", "false"),
+                        ),
+                    characterFailure = failure,
+                )
+
+            assertFailsWith<IllegalStateException> { migration(IllegalStateException("disk I/O error")).migrateIfNeeded() }
+
+            // markLinks = true matches ClientConfig().markLinks, while showImages and logTimestamps
+            // are omitted from client.toml. Only the omitted keys should fall back to legacy values.
+            val clientToml = Path(Path(configDir), "client.toml")
+            fs.sink(clientToml).buffered().use {
+                it.writeString("theme = \"LIGHT\"\nmarkLinks = true\n")
+            }
+
+            migration().migrateIfNeeded()
+
+            val reloaded = ClientConfigStore(configDir, fs).also { it.load() }.currentClient()
+            assertEquals("LIGHT", reloaded.theme)
+            assertEquals(true, reloaded.markLinks)
+            assertEquals(false, reloaded.showImages)
+            assertEquals(false, reloaded.logTimestamps)
         }
 
     private fun buildMigration(

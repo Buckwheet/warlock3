@@ -176,31 +176,27 @@ class ConfigMigration(
         }
     }
 
-    private suspend fun writeClientSettings(legacy: Map<String, String?>): Boolean {
-        val defaults = ClientConfig()
-
+    private suspend fun writeClientSettings(legacy: Map<String, String?>): Boolean =
         // Always write (even when there's nothing to migrate) so client.toml exists afterward and
         // acts as the "already migrated" guard on the next launch.
-        return clientConfigStore.mutateClient { current ->
-            // These have no "unset" to tell a choice from the default by, only a different value.
+        clientConfigStore.mutateClientWithKeys { current, presentKeys ->
             fun flag(
                 key: String,
-                value: (ClientConfig) -> Boolean,
-            ): Boolean = legacy[key]?.toBooleanStrictOrNull()?.takeIf { value(current) == value(defaults) } ?: value(current)
+                value: Boolean,
+            ): Boolean = if (key in presentKeys) value else legacy[key]?.toBooleanStrictOrNull() ?: value
 
             current.copy(
                 theme = current.theme ?: legacy["theme"],
                 scrollback = current.scrollback ?: legacy["scrollback"]?.toIntOrNull(),
-                markLinks = flag("markLinks") { it.markLinks },
-                showImages = flag("showImages") { it.showImages },
+                markLinks = flag("markLinks", current.markLinks),
+                showImages = flag("showImages", current.showImages),
                 logPath = current.logPath ?: legacy["logPath"],
                 logType = current.logType ?: legacy["logType"],
-                logTimestamps = flag("logTimestamps") { it.logTimestamps },
+                logTimestamps = flag("logTimestamps", current.logTimestamps),
                 skinFile = current.skinFile ?: legacy["skinFile"],
                 releaseChannel = current.releaseChannel ?: legacy["releaseChannel"],
             )
         }
-    }
 
     private suspend fun writeConnectionsAndCharacters(
         connections: List<ConnectionConfig>,
