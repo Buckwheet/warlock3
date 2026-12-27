@@ -13,7 +13,6 @@ import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.viewmodel.ViewModelStoreProvider
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -56,6 +55,7 @@ import warlockfe.warlock3.compose.ui.game.RememberedSpot
 import warlockfe.warlock3.compose.ui.window.PanelWindowData
 import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
+import warlockfe.warlock3.core.util.SharedDispatchers
 import java.util.concurrent.atomic.AtomicInteger
 
 /** One game window's view-model store, held outside the window, which has no host of its own. */
@@ -139,7 +139,7 @@ internal class GameWindowGroup(
     // Per-sibling show/hide choices keyed by mirror name (see mirrorNameOf). In memory only; reset on restart.
     private val mirrorOverrides = mutableStateMapOf<String, Boolean>()
     private var mirrorsCollector: Job? = null
-    internal val mirrorScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    internal val mirrorScope = CoroutineScope(SupervisorJob() + SharedDispatchers.compute)
 
     internal fun clearMirrorsCollector() {
         mirrorsCollector?.cancel()

@@ -47,6 +47,7 @@ import warlockfe.warlock3.core.text.mergeLayers
 import warlockfe.warlock3.core.text.resolve
 import warlockfe.warlock3.core.text.resolveRefs
 import warlockfe.warlock3.core.text.toLayer
+import warlockfe.warlock3.core.util.SharedDispatchers
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.window.BackgroundFlash
 import warlockfe.warlock3.core.window.PanelState
@@ -76,7 +77,7 @@ class WindowRegistryImpl(
     private val panels = AtomicReference(persistentMapOf<String, ComposePanelState>())
 
     // Closed with its game, and a child of [parentJob] so stopping the app stops it too.
-    private val scope = CoroutineScope(SupervisorJob(parentJob))
+    private val scope = CoroutineScope(SupervisorJob(parentJob) + SharedDispatchers.compute)
 
     private val workQueue = StreamWorkQueue(scope = scope)
 
