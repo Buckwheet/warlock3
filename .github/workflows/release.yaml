@@ -15,25 +15,25 @@ concurrency:
 jobs:
   build:
     name: Build (${{ matrix.os }} / ${{ matrix.arch }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
       # The app ships as a GraalVM native image, and the binary links against the runner's glibc, so
-      # a newer runner can raise the oldest distro it starts on. Linux therefore builds on the
-      # oldest Ubuntu we are willing to support, not on ubuntu-latest.
+      # a newer runner can raise the oldest distro it starts on.
       #
       # macOS notarizes as part of the build. notarize* depends on the matching package* task.
       #
-      # This fork builds Windows only: its repository has no Apple notarization or signing secrets,
-      # and a failing macOS job would stop the release from publishing. To ship the other
-      # platforms, restore these rows from upstream (sproctor/warlock3) and add the secrets.
+      # This fork builds Windows + Linux on self-hosted ci3 runners; it has no Apple notarization
+      # or signing secrets.
       matrix:
         include:
-          - os: windows-latest
+          - os: windows
+            runs_on: [self-hosted, Windows, X64, warlock3-win]
             arch: amd64
             tasks: :desktopApp:packageGraalvmNsis
-          - os: ubuntu-22.04
+          - os: linux
+            runs_on: [self-hosted, Linux, X64, warlock3]
             arch: amd64
             tasks: :desktopApp:packageGraalvmDeb :desktopApp:packageGraalvmAppImage
 
