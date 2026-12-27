@@ -3,6 +3,7 @@ package warlockfe.warlock3.compose.ui.window
 import co.touchlab.kermit.LogWriter
 import co.touchlab.kermit.Logger
 import co.touchlab.kermit.Severity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -14,6 +15,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.util.Collections
@@ -1367,6 +1370,138 @@ class StreamProfilingTest {
                 overload(105)
                 assertEquals(listOf(400, 105), calls)
             } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `cancelling a producer after it receives capacity does not leak capacity`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val queue = StreamWorkQueue(scope, capacity = 1)
+            val scheduler = TestCoroutineScheduler()
+            val producerScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(scheduler))
+            val blockerStarted = CompletableDeferred<Unit>()
+            val blockerGate = CompletableDeferred<Unit>()
+            val fillerStarted = CompletableDeferred<Unit>()
+            val fillerGate = CompletableDeferred<Unit>()
+            val cancelledRan = AtomicBoolean(false)
+            val queuedBehindRan = CompletableDeferred<Unit>()
+            val followUpRan = CompletableDeferred<Unit>()
+            try {
+                queue.submit("blocker") {
+                    blockerStarted.complete(Unit)
+                    blockerGate.await()
+                }
+                withTimeout(5_000) { blockerStarted.await() }
+                queue.submit("filler") {
+                    fillerStarted.complete(Unit)
+                    fillerGate.await()
+                }
+
+                val cancelledProducer =
+                    producerScope.launch {
+                        queue.submit("cancelled") { cancelledRan.set(true) }
+                    }
+                val queuedBehind =
+                    producerScope.launch {
+                        queue.submit("queued-behind") { queuedBehindRan.complete(Unit) }
+                    }
+                // Both producers now suspend waiting for capacity.
+                scheduler.runCurrent()
+
+                // Releasing the blocker pops the filler and grants capacity to cancelledProducer,
+                // scheduling its resumption on scheduler without running it yet.
+                blockerGate.complete(Unit)
+                withTimeout(5_000) { fillerStarted.await() }
+
+                // Cancel after capacity was granted, before the producer resumes to enqueue.
+                cancelledProducer.cancel()
+                scheduler.runCurrent()
+                cancelledProducer.join()
+
+                fillerGate.complete(Unit)
+                withTimeout(5_000) { queuedBehindRan.await() }
+                queuedBehind.join()
+
+                queue.submit("follow-up") { followUpRan.complete(Unit) }
+                withTimeout(5_000) { followUpRan.await() }
+                withTimeout(5_000) { queue.awaitFlushed() }
+                assertFalse(cancelledRan.get())
+            } finally {
+                blockerGate.complete(Unit)
+                fillerGate.complete(Unit)
+                producerScope.cancel()
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `consumer shutdown wakes blocked producers and rejects late enqueue or tail join`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val queue = StreamWorkQueue(scope, capacity = 1)
+            val scheduler = TestCoroutineScheduler()
+            val producerScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(scheduler))
+            val blockerStarted = CompletableDeferred<Unit>()
+            val blockerGate = CompletableDeferred<Unit>()
+            val fillerStarted = CompletableDeferred<Unit>()
+            val fillerGate = CompletableDeferred<Unit>()
+            val blockedOutcome = CompletableDeferred<Result<Unit>>()
+            val racedOutcome = CompletableDeferred<Result<Unit>>()
+            val ranAfterStop = AtomicBoolean(false)
+            try {
+                queue.submit("blocker") {
+                    blockerStarted.complete(Unit)
+                    blockerGate.await()
+                }
+                withTimeout(5_000) { blockerStarted.await() }
+                queue.submit("filler") {
+                    fillerStarted.complete(Unit)
+                    fillerGate.await()
+                }
+
+                // First waiter will receive capacity when filler pops; second remains blocked on shutdown.
+                producerScope.launch {
+                    racedOutcome.complete(runCatching { queue.submit("raced") { ranAfterStop.set(true) } })
+                }
+                producerScope.launch {
+                    blockedOutcome.complete(runCatching { queue.submit("blocked") { ranAfterStop.set(true) } })
+                }
+                scheduler.runCurrent()
+
+                // Filler pops and grants capacity to racedProducer, whose resumption stays paused on scheduler.
+                blockerGate.complete(Unit)
+                withTimeout(5_000) { fillerStarted.await() }
+
+                // Shut down the consumer and wait until it exits before resuming either producer.
+                fillerGate.complete(Unit)
+                scope.cancel()
+                withTimeout(5_000) { scope.coroutineContext[Job]!!.join() }
+
+                scheduler.runCurrent()
+                val blockedFailure = withTimeout(5_000) { blockedOutcome.await() }.exceptionOrNull()
+                val racedFailure = withTimeout(5_000) { racedOutcome.await() }.exceptionOrNull()
+                assertTrue(blockedFailure is CancellationException, "blocked producer should fail on stop, got $blockedFailure")
+                assertTrue(racedFailure is CancellationException, "raced producer should fail on stop, got $racedFailure")
+
+                val batchFailure =
+                    runCatching {
+                        queue.submitBatched(
+                            owner = "stream",
+                            maxBatchSize = 8,
+                            beforeUpdate = null,
+                            onUpdateError = {},
+                        ) {
+                            ranAfterStop.set(true)
+                        }
+                    }.exceptionOrNull()
+                assertTrue(batchFailure is CancellationException, "tail join should fail on stop, got $batchFailure")
+                assertFalse(ranAfterStop.get())
+            } finally {
+                blockerGate.complete(Unit)
+                fillerGate.complete(Unit)
+                producerScope.cancel()
                 scope.cancel()
             }
         }

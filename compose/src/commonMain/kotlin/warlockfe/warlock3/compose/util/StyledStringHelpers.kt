@@ -31,10 +31,18 @@ fun StyledString.toAnnotatedString(
     styleMap: Map<String, StyleLayer>,
     actionHandler: (WarlockAction) -> Unit,
     monoFont: FontConfig? = null,
-): AnnotatedString =
-    buildAnnotatedString {
+): AnnotatedString {
+    // A single plain leaf is the common game line: build it directly instead of copying through a Builder.
+    if (substrings.size == 1) {
+        val only = substrings[0]
+        if (only is StyledStringSubstring && only.styles.isEmpty() && !only.monospace) {
+            return AnnotatedString(only.text)
+        }
+    }
+    return buildAnnotatedString {
         appendStyledString(this@toAnnotatedString, variables, styleMap, actionHandler, monoFont)
     }
+}
 
 /**
  * Converts a resolved style to a [SpanStyle]. A span only carries the font sub-attributes the resolved
