@@ -46,9 +46,7 @@ class LuaScriptInstance(
     private val soundPlayer: SoundPlayer,
     private val scriptManager: ScriptManager,
     private val fileSystem: FileSystem,
-    // Where the script runs and waits; only a test has reason to choose another.
-    dispatcher: CoroutineDispatcher = SharedDispatchers.scripts,
-    // Where handler collectors and fire-and-forget binding work run, off [dispatcher]'s slots.
+    dispatcher: CoroutineDispatcher = SharedDispatchers.scriptThread(),
     auxDispatcher: CoroutineDispatcher = SharedDispatchers.compute,
 ) : ScriptInstance {
     internal val statusFlow = MutableStateFlow(ScriptStatus.NotStarted)
@@ -56,16 +54,9 @@ class LuaScriptInstance(
     override val status: ScriptStatus
         get() = statusFlow.value
 
-    private val job = Job()
-
+    internal val job = Job()
     internal val scope = CoroutineScope(job + dispatcher)
-
-    // A script waiting for its handlers holds an interpreter slot, so the collectors that feed it
-    // and the work its bindings launch must not need one of their own.
     internal val auxScope = CoroutineScope(job + auxDispatcher)
-
-    // Binding waits keep the script's cancellation; runBlocking supplies the event loop itself.
-    internal val blockingContext: Job = job
 
     override fun start(
         client: WarlockClient,

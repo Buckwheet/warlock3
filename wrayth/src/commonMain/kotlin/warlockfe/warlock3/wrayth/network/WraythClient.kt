@@ -183,14 +183,14 @@ class WraythClient(
     // test, to count what is sent.
     private val streamLineFeed: StreamLineFeed = StreamLineFeed(),
     // Telemetry sinks can block, so each publisher gets its own I/O slot instead of the read loop's.
-    // A test seam, to park a publisher on a chosen dispatcher.
-    private val feedPublisherDispatcher: CoroutineDispatcher = SharedDispatchers.feed,
+    // A test seam, to park a publisher on a chosen dispatcher; null uses the production default.
+    feedPublisherDispatcher: CoroutineDispatcher? = null,
     // Test seams: drive the feed's window clock and idle timer without waiting out real time.
     private val feedTimeSource: TimeSource = TimeSource.Monotonic,
     private val feedTimerDispatcher: CoroutineDispatcher = SharedDispatchers.compute,
 ) : WarlockClient {
     private val writeContext = ioDispatcher.limitedParallelism(1)
-
+    private val feedPublisherDispatcher: CoroutineDispatcher = feedPublisherDispatcher ?: SharedDispatchers.feed
     private val logger = Logger.withTag("WraythClient")
 
     private val feedLogger = Logger.withTag("WraythFeed")

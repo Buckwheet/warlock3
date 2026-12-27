@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
@@ -512,46 +513,44 @@ class WraythFeedProfilingTest {
     @Test
     fun aReaderHandlesEofWhileTheFeedPublisherPoolIsSaturated() =
         runBlocking {
-            val reports = Collections.synchronizedList(mutableListOf<FeedProfileSnapshot>())
+            val reported = CountDownLatch(1)
             FeedProfiling.enabled = true
             FeedProfiling.reportInterval = Duration.ZERO
-            FeedProfiling.onReport = { reports += it }
-            val entered = CountDownLatch(SharedDispatchers.FEED_PARALLELISM)
+            FeedProfiling.onReport = { reported.countDown() }
             val release = CountDownLatch(1)
-            val blockers =
-                (1..SharedDispatchers.FEED_PARALLELISM).map {
-                    launch(SharedDispatchers.feed) {
-                        entered.countDown()
-                        release.await()
-                    }
-                }
-            assertTrue(entered.await(10, TimeUnit.SECONDS), "the feed publisher pool never filled")
-            val sampleCommitted = CountDownLatch(1)
-            val socket = IdleSocket()
-            val (client, close) =
-                startClient(
-                    socket,
-                    ioDispatcher = SharedDispatchers.io,
-                    feedPublisherDispatcher = SharedDispatchers.feed,
-                )
-            client.afterFeedSampleAttempt = { sampleCommitted.countDown() }
+            val blockers = mutableListOf<Job>()
             try {
-                client.connect("key")
-                socket.send("<mode id=\"GAME\"/>")
-                assertTrue(sampleCommitted.await(10, TimeUnit.SECONDS), "the reader never processed the line")
-                socket.endInput()
-                withTimeout(5.seconds) { while (!socket.isClosed) delay(10.milliseconds) }
-                withTimeout(5.seconds) { client.disconnected.first { it } }
-                assertTrue(socket.isClosed, "a saturated publisher pool held the socket open")
-                assertTrue(client.disconnected.value, "a saturated publisher pool left the close unpublished")
-                assertTrue(reports.isEmpty(), "a publisher ran while its pool was saturated")
-                release.countDown()
-                withTimeout(10.seconds) { while (reports.isEmpty()) delay(10.milliseconds) }
+                val entered = CountDownLatch(SharedDispatchers.FEED_PARALLELISM)
+                repeat(SharedDispatchers.FEED_PARALLELISM) {
+                    blockers +=
+                        launch(SharedDispatchers.feed) {
+                            entered.countDown()
+                            release.await()
+                        }
+                }
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "the feed publisher pool never filled")
+                val sampleCommitted = CountDownLatch(1)
+                val socket = IdleSocket()
+                val (client, close) = startClient(socket)
+                client.afterFeedSampleAttempt = { sampleCommitted.countDown() }
+                try {
+                    client.connect("key")
+                    socket.send("<mode id=\"GAME\"/>")
+                    assertTrue(sampleCommitted.await(10, TimeUnit.SECONDS), "the reader never processed the line")
+                    delay(100.milliseconds)
+                    assertEquals(1L, reported.count, "a publisher ran while its pool was saturated")
+                    socket.endInput()
+                    withTimeout(5.seconds) { client.disconnected.first { it } }
+                    assertTrue(socket.isClosed && reported.count == 1L, "a saturated publisher pool blocked EOF or ran a publisher")
+                    release.countDown()
+                    assertTrue(reported.await(10, TimeUnit.SECONDS), "the publisher never ran after release")
+                } finally {
+                    client.afterFeedSampleAttempt = null
+                    close()
+                }
             } finally {
-                client.afterFeedSampleAttempt = null
                 release.countDown()
                 blockers.joinAll()
-                close()
             }
         }
 
@@ -1866,7 +1865,8 @@ class WraythFeedProfilingTest {
         socket: WarlockSocket,
         registry: WindowRegistry = RecordingWindowRegistry(),
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-        feedPublisherDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        // Null omits it, so the client's production default applies.
+        feedPublisherDispatcher: CoroutineDispatcher? = null,
         feedTimeSource: TimeSource = TimeSource.Monotonic,
         feedTimerDispatcher: CoroutineDispatcher = Dispatchers.Default,
     ): Pair<WraythClient, suspend () -> Unit> {

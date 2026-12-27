@@ -470,12 +470,12 @@ internal class LuaBindings(
      * bootstrap's dispatchers on this thread. Returns when the connection closes; stopping the
      * script unwinds out of here instead.
      */
-    fun serveHandlers() {
+    suspend fun serveHandlers() {
         val events = events ?: return
         logger.d { "serving handlers" }
         try {
             while (true) {
-                val event = blocking { events.receiveCatching() }.getOrNull() ?: break
+                val event = events.receiveCatching().getOrNull() ?: break
                 instance.checkStatus()
                 dispatch(event)
             }
@@ -526,7 +526,7 @@ internal class LuaBindings(
      * the script cancels the scope, which aborts the block and unwinds the script as a Lua error.
      */
     private fun <T> blocking(block: suspend CoroutineScope.() -> T): T {
-        val result = runBlocking(instance.blockingContext) { block() }
+        val result = runBlocking(instance.job) { block() }
         instance.checkStatus()
         return result
     }

@@ -1,6 +1,8 @@
 package warlockfe.warlock3.core.prefs
 
 import androidx.room3.Room
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteDriver
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
 import kotlinx.coroutines.runBlocking
@@ -16,6 +18,8 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 /**
  * Runs MIGRATION_20_21 against a real SQLite database built from the exported v20 schema. A
@@ -123,5 +127,38 @@ class PrefsMigrationTest {
             )
         return candidates.firstOrNull { it.exists() }
             ?: error("Exported Room schema $name not found relative to ${File(".").absolutePath}")
+    }
+
+    @Test
+    fun `bounded SQLite connections are capped and closed when a pragma fails`() {
+        val driver = BoundedSqliteDriver(BundledSQLiteDriver())
+        repeat(2) { driver.open(":memory:").use { assertBounded(it) } }
+        val failure = IllegalStateException("pragma failed")
+        var closed = false
+        val failing =
+            object : SQLiteDriver {
+                override fun open(fileName: String): SQLiteConnection =
+                    BundledSQLiteDriver().open(fileName).let { c ->
+                        object : SQLiteConnection by c {
+                            override fun prepare(sql: String) = if (sql == "PRAGMA mmap_size = 0") throw failure else c.prepare(sql)
+
+                            override fun close() {
+                                closed = true
+                                c.close()
+                            }
+                        }
+                    }
+            }
+        assertEquals(failure, assertFailsWith<IllegalStateException> { BoundedSqliteDriver(failing).open(":memory:") })
+        assertTrue(closed, "the native connection leaked after a failed pragma")
+    }
+
+    private fun assertBounded(connection: SQLiteConnection) {
+        for ((pragma, value) in listOf("cache_size" to -2000L, "temp_store" to 1L)) {
+            connection.prepare("PRAGMA $pragma").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(value, statement.getLong(0), pragma)
+            }
+        }
     }
 }

@@ -2,10 +2,13 @@ package warlockfe.warlock3.scripting.wsl
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.test.runTest
+import warlockfe.warlock3.core.util.SharedDispatchers
 import warlockfe.warlock3.scripting.deleteTestTempPaths
+import kotlin.coroutines.ContinuationInterceptor
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertSame
 
 /**
  * End-to-end coverage of whole scripts: each test parses a small example script, runs it through
@@ -166,5 +169,12 @@ class WslScriptTest {
                 client = client,
             )
             assertEquals(listOf("result is 21"), client.printed.map { it.toText() })
+        }
+
+    @Test
+    fun scriptInstancesShareTheBoundedScriptDispatcher() =
+        runTest {
+            val context = buildTestContext(backgroundScope)
+            assertSame(SharedDispatchers.scripts, context.scriptInstance.scope.coroutineContext[ContinuationInterceptor])
         }
 }

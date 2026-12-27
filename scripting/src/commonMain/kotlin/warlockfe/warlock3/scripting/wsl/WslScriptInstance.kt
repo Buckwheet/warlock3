@@ -1,6 +1,5 @@
 package warlockfe.warlock3.scripting.wsl
 
-import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -36,8 +35,6 @@ class WslScriptInstance(
     private val fileSystem: FileSystem,
     // When set, the script runs from this in-memory string instead of [file].
     private val content: String? = null,
-    // Where the script runs; only a test has reason to choose another.
-    dispatcher: CoroutineDispatcher = SharedDispatchers.scripts,
 ) : ScriptInstance {
     private val script: WslScript = WslScript(name, file, fileSystem, content)
 
@@ -48,7 +45,7 @@ class WslScriptInstance(
         }
 
     private lateinit var lines: List<WslLine>
-    internal val scope = CoroutineScope(dispatcher)
+    internal val scope = CoroutineScope(SharedDispatchers.scripts)
     private var job: Job? = null
 
     private val suspendedChannel = Channel<Unit>(Channel.CONFLATED)
