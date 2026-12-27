@@ -80,6 +80,7 @@ fun DesktopGameView(
     sideBarVisible: Boolean,
     modifier: Modifier = Modifier,
     leaderItem: LeaderItem? = null,
+    dockArea: @Composable (DockState, Modifier) -> Unit = { state, areaModifier -> GameDockArea(state, areaModifier) },
 ) {
     val entryFocusRequester = remember { FocusRequester() }
     val handleKey = rememberGameKeyHandler(viewModel, entryFocusRequester)
@@ -264,7 +265,7 @@ fun DesktopGameView(
                 Box(Modifier.weight(1f).padding(2.dp)) {
                     JewelDocking {
                         CompositionLocalProvider(LocalDockingRenderer provides dockingRenderer) {
-                            GameDockArea(dockState, Modifier.fillMaxSize())
+                            dockArea(dockState, Modifier.fillMaxSize())
                         }
                     }
                 }

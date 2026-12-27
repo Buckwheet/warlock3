@@ -68,6 +68,7 @@ import coil3.compose.rememberAsyncImagePainter
 import coil3.request.ImageRequest
 import coil3.size.Size
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import warlockfe.warlock3.compose.util.ClearContextMenuItemKey
@@ -256,12 +257,17 @@ private fun WindowViewContent(
             )
         }
 
-    val lines = stream.lines.collectAsState(emptyList()).value
+    // Collected here but read in the places that need it - the list's item provider, effects and
+    // layout model - rather than during this scope's composition: reading `lines` here made every
+    // appended line recompose the whole window body (selection container, background, scrollbar).
+    val linesState = stream.lines.collectAsState(emptyList())
 
     val measuredHeights = remember { mutableStateMapOf<Long, Int>() }
-    frameStart.lineCount = lines.size
-    frameStart.heights = measuredHeights
-    SideEffect { WindowFrameTelemetry.record(frameStart, null) }
+    SideEffect {
+        frameStart.lineCount = linesState.value.size
+        frameStart.heights = measuredHeights
+        WindowFrameTelemetry.record(frameStart, null)
+    }
 
     val findController = LocalWindowFindController.current
     val findUiState by findController.state.collectAsState()
@@ -292,6 +298,7 @@ private fun WindowViewContent(
     val rowPins =
         rememberSelectionRowPins(state) {
             val layoutInfo = scrollState.layoutInfo
+            val lines = linesState.value
             visibleRowSerials(
                 visibleIndices = layoutInfo.visibleItemsInfo.map { it.index },
                 totalItemsCount = layoutInfo.totalItemsCount,
@@ -299,12 +306,7 @@ private fun WindowViewContent(
                 serialAt = { lines.getOrNull(it)?.serialNumber },
             )
         }
-    var savedKeyModulus by remember { mutableStateOf(lazyItemKeyModulus(lines.serialSpan())) }
-    // A local capture, not a state read in the key lambda: the lambda must use the modulus that
-    // matches the `lines` snapshot it closes over, or prefetch through an old item provider could
-    // pair old serials with a new modulus and produce duplicate keys.
-    val keyModulus = nextKeyModulus(savedKeyModulus, lines.serialSpan(), rowPins.dragging)
-    savedKeyModulus = keyModulus
+    val savedKeyModulus = remember { longArrayOf(0L) }
 
     Box(
         modifier.fillMaxSize().frameTiming(frameStart).onPress(PointerEventPass.Initial) { event ->
@@ -363,16 +365,15 @@ private fun WindowViewContent(
                         modifier = Modifier.align(image.backgroundAlignment()),
                     )
                 }
-                val currentLines = rememberUpdatedState(lines)
                 val currentOpenWindows = rememberUpdatedState(openWindows)
                 val heightModel =
                     remember(measuredHeights) {
                         LazyListMeasuredScrollModel(
                             state = scrollState,
-                            itemCount = { currentLines.value.size },
-                            keyAt = { index -> currentLines.value.getOrNull(index)?.serialNumber },
+                            itemCount = { linesState.value.size },
+                            keyAt = { index -> linesState.value.getOrNull(index)?.serialNumber },
                             isRendered = { index ->
-                                val list = currentLines.value
+                                val list = linesState.value
                                 index in list.indices &&
                                     list.rendersContent(index, currentOpenWindows.value)
                             },
@@ -382,7 +383,7 @@ private fun WindowViewContent(
                 // Drop heights for lines that have left the buffer: otherwise the map grows an
                 // entry per line ever rendered, and stale values skew the scroll model's average.
                 LaunchedEffect(measuredHeights) {
-                    snapshotFlow { currentLines.value.firstOrNull()?.serialNumber }
+                    snapshotFlow { linesState.value.firstOrNull()?.serialNumber }
                         .filterNotNull()
                         .collect { oldest -> heightModel.removeHeightsBefore(oldest) }
                 }
@@ -398,6 +399,14 @@ private fun WindowViewContent(
                                 },
                         state = scrollState,
                     ) {
+                        val lines = linesState.value
+                        frameStart.lineCount = lines.size
+                        val span = lines.serialSpan()
+                        val keyModulus =
+                            nextKeyModulus(savedKeyModulus[0].takeIf { it > 0L } ?: lazyItemKeyModulus(span), span, rowPins.dragging).also {
+                                savedKeyModulus[0] =
+                                    it
+                            }
                         // Compose never evicts LazyLayoutItemContentFactory's per-key cache, so
                         // ever-increasing serials retained an entry per line displayed - ~45k a
                         // minute under a heavy stream. Keys only have to be unique among the rows
@@ -533,7 +542,7 @@ private fun WindowViewContent(
     LaunchedEffect(activeFind?.currentSerial) {
         val serial = activeFind?.currentSerial
         if (serial != null) {
-            val index = lines.indexOfFirst { it.serialNumber == serial }
+            val index = linesState.value.indexOfFirst { it.serialNumber == serial }
             if (index >= 0) {
                 scrollState.scrollToItem(index)
             }
@@ -541,21 +550,30 @@ private fun WindowViewContent(
     }
 
     var sticky by remember { mutableStateOf(true) }
-    val lastSerial = lines.lastOrNull()?.serialNumber
-    LaunchedEffect(lastSerial) {
-        if (lastSerial != null && shouldFollowLatest(sticky = sticky, hasActiveFind = activeFind != null, dragging = rowPins.dragging)) {
-            lines.lastIndex.takeIf { it > -1 }?.let { index ->
-                scrollState.scrollToItem(index)
+    val currentActiveFind = rememberUpdatedState(activeFind)
+    LaunchedEffect(linesState, scrollState, rowPins) {
+        var followJob: Job? = null
+        snapshotFlow { linesState.value.lastOrNull()?.serialNumber }.collect { lastSerial ->
+            // Supersede any pending follow before checking eligibility so a suppressed line cannot resume an old scroll.
+            followJob?.cancel()
+            followJob = null
+            if (lastSerial != null && shouldFollowLatest(sticky, currentActiveFind.value != null, rowPins.dragging)) {
+                val lastIndex = linesState.value.lastIndex
+                if (lastIndex > -1 && linesState.value.lastOrNull()?.serialNumber == lastSerial) {
+                    followJob = launch { scrollState.scrollToItem(lastIndex) }
+                }
             }
         }
     }
-    LaunchedEffect(scrollState.lastScrolledBackward, scrollState.canScrollForward) {
+    LaunchedEffect(scrollState) {
         // If the user scrolled back and they can scroll forward, stop being sticky
         // if the window can't be scrolled forward, be sticky again
-        if (scrollState.lastScrolledBackward && scrollState.canScrollForward) {
-            sticky = false
-        } else if (!scrollState.canScrollForward) {
-            sticky = true
+        snapshotFlow { scrollState.lastScrolledBackward to scrollState.canScrollForward }.collect { (back, forward) ->
+            if (back && forward) {
+                sticky = false
+            } else if (!forward) {
+                sticky = true
+            }
         }
     }
 }
