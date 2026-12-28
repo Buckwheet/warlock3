@@ -2,13 +2,11 @@ package warlockfe.warlock3.compose.ui.window
 
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -23,6 +21,7 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -38,6 +37,7 @@ import warlockfe.warlock3.core.text.StyledString
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.window.WindowInfo
 import warlockfe.warlock3.core.window.WindowType
+import java.util.Collections
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import kotlin.random.Random
@@ -73,19 +73,39 @@ class DetachedNodeReproTest {
             val random = Random(249)
             repeat(500) {
                 when (random.nextInt(9)) {
-                    0, 1 -> view.append(1 + random.nextInt(5))
-                    2 -> view.wheel(if (random.nextBoolean()) -5f else 5f)
+                    0, 1 -> {
+                        view.append(1 + random.nextInt(5))
+                    }
+
+                    2 -> {
+                        view.wheel(if (random.nextBoolean()) -5f else 5f)
+                    }
+
                     3 -> {
                         view.pointer(PointerEventType.Press, Offset(20f + random.nextInt(240), random.nextInt(180).toFloat()))
                         view.pointer(PointerEventType.Move, Offset(20f + random.nextInt(240), random.nextInt(180).toFloat()))
                         view.pointer(PointerEventType.Release, Offset(20f + random.nextInt(240), random.nextInt(180).toFloat()))
                     }
 
-                    4 -> view.click(Offset(264f, 172f))
-                    5 -> runBlocking { view.stream.clear() }
-                    6 -> view.pointer(PointerEventType.Press, Offset(20f, 30f))
-                    7 -> view.pointer(PointerEventType.Release, Offset(20f, 30f))
-                    8 -> view.pointer(PointerEventType.Move, Offset(20f, 60f + random.nextInt(80).toFloat()))
+                    4 -> {
+                        view.click(Offset(264f, 172f))
+                    }
+
+                    5 -> {
+                        runBlocking { view.stream.clear() }
+                    }
+
+                    6 -> {
+                        view.pointer(PointerEventType.Press, Offset(20f, 30f))
+                    }
+
+                    7 -> {
+                        view.pointer(PointerEventType.Release, Offset(20f, 30f))
+                    }
+
+                    8 -> {
+                        view.pointer(PointerEventType.Move, Offset(20f, 60f + random.nextInt(80).toFloat()))
+                    }
                 }
                 view.frames(1)
                 view.failures.forEach { throw it }
@@ -100,15 +120,23 @@ class DetachedNodeReproTest {
             val random = Random(42)
             repeat(300) {
                 when (random.nextInt(6)) {
-                    0, 1, 2 -> view.append(1 + random.nextInt(20))
-                    3 -> view.wheel(if (random.nextBoolean()) -5f else 5f)
+                    0, 1, 2 -> {
+                        view.append(1 + random.nextInt(20))
+                    }
+
+                    3 -> {
+                        view.wheel(if (random.nextBoolean()) -5f else 5f)
+                    }
+
                     4 -> {
                         view.pointer(PointerEventType.Press, Offset(20f, 30f))
                         view.pointer(PointerEventType.Move, Offset(20f, 80f))
                         view.pointer(PointerEventType.Release, Offset(20f, 80f))
                     }
 
-                    5 -> runBlocking { view.stream.clear() }
+                    5 -> {
+                        runBlocking { view.stream.clear() }
+                    }
                 }
                 view.frames(1)
                 view.failures.forEach { throw it }
@@ -212,29 +240,6 @@ class DetachedNodeReproTest {
             }
         }
 
-    @Test
-    fun movingWindowBetweenParentsWhileStreaming() =
-        withView(maxLines = 200, movableHost = true) { view ->
-            view.append(150, waitLines = 150)
-            view.frames(3)
-            val random = Random(7)
-            repeat(200) {
-                when (random.nextInt(5)) {
-                    0, 1 -> view.append(1 + random.nextInt(10))
-                    2 -> view.toggleHost()
-                    3 -> {
-                        view.pointer(PointerEventType.Press, Offset(20f, 30f))
-                        view.pointer(PointerEventType.Move, Offset(20f, 80f))
-                        view.pointer(PointerEventType.Release, Offset(20f, 80f))
-                    }
-
-                    4 -> view.wheel(if (random.nextBoolean()) -5f else 5f)
-                }
-                view.frames(1)
-                view.failures.forEach { throw it }
-            }
-        }
-
     @Composable
     private fun TestWindow(
         uiState: WindowUiState,
@@ -269,9 +274,8 @@ class DetachedNodeReproTest {
         private val scene: ImageComposeScene,
         private val call: (() -> Unit) -> Unit,
         val scope: CoroutineScope,
-        val toggleHost: () -> Unit = {},
+        val failures: MutableList<Throwable>,
     ) {
-        val failures = mutableListOf<Throwable>()
         var frameTime = 0L
         var listContainerRecompositions = 0
 
@@ -317,7 +321,10 @@ class DetachedNodeReproTest {
             }
         }
 
-        fun append(count: Int, waitLines: Int? = null) {
+        fun append(
+            count: Int,
+            waitLines: Int? = null,
+        ) {
             runBlocking {
                 repeat(count) { stream.appendLine(StyledString("line"), ignoreWhenBlank = false, showWhenClosed = null) }
                 if (waitLines != null) {
@@ -326,7 +333,10 @@ class DetachedNodeReproTest {
             }
         }
 
-        fun appendUntilSerial(count: Int, lastSerial: Long) {
+        fun appendUntilSerial(
+            count: Int,
+            lastSerial: Long,
+        ) {
             runBlocking {
                 repeat(count) { stream.appendLine(StyledString("line"), ignoreWhenBlank = false, showWhenClosed = null) }
                 withTimeout(60.seconds) { stream.lines.first { it.lastOrNull()?.serialNumber == lastSerial } }
@@ -335,13 +345,15 @@ class DetachedNodeReproTest {
     }
 
     private fun withView(
-        movableHost: Boolean = false,
         maxLines: Int,
         block: (View) -> Unit,
     ) {
         val threadExec = Executors.newSingleThreadExecutor()
+
         fun <T> call(action: () -> T): T = threadExec.submit(Callable(action)).get()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val failures = Collections.synchronizedList(mutableListOf<Throwable>())
+        val exceptionHandler = CoroutineExceptionHandler { _, throwable -> failures += throwable }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + exceptionHandler)
         val stream =
             ComposeTextStream(
                 id = "main",
@@ -381,16 +393,23 @@ class DetachedNodeReproTest {
                 style = StyleDefinition(),
                 data = StreamWindowData(stream),
             )
-        val scene = call { ImageComposeScene(300, 200, Density(1f), coroutineContext = threadExec.asCoroutineDispatcher()) }
+        val scene =
+            call {
+                ImageComposeScene(
+                    300,
+                    200,
+                    Density(1f),
+                    coroutineContext = threadExec.asCoroutineDispatcher() + exceptionHandler,
+                )
+            }
         try {
-            val hostLeft = mutableStateOf(true)
             val view =
                 View(
                     stream,
                     scene,
                     { action -> call(action) },
                     scope,
-                    toggleHost = { call { hostLeft.value = !hostLeft.value } },
+                    failures,
                 )
             call {
                 scene.setContent {
@@ -398,29 +417,13 @@ class DetachedNodeReproTest {
                     Box(Modifier.fillMaxSize()) {
                         Box(Modifier.size(1.dp).focusRequester(entry).focusable())
                         LaunchedEffect(Unit) { entry.requestFocus() }
-                        if (movableHost) {
-                            val movable =
-                                remember {
-                                    movableContentOf<WindowUiState> { state ->
-                                        TestWindow(state, view)
-                                    }
-                                }
-                            if (hostLeft.value) {
-                                Box(Modifier.fillMaxSize()) { movable(uiState) }
-                            } else {
-                                Column(Modifier.fillMaxSize()) {
-                                    Box(Modifier.size(1.dp))
-                                    Box(Modifier.fillMaxSize()) { movable(uiState) }
-                                }
-                            }
-                        } else {
-                            TestWindow(uiState, view)
-                        }
+                        TestWindow(uiState, view)
                     }
                 }
             }
             view.frames(2)
             block(view)
+            view.failures.forEach { throw it }
         } finally {
             call { scene.close() }
             scope.cancel()

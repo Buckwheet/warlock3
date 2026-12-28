@@ -61,20 +61,43 @@ class OutOfFrameReproTest {
             val random = Random(11)
             repeat(600) {
                 when (random.nextInt(10)) {
-                    0, 1 -> view.append(1 + random.nextInt(5))
-                    2 -> view.wheel(if (random.nextBoolean()) -5f else 5f)
+                    0, 1 -> {
+                        view.append(1 + random.nextInt(5))
+                    }
+
+                    2 -> {
+                        view.wheel(if (random.nextBoolean()) -5f else 5f)
+                    }
+
                     3 -> {
                         view.pointer(PointerEventType.Press, Offset(20f + random.nextInt(240), random.nextInt(180).toFloat()))
                         view.pointer(PointerEventType.Move, Offset(20f + random.nextInt(240), random.nextInt(180).toFloat()))
                         view.pointer(PointerEventType.Release, Offset(20f + random.nextInt(240), random.nextInt(180).toFloat()))
                     }
 
-                    4 -> view.click(Offset(264f, 172f))
-                    5 -> runBlocking { view.stream.clear() }
-                    6 -> view.pointer(PointerEventType.Press, Offset(20f, 30f))
-                    7 -> view.pointer(PointerEventType.Release, Offset(20f, 30f))
-                    8 -> view.pointer(PointerEventType.Move, Offset(20f, 60f + random.nextInt(80).toFloat()))
-                    9 -> view.frames(2)
+                    4 -> {
+                        view.click(Offset(264f, 172f))
+                    }
+
+                    5 -> {
+                        runBlocking { view.stream.clear() }
+                    }
+
+                    6 -> {
+                        view.pointer(PointerEventType.Press, Offset(20f, 30f))
+                    }
+
+                    7 -> {
+                        view.pointer(PointerEventType.Release, Offset(20f, 30f))
+                    }
+
+                    8 -> {
+                        view.pointer(PointerEventType.Move, Offset(20f, 60f + random.nextInt(80).toFloat()))
+                    }
+
+                    9 -> {
+                        view.frames(2)
+                    }
                 }
                 view.frames(1)
                 view.failures.forEach { throw it }
@@ -106,6 +129,7 @@ class OutOfFrameReproTest {
 
     private class ManualExecutor : PlatformOutOfFrameExecutor {
         private val queue = ArrayDeque<() -> Unit>()
+
         override fun schedule(block: () -> Unit) {
             queue.addLast(block)
         }
@@ -159,7 +183,10 @@ class OutOfFrameReproTest {
 
         var sendWheel: (Float) -> Unit = {}
 
-        fun append(count: Int, waitLines: Int? = null) {
+        fun append(
+            count: Int,
+            waitLines: Int? = null,
+        ) {
             runBlocking {
                 repeat(count) { stream.appendLine(StyledString("line"), ignoreWhenBlank = false, showWhenClosed = null) }
                 if (waitLines != null) {
@@ -169,8 +196,12 @@ class OutOfFrameReproTest {
         }
     }
 
-    private fun withScene(maxLines: Int, block: (View) -> Unit) {
+    private fun withScene(
+        maxLines: Int,
+        block: (View) -> Unit,
+    ) {
         val threadExec = Executors.newSingleThreadExecutor()
+
         fun <T> call(action: () -> T): T = threadExec.submit(Callable(action)).get()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val stream =
@@ -213,15 +244,19 @@ class OutOfFrameReproTest {
                 data = StreamWindowData(stream),
             )
         val executor = ManualExecutor()
-        val context = object : PlatformContext by PlatformContext.Empty() {
-            override val outOfFrameExecutor: PlatformOutOfFrameExecutor
-                get() = executor
-        }
+        val context =
+            object : PlatformContext by PlatformContext.Empty() {
+                override val outOfFrameExecutor: PlatformOutOfFrameExecutor
+                    get() = executor
+            }
         val surface = Surface.makeRasterN32Premul(300, 200)
         val canvas = surface.canvas.asComposeCanvas()
         var frameTime = 0L
         val dispatcher = threadExec.asCoroutineDispatcher()
-        call { androidx.compose.ui.platform.registerSkikoComposeImplementation() }
+        call {
+            androidx.compose.ui.platform
+                .registerSkikoComposeImplementation()
+        }
         val recomposer = call { FrameRecomposer(dispatcher, {}) }
         val scene: ComposeScene =
             call {
