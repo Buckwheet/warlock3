@@ -146,7 +146,7 @@ class AppPlatform(
     val lichVmDb3SyncHandler: LichVmDb3SyncHandler = LichVmDb3SyncHandler.NONE,
     val lichVmLogFileHandler: LichVmLogFileHandler = LichVmLogFileHandler.NONE,
     val parentJob: Job? = null,
-    val onProxyHandoff: ((durationMs: Double, gateWaitMs: Double, retryCount: Int, success: Boolean) -> Unit)? = null,
+    val onProxyHandoff: ((durationMs: Double, retryCount: Int, success: Boolean, gateWaitMs: Double) -> Unit)? = null,
     val onDatabaseOpened: ((Double) -> Unit)? = null,
 )
 

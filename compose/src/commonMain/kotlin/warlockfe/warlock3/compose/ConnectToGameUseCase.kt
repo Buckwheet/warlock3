@@ -35,12 +35,12 @@ class ConnectToGameUseCase(
     private val dirs: WarlockDirs,
     private val ioDispatcher: CoroutineDispatcher,
     private val selectorManager: SelectorManager,
-    private val onProxyHandoff: ((durationMs: Double, gateWaitMs: Double, retryCount: Int, success: Boolean) -> Unit)? = null,
+    private val onProxyHandoff: ((durationMs: Double, retryCount: Int, success: Boolean, gateWaitMs: Double) -> Unit)? = null,
 ) {
     private val logger = Logger.withTag("ConnectToGameUseCase")
 
-    private val portAllocationLock = Mutex()
-    private val reservedLocalPorts = mutableSetOf<Int>()
+    private val portLock = Mutex()
+    private val reservedPorts = mutableSetOf<Int>()
 
     /**
      * Dials the game at [credentials] (through the proxy [proxySettings] describe, if it is enabled)
@@ -51,94 +51,46 @@ class ConnectToGameUseCase(
         proxySettings: ConnectionProxySettings,
         starter: GameStarter,
     ): GameConnectResult {
-        val launching = proxySettings.enabled && proxySettings.launchCommand != null
-        if (!launching) {
-            return connect(
-                credentials = credentials,
-                proxySettings = proxySettings,
-                starter = starter,
-                resolvedLocalPort = null,
-                ephemeralPort = null,
-                gateWaitMs = 0.0,
-            )
-        }
-        val substitutions = proxySubstitutions(credentials)
-        val configuredPort = proxySettings.port?.substitute(substitutions)?.trim()
-        val launchCommand = proxySettings.launchCommand.orEmpty()
-        val usesLocalPortPlaceholder =
-            launchCommand.contains(LOCAL_PORT_PLACEHOLDER) || launchCommand.contains(PROXY_PORT_PLACEHOLDER)
-        val targetHost = proxySettings.host?.substitute(substitutions) ?: "localhost"
-        val fixedListenerPort = fixedDetachableClientPort(launchCommand, substitutions)
-        val dynamicPort =
-            fixedListenerPort == null &&
-                (
-                    configuredPort == "0" ||
-                        (configuredPort.isNullOrEmpty() && usesLocalPortPlaceholder) ||
-                        (
-                            proxySettings.port.isNullOrBlank() &&
-                                launchCommand.contains(PORT_PLACEHOLDER) &&
-                                isLoopbackHost(targetHost) &&
-                                isLichCommand(splitCommand(launchCommand))
-                        )
-                )
-        val allocatedLocalPort = if (dynamicPort) allocateLocalPort() else null
+        val substitutions = mapOf("{home}" to dirs.homeDir, "{host}" to credentials.host, "{port}" to credentials.port.toString())
+        val template = proxySettings.launchCommand
+        val launching = proxySettings.enabled && template != null
+        val tokens = template?.let(::splitCommand).orEmpty()
+        val configured = if (proxySettings.enabled) proxySettings.port?.substitute(substitutions)?.trim() else null
+        val rawListener = if (launching) listenerArgs(tokens).firstOrNull()?.second else null
+        val targetHost = if (proxySettings.enabled) proxySettings.host?.substitute(substitutions) ?: "localhost" else credentials.host
+        val literal = rawListener?.takeIf { !it.contains("{port}") }?.trim()?.toIntOrNull()
+        val explicitPort = (literal ?: configured?.toIntOrNull())?.takeIf { it in 1..65535 }
+        val listenerDynamic = rawListener?.contains("{port}") == true || (template?.contains("{port}") == true && isLichCommand(tokens))
+        val dynamic =
+            launching && explicitPort == null &&
+                (configured == "0" || (configured.isNullOrEmpty() && isLoopbackHost(targetHost) && listenerDynamic))
+        val allocatedPort = if (dynamic) allocatePort() else null
         try {
-            val listenerPort =
-                allocatedLocalPort
-                    ?: fixedListenerPort
-                    ?: configuredPort?.toIntOrNull()
-                    ?: credentials.port
+            val targetPort = allocatedPort ?: explicitPort ?: credentials.port
             val gateStart = TimeSource.Monotonic.markNow()
-            return proxyLaunchGate.run(targetHost, listenerPort) {
-                val gateWaitMs = gateStart.elapsedNow().inWholeMicroseconds / 1000.0
-                connect(credentials, proxySettings, starter, listenerPort, allocatedLocalPort, gateWaitMs)
+            return proxyLaunchGate.run(if (launching) targetHost else null, targetPort) {
+                connect(credentials, proxySettings, starter, targetPort, allocatedPort, gateStart.elapsedNow().inWholeMicroseconds / 1000.0)
             }
         } finally {
-            if (allocatedLocalPort != null) {
-                withContext(NonCancellable) { releaseLocalPort(allocatedLocalPort) }
-            }
+            if (allocatedPort != null) withContext(NonCancellable) { portLock.withLock { reservedPorts.remove(allocatedPort) } }
         }
     }
 
     private val proxyLaunchGate = ProxyLaunchGate()
 
-    private fun proxySubstitutions(credentials: SimuGameCredentials): Map<String, String> =
-        mapOf(
-            "{home}" to dirs.homeDir,
-            "{host}" to credentials.host,
-            "{port}" to credentials.port.toString(),
-        )
-
-    private suspend fun allocateLocalPort(): Int =
-        portAllocationLock.withLock {
-            var allocated: Int? = null
-            repeat(MAX_PORT_ALLOCATION_ATTEMPTS) {
-                if (allocated == null) {
-                    val port = findFreeLocalPort()
-                    if (reservedLocalPorts.add(port)) allocated = port
-                }
+    private suspend fun allocatePort(): Int =
+        portLock.withLock {
+            (1..32).firstNotNullOf {
+                val socket = aSocket(selectorManager).tcp().bind("127.0.0.1", 0)
+                (socket.localAddress as InetSocketAddress).port.also { socket.close() }.takeIf { reservedPorts.add(it) }
             }
-            allocated ?: error("Could not allocate a free localhost port")
         }
-
-    private suspend fun releaseLocalPort(port: Int) {
-        portAllocationLock.withLock { reservedLocalPorts.remove(port) }
-    }
-
-    private suspend fun findFreeLocalPort(): Int {
-        val server = aSocket(selectorManager).tcp().bind("127.0.0.1", 0)
-        return try {
-            (server.localAddress as InetSocketAddress).port
-        } finally {
-            server.close()
-        }
-    }
 
     private suspend fun connect(
         credentials: SimuGameCredentials,
         proxySettings: ConnectionProxySettings,
         starter: GameStarter,
-        resolvedLocalPort: Int?,
+        targetPort: Int,
         ephemeralPort: Int?,
         gateWaitMs: Double,
     ): GameConnectResult {
@@ -146,16 +98,14 @@ class ConnectToGameUseCase(
         var retryAttempt = 0
         var result: GameConnectResult? = null
         try {
-            val attempt = connectAttempt(credentials, proxySettings, starter, resolvedLocalPort, ephemeralPort) { retryAttempt = it }
-            result = attempt
-            return attempt
+            return connectAttempt(credentials, proxySettings, starter, targetPort, ephemeralPort) { retryAttempt = it }.also { result = it }
         } finally {
             if (proxySettings.enabled) {
                 onProxyHandoff?.invoke(
                     handoffStart.elapsedNow().inWholeMicroseconds / 1000.0,
-                    gateWaitMs,
                     retryAttempt,
                     result == GameConnectResult.Started,
+                    gateWaitMs,
                 )
             }
         }
@@ -165,7 +115,7 @@ class ConnectToGameUseCase(
         credentials: SimuGameCredentials,
         proxySettings: ConnectionProxySettings,
         starter: GameStarter,
-        resolvedLocalPort: Int?,
+        targetPort: Int,
         ephemeralPort: Int?,
         onRetry: (Int) -> Unit,
     ): GameConnectResult =
@@ -173,15 +123,12 @@ class ConnectToGameUseCase(
             val target: SimuGameCredentials
             val proxy: WarlockProxy?
             if (proxySettings.enabled) {
-                val substitutions = proxySubstitutions(credentials)
-                val targetHost = proxySettings.host?.substitute(substitutions) ?: "localhost"
-                val targetPort =
-                    resolvedLocalPort
-                        ?: proxySettings.port
-                            ?.substitute(substitutions)
-                            ?.trim()
-                            ?.toIntOrNull()
-                        ?: credentials.port
+                val substitutions =
+                    mapOf(
+                        "{home}" to dirs.homeDir,
+                        "{host}" to credentials.host,
+                        "{port}" to credentials.port.toString(),
+                    )
                 val proxyCommand =
                     proxySettings.launchCommand?.let {
                         formatProxyLaunchCommand(
@@ -194,7 +141,11 @@ class ConnectToGameUseCase(
                             ephemeralPort = ephemeralPort,
                         )
                     }
-                target = credentials.copy(host = targetHost, port = targetPort)
+                target =
+                    credentials.copy(
+                        host = proxySettings.host?.substitute(substitutions) ?: "localhost",
+                        port = targetPort,
+                    )
                 proxy =
                     proxyCommand?.let {
                         logger.d { "Launching proxy command: ${it.joinToString(" ")}" }
@@ -297,17 +248,14 @@ class ConnectToGameUseCase(
 private val RUBY_EXECUTABLE_SUFFIXES = listOf("ruby", "ruby.exe", "rubyw", "rubyw.exe")
 
 /**
- * Builds the proxy launch argv from [template]: tokenizes it, then substitutes `{home}`, `{host}`,
- * `{port}` (the game server), and `{localPort}`/`{proxyPort}` (the resolved local proxy port)
- * inside each token, and appends `--no-gtk` when [disableGtk] is set unless the command already
- * disables its GUI. When [ephemeralPort] is set and the command is a Lich launch that did not use
- * a local-port placeholder, Lich's `--detachable-client` flag is added so it listens on that port
- * instead of the fixed game port. When a [gtkShimPath] is supplied and the command launches a Ruby
- * interpreter, `-r <shim>` is inserted right after the interpreter so Lich loads the GTK-to-WebUI
- * shim.
+ * Builds the proxy launch argv from [template]: tokenizes it, then substitutes `{home}`, `{host}`
+ * and `{port}` inside each token, and appends `--no-gtk` when [disableGtk] is set unless the
+ * command already disables its GUI. When a [gtkShimPath] is supplied and the command launches a
+ * Ruby interpreter, `-r <shim>` is inserted right after the interpreter so Lich loads the
+ * GTK-to-WebUI shim.
  *
  * @throws IllegalArgumentException when [host] is not a valid hostname or IP address, or [port]
- *   or [localPort] is outside 1..65535.
+ *   is outside 1..65535.
  */
 internal fun formatProxyLaunchCommand(
     template: String,
@@ -322,23 +270,18 @@ internal fun formatProxyLaunchCommand(
     validateProxyHost(host)
     require(port in 1..65535) { "Proxy port must be between 1 and 65535: $port" }
     require(localPort in 1..65535) { "Proxy local port must be between 1 and 65535: $localPort" }
+    val tokens = splitCommand(template)
+    val la = listenerArgs(tokens)
     val substitutions =
         mapOf(
             "{home}" to home,
             "{host}" to host,
             "{port}" to port.toString(),
-            LOCAL_PORT_PLACEHOLDER to localPort.toString(),
-            PROXY_PORT_PLACEHOLDER to localPort.toString(),
         )
-    val argv =
-        splitCommand(template)
-            .map { token -> token.substitute(substitutions) }
-            .toMutableList()
-    if (ephemeralPort != null &&
-        !template.contains(LOCAL_PORT_PLACEHOLDER) &&
-        !template.contains(PROXY_PORT_PLACEHOLDER) &&
-        isLichCommand(argv) &&
-        argv.none(::isDetachableClientFlag)
+    val local = substitutions + ("{port}" to localPort.toString())
+    val argv = tokens.mapIndexed { i, t -> t.substitute(if (la.any { it.first == i }) local else substitutions) }.toMutableList()
+    if (ephemeralPort != null && la.isEmpty() && isLichCommand(argv) &&
+        argv.none { it.startsWith("--headless", true) || it.startsWith("--detachable-client", true) }
     ) {
         argv.add("--detachable-client=$ephemeralPort")
     }
@@ -458,63 +401,30 @@ internal fun nextProxyRetryDelayMs(attempt: Int): Long =
         else -> 500L
     }
 
-private const val PORT_PLACEHOLDER = "{port}"
-private const val LOCAL_PORT_PLACEHOLDER = "{localPort}"
-private const val PROXY_PORT_PLACEHOLDER = "{proxyPort}"
-private const val MAX_PORT_ALLOCATION_ATTEMPTS = 32
+private fun isLoopbackHost(host: String) = host.equals("localhost", true) || host == "127.0.0.1" || host == "::1" || host == "[::1]"
 
-private fun isLoopbackHost(host: String): Boolean =
-    host.equals("localhost", ignoreCase = true) ||
-        host == "127.0.0.1" ||
-        host == "::1" ||
-        host == "[::1]"
-
-private fun isLichCommand(argv: List<String>): Boolean =
+private fun isLichCommand(argv: List<String>) =
     argv.any { token ->
         val name = token.substringAfterLast('/').substringAfterLast('\\').lowercase()
-        name == "lich" || name == "lich.rb" || name == "lich.rbw" || name.startsWith("lich.")
+        name == "lich" || name.startsWith("lich.")
     }
 
-private fun isDetachableClientFlag(token: String): Boolean {
-    val arg = token.lowercase()
-    return arg == "--headless" ||
-        arg.startsWith("--headless=") ||
-        arg == "--detachable-client" ||
-        arg.startsWith("--detachable-client=")
-}
-
-private fun fixedDetachableClientPort(
-    launchCommand: String,
-    substitutions: Map<String, String>,
-): Int? {
-    val tokens = splitCommand(launchCommand).map { it.substitute(substitutions) }
-    val value =
-        tokens.firstNotNullOfOrNull { token ->
-            if (token.startsWith("--detachable-client=", ignoreCase = true)) token.substringAfter('=') else null
-        } ?: tokens.zipWithNext().firstNotNullOfOrNull { (flag, argument) ->
-            if (flag.equals("--detachable-client", ignoreCase = true)) argument else null
-        }
-    if (value == null ||
-        value.contains(LOCAL_PORT_PLACEHOLDER) ||
-        value.contains(PROXY_PORT_PLACEHOLDER)
-    ) {
-        return null
+private fun listenerArgs(tokens: List<String>): List<Pair<Int, String>> =
+    tokens.mapIndexedNotNull { i, token ->
+        val lower = token.lowercase()
+        if (lower.startsWith("--listen=") || lower.startsWith("--detachable-client=")) i to token.substringAfter('=') else null
     }
-    return value.trim().toIntOrNull()?.takeIf { it in 1..65535 }
-}
 
-// Lich accepts one client on a local port. Keep process creation and the socket
-// handoff together for a given local listener so a sibling tab cannot claim this
-// launch's listener, while launches on distinct listeners proceed concurrently.
+// Lich accepts one client on a shared local port. Keep process creation and the
+// socket handoff together per local listener, while distinct ports run concurrently.
 internal class ProxyLaunchGate {
-    private class Entry {
-        val mutex = Mutex()
-        var users = 0
-    }
+    private class Entry(
+        val mutex: Mutex = Mutex(),
+        var users: Int = 0,
+    )
 
     internal val entriesLock = Mutex()
     private val entries = mutableMapOf<String, Entry>()
-
     internal val entryCount: Int get() = entries.size
 
     suspend fun <T> run(
@@ -523,29 +433,13 @@ internal class ProxyLaunchGate {
         action: suspend () -> T,
     ): T {
         if (host == null) return action()
-        val key = listenerKey(host, port)
-        val entry =
-            entriesLock.withLock {
-                entries.getOrPut(key) { Entry() }.also { it.users += 1 }
-            }
+        val normalized = host.lowercase().removeSuffix(".")
+        val key = "${if (isLoopbackHost(normalized)) "loopback" else normalized}:$port"
+        val entry = entriesLock.withLock { entries.getOrPut(key) { Entry() }.also { it.users += 1 } }
         try {
             return entry.mutex.withLock { action() }
         } finally {
-            withContext(NonCancellable) {
-                entriesLock.withLock {
-                    entry.users -= 1
-                    if (entry.users == 0 && entries[key] === entry) entries.remove(key)
-                }
-            }
+            withContext(NonCancellable) { entriesLock.withLock { if (--entry.users == 0) entries.remove(key) } }
         }
-    }
-
-    private fun listenerKey(
-        host: String,
-        port: Int,
-    ): String {
-        val normalized = host.lowercase().removeSuffix(".")
-        val canonicalHost = if (isLoopbackHost(normalized)) "loopback" else normalized
-        return "$canonicalHost:$port"
     }
 }
