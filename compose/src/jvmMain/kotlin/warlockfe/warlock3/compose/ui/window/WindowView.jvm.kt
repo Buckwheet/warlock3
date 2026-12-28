@@ -149,39 +149,7 @@ actual fun WindowView(
             )
         },
         listContainer = { _, heightModel, content ->
-            // The stock lazy-list scrollbar (Jewel's VerticallyScrollableContainer) extrapolates the
-            // content size from the average height of the visible lines, so its thumb jumps when
-            // lines wrap to different heights. Drive a native scrollbar from a custom adapter backed
-            // by per-line measured heights instead; the LazyColumn still handles wheel scrolling.
-            Box(Modifier.fillMaxSize()) {
-                content()
-                val scrollbar = scrollbarSkinColors
-                // Share an interaction source with the scrollbar so the track gutter follows the
-                // thumb's own state: VerticalScrollbar drives its highlight from this same source
-                // (hoverable + DragInteraction), so the gutter fades in (to its skin alpha) exactly
-                // when the thumb does and stays hidden while idle. canScroll keeps the lane clear when
-                // content fits.
-                val interactionSource = remember { MutableInteractionSource() }
-                val hovered by interactionSource.collectIsHoveredAsState()
-                val dragged by interactionSource.collectIsDraggedAsState()
-                val canScroll by remember(heightModel) { derivedStateOf { heightModel.contentSize > heightModel.viewportSize } }
-                val gutterAlpha by animateFloatAsState(
-                    targetValue = if (canScroll && (hovered || dragged)) 0.1f else 0f,
-                    label = "scrollbarGutter",
-                )
-                MeasuredScrollbar(
-                    heightModel = heightModel,
-                    interactionSource = interactionSource,
-                    thumbColor = scrollbar.thumb,
-                    modifier =
-                        Modifier
-                            .align(Alignment.CenterEnd)
-                            .fillMaxHeight()
-                            .width(8.dp)
-                            .background(scrollbar.gutter.copy(alpha = gutterAlpha))
-                            .padding(top = 2.dp, bottom = 4.dp),
-                )
-            }
+            DesktopStreamListContainer(heightModel, content = content)
         },
         actionContextMenu = { offset, menu, onDismiss ->
             ActionContextMenu(offset = offset, menuData = menu, onDismiss = onDismiss)
@@ -219,6 +187,53 @@ actual fun WindowView(
             }
         },
     )
+}
+
+/**
+ * Wraps the stream's lazy list in the desktop scrollbar. The stock lazy-list scrollbar (Jewel's
+ * `VerticallyScrollableContainer`) extrapolates the content size from the average height of the
+ * visible lines, so its thumb jumps when lines wrap to different heights. Drive a native scrollbar
+ * from a custom adapter backed by per-line measured heights instead; the LazyColumn still handles
+ * wheel scrolling.
+ *
+ * Kept as its own composable so the stream's scrollbar - and the layout-derived `canScroll` state
+ * it reads during composition - can be exercised by the window's measure-ordering regression test.
+ */
+@Composable
+internal fun DesktopStreamListContainer(
+    heightModel: LazyListMeasuredScrollModel,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    Box(modifier.fillMaxSize()) {
+        content()
+        val scrollbar = scrollbarSkinColors
+        // Share an interaction source with the scrollbar so the track gutter follows the thumb's
+        // own state: VerticalScrollbar drives its highlight from this same source (hoverable +
+        // DragInteraction), so the gutter fades in (to its skin alpha) exactly when the thumb does
+        // and stays hidden while idle. canScroll keeps the lane clear when content fits.
+        val interactionSource = remember { MutableInteractionSource() }
+        val hovered by interactionSource.collectIsHoveredAsState()
+        val dragged by interactionSource.collectIsDraggedAsState()
+        val canScroll by remember(heightModel) { derivedStateOf { heightModel.contentSize > heightModel.viewportSize } }
+        println("LIST_CONTAINER_COMPOSE canScroll=$canScroll")
+        val gutterAlpha by animateFloatAsState(
+            targetValue = if (canScroll && (hovered || dragged)) 0.1f else 0f,
+            label = "scrollbarGutter",
+        )
+        MeasuredScrollbar(
+            heightModel = heightModel,
+            interactionSource = interactionSource,
+            thumbColor = scrollbar.thumb,
+            modifier =
+                Modifier
+                    .align(Alignment.CenterEnd)
+                    .fillMaxHeight()
+                    .width(8.dp)
+                    .background(scrollbar.gutter.copy(alpha = gutterAlpha))
+                    .padding(top = 2.dp, bottom = 4.dp),
+        )
+    }
 }
 
 private fun thumbMetrics(

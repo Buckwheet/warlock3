@@ -167,6 +167,10 @@ class LazyListMeasuredScrollModel(
         if (height <= 0) return
         val prev = measuredHeights[serialNumber]
         if (prev == height) return
+        println("RECORD_HEIGHT $serialNumber $height")
+        if (serialNumber == 59L) {
+            Throwable("RECORD_STACK").stackTrace.take(70).forEach { println("  at $it") }
+        }
         val base = geometry.value
         measuredHeights[serialNumber] = height
         committed.value = base.withHeight(serialNumber, prev, height, measuredHeights.toMap())
