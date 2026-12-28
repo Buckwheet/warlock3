@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
@@ -20,6 +21,7 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import warlockfe.warlock3.compose.lichvm.fixtures.FakeLichVmAgent
 import warlockfe.warlock3.compose.lichvm.fixtures.withFakeLichVmAgent
@@ -365,7 +367,7 @@ class GameConnectionTest {
             val creds = SimuGameCredentials(host = "game.example", port = 1, key = "KEY")
             val handoffs = CopyOnWriteArrayList<Triple<Double, Int, Boolean>>()
             var proxyFactory = WarlockProxy.Factory { throw UnsupportedOperationException() }
-            val container = testAppContainer(dir, Dispatchers.IO, { proxyFactory.create(it) }) { d, r, ok -> handoffs += Triple(d, r, ok) }
+            val container = testAppContainer(dir, Dispatchers.IO, { proxyFactory.create(it) }) { a, b, c, _ -> handoffs += Triple(a, b, c) }
 
             suspend fun dial(
                 p: Int,
@@ -494,4 +496,98 @@ class GameConnectionTest {
         assertIs<GameScreen.ConnectedGameState>(gameState.screen).viewModel.reconnect()
         advanceUntilIdle()
     }
+
+    private suspend fun kotlinx.coroutines.CoroutineScope.launchProxy(
+        settings: ConnectionProxySettings,
+        count: Int = 1,
+        expectOk: Boolean = true,
+    ): List<List<String>> {
+        val launched = CopyOnWriteArrayList<List<String>>()
+        val listeners = CopyOnWriteArrayList<ServerSocket>()
+        val container =
+            testAppContainer(dir, Dispatchers.IO, { argv ->
+                launched += argv
+                listeners +=
+                    ServerSocket(
+                        argv
+                            .single(::isListenerArg)
+                            .substringAfter('=')
+                            .toInt()
+                            .also { assertTrue(it > 0) },
+                    )
+                FakeProxy()
+            })
+        val starter =
+            GameStarter { connection ->
+                try {
+                    if (count > 1 && launched.size == 1) withTimeout(5.seconds) { while (launched.size < 2) delay(5) }
+                    true
+                } finally {
+                    connection.client.close().also { connection.windowRegistry.close() }
+                }
+            }
+        val creds = SimuGameCredentials("game.example", 1, "KEY")
+        val results = List(count) { async(Dispatchers.IO) { container.connectToGameUseCase(creds, settings, starter) } }
+        try {
+            withTimeout(10.seconds) { results.forEach { assertEquals(expectOk, it.await() == GameConnectResult.Started) } }
+            return launched.toList()
+        } finally {
+            withContext(NonCancellable) { results.forEach { it.cancelAndJoin() } }
+            listeners.forEach { it.close() }
+            container.close()
+        }
+    }
+
+    @Test
+    fun ephemeralProxyPortsAndUpstreamGamePortsArePreservedForEachTrigger() =
+        runBlocking {
+            val listen = launchProxy(ConnectionProxySettings(true, "proxy --listen={port} --upstream {host}:{port}", "127.0.0.1", "0"), 2)
+            assertEquals(2, listen.map { it.single(::isListenerArg) }.toSet().size)
+            assertTrue(listen.all { "game.example:1" in it })
+            val singles =
+                listOf(
+                    ConnectionProxySettings(true, "proxy --listen=0 --upstream {host}:{port}", "127.0.0.1", "0"),
+                    ConnectionProxySettings(true, "lich -g {host}:{port}", null, null),
+                    ConnectionProxySettings(true, "lich -g {host}:{port} --detachable-client={port}", null, null),
+                    ConnectionProxySettings(true, "lich --headless -g {host}:{port}", null, "0"),
+                ).map { launchProxy(it).single() }
+            assertTrue(singles.all { "game.example:1" in it && it.single(::isListenerArg).substringAfter('=').toInt() !in listOf(0, 1) })
+            for (cmd in listOf("proxy --upstream {host}:{port}", "lich --detachable-client -g {host}:{port}")) {
+                assertTrue(launchProxy(ConnectionProxySettings(true, cmd, null, "0"), expectOk = false).isEmpty())
+            }
+        }
+
+    @Test
+    fun aQueuedProxyLaunchReportsGateWaitSeparatelyFromDialTime() =
+        runBlocking {
+            val handoffs = CopyOnWriteArrayList<Pair<Double, Double>>()
+            val container = testAppContainer(dir, Dispatchers.IO, FakeProxyFactory()) { d, _, _, g -> handoffs.add(d to g) }
+            val server = ServerSocket(0)
+            val release = CompletableDeferred<Unit>()
+            val started = CopyOnWriteArrayList<GameConnection>()
+            val starter =
+                GameStarter { connection ->
+                    started += connection
+                    if (started.size == 1) release.await()
+                    true
+                }
+            val dial =
+                suspend {
+                    container.connectToGameUseCase(SimuGameCredentials("game.example", 1, "KEY"), proxyTo(server.localPort), starter)
+                }
+            val launches = mutableListOf(async(Dispatchers.IO) { dial() })
+            try {
+                withTimeout(5.seconds) { while (started.isEmpty()) delay(5) }
+                launches += async(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) { dial() }
+                delay(500)
+                release.complete(Unit)
+                launches.forEach { assertEquals(GameConnectResult.Started, it.await()) }
+                assertTrue(handoffs[0].second < 200.0 && handoffs[1].second >= 400.0 && handoffs[1].first < handoffs[1].second, "$handoffs")
+            } finally {
+                withContext(NonCancellable) { launches.forEach { it.cancelAndJoin() } }
+                started.forEach { c -> c.client.close().also { c.windowRegistry.close() } }
+                server.close()
+                container.close()
+            }
+        }
 }

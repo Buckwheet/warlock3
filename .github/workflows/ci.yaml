@@ -20,7 +20,10 @@ env:
 jobs:
   build:
     name: Run checks and upload reports
-    runs-on: [self-hosted, Linux, X64, warlock3]
+    # `ci3-warlock3` is exclusive to the ci3 host (ci1/ci2 carry only `warlock3`). The
+    # performance contract below is timing-sensitive, so the gate must not land on another
+    # matching runner.
+    runs-on: ci-linux
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -74,6 +77,11 @@ jobs:
             exit 1
           fi
           echo "Nucleus actions and catalog agree on $version"
+
+      # Fast multi-tab stress contracts: 25 tab I/O loops must not starve a fresh login coroutine,
+      # and high-frequency stream appends must keep window frame/rebuild latency bounded.
+      - name: Performance contracts
+        run: ./gradlew :desktopApp:perfTest -PiosSkip=true --stacktrace
 
       # `check` covers the JVM tests, ktlint, the commonTest suites compiled against the Android
       # target (testAndroidHostTest, run on the host JVM so they exercise the androidMain actuals),

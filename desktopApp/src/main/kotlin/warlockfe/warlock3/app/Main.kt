@@ -1,3 +1,5 @@
+@file:Suppress("ktlint:standard:function-signature")
+
 package warlockfe.warlock3.app
 
 import androidx.compose.foundation.ComposeFoundationFlags
@@ -95,8 +97,12 @@ import warlockfe.warlock3.core.sge.SimuGameCredentials
 import warlockfe.warlock3.core.sge.parseSalCredentials
 import warlockfe.warlock3.core.util.SharedDispatchers
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.math.roundToInt
 import kotlin.system.exitProcess
 import kotlin.time.Duration.Companion.minutes
@@ -226,7 +232,7 @@ private class WarlockCommand(
      * then a window for each game the command line or the last session asks for.
      */
     override fun run() {
-        runWithDesktopCleanups { cleanups, cleanExit -> runApplication(cleanups, cleanExit) }
+        runWithDesktopCleanups(onUncaught = crashGuard::handle) { cleanups, cleanExit -> runApplication(cleanups, cleanExit) }
         exitProcess(0)
     }
 
@@ -243,6 +249,7 @@ private class WarlockCommand(
 
         val logger = configureLogging()
         val crashReporting = startCrashReporting()
+        crashGuard.reportCrash = crashReporting::reportCrash
 
         FileKit.init("warlock")
 
@@ -296,7 +303,8 @@ private class WarlockCommand(
             )
         // Filled once the window list exists; telemetry teardown runs on the way out and may see no composition.
         var sessionCounts: () -> Pair<Int, Int> = { 0 to 0 }
-        registerTelemetryCleanups(telemetry, performanceMonitor, { sessionCounts() }, cleanups, cleanExit)
+        crashGuard.endSession =
+            registerTelemetryCleanups(telemetry, performanceMonitor, { sessionCounts() }, cleanups, crashGuard, cleanExit)
 
         // Bound the process-wide Coil cache before the first image is loaded.
         configureWarlockImageLoader()
@@ -704,6 +712,8 @@ private class WarlockCommand(
             appAuthor = "WarlockFE"
         }
 
+    private val crashGuard = DesktopCrashGuard().apply { start() }
+
     /**
      * Before anything else that could fail, so a crash during startup still gets reported -- but only
      * if the user has already said they want that. On a first launch nothing is sent until they have
@@ -719,6 +729,7 @@ private class WarlockCommand(
                     platform = "desktop",
                     version = appVersion,
                     isRelease = !isDev,
+                    installHandler = false,
                 ),
         ).also { it.startIfConsented() }
 
@@ -824,15 +835,77 @@ internal fun shouldExitApplicationOnLastWindowClose(
     pendingSyncWarnings: List<String>,
 ): Boolean = scripted || pendingSyncWarnings.isEmpty()
 
-internal fun runWithDesktopCleanups(run: (cleanups: MutableList<() -> Unit>, cleanExit: () -> Boolean) -> Unit) {
+internal fun runWithDesktopCleanups(onUncaught: (Throwable) -> Unit = {}, run: (MutableList<() -> Unit>, () -> Boolean) -> Unit) {
     val cleanExit = AtomicBoolean(false)
     val cleanups = mutableListOf<() -> Unit>()
     try {
         run(cleanups, cleanExit::get)
         cleanExit.set(true)
+    } catch (t: Throwable) {
+        runCatching { onUncaught(t) }.getOrNull().also { throw t }
     } finally {
-        cleanups.forEach { runCatching { it() } }
+        cleanups.forEach { runCatching { it() }.getOrNull() }
     }
+}
+
+internal const val CRASH_FLUSH_TIMEOUT_MS = 3_000L
+
+internal class DesktopCrashGuard(
+    @Volatile var reportCrash: (Throwable, Long) -> Unit = { _, _ -> },
+    @Volatile var endSession: (Long) -> Unit = {},
+) : Thread.UncaughtExceptionHandler {
+    private var prev: Thread.UncaughtExceptionHandler? = null
+    private val lock = ReentrantLock()
+    private val idle = lock.newCondition()
+    private var inFlight = 0
+    private var crashed = false
+    private val handled = ArrayDeque<Throwable>()
+
+    fun handle(error: Throwable) {
+        lock.withLock {
+            if (handled.any { it === error }) return
+            if (handled.size >= 64) handled.removeFirst()
+            handled.addLast(error)
+            crashed = true
+            inFlight++
+        }
+        try {
+            val deadlineNs = System.nanoTime() + CRASH_FLUSH_TIMEOUT_MS * 1_000_000L
+
+            fun leftMs() = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
+            runCatching { reportCrash(error, (leftMs() - 500L).coerceAtLeast(0L)) }.getOrNull()
+            runCatching { endSession(leftMs()) }.getOrNull()
+        } finally {
+            lock.withLock { if (--inFlight == 0) idle.signalAll() }
+        }
+    }
+
+    fun awaitCrash(timeoutMs: Long = CRASH_FLUSH_TIMEOUT_MS): Boolean {
+        val deadlineNs = System.nanoTime() + timeoutMs.coerceAtLeast(0L) * 1_000_000L
+        lock.withLock {
+            while (inFlight > 0) {
+                val leftNs = deadlineNs - System.nanoTime()
+                if (leftNs <= 0L) break
+                if (runCatching { idle.awaitNanos(leftNs) }.isFailure) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+            return crashed
+        }
+    }
+
+    @Synchronized fun start() {
+        if (Thread.getDefaultUncaughtExceptionHandler() === this) return
+        prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler(this)
+    }
+
+    @Synchronized fun stop() {
+        if (Thread.getDefaultUncaughtExceptionHandler() === this) Thread.setDefaultUncaughtExceptionHandler(prev)
+    }
+
+    override fun uncaughtException(t: Thread, e: Throwable) = handle(e).also { e.printStackTrace() }
 }
 
 internal fun registerTelemetryCleanups(
@@ -840,19 +913,38 @@ internal fun registerTelemetryCleanups(
     monitor: PerformanceMonitor,
     sessionCounts: () -> Pair<Int, Int>,
     cleanups: MutableList<() -> Unit>,
+    crashGuard: DesktopCrashGuard? = null,
     cleanExit: () -> Boolean,
-) {
-    cleanups += {
-        sessionCounts().let { (windows, tabs) ->
-            // Suspends while the memory readers run; keep the final sample ahead of telemetry shutdown.
-            runBlocking { monitor.recordSessionHealth(windows, tabs) }
+): (timeoutMs: Long) -> Unit {
+    val ended = AtomicBoolean(false)
+    val done = CountDownLatch(1)
+
+    fun end(clean: Boolean, budget: Long) {
+        if (!ended.compareAndSet(false, true)) {
+            runCatching { done.await(minOf(budget, CRASH_FLUSH_TIMEOUT_MS).coerceAtLeast(1L), TimeUnit.MILLISECONDS) }.getOrNull()
+            return
+        }
+        try {
+            applyTelemetryPreferences(TelemetryPreferences(), telemetry.client, monitor)
+            telemetry.client.recordSessionEnd(cleanExit = clean && crashGuard?.awaitCrash(0L) != true)
+            telemetry.client.shutdown(budget)
+        } finally {
+            done.countDown()
         }
     }
     cleanups += {
-        applyTelemetryPreferences(TelemetryPreferences(), telemetry.client, monitor)
-        telemetry.client.recordSessionEnd(cleanExit = cleanExit())
-        telemetry.client.shutdown()
+        var crashed = crashGuard?.awaitCrash(CRASH_FLUSH_TIMEOUT_MS) == true
+        if (!crashed) {
+            runCatching { sessionCounts().let { (w, t) -> runBlocking { monitor.recordSessionHealth(w, t) } } }.getOrNull()
+            crashed = crashGuard?.awaitCrash(CRASH_FLUSH_TIMEOUT_MS) == true
+        }
+        if (crashed && ended.get()) {
+            runCatching { done.await(CRASH_FLUSH_TIMEOUT_MS, TimeUnit.MILLISECONDS) }.getOrNull()
+        } else {
+            end(clean = cleanExit() && !crashed, budget = if (crashed) 0L else 5_000L)
+        }
     }
+    return { end(clean = false, budget = it) }
 }
 
 @Composable

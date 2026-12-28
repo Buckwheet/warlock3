@@ -55,7 +55,7 @@ suspend fun testAppContainer(
     lichVmLogFileHandler: LichVmLogFileHandler = LichVmLogFileHandler.NONE,
     networkDispatcher: CoroutineDispatcher =
         if (ioDispatcher === SharedDispatchers.blockingIo) SharedDispatchers.network else ioDispatcher,
-    onProxyHandoff: ((durationMs: Double, retryCount: Int, success: Boolean) -> Unit)? = null,
+    onProxyHandoff: ((durationMs: Double, retryCount: Int, success: Boolean, gateWaitMs: Double) -> Unit)? = null,
 ): AppContainer {
     val ownJob = if (parentJob == null) Job() else null
     val job = parentJob ?: ownJob!!
