@@ -85,19 +85,22 @@ class SentryCrashReporter(
     }
 
     internal fun report(error: Throwable, timeoutMs: Long = CRASH_UPLOAD_TIMEOUT_MS, onReport: (String, String) -> Unit) {
+        if (timeoutMs <= 0L) return
         val json = buildPayload(error)
-        runCatching { onReport(UUID.randomUUID().toString(), json) }.getOrNull()
-        if (timeoutMs > 0L) runCatching { upload(json, timeoutMs) }.getOrNull()
+        runCatching { upload(json, timeoutMs) { onReport(UUID.randomUUID().toString(), json) } }.getOrNull()
     }
 
-    private fun upload(json: String, timeoutMs: Long) {
+    private fun upload(json: String, timeoutMs: Long, beforeUpload: () -> Unit) {
         val body = ByteArrayOutputStream().also { o -> GZIPOutputStream(o).use { it.write(json.toByteArray()) } }.toByteArray()
         val deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L
         val upload = deadlineNs to Job()
         val worker =
             thread(isDaemon = true) {
-                uploadOnThread.set(upload)
-                runCatching { transport(POSTHOG_CRASH_ENDPOINT, body) }.getOrNull()
+                runCatching { beforeUpload() }.getOrNull()
+                if (!upload.second.isCancelled && System.nanoTime() < deadlineNs) {
+                    uploadOnThread.set(upload)
+                    runCatching { transport(POSTHOG_CRASH_ENDPOINT, body) }.getOrNull()
+                }
             }
         val interrupted = runCatching { worker.join(timeoutMs - minOf(500L, timeoutMs / 2)) }.isFailure
         if (worker.isAlive) {

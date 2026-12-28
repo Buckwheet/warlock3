@@ -1702,154 +1702,157 @@ class PostHogTelemetryClientTest {
             assertEquals(JsonPrimitive(false), cleanExit(true))
             assertEquals(JsonPrimitive(true), cleanExit(false))
 
-            fun crashed(optedIn: Boolean): Pair<Boolean, Boolean?> {
+            for (optedIn in listOf(true, false)) {
                 val sub = File(dir, "crash-$optedIn").apply { mkdirs() }
-                val p = TelemetryPreferencesStore(sub).apply { if (optedIn) update { it.copy(systemProfile = true) } }
-                val crash = AtomicBoolean(false)
-                val up = AtomicBoolean(false)
-                val sentry = SentryCrashReporter("d", "1", true, installHandler = false) { _, _ -> true.also { crash.set(true) } }
-                val c = client(sub, p.preferences.value, { _, _ -> true.also { up.set(true) } })
-                val r = CrashReporting(sub.path, sub.path, SystemFileSystem, sentry, Dispatchers.Unconfined).also { it.setConsent(optedIn) }
-                val guard = DesktopCrashGuard(reportCrash = r::reportCrash)
+                val (crashes, ends, err) = Triple(AtomicReference(0), AtomicReference(0), IllegalStateException("main boom"))
                 var firstCleanup: Boolean? = null
-                runCatching {
-                    runWithDesktopCleanups(onUncaught = guard::handle) { cs, x ->
-                        cs += { firstCleanup = up.get() }
-                        val b = TelemetryBatchRingBuffer(sub)
-                        guard.endSession =
-                            registerTelemetryCleanups(TelemetryServices(p, b, c), PerformanceMonitor(), { 0 to 0 }, cs, guard, x)
-                        throw IllegalStateException("startup failed")
-                    }
-                }.also { assertTrue(it.isFailure) }
-                return crash.get() to firstCleanup
+                var caught: Throwable? = null
+                val onCrash = { crashes.getAndUpdate { it + 1 }.let { true } }
+                val onTel = { _: String -> ends.getAndUpdate { it + 1 }.let { true } }
+                withCrashEnv(sub, optedIn, onCrash = onCrash, onTel = onTel) { g, _, _, cs ->
+                    thread {
+                        runCatching {
+                            runWithDesktopCleanups(onUncaught = g::handle) { runCs, _ ->
+                                runCs += { firstCleanup = ends.get() > 0 }
+                                runCs += cs
+                                throw err
+                            }
+                        }.onFailure { caught = it }.getOrThrow()
+                    }.join(5_000)
+                }
+                assertSame(err, caught)
+                assertEquals(if (optedIn) (1 to 1) to true else (0 to 0) to false, (crashes.get() to ends.get()) to firstCleanup)
             }
-            assertTrue(crashed(true).let { it.first && it.second == true } && crashed(false).let { !it.first && it.second == false })
         }
+
+    private fun gunzip(bytes: ByteArray) = String(GZIPInputStream(bytes.inputStream()).readAllBytes())
+
+    private fun withCrashEnv(
+        dir: File,
+        optedIn: Boolean = true,
+        batchDir: File = dir,
+        monitor: PerformanceMonitor? = null,
+        exec: java.util.concurrent.ExecutorService? = null,
+        onSave: (() -> Unit)? = null,
+        onCrash: () -> Boolean = { true },
+        onTel: (String) -> Boolean = { true },
+        block: (DesktopCrashGuard, CrashReporting, TelemetryBatchRingBuffer, MutableList<() -> Unit>) -> Unit,
+    ) {
+        val p = TelemetryPreferencesStore(dir)
+        if (optedIn) p.update { it.copy(systemProfile = true, performanceMetrics = monitor != null) }
+        val b = TelemetryBatchRingBuffer(batchDir)
+        val c = client(batchDir, p.preferences.value, { _, body -> onTel(gunzip(body)) }, buffer = b)
+        val mon = monitor ?: PerformanceMonitor()
+        if (monitor != null) applyTelemetryPreferences(p.preferences.value, c, mon)
+        val s = SentryCrashReporter("d", "1", true, installHandler = false) { _, _ -> onCrash() }
+        val r = CrashReporting(dir.path, dir.path, SystemFileSystem, s, exec?.asCoroutineDispatcher() ?: Dispatchers.Unconfined)
+        r.setConsent(optedIn)
+        if (onSave != null) s.start { _, _ -> onSave() }
+        val cs = mutableListOf<() -> Unit>()
+        val g = DesktopCrashGuard(reportCrash = if (onSave != null) s::report else r::reportCrash)
+        g.endSession = registerTelemetryCleanups(TelemetryServices(p, b, c), mon, { 0 to 0 }, cs, g) { true }
+        g.start()
+        try {
+            block(g, r, b, cs)
+        } finally {
+            g.stop()
+        }
+    }
 
     @Test
     fun `background crash during consent change cannot upload`() =
         withDir { dir ->
-            val config = File(dir, "c").apply { mkdirs() }.also { File(it, "crash-reporting.txt").writeText("enabled") }
-            val gate = CountDownLatch(1)
-            val w = Executors.newSingleThreadExecutor().apply { submit { gate.await() } }
-            val n = AtomicReference(0)
-            val s = SentryCrashReporter("d", "1", true, installHandler = false) { _, _ -> true.also { n.updateAndGet { it + 1 } } }
-            val r = CrashReporting(config.path, "$dir/d", SystemFileSystem, s, w.asCoroutineDispatcher()).also { it.startIfConsented() }
-            val guard = DesktopCrashGuard(reportCrash = r::reportCrash).apply { start() }
-            try {
-                r.setConsent(false)
-                thread { throw IllegalStateException("background boom") }.join(5_000)
-                assertTrue(n.get() == 0 && Thread.getDefaultUncaughtExceptionHandler() === guard)
-                r.setConsent(true)
-                gate.countDown().also { w.submit {}.get(5, TimeUnit.SECONDS) }
-                assertTrue(Thread.getDefaultUncaughtExceptionHandler() === guard)
-                thread { throw IllegalStateException("after opt in") }.join(5_000)
-                assertEquals(1, n.get())
-            } finally {
-                w.shutdownNow().also { guard.stop() }.also { gate.countDown() }
-            }
-        }
-
-    @Test
-    fun `main cleanup waits for a background crash flush`() =
-        withDir { dir ->
-            val crashEntered = CountDownLatch(1)
-            val crashGate = CountDownLatch(1)
-            val crashUploaded = AtomicBoolean(false)
-            val uploaded = AtomicReference<String?>(null)
-            val p = TelemetryPreferencesStore(dir).apply { update { it.copy(systemProfile = true) } }
-            val sentry =
-                SentryCrashReporter("d", "1", true, installHandler = false) { _, _ ->
-                    crashEntered.countDown()
-                    crashGate.await(5, TimeUnit.SECONDS)
-                    true.also { crashUploaded.set(true) }
+            val (gate, w, n) = Triple(CountDownLatch(1), Executors.newSingleThreadExecutor(), AtomicReference(0))
+            withCrashEnv(dir, exec = w, onCrash = { n.getAndUpdate { it + 1 }.let { true } }) { g, r, _, _ ->
+                w.submit {}.get(5, TimeUnit.SECONDS)
+                w.submit { gate.await() }
+                try {
+                    r.setConsent(false)
+                    thread { throw IllegalStateException("background boom") }.join(5_000)
+                    assertTrue(n.get() == 0 && Thread.getDefaultUncaughtExceptionHandler() === g)
+                    r.setConsent(true).also { gate.countDown() }.also { w.submit {}.get(5, TimeUnit.SECONDS) }
+                    thread { throw IllegalStateException("after opt in") }.join(5_000)
+                    assertEquals(1, n.get())
+                } finally {
+                    w.shutdownNow().also { gate.countDown() }
                 }
-            val r = CrashReporting(dir.path, dir.path, SystemFileSystem, sentry, Dispatchers.Unconfined).also { it.setConsent(true) }
-            val b = TelemetryBatchRingBuffer(dir)
-            val c =
-                client(dir, p.preferences.value, { _, body ->
-                    true.also { uploaded.set(String(GZIPInputStream(ByteArrayInputStream(body)).readAllBytes())) }
-                }, buffer = b)
-            val cs = mutableListOf<() -> Unit>()
-            val guard = DesktopCrashGuard(reportCrash = r::reportCrash)
-            guard.endSession = registerTelemetryCleanups(TelemetryServices(p, b, c), PerformanceMonitor(), { 0 to 0 }, cs, guard) { true }
-            try {
-                guard.start()
-                val crashed = thread { throw IllegalStateException("background boom") }
-                assertTrue(crashEntered.await(5, TimeUnit.SECONDS))
-                val exit = thread { cs.single()() }
-                assertTrue(exit.apply { join(200) }.isAlive && uploaded.get() == null && !crashUploaded.get())
-                crashGate.countDown()
-                listOf(exit, crashed).forEach { it.join(5_000) }
-                assertTrue(crashUploaded.get() && checkNotNull(uploaded.get()).contains("\"clean_exit\":false"))
-            } finally {
-                guard.stop().also { crashGate.countDown() }
             }
         }
 
     @Test
-    fun `crash handler returns within budget when local telemetry save stalls`() =
+    fun `main cleanup waits for background crash including during health sample`() =
         withDir { dir ->
-            val savingStarted = CountDownLatch(1)
-            val releaseSave = CountDownLatch(1)
+            val (entered, gate, uploaded) = Triple(CountDownLatch(1), CountDownLatch(1), AtomicReference<String?>(null))
+            val onCrash = { entered.countDown().also { gate.await(5, TimeUnit.SECONDS) }.let { true } }
+            withCrashEnv(File(dir, "a").apply { mkdirs() }, onCrash = onCrash, onTel = { uploaded.set(it).let { true } }) { _, _, _, cs ->
+                try {
+                    val crashed = thread { throw IllegalStateException("background boom") }
+                    assertTrue(entered.await(5, TimeUnit.SECONDS))
+                    val exit = thread { cs.single()() }
+                    assertTrue(exit.apply { join(200) }.isAlive && uploaded.get() == null)
+                    gate.countDown()
+                    listOf(exit, crashed).forEach { it.join(5_000) }
+                    assertTrue(checkNotNull(uploaded.get()).contains("\"clean_exit\":false"))
+                } finally {
+                    gate.countDown()
+                }
+            }
+            val (sampled, sampleGate, healthUp) = Triple(CountDownLatch(1), CountDownLatch(1), AtomicReference<String?>(null))
+            val monitor =
+                PerformanceMonitor(postGcLiveReader = { sampled.countDown().also { sampleGate.await(5, TimeUnit.SECONDS) }.let { null } })
+            withCrashEnv(File(dir, "b").apply { mkdirs() }, monitor = monitor, onTel = { healthUp.set(it).let { true } }) { _, _, _, cs ->
+                try {
+                    val exit = thread { cs.single()() }
+                    assertTrue(sampled.await(5, TimeUnit.SECONDS))
+                    thread { throw IllegalStateException("background boom") }.join(5_000)
+                    sampleGate.countDown()
+                    exit.join(5_000)
+                    val end = payload(checkNotNull(healthUp.get())).events().single { it.pr("event").content == "app_session_end" }
+                    assertEquals(JsonPrimitive(false), end.getValue("properties").jsonObject["clean_exit"])
+                } finally {
+                    sampleGate.countDown()
+                }
+            }
+        }
+
+    @Test
+    fun `crash handler bounds stalled telemetry and crash report saves`() =
+        withDir { dir ->
+            fun assertBounded(
+                started: CountDownLatch,
+                release: CountDownLatch,
+                block: () -> Unit,
+            ) {
+                try {
+                    val t0 = System.nanoTime()
+                    block()
+                    val ms = (System.nanoTime() - t0) / 1_000_000L
+                    assertTrue(started.await(5, TimeUnit.SECONDS) && ms < CRASH_FLUSH_TIMEOUT_MS + 1_500L && release.count == 1L)
+                } finally {
+                    release.countDown()
+                }
+            }
+            val (tStarted, tRelease) = CountDownLatch(1) to CountDownLatch(1)
             val pausedDir =
                 object : File(dir.path) {
-                    override fun listFiles(): Array<File>? {
-                        savingStarted.countDown()
-                        releaseSave.await(15, TimeUnit.SECONDS)
-                        return super.listFiles()
-                    }
-                }
-            val p = TelemetryPreferencesStore(dir).apply { update { it.copy(systemProfile = true) } }
-            val b = TelemetryBatchRingBuffer(pausedDir)
-            val c = client(pausedDir, p.preferences.value, { _, _ -> true }, buffer = b)
-            val guard = DesktopCrashGuard()
-            guard.endSession =
-                registerTelemetryCleanups(TelemetryServices(p, b, c), PerformanceMonitor(), { 0 to 0 }, mutableListOf(), guard) { false }
-            try {
-                val t0 = System.nanoTime()
-                guard.handle(IllegalStateException("boom"))
-                val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
-                assertTrue(savingStarted.await(5, TimeUnit.SECONDS))
-                assertTrue(elapsedMs < CRASH_FLUSH_TIMEOUT_MS + 1_500L && releaseSave.count == 1L)
-            } finally {
-                releaseSave.countDown()
-            }
-        }
-
-    @Test
-    fun `escaping main-thread exception is reported once while preserving propagation`() =
-        withDir { dir ->
-            val crashCount = AtomicReference(0)
-            val sessionCount = AtomicReference(0)
-            val p = TelemetryPreferencesStore(dir).apply { update { it.copy(systemProfile = true) } }
-            val sentry =
-                SentryCrashReporter("d", "1", true, installHandler = false) { _, _ -> true.also { crashCount.updateAndGet { it + 1 } } }
-            val r = CrashReporting(dir.path, dir.path, SystemFileSystem, sentry, Dispatchers.Unconfined).also { it.setConsent(true) }
-            val b = TelemetryBatchRingBuffer(dir)
-            val c = client(dir, p.preferences.value, { _, _ -> true.also { sessionCount.updateAndGet { it + 1 } } }, buffer = b)
-            val guard = DesktopCrashGuard(reportCrash = r::reportCrash).apply { start() }
-            val thrown = IllegalStateException("main boom")
-            val propagated = AtomicReference<Throwable?>(null)
-            try {
-                val t =
-                    thread {
-                        try {
-                            runWithDesktopCleanups(onUncaught = guard::handle) { cs, x ->
-                                guard.endSession =
-                                    registerTelemetryCleanups(TelemetryServices(p, b, c), PerformanceMonitor(), { 0 to 0 }, cs, guard, x)
-                                throw thrown
-                            }
-                        } catch (e: Throwable) {
-                            propagated.set(e)
-                            throw e
+                    override fun listFiles() =
+                        super.listFiles().also {
+                            tStarted.countDown()
+                            tRelease.await(15, TimeUnit.SECONDS)
                         }
-                    }
-                t.join(5_000)
-                assertSame(thrown, propagated.get())
-                assertEquals(1 to 1, crashCount.get() to sessionCount.get())
-            } finally {
-                guard.stop()
+                }
+            withCrashEnv(File(dir, "t").apply { mkdirs() }, batchDir = pausedDir) { g, _, _, _ ->
+                assertBounded(tStarted, tRelease) { g.handle(IllegalStateException("boom")) }
+            }
+            val (cStarted, cRelease) = CountDownLatch(1) to CountDownLatch(1)
+            val cBuf = File(dir, "cb").apply { mkdirs() }
+            withCrashEnv(File(dir, "c").apply { mkdirs() }, batchDir = cBuf, onSave = {
+                cStarted.countDown()
+                cRelease.await(15, TimeUnit.SECONDS)
+            }, onTel = { false }) { g, _, b, _ ->
+                assertBounded(cStarted, cRelease) { g.handle(IllegalStateException("boom")) }
+                val saved = b.list().single().let(b::read)
+                assertTrue(saved.contains("app_session_end") && saved.contains("\"clean_exit\":false"))
             }
         }
 }

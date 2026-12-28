@@ -97,8 +97,12 @@ import warlockfe.warlock3.core.sge.SimuGameCredentials
 import warlockfe.warlock3.core.sge.parseSalCredentials
 import warlockfe.warlock3.core.util.SharedDispatchers
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.math.roundToInt
 import kotlin.system.exitProcess
 import kotlin.time.Duration.Companion.minutes
@@ -838,10 +842,70 @@ internal fun runWithDesktopCleanups(onUncaught: (Throwable) -> Unit = {}, run: (
         run(cleanups, cleanExit::get)
         cleanExit.set(true)
     } catch (t: Throwable) {
-        runCatching { onUncaught(t) }.also { throw t }
+        runCatching { onUncaught(t) }.getOrNull().also { throw t }
     } finally {
-        cleanups.forEach { runCatching { it() } }
+        cleanups.forEach { runCatching { it() }.getOrNull() }
     }
+}
+
+internal const val CRASH_FLUSH_TIMEOUT_MS = 3_000L
+
+internal class DesktopCrashGuard(
+    @Volatile var reportCrash: (Throwable, Long) -> Unit = { _, _ -> },
+    @Volatile var endSession: (Long) -> Unit = {},
+) : Thread.UncaughtExceptionHandler {
+    private var prev: Thread.UncaughtExceptionHandler? = null
+    private val lock = ReentrantLock()
+    private val idle = lock.newCondition()
+    private var inFlight = 0
+    private var crashed = false
+    private val handled = ArrayDeque<Throwable>()
+
+    fun handle(error: Throwable) {
+        lock.withLock {
+            if (handled.any { it === error }) return
+            if (handled.size >= 64) handled.removeFirst()
+            handled.addLast(error)
+            crashed = true
+            inFlight++
+        }
+        try {
+            val deadlineNs = System.nanoTime() + CRASH_FLUSH_TIMEOUT_MS * 1_000_000L
+
+            fun leftMs() = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
+            runCatching { reportCrash(error, (leftMs() - 500L).coerceAtLeast(0L)) }.getOrNull()
+            runCatching { endSession(leftMs()) }.getOrNull()
+        } finally {
+            lock.withLock { if (--inFlight == 0) idle.signalAll() }
+        }
+    }
+
+    fun awaitCrash(timeoutMs: Long = CRASH_FLUSH_TIMEOUT_MS): Boolean {
+        val deadlineNs = System.nanoTime() + timeoutMs.coerceAtLeast(0L) * 1_000_000L
+        lock.withLock {
+            while (inFlight > 0) {
+                val leftNs = deadlineNs - System.nanoTime()
+                if (leftNs <= 0L) break
+                if (runCatching { idle.awaitNanos(leftNs) }.isFailure) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+            return crashed
+        }
+    }
+
+    @Synchronized fun start() {
+        if (Thread.getDefaultUncaughtExceptionHandler() === this) return
+        prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler(this)
+    }
+
+    @Synchronized fun stop() {
+        if (Thread.getDefaultUncaughtExceptionHandler() === this) Thread.setDefaultUncaughtExceptionHandler(prev)
+    }
+
+    override fun uncaughtException(t: Thread, e: Throwable) = handle(e).also { e.printStackTrace() }
 }
 
 internal fun registerTelemetryCleanups(
@@ -853,33 +917,34 @@ internal fun registerTelemetryCleanups(
     cleanExit: () -> Boolean,
 ): (timeoutMs: Long) -> Unit {
     val ended = AtomicBoolean(false)
-    val done = java.util.concurrent.CountDownLatch(1)
+    val done = CountDownLatch(1)
 
-    fun end(clean: Boolean, budget: Long, sampleHealth: Boolean) {
+    fun end(clean: Boolean, budget: Long) {
         if (!ended.compareAndSet(false, true)) {
-            runCatching { done.await(minOf(budget, CRASH_FLUSH_TIMEOUT_MS).coerceAtLeast(1L), java.util.concurrent.TimeUnit.MILLISECONDS) }
+            runCatching { done.await(minOf(budget, CRASH_FLUSH_TIMEOUT_MS).coerceAtLeast(1L), TimeUnit.MILLISECONDS) }.getOrNull()
             return
         }
         try {
-            if (sampleHealth) runCatching { sessionCounts().let { (w, t) -> runBlocking { monitor.recordSessionHealth(w, t) } } }
             applyTelemetryPreferences(TelemetryPreferences(), telemetry.client, monitor)
-            telemetry.client.recordSessionEnd(cleanExit = clean)
+            telemetry.client.recordSessionEnd(cleanExit = clean && crashGuard?.awaitCrash(0L) != true)
             telemetry.client.shutdown(budget)
         } finally {
             done.countDown()
         }
     }
     cleanups += {
-        val startNs = System.nanoTime()
-        val crashed = crashGuard?.awaitCrash(CRASH_FLUSH_TIMEOUT_MS) == true
+        var crashed = crashGuard?.awaitCrash(CRASH_FLUSH_TIMEOUT_MS) == true
+        if (!crashed) {
+            runCatching { sessionCounts().let { (w, t) -> runBlocking { monitor.recordSessionHealth(w, t) } } }.getOrNull()
+            crashed = crashGuard?.awaitCrash(CRASH_FLUSH_TIMEOUT_MS) == true
+        }
         if (crashed && ended.get()) {
-            val leftMs = (CRASH_FLUSH_TIMEOUT_MS - (System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
-            runCatching { done.await(leftMs, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            runCatching { done.await(CRASH_FLUSH_TIMEOUT_MS, TimeUnit.MILLISECONDS) }.getOrNull()
         } else {
-            end(clean = cleanExit() && !crashed, budget = if (crashed) 0L else 5_000L, sampleHealth = !crashed)
+            end(clean = cleanExit() && !crashed, budget = if (crashed) 0L else 5_000L)
         }
     }
-    return { end(clean = false, budget = it, sampleHealth = false) }
+    return { end(clean = false, budget = it) }
 }
 
 @Composable

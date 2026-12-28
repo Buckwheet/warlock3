@@ -434,31 +434,19 @@ class PostHogTelemetryClient(
         val deadlineNs = System.nanoTime() + timeoutMs.coerceAtLeast(0L) * 1_000_000L
 
         fun leftMs() = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
-        if (leftMs() <= 0L) {
-            scope.coroutineContext[Job]?.cancel()
-            return
-        }
         val worker =
             thread(isDaemon = true, name = "posthog-shutdown") {
-                leftMs().takeIf { it > 0L }?.let { ms ->
-                    val flushMs = (ms - minOf(500L, ms / 4)).coerceAtLeast(1L)
-                    runBlocking { withTimeoutOrNull(flushMs) { flushOnce(force = true) } }
-                }
-                scope.coroutineContext[Job]?.let { job ->
-                    val ms = leftMs()
-                    if (ms > 0L) {
-                        runBlocking { withTimeoutOrNull(ms) { job.cancelAndJoin() } }
-                    } else {
-                        job.cancel()
-                    }
-                }
+                val flushMs = leftMs().let { (it - minOf(500L, maxOf(150L, it / 3))).coerceAtLeast(0L) }
+                if (flushMs > 0L) runBlocking { withTimeoutOrNull(flushMs) { flushOnce(force = true) } }
+                scope.coroutineContext[Job]?.cancel()
                 val remaining = synchronized(lock) { pending.toList().also { pending.clear() } }.let(::applyPreferences)
-                if (remaining.isNotEmpty()) runCatching { saveLocal(remaining) }
+                if (remaining.isNotEmpty()) runCatching { saveLocal(remaining) }.getOrNull()
+                leftMs().takeIf { it > 0L }?.let { ms ->
+                    scope.coroutineContext[Job]?.let { runBlocking { withTimeoutOrNull(ms) { it.cancelAndJoin() } } }
+                }
             }
-        val waitMs = leftMs()
-        if (waitMs > 0L) {
-            runCatching { worker.join(waitMs) }.onFailure { if (it is InterruptedException) Thread.currentThread().interrupt() }
-        }
+        runCatching { worker.join(leftMs().coerceAtLeast(200L)) }
+            .onFailure { if (it is InterruptedException) Thread.currentThread().interrupt() }
         if (worker.isAlive) {
             scope.coroutineContext[Job]?.cancel()
             worker.interrupt()

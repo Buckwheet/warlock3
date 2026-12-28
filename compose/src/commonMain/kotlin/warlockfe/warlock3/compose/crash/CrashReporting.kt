@@ -109,8 +109,7 @@ class CrashReporting(
 
     @Suppress("ktlint:standard:function-signature")
     fun reportCrash(error: Throwable, timeoutMs: Long) {
-        if (_consent.value != true) return
-        runCatching { (reporter as? SynchronousCrashReporter)?.report(error, timeoutMs) }
+        if (_consent.value == true) runCatching { (reporter as? SynchronousCrashReporter)?.report(error, timeoutMs) }
     }
 
     /** Records the choice and starts or stops the reporter to match. Returns immediately. */
