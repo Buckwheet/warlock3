@@ -178,7 +178,7 @@ class PerformanceContractTest {
                 )
                 val dispatchedAt = System.nanoTime()
                 val control = CompletableDeferred<Long>()
-                val controlJob = scope.launch { control.complete(System.nanoTime()) }
+                scope.launch { control.complete(System.nanoTime()) }
                 val completedAt = withTimeoutOrNull(5_000) { control.await() }
                 assertNotNull(completedAt, "fresh control coroutine starved behind $loopCount tab loops")
                 val elapsedMs = (completedAt - dispatchedAt) / 1_000_000.0
@@ -187,11 +187,12 @@ class PerformanceContractTest {
                     elapsedMs < budgetMs,
                     "fresh control coroutine took $elapsedMs ms with $loopCount tab loops held (budget $budgetMs ms)",
                 )
-                controlJob.join()
             } finally {
                 release.countDown()
-                withTimeout(5_000) { loops.forEach { it.join() } }
+                // Cancel the parent job before joining so both the tab loops and the control
+                // coroutine are covered even when the assertion path failed or timed out.
                 scope.cancel()
+                withTimeout(5_000) { scope.coroutineContext[Job]?.join() }
             }
         }
 

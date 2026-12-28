@@ -20,7 +20,10 @@ env:
 jobs:
   build:
     name: Run checks and upload reports
-    runs-on: [self-hosted, Linux, X64, warlock3]
+    # `ci3-warlock3` is exclusive to the ci3 host (ci1/ci2 carry only `warlock3`). The
+    # performance contract below is timing-sensitive, so the gate must not land on another
+    # matching runner.
+    runs-on: [self-hosted, Linux, X64, warlock3, ci3-warlock3]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
