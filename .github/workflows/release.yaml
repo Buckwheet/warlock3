@@ -434,6 +434,31 @@ jobs:
             cp "artifacts/update-yml/${CHANNEL}-linux.yml" "artifacts/update-yml/${CHANNEL}-linux-arm64.yml"
           fi
 
+      # The ARC runner image (ghcr.io/actions/actions-runner) ships no gh CLI, unlike
+      # GitHub-hosted images and the old host runners this job used to run on; the
+      # Nucleus publish action shells out to `gh release`. Install a pinned copy for
+      # later steps. Long-term home is the runner image itself, not this step.
+      - name: Install gh CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v gh >/dev/null 2>&1; then
+            echo "gh already present: $(gh --version | head -1)"
+            exit 0
+          fi
+          ver=2.108.0
+          case "$(uname -m)" in
+            x86_64) arch=amd64 ;;
+            aarch64 | arm64) arch=arm64 ;;
+            *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;;
+          esac
+          curl -fsSL "https://github.com/cli/cli/releases/download/v${ver}/gh_${ver}_linux_${arch}.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP"
+          mkdir -p "$HOME/.local/bin"
+          mv "$RUNNER_TEMP/gh_${ver}_linux_${arch}/bin/gh" "$HOME/.local/bin/"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/gh" --version | head -1
+
       # Uploads installers plus the manifests in artifacts/update-yml/; per-runner manifests in
       # the build artifacts are skipped in favor of those.
       - name: Publish release
