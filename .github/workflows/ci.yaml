@@ -75,6 +75,11 @@ jobs:
           fi
           echo "Nucleus actions and catalog agree on $version"
 
+      # Fast multi-tab stress contracts: 25 tab I/O loops must not starve a fresh login coroutine,
+      # and high-frequency stream appends must keep window frame/rebuild latency bounded.
+      - name: Performance contracts
+        run: ./gradlew :desktopApp:perfTest -PiosSkip=true --stacktrace
+
       # `check` covers the JVM tests, ktlint, the commonTest suites compiled against the Android
       # target (testAndroidHostTest, run on the host JVM so they exercise the androidMain actuals),
       # and Android Lint: lintAndroidMain and lintJvm in every KMP module plus the app's lint.
