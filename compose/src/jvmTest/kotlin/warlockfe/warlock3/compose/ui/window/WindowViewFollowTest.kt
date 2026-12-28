@@ -101,6 +101,46 @@ class WindowViewFollowTest {
             )
         }
 
+    @Test
+    fun theJumpButtonAfterAnUnmeasuredBurstWithNoLaterOutputReachesTheNewestLine() =
+        withView { scope ->
+            val uiState = window("main", scope, lineCount = 60)
+            window = uiState
+            frames(5)
+            assertFalse(scrollState.canScrollForward, "the window starts at the bottom")
+
+            pointer(PointerEventType.Scroll, Offset(100f, 100f), scrollDelta = Offset(0f, -5f))
+            frames(30)
+            assertTrue(scrollState.canScrollForward, "the wheel scrolls back")
+
+            val stream = (uiState.data as StreamWindowData).stream
+            runBlocking {
+                repeat(25) { index ->
+                    stream.appendLine(StyledString("burst $index"), ignoreWhenBlank = false, showWhenClosed = null)
+                }
+                withTimeout(10.seconds) { stream.lines.first { it.size == 85 } }
+            }
+            // Let collectAsState and FollowTheBottom observe the burst without running a measure pass.
+            call {}
+            call {}
+            assertEquals(60, scrollState.layoutInfo.totalItemsCount, "burst must still be unmeasured before the jump")
+
+            // Click without rendering an intervening frame that would measure the burst first.
+            pointer(PointerEventType.Move, Offset(264f, 172f))
+            pointer(PointerEventType.Press, Offset(264f, 172f), button = PointerButton.Primary)
+            pointer(PointerEventType.Release, Offset(264f, 172f), button = PointerButton.Primary)
+            frames(5)
+
+            assertFalse(scrollState.canScrollForward, "the jump button goes to the newest line")
+            assertEquals(85, scrollState.layoutInfo.totalItemsCount)
+            assertEquals(
+                84,
+                scrollState.layoutInfo.visibleItemsInfo
+                    .last()
+                    .index,
+            )
+        }
+
     // The phone shows every tab through one WindowView, handing it another window's state.
     @Test
     fun aManualWindowOpensAtTheTopAfterAnotherTab() =
@@ -162,6 +202,8 @@ class WindowViewFollowTest {
                 frameTime += 16_000_000
                 call { scene.render(frameTime) }
             }
+
+        fun call(action: () -> Unit) = this.call.invoke(action)
 
         fun pointer(
             type: PointerEventType,

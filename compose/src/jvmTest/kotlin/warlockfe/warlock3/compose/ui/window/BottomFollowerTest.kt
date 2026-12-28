@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.Modifier
@@ -53,6 +54,22 @@ class BottomFollowerTest {
 
             macro(ScrollEvent.BUFFER_BOTTOM, framesAfter = 0)
             write(linesPerFrame = 3, frames = 10)
+
+            assertShowsTheNewestLine()
+        }
+
+    @Test
+    fun bufferBottomAfterAnUnmeasuredBurstWithNoLaterOutputReachesTheNewestLine() =
+        withWindow {
+            scrollBackWithTheWheel()
+            assertFalse(follower.isFollowing, "a scroll back stops following")
+
+            // Append a burst without laying out a frame, then let FollowTheBottom observe the new
+            // tail while following is still off so no subsequent line arrival can rescue the jump.
+            writeUnmeasuredBurst(25)
+            assertEquals(200, state.layoutInfo.totalItemsCount, "burst must still be unmeasured before the jump")
+
+            macro(ScrollEvent.BUFFER_BOTTOM)
 
             assertShowsTheNewestLine()
         }
@@ -136,11 +153,20 @@ class BottomFollowerTest {
             frames(1)
         }
 
+        fun writeUnmeasuredBurst(count: Int) {
+            call {
+                repeat(count) { lines += lines.last() + 1 }
+                Snapshot.sendApplyNotifications()
+            }
+            // Drain the scene thread so FollowTheBottom sees the new tail before a frame lays it out.
+            call {}
+        }
+
         fun macro(
             event: ScrollEvent,
             framesAfter: Int = 2,
         ) {
-            call { scope().launch { follower.scroll(state, event) } }
+            call { scope().launch { follower.scroll(state, event) { lines.size } } }
             frames(framesAfter)
         }
 

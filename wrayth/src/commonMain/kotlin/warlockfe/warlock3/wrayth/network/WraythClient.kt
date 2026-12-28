@@ -158,6 +158,7 @@ import warlockfe.warlock3.wrayth.util.applyObjectives
 import warlockfe.warlock3.wrayth.util.pulseTimerObjects
 import warlockfe.warlock3.wrayth.util.resolve
 import kotlin.concurrent.Volatile
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.math.max
 import kotlin.time.Clock
 import kotlin.time.Duration
@@ -194,6 +195,9 @@ class WraythClient(
     // Test seams: drive the feed's window clock and idle timer without waiting out real time.
     private val feedTimeSource: TimeSource = TimeSource.Monotonic,
     private val feedTimerDispatcher: CoroutineDispatcher = SharedDispatchers.compute,
+    // Test seams: drive the pulse timer clock and collector scheduling without wall-clock delays.
+    private val timerTimeSource: TimeSource = TimeSource.Monotonic,
+    private val timerDispatcher: CoroutineDispatcher? = null,
 ) : WarlockClient {
     private val writeContext = ioDispatcher.limitedParallelism(1)
     private val logger = Logger.withTag("WraythClient")
@@ -300,8 +304,15 @@ class WraythClient(
     private val _creatures = MutableStateFlow<Map<String, CreatureStatus>>(emptyMap())
     override val creatures = _creatures.asStateFlow()
 
+    private data class TimedPulse(
+        val info: PulseInfo,
+        val received: TimeMark,
+    )
+
     private val _lastPulse = MutableStateFlow<PulseInfo?>(null)
     override val lastPulse = _lastPulse.asStateFlow()
+
+    private val timerPulse = MutableStateFlow<TimedPulse?>(null)
 
     private var timersWindowOpened = false
 
@@ -505,7 +516,7 @@ class WraythClient(
             ),
         ).forEach { addWindow(it) }
         announceTimersWindow()
-        timersJob = scope.launch { keepTimersCurrent() }
+        timersJob = scope.launch(timerDispatcher ?: EmptyCoroutineContext) { keepTimersCurrent() }
         val protocolHandler = WraythProtocolHandler()
 
         class FeedStats {
@@ -1142,13 +1153,19 @@ class WraythClient(
             }
 
             is WraythPulseEvent -> {
-                _lastPulse.value =
+                // Timed from receipt rather than from the pulse's own time: that is on the game's
+                // clock, which getCurrentTime() corrects as prompts come in, and a correction would
+                // move the countdown. Capturing here also keeps collector delays from extending it.
+                val received = timerTimeSource.markNow()
+                val info =
                     PulseInfo(
                         time = getCurrentTime(),
                         manaNext = event.manaNext,
                         minSeconds = event.minSeconds,
                         maxSeconds = event.maxSeconds,
                     )
+                timerPulse.value = TimedPulse(info = info, received = received)
+                _lastPulse.value = info
                 openTimersWindow()
             }
 
@@ -1790,15 +1807,13 @@ class WraythClient(
         val panel = windowRegistry.getOrCreatePanel(TIMERS_WINDOW)
         var waiting = false
         try {
-            combine(_lastPulse, _disconnected) { pulse, disconnected -> pulse.takeUnless { disconnected } }
-                .collectLatest { pulse ->
-                    if (pulse != null) waiting = false
-                    // Timed from here rather than from the pulse's own time: that is on the game's
-                    // clock, which getCurrentTime() corrects as prompts come in, and a correction would
-                    // move the countdown.
-                    val received = TimeSource.Monotonic.markNow()
+            combine(timerPulse, _disconnected) { pulse, disconnected -> pulse.takeUnless { disconnected } }
+                .collectLatest { timed ->
+                    if (timed != null) waiting = false
+                    val pulse = timed?.info
+                    val received = timed?.received
                     do {
-                        val sincePulse = received.elapsedNow()
+                        val sincePulse = received?.elapsedNow() ?: Duration.ZERO
                         pulseTimerObjects(pulse, sincePulse).forEach { panel.setObject(it) }
                         panel.updateState()
                         if (pulse == null) {

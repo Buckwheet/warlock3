@@ -347,7 +347,7 @@ private fun WindowViewContent(
         val scrollScope = rememberCoroutineScope()
         DisposableEffect(scrollController, windowName, scrollState, follower) {
             val handler: (ScrollEvent) -> Unit = { event ->
-                scrollScope.launch { follower.scroll(scrollState, event, windowName) }
+                scrollScope.launch { follower.scroll(scrollState, event, windowName) { linesState.value.size } }
             }
             scrollController.register(windowName, handler)
             onDispose { scrollController.unregister(windowName, handler) }
@@ -532,7 +532,15 @@ private fun WindowViewContent(
             follower = follower,
             scrollState = scrollState,
             visible = followsNewText,
-            onJump = { scrollScope.launch { follower.scroll(scrollState, ScrollEvent.BUFFER_BOTTOM, windowName) } },
+            onJump = {
+                scrollScope.launch {
+                    follower.scroll(
+                        scrollState,
+                        ScrollEvent.BUFFER_BOTTOM,
+                        windowName,
+                    ) { linesState.value.size }
+                }
+            },
             // Clear of the scrollbar, which runs down the right edge.
             modifier = Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 12.dp),
         )

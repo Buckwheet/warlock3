@@ -61,25 +61,27 @@ val LocalWindowScrollController = staticCompositionLocalOf { WindowScrollControl
 internal suspend fun LazyListState.applyScrollEvent(
     event: ScrollEvent,
     windowName: String? = null,
+    itemCount: () -> Int = { layoutInfo.totalItemsCount },
 ) {
     val info = layoutInfo
     val viewportHeight = info.viewportSize.height.toFloat()
-    val itemCount = info.totalItemsCount
-    val lastIndex = itemCount - 1
+    val measuredCount = info.totalItemsCount
     when (event) {
-        ScrollEvent.PAGE_UP -> measuredPageScroll(windowName == MAIN_WINDOW_NAME, itemCount) { scrollBy(-viewportHeight) }
-        ScrollEvent.PAGE_DOWN -> measuredPageScroll(windowName == MAIN_WINDOW_NAME, itemCount) { scrollBy(viewportHeight) }
+        ScrollEvent.PAGE_UP -> measuredPageScroll(windowName == MAIN_WINDOW_NAME, measuredCount) { scrollBy(-viewportHeight) }
+        ScrollEvent.PAGE_DOWN -> measuredPageScroll(windowName == MAIN_WINDOW_NAME, measuredCount) { scrollBy(viewportHeight) }
         ScrollEvent.LINE_UP -> scrollBy(-LINE_SCROLL_PX)
         ScrollEvent.LINE_DOWN -> scrollBy(LINE_SCROLL_PX)
-        ScrollEvent.BUFFER_BOTTOM -> if (lastIndex >= 0) jumpTo(lastIndex)
-        ScrollEvent.BUFFER_TOP -> if (lastIndex >= 0) jumpTo(0)
+        ScrollEvent.BUFFER_BOTTOM -> jumpTo { itemCount() - 1 }
+        ScrollEvent.BUFFER_TOP -> jumpTo { if (itemCount() > 0) 0 else -1 }
     }
 }
 
-private suspend fun LazyListState.jumpTo(index: Int) {
+private suspend fun LazyListState.jumpTo(targetIndex: () -> Int) {
     // Above the user's own scrolls: a wheel turn runs on for a while after the last notch, and
     // Compose drops an ordinary jump made in that time rather than let it interrupt.
     scroll(MutatePriority.PreventUserInput) {
+        val index = targetIndex()
+        if (index < 0) return@scroll
         with(LazyLayoutScrollScope(this@jumpTo, this)) {
             snapToItem(index)
             // A jump is not a scroll to Compose: clear the direction a scroll back left behind, or

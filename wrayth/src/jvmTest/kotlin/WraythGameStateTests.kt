@@ -1,12 +1,15 @@
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.core.client.ClientEvent
@@ -30,6 +33,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TestTimeSource
 
 // The game state a WraythClient keeps from tags the Wrayth client draws nothing for.
 class WraythGameStateTests {
@@ -142,6 +146,54 @@ class WraythGameStateTests {
                 assertEquals(listOf(0, 0), registry.timerPercents())
             } finally {
                 runCatching { client.close() }
+                scope.cancel()
+            }
+        }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun delayedTimerCollectorDisplaysElapsedTimeFromPulseReceipt() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val tempDir = Files.createTempDirectory("wrayth-delayed-timers").toString()
+            val configStore = ClientConfigStore(tempDir, SystemFileSystem)
+            configStore.mutateClient { it.copy(logType = "NONE") }
+            val dirs = WarlockDirs(homeDir = tempDir, dataDir = tempDir, configDir = tempDir, logDir = tempDir)
+            val settings = ClientSettingRepository(InMemoryClientSettingDao(), configStore, dirs, SettingsProblems(tempDir))
+            val registry = RecordingWindowRegistry()
+            val scheduler = TestCoroutineScheduler()
+            val timerDispatcher = StandardTestDispatcher(scheduler)
+            val timeSource = TestTimeSource()
+            val socket = ScriptedSocket(emptyList(), closeAfterLines = false)
+            val client =
+                WraythClient(
+                    characterRepository = CharacterRepository(configStore),
+                    windowRegistry = registry,
+                    fileLogging = LoggingRepository(settings, scope),
+                    ioDispatcher = Dispatchers.IO,
+                    socket = socket,
+                    commandListStore = null,
+                    timerTimeSource = timeSource,
+                    timerDispatcher = timerDispatcher,
+                )
+            try {
+                client.connect("key")
+                withTimeout(10.seconds) { socket.readStarted.await() }
+                scheduler.runCurrent()
+                assertEquals(listOf("Waiting", "Waiting"), registry.timerLabels())
+
+                socket.receiveLine("<mode id=\"GAME\"/>")
+                socket.receiveLine("<pulse mana=\"1\" min=\"46\" max=\"75\"/>")
+                withTimeout(10.seconds) { client.lastPulse.first { it != null } }
+
+                // Simulate a scheduling delay between receiving the pulse and running the collector.
+                timeSource += 5.seconds
+                scheduler.runCurrent()
+
+                assertEquals(listOf("0:41", "1:27"), registry.timerLabels())
+            } finally {
+                runCatching { client.close() }
+                scheduler.advanceUntilIdle()
                 scope.cancel()
             }
         }

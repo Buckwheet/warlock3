@@ -74,13 +74,14 @@ class PhoneTabsTest {
 
     private suspend fun TestScope.withTabs(
         tabbable: MutableStateFlow<List<WindowInfo>>,
+        characterId: MutableStateFlow<String?> = MutableStateFlow(CHARACTER),
         block: suspend (PhoneTabs) -> Unit,
     ) {
         val job = Job()
         try {
             block(
                 PhoneTabs(
-                    characterId = MutableStateFlow(CHARACTER),
+                    characterId = characterId,
                     characterSettingsRepository = settings,
                     tabbableWindows = tabbable,
                     scope = CoroutineScope(StandardTestDispatcher(testScheduler) + job),
@@ -153,6 +154,64 @@ class PhoneTabsTest {
                     advanceUntilIdle()
                     assertTrue(TIMERS_WINDOW in nextSession.tabs.value, "the rail can add the dismissed window back")
                 }
+            }
+        }
+
+    @Test
+    fun anEarlyGameOpenBeforeMetadataAndSettingsReadyOpensTimersWithoutASecondEvent() =
+        runTest {
+            settings.save(CHARACTER, PHONE_TAB_ORDER_KEY, encodePhoneTabOrder(listOf(MAIN_WINDOW_NAME)))
+            val tabbable = MutableStateFlow<List<WindowInfo>>(emptyList())
+            val characterId = MutableStateFlow<String?>(null)
+            withTabs(tabbable, characterId) { tabs ->
+                tabs.open(TIMERS_WINDOW)
+                advanceUntilIdle()
+                assertEquals(listOf(MAIN_WINDOW_NAME), tabs.tabs.value)
+
+                characterId.value = CHARACTER
+                tabbable.value = listOf(main, timers)
+                advanceUntilIdle()
+
+                assertTrue(
+                    TIMERS_WINDOW in tabs.tabs.value,
+                    "a one-shot open before metadata and settings load must still open the tab",
+                )
+
+                tabs.flush()
+                withTabs(tabbable) { nextSession ->
+                    advanceUntilIdle()
+                    assertTrue(
+                        TIMERS_WINDOW in nextSession.tabs.value,
+                        "the delayed open is still persisted to an explicit strip",
+                    )
+                }
+            }
+        }
+
+    @Test
+    fun anEarlyGameOpenRespectsSavedDismissalOnceLoaded() =
+        runTest {
+            settings.save(CHARACTER, PHONE_TAB_ORDER_KEY, encodePhoneTabOrder(listOf(MAIN_WINDOW_NAME)))
+            settings.save(CHARACTER, PHONE_TAB_DISMISSED_KEY, encodeDismissedPhoneTabs(setOf(TIMERS_WINDOW)))
+            val tabbable = MutableStateFlow<List<WindowInfo>>(emptyList())
+            val characterId = MutableStateFlow<String?>(null)
+            withTabs(tabbable, characterId) { tabs ->
+                tabs.open(TIMERS_WINDOW)
+                advanceUntilIdle()
+
+                characterId.value = CHARACTER
+                tabbable.value = listOf(main, timers)
+                advanceUntilIdle()
+
+                assertFalse(
+                    TIMERS_WINDOW in tabs.tabs.value,
+                    "a dismissed tab must stay closed even when open() arrives before dismissal loads",
+                )
+                assertEquals(
+                    encodePhoneTabOrder(listOf(MAIN_WINDOW_NAME)),
+                    settings.get(CHARACTER, PHONE_TAB_ORDER_KEY),
+                    "the dismissed tab must not be written into the saved explicit order",
+                )
             }
         }
 

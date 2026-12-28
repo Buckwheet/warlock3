@@ -41,9 +41,10 @@ internal suspend fun BottomFollower.scroll(
     state: LazyListState,
     event: ScrollEvent,
     windowName: String? = null,
+    itemCount: () -> Int = { state.layoutInfo.totalItemsCount },
 ) {
     if (event == ScrollEvent.BUFFER_BOTTOM) isFollowing = true
-    state.applyScrollEvent(event, windowName)
+    state.applyScrollEvent(event, windowName, itemCount)
     if (event == ScrollEvent.BUFFER_TOP && state.canScrollForward) isFollowing = false
 }
 
