@@ -361,14 +361,21 @@ class GameConnectionTest {
     private suspend fun kotlinx.coroutines.CoroutineScope.launchProxy(
         settings: ConnectionProxySettings,
         count: Int = 1,
+        expectOk: Boolean = true,
     ): List<List<String>> {
         val launched = CopyOnWriteArrayList<List<String>>()
         val listeners = CopyOnWriteArrayList<ServerSocket>()
         val container =
             testAppContainer(dir, Dispatchers.IO, { argv ->
                 launched += argv
-                val port = argv.single(::isListenerArg).substringAfter('=').toInt()
-                listeners += ServerSocket(port.also { assertTrue(it > 0) })
+                listeners +=
+                    ServerSocket(
+                        argv
+                            .single(::isListenerArg)
+                            .substringAfter('=')
+                            .toInt()
+                            .also { assertTrue(it > 0) },
+                    )
                 FakeProxy()
             })
         val starter =
@@ -383,7 +390,7 @@ class GameConnectionTest {
         val creds = SimuGameCredentials("game.example", 1, "KEY")
         val results = List(count) { async(Dispatchers.IO) { container.connectToGameUseCase(creds, settings, starter) } }
         try {
-            withTimeout(10.seconds) { results.forEach { assertEquals(GameConnectResult.Started, it.await()) } }
+            withTimeout(10.seconds) { results.forEach { assertEquals(expectOk, it.await() == GameConnectResult.Started) } }
             return launched.toList()
         } finally {
             withContext(NonCancellable) { results.forEach { it.cancelAndJoin() } }
@@ -398,12 +405,17 @@ class GameConnectionTest {
             val listen = launchProxy(ConnectionProxySettings(true, "proxy --listen={port} --upstream {host}:{port}", "127.0.0.1", "0"), 2)
             assertEquals(2, listen.map { it.single(::isListenerArg) }.toSet().size)
             assertTrue(listen.all { "game.example:1" in it })
-            val zero = launchProxy(ConnectionProxySettings(true, "proxy --listen=0 --upstream {host}:{port}", "127.0.0.1", "0")).single()
-            val lich = launchProxy(ConnectionProxySettings(true, "lich -g {host}:{port}", null, null)).single()
-            val explicitCfg = ConnectionProxySettings(true, "lich -g {host}:{port} --detachable-client={port}", null, null)
-            val explicit = launchProxy(explicitCfg).single()
-            val singles = listOf(zero, lich, explicit)
+            val singles =
+                listOf(
+                    ConnectionProxySettings(true, "proxy --listen=0 --upstream {host}:{port}", "127.0.0.1", "0"),
+                    ConnectionProxySettings(true, "lich -g {host}:{port}", null, null),
+                    ConnectionProxySettings(true, "lich -g {host}:{port} --detachable-client={port}", null, null),
+                    ConnectionProxySettings(true, "lich --headless -g {host}:{port}", null, "0"),
+                ).map { launchProxy(it).single() }
             assertTrue(singles.all { "game.example:1" in it && it.single(::isListenerArg).substringAfter('=').toInt() !in listOf(0, 1) })
+            for (cmd in listOf("proxy --upstream {host}:{port}", "lich --detachable-client -g {host}:{port}")) {
+                assertTrue(launchProxy(ConnectionProxySettings(true, cmd, null, "0"), expectOk = false).isEmpty())
+            }
         }
 
     @Test
@@ -420,20 +432,20 @@ class GameConnectionTest {
                     if (started.size == 1) release.await()
                     true
                 }
-            val creds = SimuGameCredentials("game.example", 1, "KEY")
-            val settings = proxyTo(server.localPort)
-            val first = async(Dispatchers.IO) { container.connectToGameUseCase(creds, settings, starter) }
+            val dial =
+                suspend {
+                    container.connectToGameUseCase(SimuGameCredentials("game.example", 1, "KEY"), proxyTo(server.localPort), starter)
+                }
+            val launches = mutableListOf(async(Dispatchers.IO) { dial() })
             try {
                 withTimeout(5.seconds) { while (started.isEmpty()) delay(5) }
-                val second =
-                    async(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) { container.connectToGameUseCase(creds, settings, starter) }
+                launches += async(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) { dial() }
                 delay(500)
                 release.complete(Unit)
-                assertEquals(GameConnectResult.Started, first.await())
-                assertEquals(GameConnectResult.Started, second.await())
+                launches.forEach { assertEquals(GameConnectResult.Started, it.await()) }
                 assertTrue(handoffs[0].second < 200.0 && handoffs[1].second >= 400.0 && handoffs[1].first < handoffs[1].second, "$handoffs")
             } finally {
-                withContext(NonCancellable) { first.cancelAndJoin() }
+                withContext(NonCancellable) { launches.forEach { it.cancelAndJoin() } }
                 started.forEach { c -> c.client.close().also { c.windowRegistry.close() } }
                 server.close()
                 container.close()

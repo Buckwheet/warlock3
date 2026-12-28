@@ -56,15 +56,22 @@ class ConnectToGameUseCase(
         val launching = proxySettings.enabled && template != null
         val tokens = template?.let(::splitCommand).orEmpty()
         val configured = if (proxySettings.enabled) proxySettings.port?.substitute(substitutions)?.trim() else null
-        val rawListener = if (launching) tokens.firstOrNull(::isListenerArg)?.substringAfter('=') else null
+        val rawListener = if (launching) tokens.firstOrNull(::isListenerArg)?.substringAfter('=')?.trim() else null
         val targetHost = if (proxySettings.enabled) proxySettings.host?.substitute(substitutions) ?: "localhost" else credentials.host
-        val literal = rawListener?.takeIf { !it.contains("{port}") }?.trim()?.toIntOrNull()
+        val literal = rawListener?.takeIf { !it.contains("{port}") }?.toIntOrNull()
         val explicitPort = literal?.takeIf { it in 1..65535 } ?: configured?.toIntOrNull()?.takeIf { it in 1..65535 }
-        val listenerDynamic =
-            literal == 0 || rawListener?.contains("{port}") == true || (template?.contains("{port}") == true && isLichCommand(tokens))
+        val canPassPort =
+            rawListener?.let { it == "0" || "{port}" in it }
+                ?: (isLichCommand(tokens) && tokens.none { it.equals("--detachable-client", true) || it.equals("--listen", true) })
+        if (launching && explicitPort == null && configured == "0" && !canPassPort) {
+            return GameConnectResult.Failure("Proxy port 0 requires a Lich command or a {port}/=0 listener argument")
+        }
         val dynamic =
-            launching && explicitPort == null &&
-                (configured == "0" || (configured.isNullOrEmpty() && isLoopbackHost(targetHost) && listenerDynamic))
+            launching && canPassPort && explicitPort == null &&
+                (
+                    configured == "0" ||
+                        (configured.isNullOrEmpty() && isLoopbackHost(targetHost) && (literal == 0 || template?.contains("{port}") == true))
+                )
         var allocatedPort: Int? = null
         try {
             val targetPort = (if (dynamic) allocatePort { allocatedPort = it } else explicitPort) ?: credentials.port
@@ -83,12 +90,13 @@ class ConnectToGameUseCase(
         withContext(ioDispatcher) {
             portLock.withLock {
                 (1..32).firstNotNullOf {
-                    val socket = aSocket(selectorManager).tcp().bind("127.0.0.1", 0)
-                    try {
-                        (socket.localAddress as InetSocketAddress).port
-                    } finally {
-                        socket.close()
-                    }.takeIf { reservedPorts.add(it) }?.also(onReserve)
+                    aSocket(selectorManager)
+                        .tcp()
+                        .bind("127.0.0.1", 0)
+                        .use {
+                            (it.localAddress as InetSocketAddress).port
+                        }.takeIf { reservedPorts.add(it) }
+                        ?.also(onReserve)
                 }
             }
         }
@@ -294,7 +302,7 @@ internal fun formatProxyLaunchCommand(
                 }
             }.toMutableList()
     if (ephemeralPort != null && isLichCommand(argv) &&
-        argv.none { isListenerArg(it) || it.startsWith("--headless", true) || it.startsWith("--detachable-client", true) }
+        argv.none { isListenerArg(it) || it.equals("--detachable-client", true) || it.equals("--listen", true) }
     ) {
         argv.add("--detachable-client=$ephemeralPort")
     }
@@ -442,8 +450,7 @@ internal class ProxyLaunchGate {
         action: suspend () -> T,
     ): T {
         if (host == null) return action()
-        val normalized = host.lowercase().removeSuffix(".")
-        val key = "${if (isLoopbackHost(normalized)) "loopback" else normalized}:$port"
+        val key = "${host.lowercase().removeSuffix(".").let { if (isLoopbackHost(it)) "loopback" else it }}:$port"
         val entry = entriesLock.withLock { entries.getOrPut(key) { Entry() }.also { it.users += 1 } }
         try {
             return entry.mutex.withLock { action() }
