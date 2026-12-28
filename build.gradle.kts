@@ -52,11 +52,23 @@ subprojects {
     // In a Kotlin Multiplatform project the plain `detekt` task has no sources of its own; Detekt
     // registers a task per JVM/Android compilation with that compilation's classpath, which the
     // Analysis API rules need. Make `detekt` aggregate those instead of reporting NO-SOURCE.
+    // `:desktopApp` is a plain Kotlin/JVM project whose type-resolved analysis task is `detektMain`,
+    // so aggregate it too: `./gradlew detekt` must enforce the same rules CI does.
     plugins.withId("org.jetbrains.kotlin.multiplatform") {
         tasks.named("detekt") {
             dependsOn(
                 tasks.withType<Detekt>().matching { task ->
                     task.name == "detektMainJvm" || task.name == "detektTestJvm"
+                },
+            )
+        }
+    }
+
+    plugins.withId("org.jetbrains.kotlin.jvm") {
+        tasks.named("detekt") {
+            dependsOn(
+                tasks.withType<Detekt>().matching { task ->
+                    task.name == "detektMain"
                 },
             )
         }

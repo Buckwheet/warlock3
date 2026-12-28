@@ -85,10 +85,10 @@ jobs:
 
       # Static analysis: narrow baseline of real bug patterns (swallowed exceptions, swallowed
       # coroutine cancellation, Closeable/AutoCloseable resources used without `use`). The plain
-      # `detekt` task aggregates the KMP JVM analyses; :desktopApp is a Kotlin/JVM project whose
-      # type-resolved analysis runs in detektMain, so name that task explicitly.
+      # `detekt` task aggregates the KMP JVM analyses and the desktop Kotlin/JVM project's
+      # type-resolved detektMain, so local runs and CI enforce the same rules.
       - name: Detekt
-        run: ./gradlew detekt :desktopApp:detektMain -PiosSkip=true --stacktrace
+        run: ./gradlew detekt -PiosSkip=true --stacktrace
 
       # `check` covers the JVM tests, ktlint, the commonTest suites compiled against the Android
       # target (testAndroidHostTest, run on the host JVM so they exercise the androidMain actuals),

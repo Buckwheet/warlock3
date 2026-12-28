@@ -269,34 +269,49 @@ val packageDefaultSkin =
 // Compose compiler reports feed verifyComposeSkippability (#259): the compiler records whether
 // each composable was proven skippable, and the check fails when a hot composable loses that.
 //
-// Reports are enabled only in a verification build. The compiler names them after the Kotlin
-// module, and the default KMP module name contains a colon (`warlockfe_warlock3:compose`), which
-// Windows cannot create as a regular file; normal compiles (including release packaging) leave
-// reports off. The verification build also uses Windows-safe module names and disables
-// incremental compilation, because an incremental compile writes a report covering only the
-// recompiled sources and would drop hot composables after an unrelated edit.
-val verifyingComposeSkippability =
-    gradle.startParameter.taskNames.any { requested ->
-        val task = requested.substringAfterLast(':')
-        task == "check" || task == "build" || task == "verifyComposeSkippability"
-    }
+// Reports are enabled by the verifier's own lazy configuration block, which Gradle runs only when
+// the verifier is scheduled — directly, by abbreviation, or through another task's dependency — so
+// every invocation of the verifier gets a fresh report and normal builds (including release
+// packaging) leave reports off. The compiler names reports after the Kotlin module, and the
+// default KMP module name contains a colon (`warlockfe.warlock3:compose`), which Windows cannot
+// create as a regular file; a verification build switches every compilation to a Windows-safe
+// module name and disables incremental compilation, because an incremental compile writes a
+// report covering only the recompiled sources and would drop hot composables after an unrelated
+// edit.
+val verifyingComposeSkippability = objects.property<Boolean>().convention(false)
 
 val composeComposablesReport =
     layout.buildDirectory.file("compose_compiler/reports/warlock3_compose_compileKotlinJvm-composables.txt")
 
-if (verifyingComposeSkippability) {
-    composeCompiler {
-        reportsDestination.set(layout.buildDirectory.dir("compose_compiler/reports"))
-        metricsDestination.set(layout.buildDirectory.dir("compose_compiler/metrics"))
-    }
-    tasks.withType<KotlinCompile>().configureEach {
-        compilerOptions.moduleName.set("warlock3_compose_$name")
-    }
-    tasks.named<KotlinCompile>("compileKotlinJvm") {
-        incremental = false
-        outputs.file(composeComposablesReport)
-        outputs.cacheIf { false }
-    }
+tasks.withType<KotlinCompile>().configureEach {
+    val taskName = name
+    val defaultModuleName = compilerOptions.moduleName.get()
+    val verifying = verifyingComposeSkippability
+    compilerOptions.moduleName.set(
+        verifying.map { active ->
+            if (active) "warlock3_compose_$taskName" else defaultModuleName
+        },
+    )
+}
+
+tasks.named<KotlinCompile>("compileKotlinJvm") {
+    val verifying = verifyingComposeSkippability
+    val report = composeComposablesReport
+    val reportOutputs =
+        verifying.map { active ->
+            if (active) listOf(report.get().asFile) else emptyList()
+        }
+    outputs.files(reportOutputs)
+    outputs.cacheIf { !verifying.get() }
+    doFirst(
+        Action<Task> {
+            if (verifying.get()) {
+                // An incremental compile writes a report covering only the recompiled sources,
+                // which would drop hot composables after an unrelated edit.
+                (this as KotlinCompile).incremental = false
+            }
+        },
+    )
 }
 
 val verifyComposeSkippability =
@@ -305,6 +320,11 @@ val verifyComposeSkippability =
         description = "Verifies the hot composable WindowViewScaffold remains skippable."
         dependsOn("compileKotlinJvm")
         inputs.file(composeComposablesReport)
+        verifyingComposeSkippability.set(true)
+        composeCompiler {
+            reportsDestination.set(layout.buildDirectory.dir("compose_compiler/reports"))
+            metricsDestination.set(layout.buildDirectory.dir("compose_compiler/metrics"))
+        }
         doLast {
             val report = inputs.files.singleFile
             if (!report.isFile) {
