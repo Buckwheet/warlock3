@@ -114,6 +114,26 @@ rest. Use `./release.sh` rather than tagging by hand: it derives the next
 version from the tag history (`-v` prints it without tagging, `-p` cuts a
 production release, `-m` starts a new minor).
 
+### Two-branch model: feature line + release line
+
+Releases and feature development live on separate branches, so a patch to a
+shipped release never drags in unreleased feature work:
+
+- **`main` is the feature line.** All PRs and new work merge here. When you
+  ship *from* main, everything on main ships (since `v3.2.0-beta.22` main
+  includes the lich-microvm code; the beta.19–21 era release branches
+  excluded it — that exclusion is history, not policy).
+- **Every release gets a `release/vX.Y.Z` branch** cut at the tagged commit
+  (e.g. `release/v3.2.0-beta.22`). The branch is frozen from the moment its
+  tag is pushed: no feature merges, no merges from main.
+- **Patching a shipped release:** branch nothing new — commit the fix (or
+  cherry-pick it from main) directly on that release's branch, verify, and tag
+  from there with `./release.sh`. The next version derives from the tag on that
+  line (`beta.22` → `beta.23` on the same release branch). Feature work keeps
+  moving on main untouched.
+- **Never tag main to patch an older release**, and never tag a release branch
+  to ship new features. One tag, one line.
+
 **The tag is the only source of versioning.** No version string is committed
 anywhere. `release.yaml` passes the tag through as `RELEASE_VERSION`, and
 `desktopApp/build.gradle.kts` routes a tag containing `beta`/`alpha` to the
