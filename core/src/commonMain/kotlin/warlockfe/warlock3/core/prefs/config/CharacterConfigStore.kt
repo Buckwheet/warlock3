@@ -343,6 +343,7 @@ class CharacterConfigStore(
                             reason = e.describeForUser(),
                             settingsLocation = dir.toString(),
                         ),
+                        cause = e,
                     )
                 }
                 Logger.e(e) { "Failed to list config directory $dir; keeping the settings already loaded" }
@@ -369,6 +370,7 @@ class CharacterConfigStore(
                             reason = it.describeForUser(),
                             settingsLocation = dir.toString(),
                         ),
+                        cause = it,
                     )
                 }
                 Logger.e(it) { "Failed to read config file $path; keeping the settings already loaded" }

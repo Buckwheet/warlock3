@@ -22,7 +22,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
-import warlockfe.warlock3.core.util.runCatchingCancellable
 import java.io.ByteArrayOutputStream
 import java.net.URI
 import java.net.http.HttpClient
@@ -511,7 +510,22 @@ class PostHogTelemetryClient(
 
     private fun scheduleFlush(force: Boolean) =
         scope.launch(Dispatchers.IO) {
-            runCatchingCancellable { flushOnce(force) }
+            try {
+                flushOnce(force)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Best-effort background upload; upload failures are recorded in flushOnce.
+            }
+        }
+
+    private inline fun sendOrFalse(send: () -> Boolean): Boolean =
+        try {
+            send()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            false
         }
 
     private suspend fun flushOnce(force: Boolean) {
@@ -536,7 +550,7 @@ class PostHogTelemetryClient(
                 var admitted = true
                 val ok =
                     if (transport == null) {
-                        runCatchingCancellable {
+                        sendOrFalse {
                             defaultPostHogTransport(endpoint, body) { send ->
                                 synchronized(preferenceLock) {
                                     if (applyPreferences(uploadEvents) != uploadEvents) {
@@ -547,11 +561,11 @@ class PostHogTelemetryClient(
                                     }
                                 }
                             }
-                        }.getOrDefault(false)
+                        }
                     } else {
                         admitted = synchronized(preferenceLock) { applyPreferences(uploadEvents) == uploadEvents }
                         if (admitted) {
-                            runCatchingCancellable { transport(endpoint, body) }.getOrDefault(false)
+                            sendOrFalse { transport(endpoint, body) }
                         } else {
                             false
                         }

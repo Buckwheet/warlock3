@@ -33,7 +33,7 @@
     <ID>SuspendFunSwallowedCancellation:KtorLichWebUiTransport.kt:KtorLichWebUiTransport.Companion$catch (e: CancellationException) { requestContext?.cancel(CancellationException("WebSocket open was cancelled", e)) throw e }</ID>
     <ID>SuspendFunSwallowedCancellation:KtorLichWebUiTransport.kt:KtorLichWebUiTransport.Companion$catch (e: CancellationException) { requestContext?.cancel(e) session.cancel(e) throw e }</ID>
     <ID>SuspendFunSwallowedCancellation:LichVmConnectUseCase.kt:LichVmConnectionAttempt$catch (_: Exception) { // Cleanup must not replace the original failure. }</ID>
-    <ID>SuspendFunSwallowedCancellation:LichVmConnectUseCase.kt:LichVmSocketAgent$catch (e: CancellationException) { currentCoroutineContext().ensureActive() throw LichVmAgentException() }</ID>
+    <ID>SuspendFunSwallowedCancellation:LichVmConnectUseCase.kt:LichVmSocketAgent$catch (e: CancellationException) { currentCoroutineContext().ensureActive() throw LichVmAgentException(e) }</ID>
     <ID>SuspendFunSwallowedCancellation:LichVmConnectUseCase.kt:catch (_: Exception) { // Preserve initialization failure or cancellation. }</ID>
     <ID>SuspendFunSwallowedCancellation:LichVmConnectUseCase.kt:catch (e: Throwable) { withContext(NonCancellable) { try { withTimeoutOrNull(5_000L) { close(client) } } catch (_: Exception) { // Preserve initialization failure or cancellation. } } throw e }</ID>
     <ID>SuspendFunSwallowedCancellation:LichVmSocket.kt:LichVmSocket$catch (_: Exception) { // The agent may already have disconnected. false }</ID>
@@ -57,8 +57,5 @@
     <ID>SuspendFunSwallowedCancellation:WarlockWebSocket.kt:WarlockWebSocket$catch (e: Throwable) { close() throw e }</ID>
     <ID>SuspendFunSwallowedCancellation:WraythClient.kt:WraythClient$catch (_: Exception) { // Silently ignore exceptions }</ID>
     <ID>SuspendFunSwallowedCancellation:WraythImporter.kt:WraythImporter$catch (e: Exception) { messages.add(e.stackTraceToString()) return messages }</ID>
-    <ID>SwallowedException:AppContainer.kt:e: Throwable</ID>
-    <ID>SwallowedException:CharacterConfigStore.kt:CharacterConfigStore$e: Exception</ID>
-    <ID>SwallowedException:LichVmConnectUseCase.kt:LichVmSocketAgent$e: CancellationException</ID>
   </CurrentIssues>
 </SmellBaseline>

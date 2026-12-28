@@ -294,6 +294,7 @@ class AppContainer private constructor(
                         reason = e.describeForUser(),
                         settingsLocation = warlockDirs.configDir,
                     ),
+                    cause = e,
                 )
         }
         // The rest is best-effort: a migration or a macro seed that fails leaves the user's settings
@@ -906,6 +907,7 @@ suspend fun openPrefsDatabase(
                 reason = e.describeForUser(),
                 settingsLocation = directory.toString(),
             ),
+            cause = e,
         )
     }
 }
