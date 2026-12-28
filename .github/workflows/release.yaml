@@ -16,7 +16,6 @@ jobs:
   build:
     name: Build (${{ matrix.os }} / ${{ matrix.arch }})
     runs-on: ${{ matrix.runs_on }}
-    container: ${{ matrix.container }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
