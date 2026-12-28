@@ -4,6 +4,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
@@ -17,6 +18,7 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
@@ -362,27 +364,29 @@ class GameConnectionTest {
     ): List<List<String>> {
         val launched = CopyOnWriteArrayList<List<String>>()
         val listeners = CopyOnWriteArrayList<ServerSocket>()
-        val factory =
-            WarlockProxy.Factory { argv ->
+        val container =
+            testAppContainer(dir, Dispatchers.IO, { argv ->
                 launched += argv
-                val port = argv.single { it.startsWith("--listen=") || it.startsWith("--detachable-client=") }.substringAfter('=').toInt()
-                listeners += ServerSocket(port)
+                val port = argv.single(::isListenerArg).substringAfter('=').toInt()
+                listeners += ServerSocket(port.also { assertTrue(it > 0) })
                 FakeProxy()
-            }
-        val container = testAppContainer(dir, Dispatchers.IO, factory)
+            })
         val starter =
             GameStarter { connection ->
-                if (count > 1 && launched.size == 1) withTimeout(5.seconds) { while (launched.size < 2) delay(5) }
-                connection.client.close().also { connection.windowRegistry.close() }
-                true
+                try {
+                    if (count > 1 && launched.size == 1) withTimeout(5.seconds) { while (launched.size < 2) delay(5) }
+                    true
+                } finally {
+                    connection.client.close().also { connection.windowRegistry.close() }
+                }
             }
+        val creds = SimuGameCredentials("game.example", 1, "KEY")
+        val results = List(count) { async(Dispatchers.IO) { container.connectToGameUseCase(creds, settings, starter) } }
         try {
-            val creds = SimuGameCredentials("game.example", 1, "KEY")
-            val connect = suspend { container.connectToGameUseCase(creds, settings, starter) }
-            val results = List(count) { async(Dispatchers.IO) { connect() } }
-            results.forEach { assertEquals(GameConnectResult.Started, withTimeout(10.seconds) { it.await() }) }
+            withTimeout(10.seconds) { results.forEach { assertEquals(GameConnectResult.Started, it.await()) } }
             return launched.toList()
         } finally {
+            withContext(NonCancellable) { results.forEach { it.cancelAndJoin() } }
             listeners.forEach { it.close() }
             container.close()
         }
@@ -392,21 +396,21 @@ class GameConnectionTest {
     fun ephemeralProxyPortsAndUpstreamGamePortsArePreservedForEachTrigger() =
         runBlocking {
             val listen = launchProxy(ConnectionProxySettings(true, "proxy --listen={port} --upstream {host}:{port}", "127.0.0.1", "0"), 2)
-            assertEquals(2, listen.map { it.single { a -> a.startsWith("--listen=") }.substringAfter('=') }.toSet().size)
+            assertEquals(2, listen.map { it.single(::isListenerArg) }.toSet().size)
             assertTrue(listen.all { "game.example:1" in it })
+            val zero = launchProxy(ConnectionProxySettings(true, "proxy --listen=0 --upstream {host}:{port}", "127.0.0.1", "0")).single()
             val lich = launchProxy(ConnectionProxySettings(true, "lich -g {host}:{port}", null, null)).single()
-            assertTrue("game.example:1" in lich && lich.any { it.startsWith("--detachable-client=") })
-            val explicitSettings = ConnectionProxySettings(true, "lich -g {host}:{port} --detachable-client={port}", null, null)
-            val explicit = launchProxy(explicitSettings).single()
-            assertTrue("game.example:1" in explicit && explicit.single { it.startsWith("--detachable-client=") } != "--detachable-client=1")
+            val explicitCfg = ConnectionProxySettings(true, "lich -g {host}:{port} --detachable-client={port}", null, null)
+            val explicit = launchProxy(explicitCfg).single()
+            val singles = listOf(zero, lich, explicit)
+            assertTrue(singles.all { "game.example:1" in it && it.single(::isListenerArg).substringAfter('=').toInt() !in listOf(0, 1) })
         }
 
     @Test
     fun aQueuedProxyLaunchReportsGateWaitSeparatelyFromDialTime() =
         runBlocking {
             val handoffs = CopyOnWriteArrayList<Pair<Double, Double>>()
-            val proxyFactory = FakeProxyFactory()
-            val container = testAppContainer(dir, Dispatchers.IO, proxyFactory) { d, _, _, g -> handoffs.add(d to g) }
+            val container = testAppContainer(dir, Dispatchers.IO, FakeProxyFactory()) { d, _, _, g -> handoffs.add(d to g) }
             val server = ServerSocket(0)
             val release = CompletableDeferred<Unit>()
             val started = CopyOnWriteArrayList<GameConnection>()
@@ -416,21 +420,20 @@ class GameConnectionTest {
                     if (started.size == 1) release.await()
                     true
                 }
+            val creds = SimuGameCredentials("game.example", 1, "KEY")
+            val settings = proxyTo(server.localPort)
+            val first = async(Dispatchers.IO) { container.connectToGameUseCase(creds, settings, starter) }
             try {
-                val creds = SimuGameCredentials("game.example", 1, "KEY")
-                val settings = proxyTo(server.localPort)
-                val connect = suspend { container.connectToGameUseCase(creds, settings, starter) }
-                val first = async(Dispatchers.IO) { connect() }
                 withTimeout(5.seconds) { while (started.isEmpty()) delay(5) }
-                val second = async(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) { connect() }
+                val second =
+                    async(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) { container.connectToGameUseCase(creds, settings, starter) }
                 delay(500)
                 release.complete(Unit)
                 assertEquals(GameConnectResult.Started, first.await())
                 assertEquals(GameConnectResult.Started, second.await())
-                assertTrue(handoffs[0].second < 200.0, "first launch did not wait: ${handoffs[0]}")
-                assertTrue(handoffs[1].second >= 400.0, "second launch did not report its gate wait: ${handoffs[1]}")
-                assertTrue(handoffs[1].first < handoffs[1].second, "duration should exclude gate wait: ${handoffs[1]}")
+                assertTrue(handoffs[0].second < 200.0 && handoffs[1].second >= 400.0 && handoffs[1].first < handoffs[1].second, "$handoffs")
             } finally {
+                withContext(NonCancellable) { first.cancelAndJoin() }
                 started.forEach { c -> c.client.close().also { c.windowRegistry.close() } }
                 server.close()
                 container.close()

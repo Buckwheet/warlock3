@@ -657,14 +657,19 @@ class PostHogTelemetryClientTest {
             assertEquals(JsonPrimitive(123.5) to JsonPrimitive(2), proxy["duration_ms"] to proxy["retry_count"])
             assertEquals(JsonPrimitive(true), proxy["success"])
             assertEquals(JsonPrimitive(12.5), proxy["gate_wait_ms"])
-            val keys = setOf("\$process_person_profile", "app_release", "duration_ms", "retry_count", "success", "\$geoip_disable")
-            assertEquals(keys + "gate_wait_ms", proxy.keys)
+            assertEquals(
+                setOf("\$process_person_profile", "app_release", "duration_ms", "retry_count", "success", "\$geoip_disable"),
+                proxy.keys - "gate_wait_ms",
+            )
             val failedProxy = batch.eventProps(1)
             assertEquals("1.2.3", failedProxy.pr("app_release").content)
             assertEquals(JsonPrimitive(250.75) to JsonPrimitive(3), failedProxy["duration_ms"] to failedProxy["retry_count"])
             assertEquals(JsonPrimitive(false), failedProxy["success"])
             assertEquals(JsonPrimitive(0.75), failedProxy["gate_wait_ms"])
-            assertEquals(keys + "gate_wait_ms", failedProxy.keys)
+            assertEquals(
+                setOf("\$process_person_profile", "app_release", "duration_ms", "retry_count", "success", "\$geoip_disable"),
+                failedProxy.keys - "gate_wait_ms",
+            )
             val startup = batch.eventProps(2)
             assertEquals("1.2.3", startup.pr("app_release").content)
             assertEquals(JsonPrimitive(456.25) to JsonPrimitive(78.5), startup["total_ms"] to startup["db_open_ms"])

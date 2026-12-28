@@ -4,6 +4,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.yield
 import kotlin.test.Test
@@ -33,13 +34,10 @@ class ProxyLaunchGateTest {
             second.join()
             assertEquals(listOf("first", "other-port", "direct", "second"), events)
             val job = launch(start = CoroutineStart.UNDISPATCHED) { gate.run("127.0.0.1", 10024) { awaitCancellation() } }
-            gate.entriesLock.lock()
-            try {
+            gate.entriesLock.withLock {
                 job.cancel()
                 yield()
                 assertEquals(1, gate.entryCount)
-            } finally {
-                gate.entriesLock.unlock()
             }
             job.join()
             assertEquals(0, gate.entryCount)

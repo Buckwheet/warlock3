@@ -56,33 +56,40 @@ class ConnectToGameUseCase(
         val launching = proxySettings.enabled && template != null
         val tokens = template?.let(::splitCommand).orEmpty()
         val configured = if (proxySettings.enabled) proxySettings.port?.substitute(substitutions)?.trim() else null
-        val rawListener = if (launching) listenerArgs(tokens).firstOrNull()?.second else null
+        val rawListener = if (launching) tokens.firstOrNull(::isListenerArg)?.substringAfter('=') else null
         val targetHost = if (proxySettings.enabled) proxySettings.host?.substitute(substitutions) ?: "localhost" else credentials.host
         val literal = rawListener?.takeIf { !it.contains("{port}") }?.trim()?.toIntOrNull()
-        val explicitPort = (literal ?: configured?.toIntOrNull())?.takeIf { it in 1..65535 }
-        val listenerDynamic = rawListener?.contains("{port}") == true || (template?.contains("{port}") == true && isLichCommand(tokens))
+        val explicitPort = literal?.takeIf { it in 1..65535 } ?: configured?.toIntOrNull()?.takeIf { it in 1..65535 }
+        val listenerDynamic =
+            literal == 0 || rawListener?.contains("{port}") == true || (template?.contains("{port}") == true && isLichCommand(tokens))
         val dynamic =
             launching && explicitPort == null &&
                 (configured == "0" || (configured.isNullOrEmpty() && isLoopbackHost(targetHost) && listenerDynamic))
-        val allocatedPort = if (dynamic) allocatePort() else null
+        var allocatedPort: Int? = null
         try {
-            val targetPort = allocatedPort ?: explicitPort ?: credentials.port
+            val targetPort = (if (dynamic) allocatePort { allocatedPort = it } else explicitPort) ?: credentials.port
             val gateStart = TimeSource.Monotonic.markNow()
             return proxyLaunchGate.run(if (launching) targetHost else null, targetPort) {
                 connect(credentials, proxySettings, starter, targetPort, allocatedPort, gateStart.elapsedNow().inWholeMicroseconds / 1000.0)
             }
         } finally {
-            if (allocatedPort != null) withContext(NonCancellable) { portLock.withLock { reservedPorts.remove(allocatedPort) } }
+            allocatedPort?.let { port -> withContext(NonCancellable) { portLock.withLock { reservedPorts.remove(port) } } }
         }
     }
 
     private val proxyLaunchGate = ProxyLaunchGate()
 
-    private suspend fun allocatePort(): Int =
-        portLock.withLock {
-            (1..32).firstNotNullOf {
-                val socket = aSocket(selectorManager).tcp().bind("127.0.0.1", 0)
-                (socket.localAddress as InetSocketAddress).port.also { socket.close() }.takeIf { reservedPorts.add(it) }
+    private suspend fun allocatePort(onReserve: (Int) -> Unit): Int =
+        withContext(ioDispatcher) {
+            portLock.withLock {
+                (1..32).firstNotNullOf {
+                    val socket = aSocket(selectorManager).tcp().bind("127.0.0.1", 0)
+                    try {
+                        (socket.localAddress as InetSocketAddress).port
+                    } finally {
+                        socket.close()
+                    }.takeIf { reservedPorts.add(it) }?.also(onReserve)
+                }
             }
         }
 
@@ -270,8 +277,6 @@ internal fun formatProxyLaunchCommand(
     validateProxyHost(host)
     require(port in 1..65535) { "Proxy port must be between 1 and 65535: $port" }
     require(localPort in 1..65535) { "Proxy local port must be between 1 and 65535: $localPort" }
-    val tokens = splitCommand(template)
-    val la = listenerArgs(tokens)
     val substitutions =
         mapOf(
             "{home}" to home,
@@ -279,9 +284,17 @@ internal fun formatProxyLaunchCommand(
             "{port}" to port.toString(),
         )
     val local = substitutions + ("{port}" to localPort.toString())
-    val argv = tokens.mapIndexed { i, t -> t.substitute(if (la.any { it.first == i }) local else substitutions) }.toMutableList()
-    if (ephemeralPort != null && la.isEmpty() && isLichCommand(argv) &&
-        argv.none { it.startsWith("--headless", true) || it.startsWith("--detachable-client", true) }
+    val argv =
+        splitCommand(template)
+            .map { token ->
+                when {
+                    !isListenerArg(token) -> token.substitute(substitutions)
+                    token.substringAfter('=').trim().toIntOrNull() == 0 -> "${token.substringBefore('=')}=$localPort"
+                    else -> token.substitute(local)
+                }
+            }.toMutableList()
+    if (ephemeralPort != null && isLichCommand(argv) &&
+        argv.none { isListenerArg(it) || it.startsWith("--headless", true) || it.startsWith("--detachable-client", true) }
     ) {
         argv.add("--detachable-client=$ephemeralPort")
     }
@@ -409,11 +422,7 @@ private fun isLichCommand(argv: List<String>) =
         name == "lich" || name.startsWith("lich.")
     }
 
-private fun listenerArgs(tokens: List<String>): List<Pair<Int, String>> =
-    tokens.mapIndexedNotNull { i, token ->
-        val lower = token.lowercase()
-        if (lower.startsWith("--listen=") || lower.startsWith("--detachable-client=")) i to token.substringAfter('=') else null
-    }
+internal fun isListenerArg(token: String): Boolean = token.startsWith("--listen=", true) || token.startsWith("--detachable-client=", true)
 
 // Lich accepts one client on a shared local port. Keep process creation and the
 // socket handoff together per local listener, while distinct ports run concurrently.
