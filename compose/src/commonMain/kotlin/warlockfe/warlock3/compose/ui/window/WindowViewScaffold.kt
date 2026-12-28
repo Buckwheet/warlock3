@@ -356,19 +356,25 @@ private fun WindowViewContent(
             state = state,
             modifier = Modifier.pinSelectionRows(rowPins),
         ) {
-            BoxWithConstraints(
+            // The lazy list is kept out of BoxWithConstraints (a SubcomposeLayout): the scrollbar
+            // container reads heightModel's layout-derived state in composition, and heightModel
+            // is written from row layout, so recomposing it invalidates a subcomposition while the
+            // lazy list is being measured. Only the background image needs the constraints.
+            Box(
                 Modifier
                     .fillMaxSize()
                     .clipToBounds()
                     .background(backgroundColor),
             ) {
                 backgroundImage?.takeIf { it.image.isNotBlank() }?.let { image ->
-                    WindowBackgroundImage(
-                        backgroundImage = image,
-                        width = maxWidth,
-                        height = maxHeight,
-                        modifier = Modifier.align(image.backgroundAlignment()),
-                    )
+                    BoxWithConstraints(Modifier.fillMaxSize()) {
+                        WindowBackgroundImage(
+                            backgroundImage = image,
+                            width = maxWidth,
+                            height = maxHeight,
+                            modifier = Modifier.align(image.backgroundAlignment()),
+                        )
+                    }
                 }
                 val currentOpenWindows = rememberUpdatedState(openWindows)
                 val heightModel =
@@ -410,24 +416,9 @@ private fun WindowViewContent(
                         val span = lines.serialSpan()
                         val keyModulus =
                             nextKeyModulus(savedKeyModulus[0].takeIf { it > 0L } ?: lazyItemKeyModulus(span), span, rowPins.dragging).also {
-                                if (savedKeyModulus[0] != 0L && savedKeyModulus[0] != it) {
-                                    println("MODULUS CHANGE ${savedKeyModulus[0]} -> $it span=$span dragging=${rowPins.dragging} size=${lines.size}")
-                                }
                                 savedKeyModulus[0] =
                                     it
                             }
-                        run {
-                            val seen = HashMap<Long, Int>()
-                            for (i in lines.indices) {
-                                val k = lines[i].serialNumber % keyModulus
-                                val prev = seen.put(k, i)
-                                if (prev != null) {
-                                    throw IllegalStateException(
-                                        "DUP KEY $k at $prev and $i (serial ${lines[prev].serialNumber} vs ${lines[i].serialNumber}), span=$span modulus=$keyModulus size=${lines.size}",
-                                    )
-                                }
-                            }
-                        }
                         // Compose never evicts LazyLayoutItemContentFactory's per-key cache, so
                         // ever-increasing serials retained an entry per line displayed - ~45k a
                         // minute under a heavy stream. Keys only have to be unique among the rows

@@ -281,7 +281,6 @@ internal fun rememberSelectionRowPins(
 internal fun Modifier.pinSelectionRows(rowPins: SelectionRowPins): Modifier =
     onFocusChanged { rowPins.containerFocused = it.hasFocus }
         .onEachPointerEvent(pass = PointerEventPass.Final, key = rowPins) { event ->
-            println("PIN EVENT ${event.type} changes=${event.changes.map { it.pressed }} buttons=${event.buttons.isPrimaryPressed}")
             when (event.type) {
                 PointerEventType.Press -> {
                     val freshMouseSelection =
