@@ -299,7 +299,8 @@ private class WarlockCommand(
             )
         // Filled once the window list exists; telemetry teardown runs on the way out and may see no composition.
         var sessionCounts: () -> Pair<Int, Int> = { 0 to 0 }
-        crashGuard.endSession = registerTelemetryCleanups(telemetry, performanceMonitor, { sessionCounts() }, cleanups, cleanExit)
+        crashGuard.endSession =
+            registerTelemetryCleanups(telemetry, performanceMonitor, { sessionCounts() }, cleanups, crashGuard, cleanExit)
 
         // Bound the process-wide Coil cache before the first image is loaded.
         configureWarlockImageLoader()
@@ -848,6 +849,7 @@ internal fun registerTelemetryCleanups(
     monitor: PerformanceMonitor,
     sessionCounts: () -> Pair<Int, Int>,
     cleanups: MutableList<() -> Unit>,
+    crashGuard: DesktopCrashGuard? = null,
     cleanExit: () -> Boolean,
 ): (timeoutMs: Long) -> Unit {
     val ended = AtomicBoolean(false)
@@ -867,7 +869,16 @@ internal fun registerTelemetryCleanups(
             done.countDown()
         }
     }
-    cleanups += { end(cleanExit(), 5_000L, sampleHealth = true) }
+    cleanups += {
+        val startNs = System.nanoTime()
+        val crashed = crashGuard?.awaitCrash(CRASH_FLUSH_TIMEOUT_MS) == true
+        if (crashed && ended.get()) {
+            val leftMs = (CRASH_FLUSH_TIMEOUT_MS - (System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+            runCatching { done.await(leftMs, java.util.concurrent.TimeUnit.MILLISECONDS) }
+        } else {
+            end(clean = cleanExit() && !crashed, budget = if (crashed) 0L else 5_000L, sampleHealth = !crashed)
+        }
+    }
     return { end(clean = false, budget = it, sampleHealth = false) }
 }
 

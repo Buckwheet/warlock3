@@ -31,6 +31,7 @@ import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.zip.GZIPOutputStream
+import kotlin.concurrent.thread
 import kotlin.coroutines.resume
 
 internal const val POSTHOG_HOST = "https://us.i.posthog.com"
@@ -430,12 +431,38 @@ class PostHogTelemetryClient(
     }
 
     fun shutdown(timeoutMs: Long = 5_000L) {
-        val deadlineNs = System.nanoTime() + timeoutMs.coerceAtLeast(1L) * 1_000_000L
-        val leftMs = { ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L) }
-        runBlocking { withTimeoutOrNull(leftMs()) { flushOnce(force = true) } }
-        scope.coroutineContext[Job]?.let { runBlocking { withTimeoutOrNull(leftMs()) { it.cancelAndJoin() } } }
-        val remaining = synchronized(lock) { pending.toList().also { pending.clear() } }.let(::applyPreferences)
-        if (remaining.isNotEmpty()) runCatching { saveLocal(remaining) }
+        val deadlineNs = System.nanoTime() + timeoutMs.coerceAtLeast(0L) * 1_000_000L
+
+        fun leftMs() = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
+        if (leftMs() <= 0L) {
+            scope.coroutineContext[Job]?.cancel()
+            return
+        }
+        val worker =
+            thread(isDaemon = true, name = "posthog-shutdown") {
+                leftMs().takeIf { it > 0L }?.let { ms ->
+                    val flushMs = (ms - minOf(500L, ms / 4)).coerceAtLeast(1L)
+                    runBlocking { withTimeoutOrNull(flushMs) { flushOnce(force = true) } }
+                }
+                scope.coroutineContext[Job]?.let { job ->
+                    val ms = leftMs()
+                    if (ms > 0L) {
+                        runBlocking { withTimeoutOrNull(ms) { job.cancelAndJoin() } }
+                    } else {
+                        job.cancel()
+                    }
+                }
+                val remaining = synchronized(lock) { pending.toList().also { pending.clear() } }.let(::applyPreferences)
+                if (remaining.isNotEmpty()) runCatching { saveLocal(remaining) }
+            }
+        val waitMs = leftMs()
+        if (waitMs > 0L) {
+            runCatching { worker.join(waitMs) }.onFailure { if (it is InterruptedException) Thread.currentThread().interrupt() }
+        }
+        if (worker.isAlive) {
+            scope.coroutineContext[Job]?.cancel()
+            worker.interrupt()
+        }
     }
 
     /** Re-applies current opt-ins to queued events, since preferences can change after recording. */

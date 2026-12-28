@@ -52,6 +52,7 @@ import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class PostHogTelemetryClientTest {
@@ -1690,7 +1691,7 @@ class PostHogTelemetryClientTest {
                     runCatching {
                         runWithDesktopCleanups { cleanups, exit ->
                             val monitor = PerformanceMonitor(initialEnabled = false)
-                            registerTelemetryCleanups(TelemetryServices(prefs, batches, c), monitor, { 0 to 0 }, cleanups, exit)
+                            registerTelemetryCleanups(TelemetryServices(prefs, batches, c), monitor, { 0 to 0 }, cleanups, cleanExit = exit)
                             if (throwDuringStartup) throw IllegalStateException("startup failed")
                         }
                     }
@@ -1715,7 +1716,8 @@ class PostHogTelemetryClientTest {
                     runWithDesktopCleanups(onUncaught = guard::handle) { cs, x ->
                         cs += { firstCleanup = up.get() }
                         val b = TelemetryBatchRingBuffer(sub)
-                        guard.endSession = registerTelemetryCleanups(TelemetryServices(p, b, c), PerformanceMonitor(), { 0 to 0 }, cs, x)
+                        guard.endSession =
+                            registerTelemetryCleanups(TelemetryServices(p, b, c), PerformanceMonitor(), { 0 to 0 }, cs, guard, x)
                         throw IllegalStateException("startup failed")
                     }
                 }.also { assertTrue(it.isFailure) }
@@ -1751,31 +1753,103 @@ class PostHogTelemetryClientTest {
     @Test
     fun `main cleanup waits for a background crash flush`() =
         withDir { dir ->
-            val gate = CountDownLatch(1)
-            val entered = CountDownLatch(1)
+            val crashEntered = CountDownLatch(1)
+            val crashGate = CountDownLatch(1)
+            val crashUploaded = AtomicBoolean(false)
             val uploaded = AtomicReference<String?>(null)
             val p = TelemetryPreferencesStore(dir).apply { update { it.copy(systemProfile = true) } }
+            val sentry =
+                SentryCrashReporter("d", "1", true, installHandler = false) { _, _ ->
+                    crashEntered.countDown()
+                    crashGate.await(5, TimeUnit.SECONDS)
+                    true.also { crashUploaded.set(true) }
+                }
+            val r = CrashReporting(dir.path, dir.path, SystemFileSystem, sentry, Dispatchers.Unconfined).also { it.setConsent(true) }
             val b = TelemetryBatchRingBuffer(dir)
             val c =
                 client(dir, p.preferences.value, { _, body ->
-                    entered.countDown()
-                    gate.await(5, TimeUnit.SECONDS)
                     true.also { uploaded.set(String(GZIPInputStream(ByteArrayInputStream(body)).readAllBytes())) }
                 }, buffer = b)
             val cs = mutableListOf<() -> Unit>()
-            val guard = DesktopCrashGuard()
-            guard.endSession = registerTelemetryCleanups(TelemetryServices(p, b, c), PerformanceMonitor(), { 0 to 0 }, cs) { false }
+            val guard = DesktopCrashGuard(reportCrash = r::reportCrash)
+            guard.endSession = registerTelemetryCleanups(TelemetryServices(p, b, c), PerformanceMonitor(), { 0 to 0 }, cs, guard) { true }
             try {
                 guard.start()
                 val crashed = thread { throw IllegalStateException("background boom") }
-                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                assertTrue(crashEntered.await(5, TimeUnit.SECONDS))
                 val exit = thread { cs.single()() }
-                assertTrue(exit.apply { join(200) }.isAlive && uploaded.get() == null)
-                gate.countDown()
+                assertTrue(exit.apply { join(200) }.isAlive && uploaded.get() == null && !crashUploaded.get())
+                crashGate.countDown()
                 listOf(exit, crashed).forEach { it.join(5_000) }
-                assertTrue(checkNotNull(uploaded.get()).contains("\"clean_exit\":false"))
+                assertTrue(crashUploaded.get() && checkNotNull(uploaded.get()).contains("\"clean_exit\":false"))
             } finally {
-                guard.stop().also { gate.countDown() }
+                guard.stop().also { crashGate.countDown() }
+            }
+        }
+
+    @Test
+    fun `crash handler returns within budget when local telemetry save stalls`() =
+        withDir { dir ->
+            val savingStarted = CountDownLatch(1)
+            val releaseSave = CountDownLatch(1)
+            val pausedDir =
+                object : File(dir.path) {
+                    override fun listFiles(): Array<File>? {
+                        savingStarted.countDown()
+                        releaseSave.await(15, TimeUnit.SECONDS)
+                        return super.listFiles()
+                    }
+                }
+            val p = TelemetryPreferencesStore(dir).apply { update { it.copy(systemProfile = true) } }
+            val b = TelemetryBatchRingBuffer(pausedDir)
+            val c = client(pausedDir, p.preferences.value, { _, _ -> true }, buffer = b)
+            val guard = DesktopCrashGuard()
+            guard.endSession =
+                registerTelemetryCleanups(TelemetryServices(p, b, c), PerformanceMonitor(), { 0 to 0 }, mutableListOf(), guard) { false }
+            try {
+                val t0 = System.nanoTime()
+                guard.handle(IllegalStateException("boom"))
+                val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+                assertTrue(savingStarted.await(5, TimeUnit.SECONDS))
+                assertTrue(elapsedMs < CRASH_FLUSH_TIMEOUT_MS + 1_500L && releaseSave.count == 1L)
+            } finally {
+                releaseSave.countDown()
+            }
+        }
+
+    @Test
+    fun `escaping main-thread exception is reported once while preserving propagation`() =
+        withDir { dir ->
+            val crashCount = AtomicReference(0)
+            val sessionCount = AtomicReference(0)
+            val p = TelemetryPreferencesStore(dir).apply { update { it.copy(systemProfile = true) } }
+            val sentry =
+                SentryCrashReporter("d", "1", true, installHandler = false) { _, _ -> true.also { crashCount.updateAndGet { it + 1 } } }
+            val r = CrashReporting(dir.path, dir.path, SystemFileSystem, sentry, Dispatchers.Unconfined).also { it.setConsent(true) }
+            val b = TelemetryBatchRingBuffer(dir)
+            val c = client(dir, p.preferences.value, { _, _ -> true.also { sessionCount.updateAndGet { it + 1 } } }, buffer = b)
+            val guard = DesktopCrashGuard(reportCrash = r::reportCrash).apply { start() }
+            val thrown = IllegalStateException("main boom")
+            val propagated = AtomicReference<Throwable?>(null)
+            try {
+                val t =
+                    thread {
+                        try {
+                            runWithDesktopCleanups(onUncaught = guard::handle) { cs, x ->
+                                guard.endSession =
+                                    registerTelemetryCleanups(TelemetryServices(p, b, c), PerformanceMonitor(), { 0 to 0 }, cs, guard, x)
+                                throw thrown
+                            }
+                        } catch (e: Throwable) {
+                            propagated.set(e)
+                            throw e
+                        }
+                    }
+                t.join(5_000)
+                assertSame(thrown, propagated.get())
+                assertEquals(1 to 1, crashCount.get() to sessionCount.get())
+            } finally {
+                guard.stop()
             }
         }
 }
