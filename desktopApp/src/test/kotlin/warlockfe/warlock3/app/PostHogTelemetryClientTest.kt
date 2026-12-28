@@ -640,8 +640,8 @@ class PostHogTelemetryClientTest {
         withDir { dir ->
             val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
             val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
-            c.recordProxyHandoff(123.5, 2, true)
-            c.recordProxyHandoff(250.75, 3, false)
+            c.recordProxyHandoff(123.5, 12.5, 2, true)
+            c.recordProxyHandoff(250.75, 0.75, 3, false)
             c.recordAppStartup(456.25, 78.5)
             c.recordUpdaterOutcome(true)
             c.recordUpdaterOutcome(false, "download_failed")
@@ -654,18 +654,34 @@ class PostHogTelemetryClientTest {
             assertAnonymousBatch(events)
             val proxy = batch.eventProps(0)
             assertEquals("1.2.3", proxy.pr("app_release").content)
-            assertEquals(JsonPrimitive(123.5) to JsonPrimitive(2), proxy["duration_ms"] to proxy["retry_count"])
-            assertEquals(JsonPrimitive(true), proxy["success"])
+            assertEquals(JsonPrimitive(123.5) to JsonPrimitive(12.5), proxy["duration_ms"] to proxy["gate_wait_ms"])
+            assertEquals(JsonPrimitive(2) to JsonPrimitive(true), proxy["retry_count"] to proxy["success"])
             assertEquals(
-                setOf("\$process_person_profile", "app_release", "duration_ms", "retry_count", "success", "\$geoip_disable"),
+                setOf(
+                    "\$process_person_profile",
+                    "app_release",
+                    "duration_ms",
+                    "gate_wait_ms",
+                    "retry_count",
+                    "success",
+                    "\$geoip_disable",
+                ),
                 proxy.keys,
             )
             val failedProxy = batch.eventProps(1)
             assertEquals("1.2.3", failedProxy.pr("app_release").content)
-            assertEquals(JsonPrimitive(250.75) to JsonPrimitive(3), failedProxy["duration_ms"] to failedProxy["retry_count"])
-            assertEquals(JsonPrimitive(false), failedProxy["success"])
+            assertEquals(JsonPrimitive(250.75) to JsonPrimitive(0.75), failedProxy["duration_ms"] to failedProxy["gate_wait_ms"])
+            assertEquals(JsonPrimitive(3) to JsonPrimitive(false), failedProxy["retry_count"] to failedProxy["success"])
             assertEquals(
-                setOf("\$process_person_profile", "app_release", "duration_ms", "retry_count", "success", "\$geoip_disable"),
+                setOf(
+                    "\$process_person_profile",
+                    "app_release",
+                    "duration_ms",
+                    "gate_wait_ms",
+                    "retry_count",
+                    "success",
+                    "\$geoip_disable",
+                ),
                 failedProxy.keys,
             )
             val startup = batch.eventProps(2)
@@ -694,7 +710,7 @@ class PostHogTelemetryClientTest {
         withDir { dir ->
             val prefs = AtomicReference(TelemetryPreferences(systemProfile = true))
             val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
-            c.recordProxyHandoff(123.5, 2, true)
+            c.recordProxyHandoff(123.5, 12.5, 2, true)
             c.recordAppStartup(456.25, 78.5)
             c.recordUpdaterOutcome(false, "download_failed")
             assertEquals(emptyList(), payload(c.previewNextPayload()).events())
@@ -714,7 +730,7 @@ class PostHogTelemetryClientTest {
                     "curl updates.internal",
                 )
             secrets.forEach { live.recordUpdaterOutcome(false, it) }
-            live.recordProxyHandoff(123.5, 2, true)
+            live.recordProxyHandoff(123.5, 12.5, 2, true)
             live.recordAppStartup(456.25, 78.5)
             val payloadText = live.previewNextPayload()
             val events = payload(payloadText).events()
@@ -1585,8 +1601,8 @@ class PostHogTelemetryClientTest {
             }
             reportUpdaterCheckOutcome(UpdateResult.NotAvailable, true, live::recordUpdaterOutcome)
             reportUpdaterCheckOutcome(UpdateResult.Error(NetworkException("HTTP 503", null)), true, live::recordUpdaterOutcome)
-            live.recordProxyHandoff(123.5, 2, true)
-            live.recordProxyHandoff(250.75, 3, false)
+            live.recordProxyHandoff(123.5, 12.5, 2, true)
+            live.recordProxyHandoff(250.75, 0.75, 3, false)
             runBlocking { live.flushBeforeRestart() }
             val events = payload(checkNotNull(uploaded.get())).events()
             val expectedNames = listOf("app_startup", "updater_outcome", "updater_outcome", "proxy_handoff", "proxy_handoff")
@@ -1599,7 +1615,7 @@ class PostHogTelemetryClientTest {
             prefs.set(TelemetryPreferences())
             recordAppStartup(1_000_000_000L, 42.5, AtomicBoolean(false), live) { 1_250_000_000L }
             reportUpdaterCheckOutcome(UpdateResult.NotAvailable, true, live::recordUpdaterOutcome)
-            live.recordProxyHandoff(123.5, 2, true)
+            live.recordProxyHandoff(123.5, 12.5, 2, true)
             prefs.set(TelemetryPreferences(performanceMetrics = true))
             assertEquals(emptyList(), eventNames(live))
         }

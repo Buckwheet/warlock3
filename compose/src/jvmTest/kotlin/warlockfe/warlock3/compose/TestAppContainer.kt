@@ -52,7 +52,7 @@ suspend fun testAppContainer(
     lichVmUploadPreparer: LichVmUploadPreparer = LichVmUploadPreparer.NONE,
     lichVmDb3SyncHandler: LichVmDb3SyncHandler = LichVmDb3SyncHandler.NONE,
     lichVmLogFileHandler: LichVmLogFileHandler = LichVmLogFileHandler.NONE,
-    onProxyHandoff: ((durationMs: Double, retryCount: Int, success: Boolean) -> Unit)? = null,
+    onProxyHandoff: ((durationMs: Double, gateWaitMs: Double, retryCount: Int, success: Boolean) -> Unit)? = null,
 ): AppContainer {
     val ownJob = if (parentJob == null) Job() else null
     val job = parentJob ?: ownJob!!

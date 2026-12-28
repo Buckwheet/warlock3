@@ -10,25 +10,26 @@ import kotlin.test.assertEquals
 
 class ProxyLaunchGateTest {
     @Test
-    fun proxiesWaitForHandoffButDirectConnectionsBypassTheQueue() =
+    fun samePortWaitsForHandoffWhileOtherPortsAndDirectConnectionsBypassTheQueue() =
         runTest {
             val gate = ProxyLaunchGate()
             val events = mutableListOf<String>()
             val first =
                 launch(start = CoroutineStart.UNDISPATCHED) {
-                    gate.run(true) {
+                    gate.run("localhost:10024") {
                         events += "first"
                         awaitCancellation()
                     }
                 }
             val second =
                 launch(start = CoroutineStart.UNDISPATCHED) {
-                    gate.run(true) { events += "second" }
+                    gate.run("localhost:10024") { events += "second" }
                 }
-            gate.run(false) { events += "direct" }
-            assertEquals(listOf("first", "direct"), events)
+            gate.run("localhost:10025") { events += "other-port" }
+            gate.run(null) { events += "direct" }
+            assertEquals(listOf("first", "other-port", "direct"), events)
             first.cancelAndJoin()
             second.join()
-            assertEquals(listOf("first", "direct", "second"), events)
+            assertEquals(listOf("first", "other-port", "direct", "second"), events)
         }
 }

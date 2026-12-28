@@ -131,7 +131,8 @@ import kotlin.time.TimeSource
  *   crash-reporting choice is in effect before anything in the container can fail.
  * @param parentJob the job the container's background work runs under, for a host that wants to
  *   stop it; null for work that lasts as long as the app.
- * @param onProxyHandoff told when a connection through a local proxy completes or fails.
+ * @param onProxyHandoff told when a connection through a local proxy completes or fails, with
+ *   how long the launch waited for the proxy-launch gate separate from dial/startup time.
  * @param onDatabaseOpened told how many milliseconds opening the settings database took.
  */
 class AppPlatform(
@@ -145,7 +146,7 @@ class AppPlatform(
     val lichVmDb3SyncHandler: LichVmDb3SyncHandler = LichVmDb3SyncHandler.NONE,
     val lichVmLogFileHandler: LichVmLogFileHandler = LichVmLogFileHandler.NONE,
     val parentJob: Job? = null,
-    val onProxyHandoff: ((durationMs: Double, retryCount: Int, success: Boolean) -> Unit)? = null,
+    val onProxyHandoff: ((durationMs: Double, gateWaitMs: Double, retryCount: Int, success: Boolean) -> Unit)? = null,
     val onDatabaseOpened: ((Double) -> Unit)? = null,
 )
 
