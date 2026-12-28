@@ -335,21 +335,16 @@ class PerformanceContractTest {
     // With auto-advance off, recomposition and layout can spill past one clock tick, so keep
     // ticking until the newest line is actually displayed and let the caller time the whole wait.
     @OptIn(ExperimentalTestApi::class)
-    private fun ComposeUiTest.advanceFramesUntilDisplayed(
-        text: String,
-        maxFrames: Int = 30,
-    ) {
-        repeat(maxFrames) {
+    private fun ComposeUiTest.advanceFramesUntilDisplayed(text: String) {
+        repeat(30) {
             mainClock.advanceTimeByFrame()
             waitForIdle()
-            val displayed =
-                try {
-                    onNodeWithText(text).assertIsDisplayed()
-                    true
-                } catch (_: AssertionError) {
-                    false
-                }
-            if (displayed) return
+            try {
+                onNodeWithText(text).assertIsDisplayed()
+                return
+            } catch (_: AssertionError) {
+                // Keep ticking until the newest line is displayed.
+            }
         }
         onNodeWithText(text).assertIsDisplayed()
     }
