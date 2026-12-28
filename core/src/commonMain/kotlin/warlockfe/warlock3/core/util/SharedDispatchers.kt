@@ -47,11 +47,8 @@ object SharedDispatchers {
     @Volatile
     var queueLatencyTracking: Boolean = false
 
-    val networkQueueLatency: QueueLatencySnapshot
-        get() = (network as InstrumentedDispatcher).snapshot()
-
-    val blockingIoQueueLatency: QueueLatencySnapshot
-        get() = (blockingIo as InstrumentedDispatcher).snapshot()
+    val networkQueueLatency get() = (network as InstrumentedDispatcher).snapshot()
+    val blockingIoQueueLatency get() = (blockingIo as InstrumentedDispatcher).snapshot()
 
     /** Leases a dedicated worker for one Lua script; LuaState stays confined to it. */
     fun scriptThread(): ExecutorCoroutineDispatcher =
@@ -87,19 +84,12 @@ internal class InstrumentedDispatcher(
     ) {
         if (!tracking()) return delegate.dispatch(context, block)
         val enqueued = TimeSource.Monotonic.markNow()
-        delegate.dispatch(
-            context,
-            object : Runnable {
-                override fun run() {
-                    val delayNanos = enqueued.elapsedNow().inWholeNanoseconds
-                    samples += 1L
-                    var current = maxNanos.load()
-                    while (delayNanos > current && !maxNanos.compareAndSet(current, delayNanos)) {
-                        current = maxNanos.load()
-                    }
-                    block.run()
-                }
-            },
-        )
+        delegate.dispatch(context) {
+            val d = enqueued.elapsedNow().inWholeNanoseconds
+            samples += 1L
+            var cur = maxNanos.load()
+            while (d > cur && !maxNanos.compareAndSet(cur, d)) cur = maxNanos.load()
+            block.run()
+        }
     }
 }

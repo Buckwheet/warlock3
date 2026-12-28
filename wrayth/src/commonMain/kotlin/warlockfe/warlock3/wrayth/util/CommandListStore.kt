@@ -47,11 +47,9 @@ class CommandListStore(
      */
     suspend fun load(listName: String): CachedList? =
         mutex.withLock {
-            cache[listName] ?: withContext(ioDispatcher) {
-                readFromDisk(listName)?.also {
-                    afterReadingFromDiskForTest?.invoke()
-                    cache[listName] = it
-                }
+            cache[listName] ?: withContext(ioDispatcher) { readFromDisk(listName) }?.also {
+                afterReadingFromDiskForTest?.invoke()
+                cache[listName] = it
             }
         }
 
@@ -95,36 +93,40 @@ class CommandListStore(
         listName: String,
         serial: String,
         commands: Collection<CmdDefinition>,
+    ) = withContext(ioDispatcher) { saveOnIo(listName, serial, commands) }
+
+    private suspend fun saveOnIo(
+        listName: String,
+        serial: String,
+        commands: Collection<CmdDefinition>,
     ) = mutex.withLock {
-        withContext(ioDispatcher) {
-            val path = pathFor(listName)
-            // Written beside the real file and moved over it, so an interrupted write leaves the previous
-            // list in place rather than a half of this one.
-            val partial = Path(path.parent!!, path.name + ".partial")
-            try {
-                val snapshot = mutableListOf<CmdDefinition>()
-                SystemFileSystem.createDirectories(Path(baseDir, DIRECTORY))
-                SystemFileSystem.sink(partial).buffered().use { sink ->
-                    sink.writeString("<cmdlist timestamp=\"${serial.escaped()}\" count=\"${commands.size}\">\n")
-                    commands.forEach { cmd ->
-                        snapshot.add(cmd)
-                        sink.writeString(
-                            "<cli coord=\"${cmd.coord.escaped()}\"" +
-                                " menu=\"${cmd.menu.escaped()}\"" +
-                                " command=\"${cmd.command.escaped()}\"" +
-                                " menu_cat=\"${cmd.category.escaped()}\"/>\n",
-                        )
-                    }
-                    sink.writeString("</cmdlist>\n")
-                    sink.flush()
+        val path = pathFor(listName)
+        // Written beside the real file and moved over it, so an interrupted write leaves the previous
+        // list in place rather than a half of this one.
+        val partial = Path(path.parent!!, path.name + ".partial")
+        try {
+            val snapshot = mutableListOf<CmdDefinition>()
+            SystemFileSystem.createDirectories(Path(baseDir, DIRECTORY))
+            SystemFileSystem.sink(partial).buffered().use { sink ->
+                sink.writeString("<cmdlist timestamp=\"${serial.escaped()}\" count=\"${commands.size}\">\n")
+                commands.forEach { cmd ->
+                    snapshot.add(cmd)
+                    sink.writeString(
+                        "<cli coord=\"${cmd.coord.escaped()}\"" +
+                            " menu=\"${cmd.menu.escaped()}\"" +
+                            " command=\"${cmd.command.escaped()}\"" +
+                            " menu_cat=\"${cmd.category.escaped()}\"/>\n",
+                    )
                 }
-                atomicMoveForTest(partial, path)
-                cache[listName] = CachedList(serial, snapshot)
-            } catch (e: Exception) {
-                // Same again: failing to cache costs a re-send next time, nothing more.
-                logger.w(e) { "Could not write the cached command list for $listName" }
-                bestEffort("delete $partial") { SystemFileSystem.delete(partial, mustExist = false) }
+                sink.writeString("</cmdlist>\n")
+                sink.flush()
             }
+            atomicMoveForTest(partial, path)
+            cache[listName] = CachedList(serial, snapshot)
+        } catch (e: Exception) {
+            // Same again: failing to cache costs a re-send next time, nothing more.
+            logger.w(e) { "Could not write the cached command list for $listName" }
+            bestEffort("delete $partial") { SystemFileSystem.delete(partial, mustExist = false) }
         }
     }
 

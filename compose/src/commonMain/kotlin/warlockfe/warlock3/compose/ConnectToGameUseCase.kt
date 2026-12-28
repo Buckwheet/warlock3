@@ -62,15 +62,9 @@ class ConnectToGameUseCase(
         var result: GameConnectResult? = null
         var proxy: WarlockProxy? = null
         try {
-            return connectAttempt(
-                credentials,
-                proxySettings,
-                starter,
-                onProxy = { proxy = it },
-                onResult = { result = it },
-            ) { retryAttempt = it }
+            return connectAttempt(credentials, proxySettings, starter, { proxy = it }) { retryAttempt = it }.also { result = it }
         } finally {
-            if (result == null) proxy?.close()
+            proxy?.close()
             if (proxySettings.enabled) {
                 onProxyHandoff?.invoke(
                     handoffStart.elapsedNow().inWholeMicroseconds / 1000.0,
@@ -85,8 +79,7 @@ class ConnectToGameUseCase(
         credentials: SimuGameCredentials,
         proxySettings: ConnectionProxySettings,
         starter: GameStarter,
-        onProxy: (WarlockProxy) -> Unit,
-        onResult: (GameConnectResult) -> Unit,
+        onProxy: (WarlockProxy?) -> Unit,
         onRetry: (Int) -> Unit,
     ): GameConnectResult =
         withContext(networkDispatcher) {
@@ -128,6 +121,7 @@ class ConnectToGameUseCase(
             var result: GameConnectResult? = null
             var retryAttempt = 0
             try {
+                onProxy(null)
                 while (result == null) {
                     val socket = NetworkSocket(networkDispatcher, selectorManager)
                     val attempt =
@@ -174,11 +168,11 @@ class ConnectToGameUseCase(
                             }
                         }
                 }
-                result.also(onResult)
+                result
             } finally {
                 // A started game's client owns the proxy, and closes it with itself. Otherwise (a
                 // failure, or the user gave up waiting) nothing else ever will.
-                if (result != null && result != GameConnectResult.Started) proxy?.close()
+                if (result != GameConnectResult.Started) proxy?.close()
             }
         }
 

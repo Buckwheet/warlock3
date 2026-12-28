@@ -35,14 +35,8 @@ class LoggingRepository(
     private val loggingSettings =
         clientSettingRepository
             .observeLogSettings()
-            .onEach {
-                withContext(ioDispatcher) {
-                    mutex.withLock {
-                        loggers.forEach { (_, logger) -> logger?.close() }
-                        loggers.clear()
-                    }
-                }
-            }.stateIn(externalScope, SharingStarted.Eagerly, clientSettingRepository.getLogSettings())
+            .onEach { close() }
+            .stateIn(externalScope, SharingStarted.Eagerly, clientSettingRepository.getLogSettings())
 
     suspend fun logSimple(
         name: String,

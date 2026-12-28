@@ -330,11 +330,14 @@ class WraythClient(
     private var components = persistentMapOf<String, StyledString>()
 
     private val logMutex = Mutex()
-    private val logBuffer = ArrayDeque<suspend () -> Unit>()
+    private val logBuffer = ArrayDeque<suspend (String) -> Unit>()
     private val logTasks = Channel<suspend () -> Unit>(Channel.UNLIMITED)
-    private var logWorker: Job? = null
+    private val logWorker by lazy {
+        CoroutineScope(ioDispatcher).launch {
+            for (task in logTasks) runCatching { task() }.onFailure { logger.e(it) { "File logging failed" } }
+        }
+    }
     private var logClosed = false
-    private var logClosing = false
     private var logName: String? = null
 
     private val windows = mutableMapOf<String, WraythStreamWindow>()
@@ -929,24 +932,14 @@ class WraythClient(
                     val characterId = "${event.game}:${event.character}".lowercase()
                     _characterId.value = characterId
                     logMutex.withLock {
-                        if (logClosed || logClosing) return@withLock
-                        logName = "${event.game}_${event.character}"
-                        val pending = logBuffer.toList()
+                        if (logClosed) return@withLock
+                        val name = "${event.game}_${event.character}".also { logName = it }
+                        logBuffer.forEach { write -> enqueueLog { write(name) } }
                         logBuffer.clear()
-                        if (pending.isNotEmpty()) {
-                            ensureLogWorker()
-                            pending.forEach { task -> logTasks.trySend { task() } }
-                        }
                     }
                     if (characterRepository.getCharacter(characterId) == null) {
                         CoroutineScope(ioDispatcher).launch {
-                            characterRepository.saveCharacter(
-                                GameCharacter(
-                                    id = characterId,
-                                    gameCode = game,
-                                    name = character,
-                                ),
-                            )
+                            characterRepository.saveCharacter(GameCharacter(characterId, game, character))
                         }
                     }
                     _gameName.value = game
@@ -1884,21 +1877,11 @@ class WraythClient(
         // Off [scope], which was just cancelled: the logger is retired even after the session ends.
         CoroutineScope(ioDispatcher).launch {
             logMutex.withLock {
-                if (logClosed || logClosing) return@withLock
-                logClosing = true
-                ensureLogWorker()
-                logTasks.trySend {
-                    try {
-                        logMutex.withLock {
-                            logClosed = true
-                            logBuffer.clear()
-                            logName?.let { fileLogging.closeLogger(it) }
-                            logName = null
-                        }
-                    } finally {
-                        logTasks.close()
-                    }
-                }
+                logClosed = true
+                logBuffer.clear()
+                logName?.let { name -> enqueueLog { fileLogging.closeLogger(name) } }
+                logName = null
+                logTasks.close()
             }
         }
         // Only the close claim's owner releases the transport and publishes its completion.
@@ -1913,26 +1896,20 @@ class WraythClient(
 
     private suspend fun logBuffered(write: suspend (String) -> Unit) {
         logMutex.withLock {
-            if (logClosed || logClosing) return
+            if (logClosed) return
             val name = logName
             if (name != null) {
-                ensureLogWorker()
-                logTasks.trySend { write(name) }
+                enqueueLog { write(name) }
             } else {
                 if (logBuffer.size >= MAX_LOG_BUFFER_SIZE) logBuffer.removeFirst()
-                logBuffer.addLast { logName?.let { write(it) } }
+                logBuffer.addLast(write)
             }
         }
     }
 
-    private fun ensureLogWorker() {
-        if (logWorker != null) return
-        logWorker =
-            CoroutineScope(ioDispatcher).launch {
-                for (task in logTasks) {
-                    runCatching { task() }.onFailure { logger.e(it) { "File logging failed" } }
-                }
-            }
+    private fun enqueueLog(task: suspend () -> Unit) {
+        logWorker
+        logTasks.trySend(task)
     }
 
     private suspend fun getMainStream() = getStream("main")

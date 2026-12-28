@@ -9,6 +9,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import warlockfe.warlock3.core.prefs.SettingsProblems
@@ -137,23 +138,12 @@ class LoggingRepositoryTest {
     @Test
     fun disabledLoggingDoesNotDispatchToTheBlockingPool() =
         runBlocking {
-            val settings = newClientSettings()
-            settings.putLoggingType(LogType.NONE)
-            var dispatches = 0
-            val dispatcher =
-                object : CoroutineDispatcher() {
-                    override fun dispatch(
-                        context: CoroutineContext,
-                        block: Runnable,
-                    ) {
-                        dispatches++
-                    }
-                }
             val scope = CoroutineScope(SupervisorJob() + NeverDispatched)
             try {
-                val repository = LoggingRepository(settings, scope, dispatcher)
-                repository.logSimple("tholan") { error("a disabled log must not build its message") }
-                assertEquals(0, dispatches)
+                withTimeout(2.seconds) {
+                    LoggingRepository(newClientSettings().apply { putLoggingType(LogType.NONE) }, scope, NeverDispatched)
+                        .logSimple("tholan") { error("a disabled log must not build its message") }
+                }
             } finally {
                 scope.cancel()
             }

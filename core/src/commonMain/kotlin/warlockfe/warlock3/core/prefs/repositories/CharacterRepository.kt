@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import warlockfe.warlock3.core.client.GameCharacter
 import warlockfe.warlock3.core.prefs.config.ClientConfigStore
+import warlockfe.warlock3.core.prefs.config.ConnectionRegistryConfig
 import warlockfe.warlock3.core.prefs.config.toCharacterEntry
 import warlockfe.warlock3.core.prefs.config.toGameCharacter
 import warlockfe.warlock3.core.util.SharedDispatchers
@@ -32,18 +33,12 @@ class CharacterRepository(
 
     suspend fun saveCharacter(character: GameCharacter) {
         val entry = character.toCharacterEntry()
-        withContext(ioDispatcher) {
-            store.mutateConnections { registry ->
-                registry.copy(characters = registry.characters.filterNot { it.id == entry.id } + entry)
-            }
-        }
+        mutate { it.copy(characters = it.characters.filterNot { c -> c.id == entry.id } + entry) }
     }
 
-    suspend fun deleteCharacter(id: String) {
-        withContext(ioDispatcher) {
-            store.mutateConnections { registry ->
-                registry.copy(characters = registry.characters.filterNot { it.id == id })
-            }
-        }
+    suspend fun deleteCharacter(id: String) = mutate { it.copy(characters = it.characters.filterNot { c -> c.id == id }) }
+
+    private suspend fun mutate(transform: (ConnectionRegistryConfig) -> ConnectionRegistryConfig) {
+        withContext(ioDispatcher) { store.mutateConnections(transform) }
     }
 }

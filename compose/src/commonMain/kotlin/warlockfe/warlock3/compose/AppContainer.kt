@@ -500,7 +500,7 @@ class AppContainer private constructor(
     internal fun createLichVmSocketAgent(): LichVmSocketAgent =
         LichVmSocketAgent(
             httpClient = { lazyLichVmHttpClientSlot.get() },
-            scope = externalScope,
+            scope = CoroutineScope(externalScope.coroutineContext + networkDispatcher),
             onLog = { line -> lichVmLogger.d { line } },
             onSyncWarning = ::reportLichVmSyncWarning,
         )

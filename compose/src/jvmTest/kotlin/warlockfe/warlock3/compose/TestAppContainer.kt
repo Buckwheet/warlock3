@@ -16,6 +16,7 @@ import warlockfe.warlock3.core.lichvm.LichVmDb3SyncHandler
 import warlockfe.warlock3.core.lichvm.LichVmLogFileHandler
 import warlockfe.warlock3.core.lichvm.LichVmUploadPreparer
 import warlockfe.warlock3.core.prefs.PrefsDatabase
+import warlockfe.warlock3.core.util.SharedDispatchers
 import warlockfe.warlock3.core.util.SoundPlayer
 import warlockfe.warlock3.core.util.WarlockDirs
 import java.nio.file.FileSystemException
@@ -45,13 +46,15 @@ private val openContainers = ConcurrentHashMap<java.nio.file.Path, MutableList<O
  */
 suspend fun testAppContainer(
     dir: java.nio.file.Path,
-    ioDispatcher: CoroutineDispatcher,
+    ioDispatcher: CoroutineDispatcher = SharedDispatchers.blockingIo,
     warlockProxyFactory: WarlockProxy.Factory = WarlockProxy.Factory { throw UnsupportedOperationException() },
     parentJob: Job? = null,
     lichVmClientFactory: (() -> HttpClient)? = null,
     lichVmUploadPreparer: LichVmUploadPreparer = LichVmUploadPreparer.NONE,
     lichVmDb3SyncHandler: LichVmDb3SyncHandler = LichVmDb3SyncHandler.NONE,
     lichVmLogFileHandler: LichVmLogFileHandler = LichVmLogFileHandler.NONE,
+    networkDispatcher: CoroutineDispatcher =
+        if (ioDispatcher === SharedDispatchers.blockingIo) SharedDispatchers.network else ioDispatcher,
     onProxyHandoff: ((durationMs: Double, retryCount: Int, success: Boolean) -> Unit)? = null,
 ): AppContainer {
     val ownJob = if (parentJob == null) Job() else null
@@ -87,7 +90,7 @@ suspend fun testAppContainer(
                             background = Dispatchers.Unconfined,
                         ),
                     ioDispatcher = ioDispatcher,
-                    networkDispatcher = ioDispatcher,
+                    networkDispatcher = networkDispatcher,
                     lichVmUploadPreparer = lichVmUploadPreparer,
                     lichVmDb3SyncHandler = lichVmDb3SyncHandler,
                     lichVmLogFileHandler = lichVmLogFileHandler,
