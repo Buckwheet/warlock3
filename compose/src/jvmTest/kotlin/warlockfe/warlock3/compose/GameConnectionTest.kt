@@ -1,7 +1,9 @@
 package warlockfe.warlock3.compose
 
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
@@ -192,6 +194,22 @@ class GameConnectionTest {
                 }
                 server.await().close()
             }
+        }
+
+    @Test
+    fun cancellingWhileTheProxyIsLaunchedStillClosesIt() =
+        runBlocking {
+            val proxy = FakeProxy()
+            lateinit var connect: Job
+            val container = testAppContainer(dir, Dispatchers.IO, WarlockProxy.Factory { proxy.also { connect.cancel() } })
+            val port = ServerSocket(0).use { it.localPort }
+            connect =
+                launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                    container.connectToGameUseCase(SimuGameCredentials("game.example", 1, "KEY"), proxyTo(port), RecordingStarter())
+                }
+            connect.start()
+            withTimeout(10.seconds) { connect.join() }
+            assertTrue(proxy.closed, "the proxy outlived the cancelled launch")
         }
 
     @Test

@@ -1,5 +1,6 @@
 package warlockfe.warlock3.core.prefs.repositories
 
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.SharingStarted
@@ -11,10 +12,12 @@ import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
 import warlockfe.warlock3.core.util.FileLogger
 import warlockfe.warlock3.core.util.LogType
+import warlockfe.warlock3.core.util.SharedDispatchers
 
 class LoggingRepository(
     clientSettingRepository: ClientSettingRepository,
     externalScope: CoroutineScope,
+    private val ioDispatcher: CoroutineDispatcher = SharedDispatchers.blockingIo,
     private val openLogger: (Path) -> FileLogger? = { FileLogger.getLogger(it) },
 ) {
     private val mutex = Mutex()
@@ -33,9 +36,11 @@ class LoggingRepository(
         clientSettingRepository
             .observeLogSettings()
             .onEach {
-                mutex.withLock {
-                    loggers.forEach { (_, logger) -> logger?.close() }
-                    loggers.clear()
+                withContext(ioDispatcher) {
+                    mutex.withLock {
+                        loggers.forEach { (_, logger) -> logger?.close() }
+                        loggers.clear()
+                    }
                 }
             }.stateIn(externalScope, SharingStarted.Eagerly, clientSettingRepository.getLogSettings())
 
@@ -57,7 +62,7 @@ class LoggingRepository(
         type: LogType,
         name: String,
         message: () -> String,
-    ) {
+    ) = withContext(ioDispatcher) {
         val settings = loggingSettings.value
         if (settings.type == type) {
             val logger = getLogger(settings.basePath, name)
@@ -67,8 +72,8 @@ class LoggingRepository(
 
     /** Closes and forgets the logger for [name]; the writer close finishes even if the caller is cancelled. */
     suspend fun closeLogger(name: String) {
-        mutex.withLock {
-            withContext(NonCancellable) {
+        withContext(NonCancellable + ioDispatcher) {
+            mutex.withLock {
                 loggers.remove(name)?.close()
             }
         }
@@ -76,8 +81,8 @@ class LoggingRepository(
 
     /** Closes every open logger, e.g. when the client shuts down. Logging can continue afterwards. */
     suspend fun close() {
-        mutex.withLock {
-            withContext(NonCancellable) {
+        withContext(NonCancellable + ioDispatcher) {
+            mutex.withLock {
                 loggers.values.forEach { it?.close() }
                 loggers.clear()
             }

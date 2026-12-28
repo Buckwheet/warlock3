@@ -5,6 +5,7 @@ import io.ktor.utils.io.ByteChannel
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.InternalAPI
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -13,12 +14,14 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.Buffer
 import kotlinx.io.Source
+import warlockfe.warlock3.core.client.JavaProxy
 import warlockfe.warlock3.core.network.SocketConnection
 import warlockfe.warlock3.core.sge.AutoConnectResult
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
@@ -27,6 +30,7 @@ import warlockfe.warlock3.core.sge.SgeEvent
 import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.sge.SimuGameCredentials
 import warlockfe.warlock3.core.sge.StoredConnection
+import warlockfe.warlock3.core.util.SharedDispatchers
 import warlockfe.warlock3.wrayth.network.SgeClientImpl
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -36,6 +40,8 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.test.Test
@@ -188,6 +194,44 @@ class SgeClientImplTest {
                     success.credentials.salLines.any { TEST_PASSWORD in it },
                     "Account password must not be present in SAL data",
                 )
+            }
+        }
+
+    @Test
+    fun saturatedBlockingIoDoesNotDelaySgeLogin() =
+        runBlocking {
+            val proxy = JavaProxy(listOf("sh", "-c", "echo ready; exec sleep 60"))
+            val ready = CompletableDeferred<Unit>()
+            val reader = launch(Dispatchers.Default) { proxy.stdOut.collect { ready.complete(Unit) } }
+            val entered = CountDownLatch(SharedDispatchers.IO_PARALLELISM - 1)
+            val release = CountDownLatch(1)
+            val blockers =
+                List(SharedDispatchers.IO_PARALLELISM - 1) {
+                    launch(SharedDispatchers.blockingIo) {
+                        entered.countDown()
+                        release.await()
+                    }
+                }
+            try {
+                withTimeout(TIMEOUT) { ready.await() }
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "blockingIo never saturated")
+                withClient(
+                    handler = { line -> if (line.startsWith("A\t")) LOGIN_RESPONSE else null },
+                    dispatcher = SharedDispatchers.network,
+                ) { client, port, events, _ ->
+                    assertTrue(
+                        withTimeout(TIMEOUT) {
+                            client.connect(SgeSettings("127.0.0.1", port, ByteArray(0), secure = false))
+                        },
+                    )
+                    client.login("Example", TEST_PASSWORD)
+                    assertIs<SgeEvent.SgeLoginSucceededEvent>(withTimeout(TIMEOUT) { events.receive() })
+                }
+            } finally {
+                release.countDown()
+                proxy.close()
+                blockers.forEach { it.cancel() }
+                reader.cancel()
             }
         }
 
@@ -719,6 +763,7 @@ private suspend fun CoroutineScope.withClient(
     writeResponse: ((OutputStream, String) -> Unit)? = null,
     challengeTerminator: ByteArray = byteArrayOf('\n'.code.toByte()),
     responseTerminator: String = "\n",
+    dispatcher: CoroutineDispatcher = Dispatchers.IO,
     block: suspend (
         client: SgeClientImpl,
         port: Int,
@@ -727,7 +772,7 @@ private suspend fun CoroutineScope.withClient(
     ) -> Unit,
 ) {
     FakeSgeServer(handler, writeResponse, challengeTerminator, responseTerminator).use { server ->
-        val client = SgeClientImpl(Dispatchers.IO)
+        val client = SgeClientImpl(dispatcher)
         val events = Channel<SgeEvent>(Channel.UNLIMITED)
         val collector =
             launch(start = CoroutineStart.UNDISPATCHED) {

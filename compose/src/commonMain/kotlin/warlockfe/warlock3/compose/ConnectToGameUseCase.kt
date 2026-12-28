@@ -60,9 +60,12 @@ class ConnectToGameUseCase(
         val handoffStart = TimeSource.Monotonic.markNow()
         var retryAttempt = 0
         var result: GameConnectResult? = null
+        var proxy: WarlockProxy? = null
         try {
-            return connectAttempt(credentials, proxySettings, starter) { retryAttempt = it }.also { result = it }
+            return connectAttempt(credentials, proxySettings, starter, onProxy = { proxy = it }) { retryAttempt = it }
+                .also { result = it }
         } finally {
+            if (result == null) proxy?.close()
             if (proxySettings.enabled) {
                 onProxyHandoff?.invoke(
                     handoffStart.elapsedNow().inWholeMicroseconds / 1000.0,
@@ -77,6 +80,7 @@ class ConnectToGameUseCase(
         credentials: SimuGameCredentials,
         proxySettings: ConnectionProxySettings,
         starter: GameStarter,
+        onProxy: (WarlockProxy) -> Unit,
         onRetry: (Int) -> Unit,
     ): GameConnectResult =
         withContext(networkDispatcher) {
@@ -107,7 +111,7 @@ class ConnectToGameUseCase(
                 proxy =
                     proxyCommand?.let {
                         logger.d { "Launching proxy command: ${it.joinToString(" ")}" }
-                        withContext(ioDispatcher) { warlockProxyFactory.create(it) }
+                        withContext(ioDispatcher) { warlockProxyFactory.create(it).also(onProxy) }
                     }
             } else {
                 target = credentials
@@ -168,7 +172,7 @@ class ConnectToGameUseCase(
             } finally {
                 // A started game's client owns the proxy, and closes it with itself. Otherwise (a
                 // failure, or the user gave up waiting) nothing else ever will.
-                if (result != GameConnectResult.Started) proxy?.close()
+                if (result != null && result != GameConnectResult.Started) proxy?.close()
             }
         }
 
