@@ -177,7 +177,10 @@ class WindowViewScrollbarMeasureTest {
             val canvas = surface.canvas.asComposeCanvas()
             var frameTime = 0L
             val dispatcher = threadExec.asCoroutineDispatcher()
-            call { androidx.compose.ui.platform.registerSkikoComposeImplementation() }
+            call {
+                androidx.compose.ui.platform
+                    .registerSkikoComposeImplementation()
+            }
             val frameRecomposer = call { FrameRecomposer(dispatcher, {}) }
             recomposer = frameRecomposer
             val composeScene =
