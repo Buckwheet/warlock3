@@ -1,10 +1,10 @@
 package warlockfe.warlock3.core.lichvm
 
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import warlockfe.warlock3.core.util.SharedDispatchers
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.SeekableByteChannel
@@ -36,7 +36,7 @@ class LichVmLogFileWriter internal constructor(
     private val forcePathBased: Boolean,
     private val afterRootPinned: ((Path) -> Unit)?,
 ) : LichVmLogFileHandler {
-    constructor(ioDispatcher: CoroutineDispatcher = Dispatchers.IO) : this(ioDispatcher, false, null)
+    constructor(ioDispatcher: CoroutineDispatcher = SharedDispatchers.blockingIo) : this(ioDispatcher, false, null)
 
     private val writeMutex = Mutex()
 

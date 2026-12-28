@@ -1,6 +1,8 @@
 package warlockfe.warlock3.app
 
+import kotlinx.coroutines.withContext
 import warlockfe.warlock3.core.client.WarlockSocket
+import warlockfe.warlock3.core.util.SharedDispatchers
 import java.io.InputStream
 
 class WarlockStreamSocket(
@@ -17,9 +19,9 @@ class WarlockStreamSocket(
         // No-op
     }
 
-    override suspend fun readLine(): String? = reader.readLine()
+    override suspend fun readLine(): String? = withContext(SharedDispatchers.blockingIo) { reader.readLine() }
 
-    override suspend fun readAvailable(min: Int): String? = reader.readLine()
+    override suspend fun readAvailable(min: Int): String? = withContext(SharedDispatchers.blockingIo) { reader.readLine() }
 
     override fun ready(): Boolean = reader.ready()
 

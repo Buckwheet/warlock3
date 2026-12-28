@@ -3,9 +3,7 @@ package warlockfe.warlock3.core.util
 import co.touchlab.kermit.Logger
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedSendChannelException
@@ -79,7 +77,7 @@ class FileLogger private constructor(
         private val logger = Logger.withTag("FileLogger")
 
         /** Shared by every logger; [close] must never stop the loggers opened after this one. */
-        private val sharedDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1)
+        private val sharedDispatcher: CoroutineDispatcher = SharedDispatchers.blockingIo.limitedParallelism(1)
 
         fun getLogger(
             directory: Path,

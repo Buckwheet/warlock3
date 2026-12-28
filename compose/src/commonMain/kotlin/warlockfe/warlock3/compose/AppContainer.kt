@@ -141,7 +141,8 @@ class AppPlatform(
     val soundPlayer: SoundPlayer,
     val warlockProxyFactory: WarlockProxy.Factory,
     val crashReporting: CrashReporting,
-    val ioDispatcher: CoroutineDispatcher = SharedDispatchers.io,
+    val ioDispatcher: CoroutineDispatcher = SharedDispatchers.blockingIo,
+    val networkDispatcher: CoroutineDispatcher = SharedDispatchers.network,
     val lichVmUploadPreparer: LichVmUploadPreparer = LichVmUploadPreparer.NONE,
     val lichVmDb3SyncHandler: LichVmDb3SyncHandler = LichVmDb3SyncHandler.NONE,
     val lichVmLogFileHandler: LichVmLogFileHandler = LichVmLogFileHandler.NONE,
@@ -173,12 +174,13 @@ class AppContainer private constructor(
     /** Held here so the UI can reach it; see [AppPlatform.crashReporting]. */
     val crashReporting = platform.crashReporting
     internal val ioDispatcher = platform.ioDispatcher
+    internal val networkDispatcher = platform.networkDispatcher
 
     val externalScope = CoroutineScope(SupervisorJob(platform.parentJob) + ioDispatcher)
 
     // One selector for every SGE and telnet connection; the job lets close() await its actor.
     private val selectorJob = SupervisorJob()
-    private val lazySelectorManager = lazy { SelectorManager(selectorJob + ioDispatcher) }
+    private val lazySelectorManager = lazy { SelectorManager(selectorJob + networkDispatcher) }
 
     val selectorManager: SelectorManager get() = lazySelectorManager.value
 
@@ -369,7 +371,7 @@ class AppContainer private constructor(
 
     val sgeClientFactory: SgeClientFactory =
         object : SgeClientFactory {
-            override fun create(): SgeClient = SgeClientImpl(ioDispatcher, selectorManager)
+            override fun create(): SgeClient = SgeClientImpl(networkDispatcher, selectorManager)
         }
 
     val warlockClientFactory: WarlockClientFactory =
@@ -382,7 +384,7 @@ class AppContainer private constructor(
                     characterRepository = characterRepository,
                     windowRegistry = windowRegistry,
                     fileLogging = loggingRepository,
-                    ioDispatcher = ioDispatcher,
+                    ioDispatcher = networkDispatcher,
                     socket = socket,
                     commandListStore = commandListStore,
                 )
@@ -392,7 +394,7 @@ class AppContainer private constructor(
         TelnetClientFactory(
             characterRepository = characterRepository,
             loggingRepository = loggingRepository,
-            ioDispatcher = ioDispatcher,
+            ioDispatcher = networkDispatcher,
         )
     }
 
@@ -412,7 +414,7 @@ class AppContainer private constructor(
         )
     }
 
-    private val cioDispatcher = JobTrackingDispatcher(ioDispatcher)
+    private val cioDispatcher = JobTrackingDispatcher(networkDispatcher)
 
     private val lazyMudMobileHttpClient = lazy(::newMudMobileHttpClient)
 
@@ -480,7 +482,7 @@ class AppContainer private constructor(
             sgeClientFactory = sgeClientFactory,
             warlockClientFactory = warlockClientFactory,
             windowRegistryFactory = windowRegistryFactory,
-            ioDispatcher = ioDispatcher,
+            ioDispatcher = networkDispatcher,
         )
     }
 
@@ -499,7 +501,7 @@ class AppContainer private constructor(
     internal fun createLichVmSocketAgent(): LichVmSocketAgent =
         LichVmSocketAgent(
             httpClient = { lazyLichVmHttpClientSlot.get() },
-            scope = externalScope,
+            scope = CoroutineScope(externalScope.coroutineContext + networkDispatcher),
             onLog = { line -> lichVmLogger.d { line } },
             onSyncWarning = ::reportLichVmSyncWarning,
         )
@@ -575,7 +577,7 @@ class AppContainer private constructor(
         ConnectToTelnetUseCase(
             windowRegistryFactory = windowRegistryFactory,
             telnetClientFactory = telnetClientFactory,
-            ioDispatcher = ioDispatcher,
+            ioDispatcher = networkDispatcher,
             selectorManager = selectorManager,
         )
     }
@@ -587,6 +589,7 @@ class AppContainer private constructor(
             warlockClientFactory = warlockClientFactory,
             dirs = warlockDirs,
             ioDispatcher = ioDispatcher,
+            networkDispatcher = networkDispatcher,
             selectorManager = selectorManager,
             onProxyHandoff = onProxyHandoff,
         )

@@ -4,9 +4,12 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
@@ -20,22 +23,32 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import warlockfe.warlock3.compose.lichvm.fixtures.FakeLichVmAgent
+import warlockfe.warlock3.compose.lichvm.fixtures.withFakeLichVmAgent
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
+import warlockfe.warlock3.core.client.ClientPromptEvent
 import warlockfe.warlock3.core.client.WarlockProxy
+import warlockfe.warlock3.core.lichvm.LichVmUploads
 import warlockfe.warlock3.core.sge.ConnectionProtocol
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
+import warlockfe.warlock3.core.sge.SgeEvent
 import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.sge.SimuGameCredentials
 import warlockfe.warlock3.core.sge.StoredConnection
+import warlockfe.warlock3.core.util.SharedDispatchers
 import java.net.ServerSocket
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -195,6 +208,132 @@ class GameConnectionTest {
                     it.windowRegistry.close()
                 }
                 server.await().close()
+            }
+        }
+
+    @Test
+    fun proxyOwnershipSurvivesCancellationAtLaunchAndAfterStart() =
+        runBlocking {
+            val unowned = FakeProxy()
+            lateinit var c1: Job
+            val app1 = testAppContainer(dir, Dispatchers.IO, WarlockProxy.Factory { unowned.also { c1.cancel() } })
+            c1 =
+                launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                    app1.connectToGameUseCase(
+                        SimuGameCredentials("g", 1, "K"),
+                        proxyTo(ServerSocket(0).use { it.localPort }),
+                        RecordingStarter(),
+                    )
+                }
+            c1.start()
+            withTimeout(10.seconds) { c1.join() }
+            assertTrue(unowned.closed, "the proxy outlived the cancelled launch")
+
+            val owned = FakeProxy()
+            val app2 = testAppContainer(dir, Dispatchers.IO, WarlockProxy.Factory { owned })
+            ServerSocket(0).use { server ->
+                var started: GameConnection? = null
+                lateinit var c2: Job
+                c2 =
+                    launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                        app2.connectToGameUseCase(
+                            SimuGameCredentials("g", 1, "K"),
+                            proxyTo(server.localPort),
+                            GameStarter {
+                                started = it
+                                c2.cancel()
+                                true
+                            },
+                        )
+                    }
+                c2.start()
+                withTimeout(10.seconds) { c2.join() }
+                checkNotNull(started).let {
+                    assertTrue(!owned.closed, "the live game's proxy was closed by the cancelled connect")
+                    it.client.close()
+                    it.windowRegistry.close()
+                    assertTrue(owned.closed, "the game's client owns and closes the proxy")
+                }
+            }
+        }
+
+    @Test
+    fun aFullBlockingPoolDoesNotStopSgeWraythOrLichVm() =
+        runBlocking {
+            val container = testAppContainer(dir)
+            val registry = container.windowRegistryFactory.create()
+            val client =
+                container.warlockClientFactory.createClient(
+                    registry,
+                    ReplaySocket(
+                        listOf("<mode id=\"GAME\"/>", "<app game='GS4' char='Tholan'/>", "Hello", "<prompt time=\"1\">&gt;</prompt>"),
+                    ),
+                )
+            val prompted = CompletableDeferred<Unit>()
+            val collector =
+                launch(Dispatchers.Unconfined) { client.eventFlow.collect { if (it is ClientPromptEvent) prompted.complete(Unit) } }
+            // Two blockingIo workers are held by AppContainer's two config watchers.
+            val entered = CountDownLatch(SharedDispatchers.IO_PARALLELISM - 2)
+            val release = CountDownLatch(1)
+            val blockers =
+                List(SharedDispatchers.IO_PARALLELISM) {
+                    launch(SharedDispatchers.blockingIo) {
+                        entered.countDown()
+                        release.await()
+                    }
+                }
+            val probe = CompletableDeferred<Unit>()
+            val probeJob = launch(SharedDispatchers.blockingIo) { probe.complete(Unit) }
+            try {
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "blockingIo never saturated")
+                ServerSocket(0).use { sgeServer ->
+                    val srv =
+                        thread(isDaemon = true) {
+                            sgeServer.accept().use { sock ->
+                                val r = sock.getInputStream().bufferedReader()
+                                r.readLine()
+                                sock.getOutputStream().run {
+                                    write(ByteArray(32) + '\n'.code.toByte())
+                                    flush()
+                                    if (r.readLine()?.startsWith("A\t") == true) {
+                                        write("A\tExample\tOK\tlogin-key\n".toByteArray(Charsets.ISO_8859_1))
+                                        flush()
+                                    }
+                                }
+                            }
+                        }
+                    val sge = container.sgeClientFactory.create()
+                    val events = Channel<SgeEvent>(Channel.UNLIMITED)
+                    val sgeCollector = launch(start = CoroutineStart.UNDISPATCHED) { sge.eventFlow.collect { events.send(it) } }
+                    try {
+                        assertTrue(
+                            withTimeout(10.seconds) { sge.connect(SgeSettings("127.0.0.1", sgeServer.localPort, ByteArray(0), false)) },
+                        )
+                        sge.login("Example", "secret")
+                        assertIs<SgeEvent.SgeLoginSucceededEvent>(withTimeout(10.seconds) { events.receive() })
+                    } finally {
+                        sgeCollector.cancel()
+                        sge.close()
+                        srv.join(2000)
+                    }
+                }
+                client.connect("KEY")
+                withTimeout(10.seconds) { prompted.await() }
+                withFakeLichVmAgent { fake ->
+                    val agent = container.createLichVmSocketAgent()
+                    agent.connect(LichVmSession("s1", fake.url, FakeLichVmAgent.DEFAULT_TOKEN))
+                    withTimeout(10.seconds) { agent.start(LichVmCharacter("Tholan", "GS4", "STORM", listOf("KEY=k")), LichVmUploads()) }
+                    agent.abort()
+                }
+                assertFalse(probe.isCompleted, "blockingIo had an idle slot")
+            } finally {
+                release.countDown()
+                withTimeout(10.seconds) { probe.await() }
+                probeJob.cancelAndJoin()
+                blockers.forEach { it.cancelAndJoin() }
+                collector.cancel()
+                client.close()
+                registry.close()
             }
         }
 

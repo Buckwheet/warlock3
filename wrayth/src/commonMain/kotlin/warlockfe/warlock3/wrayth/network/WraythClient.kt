@@ -330,7 +330,13 @@ class WraythClient(
     private var components = persistentMapOf<String, StyledString>()
 
     private val logMutex = Mutex()
-    private val logBuffer = ArrayDeque<suspend () -> Unit>()
+    private val logBuffer = ArrayDeque<suspend (String) -> Unit>()
+    private val logTasks = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+    private val logWorker by lazy {
+        CoroutineScope(ioDispatcher).launch {
+            for (task in logTasks) runCatching { task() }.onFailure { logger.e(it) { "File logging failed" } }
+        }
+    }
     private var logClosed = false
     private var logName: String? = null
 
@@ -927,18 +933,14 @@ class WraythClient(
                     _characterId.value = characterId
                     logMutex.withLock {
                         if (logClosed) return@withLock
-                        logName = "${event.game}_${event.character}"
-                        logBuffer.forEach { it() }
+                        val name = "${event.game}_${event.character}".also { logName = it }
+                        logBuffer.forEach { write -> enqueueLog { write(name) } }
                         logBuffer.clear()
                     }
                     if (characterRepository.getCharacter(characterId) == null) {
-                        characterRepository.saveCharacter(
-                            GameCharacter(
-                                id = characterId,
-                                gameCode = game,
-                                name = character,
-                            ),
-                        )
+                        CoroutineScope(ioDispatcher).launch {
+                            characterRepository.saveCharacter(GameCharacter(characterId, game, character))
+                        }
                     }
                     _gameName.value = game
                     _characterName.value = character
@@ -1877,8 +1879,9 @@ class WraythClient(
             logMutex.withLock {
                 logClosed = true
                 logBuffer.clear()
-                logName?.let { fileLogging.closeLogger(it) }
+                logName?.let { name -> enqueueLog { fileLogging.closeLogger(name) } }
                 logName = null
+                logTasks.close()
             }
         }
         // Only the close claim's owner releases the transport and publishes its completion.
@@ -1896,12 +1899,17 @@ class WraythClient(
             if (logClosed) return
             val name = logName
             if (name != null) {
-                write(name)
+                enqueueLog { write(name) }
             } else {
                 if (logBuffer.size >= MAX_LOG_BUFFER_SIZE) logBuffer.removeFirst()
-                logBuffer.addLast { logName?.let { write(it) } }
+                logBuffer.addLast(write)
             }
         }
+    }
+
+    private fun enqueueLog(task: suspend () -> Unit) {
+        logWorker
+        logTasks.trySend(task)
     }
 
     private suspend fun getMainStream() = getStream("main")

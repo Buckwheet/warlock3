@@ -34,6 +34,7 @@ class ConnectToGameUseCase(
     private val warlockClientFactory: WarlockClientFactory,
     private val dirs: WarlockDirs,
     private val ioDispatcher: CoroutineDispatcher,
+    private val networkDispatcher: CoroutineDispatcher = ioDispatcher,
     private val selectorManager: SelectorManager,
     private val onProxyHandoff: ((durationMs: Double, retryCount: Int, success: Boolean, gateWaitMs: Double) -> Unit)? = null,
 ) {
@@ -112,9 +113,21 @@ class ConnectToGameUseCase(
         val handoffStart = TimeSource.Monotonic.markNow()
         var retryAttempt = 0
         var result: GameConnectResult? = null
+        var proxy: WarlockProxy? = null
         try {
-            return connectAttempt(credentials, proxySettings, starter, targetPort, ephemeralPort) { retryAttempt = it }.also { result = it }
+            return connectAttempt(
+                credentials,
+                proxySettings,
+                starter,
+                targetPort,
+                ephemeralPort,
+                { proxy = it },
+            ) { retryAttempt = it }.also {
+                result =
+                    it
+            }
         } finally {
+            proxy?.close()
             if (proxySettings.enabled) {
                 onProxyHandoff?.invoke(
                     handoffStart.elapsedNow().inWholeMicroseconds / 1000.0,
@@ -132,9 +145,10 @@ class ConnectToGameUseCase(
         starter: GameStarter,
         targetPort: Int,
         ephemeralPort: Int?,
+        onProxy: (WarlockProxy?) -> Unit,
         onRetry: (Int) -> Unit,
     ): GameConnectResult =
-        withContext(ioDispatcher) {
+        withContext(networkDispatcher) {
             val target: SimuGameCredentials
             val proxy: WarlockProxy?
             if (proxySettings.enabled) {
@@ -164,7 +178,7 @@ class ConnectToGameUseCase(
                 proxy =
                     proxyCommand?.let {
                         logger.d { "Launching proxy command: ${it.joinToString(" ")}" }
-                        warlockProxyFactory.create(it)
+                        withContext(ioDispatcher) { warlockProxyFactory.create(it).also(onProxy) }
                     }
             } else {
                 target = credentials
@@ -175,8 +189,9 @@ class ConnectToGameUseCase(
             var result: GameConnectResult? = null
             var retryAttempt = 0
             try {
+                onProxy(null)
                 while (result == null) {
-                    val socket = NetworkSocket(ioDispatcher, selectorManager)
+                    val socket = NetworkSocket(networkDispatcher, selectorManager)
                     val attempt =
                         dialAndStart(
                             windowRegistryFactory = windowRegistryFactory,

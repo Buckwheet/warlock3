@@ -2,6 +2,8 @@ package warlockfe.warlock3.core.client
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asFlow
+import kotlinx.coroutines.flow.flowOn
+import warlockfe.warlock3.core.util.SharedDispatchers
 
 class JavaProxy(
     argv: List<String>,
@@ -18,12 +20,14 @@ class JavaProxy(
                 .bufferedReader()
                 .lineSequence()
                 .asFlow()
+                .flowOn(SharedDispatchers.blockingIo)
     override val stdErr: Flow<String>
         get() =
             process.errorStream
                 .bufferedReader()
                 .lineSequence()
                 .asFlow()
+                .flowOn(SharedDispatchers.blockingIo)
 
     override fun close() {
         process.destroy()

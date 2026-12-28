@@ -19,6 +19,7 @@ import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.InternalAPI
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.io.Buffer
@@ -31,6 +32,7 @@ import kotlinx.io.readString
 import kotlinx.io.writeString
 import warlockfe.warlock3.core.client.MudScriptOffer
 import warlockfe.warlock3.core.prefs.config.CharacterConfigStore
+import warlockfe.warlock3.core.util.SharedDispatchers
 
 /** What came of a MUD's offer of a script: the Lua to run, a reason not to, or what went wrong. */
 sealed interface MudScriptLoad {
@@ -371,9 +373,10 @@ class MudScriptStore(
  */
 fun newMudScriptHttpClient(
     allowLoopback: Boolean = false,
+    dispatcher: CoroutineDispatcher = SharedDispatchers.network,
     resolveHost: suspend (String) -> List<String> = ::resolveHostAddresses,
 ): HttpClient =
-    HttpClient(ValidatingAddressEngine(allowLoopback, resolveHost)) {
+    HttpClient(ValidatingAddressEngine(allowLoopback, resolveHost, dispatcher)) {
         followRedirects = false
         install(HttpTimeout) { requestTimeoutMillis = 15_000 }
     }
@@ -388,6 +391,7 @@ fun newMudScriptHttpClient(
 private class ValidatingAddressEngine(
     private val allowLoopback: Boolean,
     private val resolveHost: suspend (String) -> List<String>,
+    private val engineDispatcher: CoroutineDispatcher,
 ) : HttpClientEngineBase("mud-script") {
     override val config: HttpClientEngineConfig = HttpClientEngineConfig()
     override val supportedCapabilities = setOf(HttpTimeoutCapability)
@@ -413,6 +417,7 @@ private class ValidatingAddressEngine(
         enginesLock.withLock {
             engines.getOrPut(address) {
                 CIO.create {
+                    this.dispatcher = engineDispatcher
                     dnsResolver = { _ -> listOf(address) }
                 }
             }
