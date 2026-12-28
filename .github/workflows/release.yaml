@@ -108,6 +108,24 @@ jobs:
           if [ ! -e /home/runner/_work ]; then
             mkdir -p /home/runner && ln -s /__w /home/runner/_work
           fi
+          # The job container runs as root but ubuntu:22.04 ships no sudo; Nucleus scripts
+          # call it unconditionally. Shim it to plain exec instead of apt-installing sudo.
+          if ! command -v sudo >/dev/null 2>&1; then
+            printf '#!/bin/sh\nexec "$@"\n' > /usr/local/bin/sudo && chmod +x /usr/local/bin/sudo
+          fi
+
+      # Bare ubuntu:22.04 lacks what GitHub-hosted runners preinstall: GraalVM native-image
+      # links with gcc/g++/zlib, and the --version smoke check loads the GTK/Skiko binary's
+      # GL libraries at startup. Same apt timeouts as Nucleus's apt-install.sh (stalled
+      # azure mirrors once burned a 60-minute job).
+      - name: Install native build and GL runtime packages
+        if: ${{ matrix.container != null }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${opts[@]}" update
+          sudo apt-get "${opts[@]}" install -y build-essential zlib1g-dev libgl1 libegl1 libfuse2
 
       # JDK 25 to run Gradle, Linux packaging tools + Xvfb, Gradle, and the native toolchains
       # native-image links with (Xcode, MSVC). The Nucleus plugin downloads the GraalVM that builds
