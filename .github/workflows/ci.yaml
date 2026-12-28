@@ -16,6 +16,8 @@ permissions:
 
 env:
   GRADLE_OPTS: "-Dorg.gradle.daemon=false"
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
 
 jobs:
   build:
