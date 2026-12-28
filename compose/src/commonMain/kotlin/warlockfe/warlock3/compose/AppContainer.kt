@@ -180,6 +180,7 @@ class AppContainer private constructor(
 
     // One selector for every SGE and telnet connection; the job lets close() await its actor.
     private val selectorJob = SupervisorJob()
+    @Suppress("MissingUseCall") // Owned by AppContainer and closed in close().
     private val lazySelectorManager = lazy { SelectorManager(selectorJob + networkDispatcher) }
 
     val selectorManager: SelectorManager get() = lazySelectorManager.value

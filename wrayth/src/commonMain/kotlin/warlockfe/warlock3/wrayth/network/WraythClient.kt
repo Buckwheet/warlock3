@@ -334,7 +334,15 @@ class WraythClient(
     private val logTasks = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     private val logWorker by lazy {
         CoroutineScope(ioDispatcher).launch {
-            for (task in logTasks) runCatching { task() }.onFailure { logger.e(it) { "File logging failed" } }
+            for (task in logTasks) {
+                try {
+                    task()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    logger.e(t) { "File logging failed" }
+                }
+            }
         }
     }
     private var logClosed = false
