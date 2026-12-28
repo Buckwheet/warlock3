@@ -3,6 +3,7 @@ import dev.nucleusframework.desktop.application.dsl.ReleaseChannel
 import dev.nucleusframework.desktop.application.dsl.ReleaseType
 import dev.nucleusframework.desktop.application.dsl.TargetFormat
 import org.jetbrains.compose.reload.gradle.AbstractComposeHotRun
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
 plugins {
     alias(libs.plugins.kotlin.jvm)
@@ -54,20 +55,35 @@ dependencies {
 }
 
 // Compose compiler reports feed verifyComposeSkippability (#259) for GroupHudWindow.
-composeCompiler {
-    reportsDestination.set(layout.buildDirectory.dir("compose_compiler/reports"))
-    metricsDestination.set(layout.buildDirectory.dir("compose_compiler/metrics"))
-}
+//
+// Reports are enabled only in a verification build. The compiler names them after the Kotlin
+// module, and the default module name contains a colon (`warlockfe_warlock3:desktopApp`), which
+// Windows cannot create as a regular file; normal compiles (including release packaging) leave
+// reports off. The verification build also uses Windows-safe module names and disables
+// incremental compilation, because an incremental compile writes a report covering only the
+// recompiled sources and would drop hot composables after an unrelated edit.
+val verifyingComposeSkippability =
+    gradle.startParameter.taskNames.any { requested ->
+        val task = requested.substringAfterLast(':')
+        task == "check" || task == "build" || task == "verifyComposeSkippability"
+    }
 
 val desktopComposablesReport =
-    layout.buildDirectory.file("compose_compiler/reports/warlockfe_warlock3:desktopApp-composables.txt")
+    layout.buildDirectory.file("compose_compiler/reports/warlock3_desktopApp_compileKotlin-composables.txt")
 
-tasks.named("compileKotlin") {
-    // Compose compiler reports are written by the compiler but not declared outputs, so a cached
-    // or up-to-date compile can leave them missing. Re-run whenever the report is absent.
-    val reportFile = desktopComposablesReport.get().asFile
-    outputs.upToDateWhen { reportFile.isFile }
-    outputs.cacheIf { false }
+if (verifyingComposeSkippability) {
+    composeCompiler {
+        reportsDestination.set(layout.buildDirectory.dir("compose_compiler/reports"))
+        metricsDestination.set(layout.buildDirectory.dir("compose_compiler/metrics"))
+    }
+    tasks.withType<KotlinCompile>().configureEach {
+        compilerOptions.moduleName.set("warlock3_desktopApp_$name")
+    }
+    tasks.named<KotlinCompile>("compileKotlin") {
+        incremental = false
+        outputs.file(desktopComposablesReport)
+        outputs.cacheIf { false }
+    }
 }
 
 val verifyComposeSkippability =

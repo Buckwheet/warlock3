@@ -3,6 +3,7 @@
 import com.android.build.api.withAndroid
 import org.gradle.api.tasks.testing.Test
 import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
@@ -267,20 +268,35 @@ val packageDefaultSkin =
 
 // Compose compiler reports feed verifyComposeSkippability (#259): the compiler records whether
 // each composable was proven skippable, and the check fails when a hot composable loses that.
-composeCompiler {
-    reportsDestination.set(layout.buildDirectory.dir("compose_compiler/reports"))
-    metricsDestination.set(layout.buildDirectory.dir("compose_compiler/metrics"))
-}
+//
+// Reports are enabled only in a verification build. The compiler names them after the Kotlin
+// module, and the default KMP module name contains a colon (`warlockfe_warlock3:compose`), which
+// Windows cannot create as a regular file; normal compiles (including release packaging) leave
+// reports off. The verification build also uses Windows-safe module names and disables
+// incremental compilation, because an incremental compile writes a report covering only the
+// recompiled sources and would drop hot composables after an unrelated edit.
+val verifyingComposeSkippability =
+    gradle.startParameter.taskNames.any { requested ->
+        val task = requested.substringAfterLast(':')
+        task == "check" || task == "build" || task == "verifyComposeSkippability"
+    }
 
 val composeComposablesReport =
-    layout.buildDirectory.file("compose_compiler/reports/warlockfe_warlock3:compose-composables.txt")
+    layout.buildDirectory.file("compose_compiler/reports/warlock3_compose_compileKotlinJvm-composables.txt")
 
-tasks.named("compileKotlinJvm") {
-    // Compose compiler reports are written by the compiler but not declared outputs, so a cached
-    // or up-to-date compile can leave them missing. Re-run whenever the report is absent.
-    val reportFile = composeComposablesReport.get().asFile
-    outputs.upToDateWhen { reportFile.isFile }
-    outputs.cacheIf { false }
+if (verifyingComposeSkippability) {
+    composeCompiler {
+        reportsDestination.set(layout.buildDirectory.dir("compose_compiler/reports"))
+        metricsDestination.set(layout.buildDirectory.dir("compose_compiler/metrics"))
+    }
+    tasks.withType<KotlinCompile>().configureEach {
+        compilerOptions.moduleName.set("warlock3_compose_$name")
+    }
+    tasks.named<KotlinCompile>("compileKotlinJvm") {
+        incremental = false
+        outputs.file(composeComposablesReport)
+        outputs.cacheIf { false }
+    }
 }
 
 val verifyComposeSkippability =
