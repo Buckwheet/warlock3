@@ -1,3 +1,5 @@
+@file:Suppress("ktlint:standard:function-signature")
+
 package warlockfe.warlock3.app
 
 import androidx.compose.foundation.ComposeFoundationFlags
@@ -226,18 +228,12 @@ private class WarlockCommand(
      * then a window for each game the command line or the last session asks for.
      */
     override fun run() {
-        val crashReporting = startCrashReporting()
-        val crashGuard = DesktopCrashGuard().apply { reportCrash = crashReporting::reportCrash }
-        runWithDesktopCleanups(onUncaught = crashGuard::handle) { cleanups, cleanExit ->
-            runApplication(crashReporting, crashGuard, cleanups, cleanExit)
-        }
+        runWithDesktopCleanups(onUncaught = crashGuard::handle) { cleanups, cleanExit -> runApplication(cleanups, cleanExit) }
         exitProcess(0)
     }
 
     @OptIn(FlowPreview::class, ExperimentalFoundationApi::class)
     private fun runApplication(
-        crashReporting: CrashReporting,
-        crashGuard: DesktopCrashGuard,
         cleanups: MutableList<() -> Unit>,
         cleanExit: () -> Boolean,
     ) {
@@ -248,6 +244,8 @@ private class WarlockCommand(
         validateLoginOptions()
 
         val logger = configureLogging()
+        val crashReporting = startCrashReporting()
+        crashGuard.reportCrash = crashReporting::reportCrash
 
         FileKit.init("warlock")
 
@@ -302,8 +300,6 @@ private class WarlockCommand(
         // Filled once the window list exists; telemetry teardown runs on the way out and may see no composition.
         var sessionCounts: () -> Pair<Int, Int> = { 0 to 0 }
         crashGuard.endSession = registerTelemetryCleanups(telemetry, performanceMonitor, { sessionCounts() }, cleanups, cleanExit)
-        crashGuard.start()
-        cleanups += crashGuard::stop
 
         // Bound the process-wide Coil cache before the first image is loaded.
         configureWarlockImageLoader()
@@ -711,6 +707,8 @@ private class WarlockCommand(
             appAuthor = "WarlockFE"
         }
 
+    private val crashGuard = DesktopCrashGuard().apply { start() }
+
     /**
      * Before anything else that could fail, so a crash during startup still gets reported -- but only
      * if the user has already said they want that. On a first launch nothing is sent until they have
@@ -726,6 +724,7 @@ private class WarlockCommand(
                     platform = "desktop",
                     version = appVersion,
                     isRelease = !isDev,
+                    installHandler = false,
                 ),
         ).also { it.startIfConsented() }
 
@@ -831,18 +830,14 @@ internal fun shouldExitApplicationOnLastWindowClose(
     pendingSyncWarnings: List<String>,
 ): Boolean = scripted || pendingSyncWarnings.isEmpty()
 
-internal fun runWithDesktopCleanups(
-    onUncaught: (Throwable) -> Unit = {},
-    run: (cleanups: MutableList<() -> Unit>, cleanExit: () -> Boolean) -> Unit,
-) {
+internal fun runWithDesktopCleanups(onUncaught: (Throwable) -> Unit = {}, run: (MutableList<() -> Unit>, () -> Boolean) -> Unit) {
     val cleanExit = AtomicBoolean(false)
     val cleanups = mutableListOf<() -> Unit>()
     try {
         run(cleanups, cleanExit::get)
         cleanExit.set(true)
     } catch (t: Throwable) {
-        runCatching { onUncaught(t) }
-        throw t
+        runCatching { onUncaught(t) }.also { throw t }
     } finally {
         cleanups.forEach { runCatching { it() } }
     }
@@ -856,20 +851,24 @@ internal fun registerTelemetryCleanups(
     cleanExit: () -> Boolean,
 ): (timeoutMs: Long) -> Unit {
     val ended = AtomicBoolean(false)
+    val done = java.util.concurrent.CountDownLatch(1)
 
-    fun end(
-        clean: Boolean,
-        timeoutMs: Long,
-        sampleHealth: Boolean,
-    ) {
-        if (!ended.compareAndSet(false, true)) return
-        if (sampleHealth) runCatching { sessionCounts().let { (w, t) -> runBlocking { monitor.recordSessionHealth(w, t) } } }
-        applyTelemetryPreferences(TelemetryPreferences(), telemetry.client, monitor)
-        telemetry.client.recordSessionEnd(cleanExit = clean)
-        telemetry.client.shutdown(timeoutMs)
+    fun end(clean: Boolean, budget: Long, sampleHealth: Boolean) {
+        if (!ended.compareAndSet(false, true)) {
+            runCatching { done.await(minOf(budget, CRASH_FLUSH_TIMEOUT_MS).coerceAtLeast(1L), java.util.concurrent.TimeUnit.MILLISECONDS) }
+            return
+        }
+        try {
+            if (sampleHealth) runCatching { sessionCounts().let { (w, t) -> runBlocking { monitor.recordSessionHealth(w, t) } } }
+            applyTelemetryPreferences(TelemetryPreferences(), telemetry.client, monitor)
+            telemetry.client.recordSessionEnd(cleanExit = clean)
+            telemetry.client.shutdown(budget)
+        } finally {
+            done.countDown()
+        }
     }
     cleanups += { end(cleanExit(), 5_000L, sampleHealth = true) }
-    return { timeoutMs -> end(clean = false, timeoutMs = timeoutMs, sampleHealth = false) }
+    return { end(clean = false, budget = it, sampleHealth = false) }
 }
 
 @Composable

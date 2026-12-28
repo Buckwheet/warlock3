@@ -1,3 +1,5 @@
+@file:Suppress("ktlint:standard:function-signature", "ktlint:standard:class-signature")
+
 package warlockfe.warlock3.compose.util
 
 import io.ktor.client.HttpClient
@@ -12,12 +14,11 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonPrimitive
 import warlockfe.warlock3.compose.crash.CrashReporter
+import warlockfe.warlock3.compose.crash.SynchronousCrashReporter
 import java.io.ByteArrayOutputStream
 import java.io.FileNotFoundException
 import java.net.InetAddress
-import java.util.Collections
 import java.util.UUID
-import java.util.WeakHashMap
 import java.util.zip.GZIPOutputStream
 import kotlin.concurrent.thread
 
@@ -44,20 +45,20 @@ class SentryCrashReporter(
     private val platform: String,
     private val version: String,
     private val isRelease: Boolean,
+    private val installHandler: Boolean = true,
     private val transport: (url: String, gzippedBody: ByteArray) -> Boolean = { url, body -> postToPostHog(url, body) },
-) : CrashReporter {
+) : CrashReporter, SynchronousCrashReporter {
     private var previous: Thread.UncaughtExceptionHandler? = null
 
     @Volatile private var installed: Thread.UncaughtExceptionHandler? = null
 
     @Volatile private var reportCallback: ((eventId: String, json: String) -> Unit)? = null
 
-    private val reported = Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<Throwable, Boolean>()))
-
     @Synchronized
     override fun start(onReport: (eventId: String, json: String) -> Unit) {
         if (!isRelease || installed != null) return
         reportCallback = onReport
+        if (!installHandler) return
         val chain = Thread.getDefaultUncaughtExceptionHandler()
         lateinit var handler: Thread.UncaughtExceptionHandler
         handler =
@@ -77,45 +78,28 @@ class SentryCrashReporter(
         installed = null
         if (Thread.getDefaultUncaughtExceptionHandler() === handler) Thread.setDefaultUncaughtExceptionHandler(previous)
         previous = null
-        reportCallback = null
     }
 
-    override fun report(error: Throwable) = report(error, CRASH_UPLOAD_TIMEOUT_MS)
-
-    override fun report(
-        error: Throwable,
-        timeoutMs: Long,
-    ) {
-        if (!isRelease) return
-        val callback = reportCallback ?: return
-        report(error, timeoutMs, callback)
+    override fun report(error: Throwable, timeoutMs: Long) {
+        reportCallback?.let { report(error, timeoutMs, it) }
     }
 
-    internal fun report(
-        error: Throwable,
-        timeoutMs: Long = CRASH_UPLOAD_TIMEOUT_MS,
-        onReport: (String, String) -> Unit,
-    ) {
-        if (!reported.add(error)) return
+    internal fun report(error: Throwable, timeoutMs: Long = CRASH_UPLOAD_TIMEOUT_MS, onReport: (String, String) -> Unit) {
         val json = buildPayload(error)
         runCatching { onReport(UUID.randomUUID().toString(), json) }.getOrNull()
         if (timeoutMs > 0L) runCatching { upload(json, timeoutMs) }.getOrNull()
     }
 
-    private fun upload(
-        json: String,
-        timeoutMs: Long,
-    ) {
+    private fun upload(json: String, timeoutMs: Long) {
         val body = ByteArrayOutputStream().also { o -> GZIPOutputStream(o).use { it.write(json.toByteArray()) } }.toByteArray()
-        val budgetMs = timeoutMs.coerceAtLeast(1L)
-        val deadlineNs = System.nanoTime() + budgetMs * 1_000_000L
+        val deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L
         val upload = deadlineNs to Job()
         val worker =
             thread(isDaemon = true) {
                 uploadOnThread.set(upload)
                 runCatching { transport(POSTHOG_CRASH_ENDPOINT, body) }.getOrNull()
             }
-        val interrupted = runCatching { worker.join(budgetMs - minOf(500L, budgetMs / 2)) }.isFailure
+        val interrupted = runCatching { worker.join(timeoutMs - minOf(500L, timeoutMs / 2)) }.isFailure
         if (worker.isAlive) {
             upload.second.cancel()
             worker.interrupt()
