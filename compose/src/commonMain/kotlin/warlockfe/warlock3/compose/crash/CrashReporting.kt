@@ -41,6 +41,11 @@ interface CrashReporter {
     fun stop()
 }
 
+interface SynchronousCrashReporter {
+    @Suppress("ktlint:standard:function-signature")
+    fun report(error: Throwable, timeoutMs: Long)
+}
+
 /** A crash report the app handed to the SDK for sending, as kept on disk for the user to look at. */
 data class CrashReport(
     val id: String,
@@ -100,6 +105,11 @@ class CrashReporting(
     /** Start the reporter if, and only if, the user has already agreed to it. */
     fun startIfConsented() {
         if (_consent.value == true) start()
+    }
+
+    @Suppress("ktlint:standard:function-signature")
+    fun reportCrash(error: Throwable, timeoutMs: Long) {
+        if (_consent.value == true) runCatching { (reporter as? SynchronousCrashReporter)?.report(error, timeoutMs) }
     }
 
     /** Records the choice and starts or stops the reporter to match. Returns immediately. */

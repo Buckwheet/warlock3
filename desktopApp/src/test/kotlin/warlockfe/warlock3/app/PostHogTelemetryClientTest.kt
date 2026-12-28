@@ -19,6 +19,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.io.files.SystemFileSystem
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -27,10 +28,12 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import warlockfe.warlock3.app.updater.reportUpdaterCheckOutcome
+import warlockfe.warlock3.compose.crash.CrashReporting
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.ui.window.StreamDiagnostics
 import warlockfe.warlock3.compose.ui.window.WindowFrameTelemetry
 import warlockfe.warlock3.compose.ui.window.WindowFrameTiming
+import warlockfe.warlock3.compose.util.SentryCrashReporter
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.InputStream
@@ -49,6 +52,7 @@ import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class PostHogTelemetryClientTest {
@@ -1687,7 +1691,7 @@ class PostHogTelemetryClientTest {
                     runCatching {
                         runWithDesktopCleanups { cleanups, exit ->
                             val monitor = PerformanceMonitor(initialEnabled = false)
-                            registerTelemetryCleanups(TelemetryServices(prefs, batches, c), monitor, { 0 to 0 }, cleanups, exit)
+                            registerTelemetryCleanups(TelemetryServices(prefs, batches, c), monitor, { 0 to 0 }, cleanups, cleanExit = exit)
                             if (throwDuringStartup) throw IllegalStateException("startup failed")
                         }
                     }
@@ -1697,6 +1701,159 @@ class PostHogTelemetryClientTest {
             }
             assertEquals(JsonPrimitive(false), cleanExit(true))
             assertEquals(JsonPrimitive(true), cleanExit(false))
+
+            for (optedIn in listOf(true, false)) {
+                val sub = File(dir, "crash-$optedIn").apply { mkdirs() }
+                val (crashes, ends, err) = Triple(AtomicReference(0), AtomicReference(0), IllegalStateException("main boom"))
+                var firstCleanup: Boolean? = null
+                var caught: Throwable? = null
+                val onCrash = { crashes.getAndUpdate { it + 1 }.let { true } }
+                val onTel = { _: String -> ends.getAndUpdate { it + 1 }.let { true } }
+                withCrashEnv(sub, optedIn, onCrash = onCrash, onTel = onTel) { g, _, _, cs ->
+                    thread {
+                        runCatching {
+                            runWithDesktopCleanups(onUncaught = g::handle) { runCs, _ ->
+                                runCs += { firstCleanup = ends.get() > 0 }
+                                runCs += cs
+                                throw err
+                            }
+                        }.onFailure { caught = it }.getOrThrow()
+                    }.join(5_000)
+                }
+                assertSame(err, caught)
+                assertEquals(if (optedIn) (1 to 1) to true else (0 to 0) to false, (crashes.get() to ends.get()) to firstCleanup)
+            }
+        }
+
+    private fun gunzip(bytes: ByteArray) = String(GZIPInputStream(bytes.inputStream()).readAllBytes())
+
+    private fun withCrashEnv(
+        dir: File,
+        optedIn: Boolean = true,
+        batchDir: File = dir,
+        monitor: PerformanceMonitor? = null,
+        exec: java.util.concurrent.ExecutorService? = null,
+        onSave: (() -> Unit)? = null,
+        onCrash: () -> Boolean = { true },
+        onTel: (String) -> Boolean = { true },
+        block: (DesktopCrashGuard, CrashReporting, TelemetryBatchRingBuffer, MutableList<() -> Unit>) -> Unit,
+    ) {
+        val p = TelemetryPreferencesStore(dir)
+        if (optedIn) p.update { it.copy(systemProfile = true, performanceMetrics = monitor != null) }
+        val b = TelemetryBatchRingBuffer(batchDir)
+        val c = client(batchDir, p.preferences.value, { _, body -> onTel(gunzip(body)) }, buffer = b)
+        val mon = monitor ?: PerformanceMonitor()
+        if (monitor != null) applyTelemetryPreferences(p.preferences.value, c, mon)
+        val s = SentryCrashReporter("d", "1", true, installHandler = false) { _, _ -> onCrash() }
+        val r = CrashReporting(dir.path, dir.path, SystemFileSystem, s, exec?.asCoroutineDispatcher() ?: Dispatchers.Unconfined)
+        r.setConsent(optedIn)
+        if (onSave != null) s.start { _, _ -> onSave() }
+        val cs = mutableListOf<() -> Unit>()
+        val g = DesktopCrashGuard(reportCrash = if (onSave != null) s::report else r::reportCrash)
+        g.endSession = registerTelemetryCleanups(TelemetryServices(p, b, c), mon, { 0 to 0 }, cs, g) { true }
+        g.start()
+        try {
+            block(g, r, b, cs)
+        } finally {
+            g.stop()
+        }
+    }
+
+    @Test
+    fun `background crash during consent change cannot upload`() =
+        withDir { dir ->
+            val (gate, w, n) = Triple(CountDownLatch(1), Executors.newSingleThreadExecutor(), AtomicReference(0))
+            withCrashEnv(dir, exec = w, onCrash = { n.getAndUpdate { it + 1 }.let { true } }) { g, r, _, _ ->
+                w.submit {}.get(5, TimeUnit.SECONDS)
+                w.submit { gate.await() }
+                try {
+                    r.setConsent(false)
+                    thread { throw IllegalStateException("background boom") }.join(5_000)
+                    assertTrue(n.get() == 0 && Thread.getDefaultUncaughtExceptionHandler() === g)
+                    r.setConsent(true).also { gate.countDown() }.also { w.submit {}.get(5, TimeUnit.SECONDS) }
+                    thread { throw IllegalStateException("after opt in") }.join(5_000)
+                    assertEquals(1, n.get())
+                } finally {
+                    w.shutdownNow().also { gate.countDown() }
+                }
+            }
+        }
+
+    @Test
+    fun `main cleanup waits for background crash including during health sample`() =
+        withDir { dir ->
+            val (entered, gate, uploaded) = Triple(CountDownLatch(1), CountDownLatch(1), AtomicReference<String?>(null))
+            val onCrash = { entered.countDown().also { gate.await(5, TimeUnit.SECONDS) }.let { true } }
+            withCrashEnv(File(dir, "a").apply { mkdirs() }, onCrash = onCrash, onTel = { uploaded.set(it).let { true } }) { _, _, _, cs ->
+                try {
+                    val crashed = thread { throw IllegalStateException("background boom") }
+                    assertTrue(entered.await(5, TimeUnit.SECONDS))
+                    val exit = thread { cs.single()() }
+                    assertTrue(exit.apply { join(200) }.isAlive && uploaded.get() == null)
+                    gate.countDown()
+                    listOf(exit, crashed).forEach { it.join(5_000) }
+                    assertTrue(checkNotNull(uploaded.get()).contains("\"clean_exit\":false"))
+                } finally {
+                    gate.countDown()
+                }
+            }
+            val (sampled, sampleGate, healthUp) = Triple(CountDownLatch(1), CountDownLatch(1), AtomicReference<String?>(null))
+            val monitor =
+                PerformanceMonitor(postGcLiveReader = { sampled.countDown().also { sampleGate.await(5, TimeUnit.SECONDS) }.let { null } })
+            withCrashEnv(File(dir, "b").apply { mkdirs() }, monitor = monitor, onTel = { healthUp.set(it).let { true } }) { _, _, _, cs ->
+                try {
+                    val exit = thread { cs.single()() }
+                    assertTrue(sampled.await(5, TimeUnit.SECONDS))
+                    thread { throw IllegalStateException("background boom") }.join(5_000)
+                    sampleGate.countDown()
+                    exit.join(5_000)
+                    val end = payload(checkNotNull(healthUp.get())).events().single { it.pr("event").content == "app_session_end" }
+                    assertEquals(JsonPrimitive(false), end.getValue("properties").jsonObject["clean_exit"])
+                } finally {
+                    sampleGate.countDown()
+                }
+            }
+        }
+
+    @Test
+    fun `crash handler bounds stalled telemetry and crash report saves`() =
+        withDir { dir ->
+            fun assertBounded(
+                started: CountDownLatch,
+                release: CountDownLatch,
+                block: () -> Unit,
+            ) {
+                try {
+                    val t0 = System.nanoTime()
+                    block()
+                    val ms = (System.nanoTime() - t0) / 1_000_000L
+                    assertTrue(started.await(5, TimeUnit.SECONDS) && ms < CRASH_FLUSH_TIMEOUT_MS + 1_500L && release.count == 1L)
+                } finally {
+                    release.countDown()
+                }
+            }
+            val (tStarted, tRelease) = CountDownLatch(1) to CountDownLatch(1)
+            val pausedDir =
+                object : File(dir.path) {
+                    override fun listFiles() =
+                        super.listFiles().also {
+                            tStarted.countDown()
+                            tRelease.await(15, TimeUnit.SECONDS)
+                        }
+                }
+            withCrashEnv(File(dir, "t").apply { mkdirs() }, batchDir = pausedDir) { g, _, _, _ ->
+                assertBounded(tStarted, tRelease) { g.handle(IllegalStateException("boom")) }
+            }
+            val (cStarted, cRelease) = CountDownLatch(1) to CountDownLatch(1)
+            val cBuf = File(dir, "cb").apply { mkdirs() }
+            withCrashEnv(File(dir, "c").apply { mkdirs() }, batchDir = cBuf, onSave = {
+                cStarted.countDown()
+                cRelease.await(15, TimeUnit.SECONDS)
+            }, onTel = { false }) { g, _, b, _ ->
+                assertBounded(cStarted, cRelease) { g.handle(IllegalStateException("boom")) }
+                val saved = b.list().single().let(b::read)
+                assertTrue(saved.contains("app_session_end") && saved.contains("\"clean_exit\":false"))
+            }
         }
 }
 
