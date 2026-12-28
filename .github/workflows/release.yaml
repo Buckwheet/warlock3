@@ -13,8 +13,46 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  preflight:
+    name: Preflight (compile + release guards)
+    runs-on: [self-hosted, Linux, X64, warlock3]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Verify no lich-microvm files in release
+        shell: bash
+        run: |
+          if git ls-files | grep -qi 'lichvm'; then
+            echo "::error::lich-microvm files found in release branch!"
+            git ls-files | grep -i 'lichvm'
+            exit 1
+          fi
+
+      - name: Check Linux runner tools
+        shell: bash
+        run: |
+          node -v
+          bash --version | head -n 1
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+
+      - name: Compile check before native builds
+        shell: bash
+        run: ./gradlew :wrayth:compileKotlinJvm :compose:compileKotlinJvm :desktopApp:compileKotlin -PiosSkip=true
+
   build:
     name: Build (${{ matrix.os }} / ${{ matrix.arch }})
+    needs: preflight
     runs-on: ${{ matrix.runs_on }}
     container: ${{ matrix.container }}
     timeout-minutes: 120
