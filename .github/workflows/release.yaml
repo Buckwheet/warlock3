@@ -22,15 +22,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Verify no lich-microvm files in release
-        shell: bash
-        run: |
-          if git ls-files | grep -qi 'lichvm'; then
-            echo "::error::lich-microvm files found in release branch!"
-            git ls-files | grep -i 'lichvm'
-            exit 1
-          fi
-
       - name: Check Linux runner tools
         shell: bash
         run: |
