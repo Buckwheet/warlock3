@@ -327,7 +327,9 @@ class OutOfFrameReproTest {
                             defaultFontSize = 14.sp,
                             surface = { modifier, content -> Box(modifier) { content() } },
                             header = { _, _ -> },
-                            listContainer = { _, _, content -> content() },
+                            listContainer = { _, heightModel, content ->
+                                DesktopStreamListContainer(heightModel, content = content)
+                            },
                             actionContextMenu = { _, _, _ -> },
                             panelContent = { _, _, _, _, _ -> },
                         )
