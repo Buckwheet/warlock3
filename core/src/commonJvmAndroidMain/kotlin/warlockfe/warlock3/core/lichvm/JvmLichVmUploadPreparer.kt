@@ -1,12 +1,12 @@
 package warlockfe.warlock3.core.lichvm
 
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
+import warlockfe.warlock3.core.util.SharedDispatchers
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -29,7 +29,7 @@ import java.util.zip.GZIPOutputStream
  * directory, glob and exact-path rules as well as `!` negations.
  */
 class JvmLichVmUploadPreparer(
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val ioDispatcher: CoroutineDispatcher = SharedDispatchers.blockingIo,
 ) : LichVmUploadPreparer {
     override suspend fun prepare(settings: LichVmUploadSettings): LichVmUploads =
         withContext(ioDispatcher) {

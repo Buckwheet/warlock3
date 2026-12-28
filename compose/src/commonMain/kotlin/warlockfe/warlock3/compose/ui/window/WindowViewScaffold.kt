@@ -356,12 +356,17 @@ private fun WindowViewContent(
             state = state,
             modifier = Modifier.pinSelectionRows(rowPins),
         ) {
+            // The lazy list is kept out of BoxWithConstraints (a SubcomposeLayout): the scrollbar
+            // container reads heightModel's layout-derived state in composition, and heightModel
+            // is written from row layout, so recomposing it invalidates a subcomposition while the
+            // lazy list is being measured. Only the background image needs the constraints.
             BoxWithConstraints(
                 Modifier
                     .fillMaxSize()
                     .clipToBounds()
                     .background(backgroundColor),
             ) {
+                println("BOX_WITH_CONSTRAINTS_CONTENT")
                 backgroundImage?.takeIf { it.image.isNotBlank() }?.let { image ->
                     WindowBackgroundImage(
                         backgroundImage = image,

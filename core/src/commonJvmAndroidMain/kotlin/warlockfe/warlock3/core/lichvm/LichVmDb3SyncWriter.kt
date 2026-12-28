@@ -1,10 +1,10 @@
 package warlockfe.warlock3.core.lichvm
 
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import warlockfe.warlock3.core.util.SharedDispatchers
 import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
@@ -27,7 +27,7 @@ class LichVmDb3SyncWriter internal constructor(
     private val ioDispatcher: CoroutineDispatcher,
     private val moveAtomic: (source: Path, destination: Path) -> Unit,
 ) : LichVmDb3SyncHandler {
-    constructor(ioDispatcher: CoroutineDispatcher = Dispatchers.IO) : this(ioDispatcher, ::moveAtomicFile)
+    constructor(ioDispatcher: CoroutineDispatcher = SharedDispatchers.blockingIo) : this(ioDispatcher, ::moveAtomicFile)
 
     override suspend fun sync(
         settings: LichVmDb3SyncSettings,

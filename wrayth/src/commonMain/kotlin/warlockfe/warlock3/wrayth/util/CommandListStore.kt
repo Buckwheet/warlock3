@@ -1,13 +1,16 @@
 package warlockfe.warlock3.wrayth.util
 
 import co.touchlab.kermit.Logger
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.io.buffered
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import kotlinx.io.readLine
 import kotlinx.io.writeString
+import warlockfe.warlock3.core.util.SharedDispatchers
 import warlockfe.warlock3.core.util.bestEffort
 
 /**
@@ -25,6 +28,7 @@ import warlockfe.warlock3.core.util.bestEffort
  */
 class CommandListStore(
     private val baseDir: String,
+    private val ioDispatcher: CoroutineDispatcher = SharedDispatchers.blockingIo,
 ) {
     private val logger = Logger.withTag("CommandListStore")
     private val cache = mutableMapOf<String, CachedList>()
@@ -43,7 +47,7 @@ class CommandListStore(
      */
     suspend fun load(listName: String): CachedList? =
         mutex.withLock {
-            cache[listName] ?: readFromDisk(listName)?.also {
+            cache[listName] ?: withContext(ioDispatcher) { readFromDisk(listName) }?.also {
                 afterReadingFromDiskForTest?.invoke()
                 cache[listName] = it
             }
@@ -86,6 +90,12 @@ class CommandListStore(
 
     /** Writes [commands] and the [serial] the server gave them, replacing whatever was there. */
     suspend fun save(
+        listName: String,
+        serial: String,
+        commands: Collection<CmdDefinition>,
+    ) = withContext(ioDispatcher) { saveOnIo(listName, serial, commands) }
+
+    private suspend fun saveOnIo(
         listName: String,
         serial: String,
         commands: Collection<CmdDefinition>,
