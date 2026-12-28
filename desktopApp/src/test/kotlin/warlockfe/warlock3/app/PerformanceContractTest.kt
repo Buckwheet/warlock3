@@ -255,6 +255,7 @@ class PerformanceContractTest {
             val frameLatencies = mutableListOf<Double>()
             val rebuildSamples = mutableListOf<InteractionSample>()
             Thread.setDefaultUncaughtExceptionHandler { _, error -> uncaught += error }
+            var primaryFailure: Throwable? = null
             try {
                 try {
                     runBlocking {
@@ -310,8 +311,16 @@ class PerformanceContractTest {
                     assertTrue(rebuildSamples.isNotEmpty(), "no prefix_sum_rebuild samples recorded during the stress frames")
                     val maxRebuildMs = rebuildSamples.maxOf { it.durationMs }
                     assertTrue(maxRebuildMs < budgetMs, "slowest scroll-model rebuild took $maxRebuildMs ms (budget $budgetMs ms)")
+                } catch (t: Throwable) {
+                    primaryFailure = t
+                    throw t
                 } finally {
-                    runBlocking { scope.coroutineContext[Job]?.cancelAndJoin() }
+                    scope.cancel()
+                    val joined = runBlocking { withTimeoutOrNull(5_000) { scope.coroutineContext[Job]?.join() } }
+                    if (joined == null) {
+                        val leaked = AssertionError("stream work queue did not stop within 5s after cancellation")
+                        if (primaryFailure != null) primaryFailure.addSuppressed(leaked) else throw leaked
+                    }
                 }
                 assertTrue(uncaught.isEmpty(), "uncaught exceptions during stream/layout stress: $uncaught")
             } finally {
@@ -348,13 +357,7 @@ class PerformanceContractTest {
     private suspend fun appendStressLine(
         stream: ComposeTextStream,
         index: Int,
-    ) {
-        stream.appendLine(
-            StyledString(stressLineText(index)),
-            ignoreWhenBlank = false,
-            showWhenClosed = null,
-        )
-    }
+    ) = stream.appendLine(StyledString(stressLineText(index)), ignoreWhenBlank = false, showWhenClosed = null)
 
     @Test
     fun `posthog wire payload is anonymous and scrubs secret paths`() {
