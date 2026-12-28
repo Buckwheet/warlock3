@@ -29,7 +29,7 @@ internal fun openDesktopAppContainer(
     appDirs: AppDirs,
     crashReporting: CrashReporting,
     logger: Logger,
-    onProxyHandoff: ((durationMs: Double, retryCount: Int, success: Boolean) -> Unit)? = null,
+    onProxyHandoff: ((durationMs: Double, retryCount: Int, success: Boolean, gateWaitMs: Double) -> Unit)? = null,
     onDatabaseOpened: ((Double) -> Unit)? = null,
 ): AppContainer {
     val configDir = appDirs.getUserConfigDir()
