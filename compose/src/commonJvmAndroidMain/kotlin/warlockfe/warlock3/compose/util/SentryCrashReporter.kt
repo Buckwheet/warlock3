@@ -62,7 +62,7 @@ class SentryCrashReporter(
         lateinit var handler: Thread.UncaughtExceptionHandler
         handler =
             Thread.UncaughtExceptionHandler { t, e ->
-                if (installed === handler) runCatching { report(e, onReport) }.getOrNull()
+                if (installed === handler) runCatching { report(e, onReport = onReport) }.getOrNull()
                 chain?.uncaughtException(t, e) ?: e.printStackTrace()
             }
         previous = chain
@@ -80,32 +80,42 @@ class SentryCrashReporter(
         reportCallback = null
     }
 
-    override fun report(error: Throwable) {
+    override fun report(error: Throwable) = report(error, CRASH_UPLOAD_TIMEOUT_MS)
+
+    override fun report(
+        error: Throwable,
+        timeoutMs: Long,
+    ) {
         if (!isRelease) return
         val callback = reportCallback ?: return
-        report(error, callback)
+        report(error, timeoutMs, callback)
     }
 
     internal fun report(
         error: Throwable,
+        timeoutMs: Long = CRASH_UPLOAD_TIMEOUT_MS,
         onReport: (String, String) -> Unit,
     ) {
         if (!reported.add(error)) return
         val json = buildPayload(error)
         runCatching { onReport(UUID.randomUUID().toString(), json) }.getOrNull()
-        runCatching { upload(json) }.getOrNull()
+        if (timeoutMs > 0L) runCatching { upload(json, timeoutMs) }.getOrNull()
     }
 
-    private fun upload(json: String) {
+    private fun upload(
+        json: String,
+        timeoutMs: Long,
+    ) {
         val body = ByteArrayOutputStream().also { o -> GZIPOutputStream(o).use { it.write(json.toByteArray()) } }.toByteArray()
-        val deadlineNs = System.nanoTime() + CRASH_UPLOAD_TIMEOUT_MS * 1_000_000L
+        val budgetMs = timeoutMs.coerceAtLeast(1L)
+        val deadlineNs = System.nanoTime() + budgetMs * 1_000_000L
         val upload = deadlineNs to Job()
         val worker =
             thread(isDaemon = true) {
                 uploadOnThread.set(upload)
                 runCatching { transport(POSTHOG_CRASH_ENDPOINT, body) }.getOrNull()
             }
-        val interrupted = runCatching { worker.join(CRASH_UPLOAD_TIMEOUT_MS - 500L) }.isFailure
+        val interrupted = runCatching { worker.join(budgetMs - minOf(500L, budgetMs / 2)) }.isFailure
         if (worker.isAlive) {
             upload.second.cancel()
             worker.interrupt()

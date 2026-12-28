@@ -430,8 +430,12 @@ class PostHogTelemetryClient(
     }
 
     fun shutdown(timeoutMs: Long = 5_000L) {
-        runBlocking { withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) { flushOnce(force = true) } }
-        scope.coroutineContext[Job]?.let { runBlocking { it.cancelAndJoin() } }
+        val deadlineNs = System.nanoTime() + timeoutMs.coerceAtLeast(1L) * 1_000_000L
+        val leftMs = { ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L) }
+        runBlocking { withTimeoutOrNull(leftMs()) { flushOnce(force = true) } }
+        scope.coroutineContext[Job]?.let { job ->
+            runBlocking { withTimeoutOrNull(leftMs()) { job.cancelAndJoin() } }
+        }
         val remaining = synchronized(lock) { pending.toList().also { pending.clear() } }.let(::applyPreferences)
         if (remaining.isNotEmpty()) runCatching { saveLocal(remaining) }
     }

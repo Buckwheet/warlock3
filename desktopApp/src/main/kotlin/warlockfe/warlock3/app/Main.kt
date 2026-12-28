@@ -227,7 +227,7 @@ private class WarlockCommand(
      */
     override fun run() {
         val crashReporting = startCrashReporting()
-        val crashGuard = DesktopCrashGuard().apply { attachCrashReporting(crashReporting::reportCrash) }
+        val crashGuard = DesktopCrashGuard().apply { reportCrash = crashReporting::reportCrash }
         runWithDesktopCleanups(onUncaught = crashGuard::handle) { cleanups, cleanExit ->
             runApplication(crashReporting, crashGuard, cleanups, cleanExit)
         }
@@ -301,9 +301,7 @@ private class WarlockCommand(
             )
         // Filled once the window list exists; telemetry teardown runs on the way out and may see no composition.
         var sessionCounts: () -> Pair<Int, Int> = { 0 to 0 }
-        val endTelemetryOnCrash =
-            registerTelemetryCleanups(telemetry, performanceMonitor, { sessionCounts() }, cleanups, cleanExit)
-        crashGuard.attachTelemetry(endTelemetryOnCrash)
+        crashGuard.endSession = registerTelemetryCleanups(telemetry, performanceMonitor, { sessionCounts() }, cleanups, cleanExit)
         crashGuard.start()
         cleanups += crashGuard::stop
 
@@ -850,15 +848,13 @@ internal fun runWithDesktopCleanups(
     }
 }
 
-internal const val CRASH_FLUSH_TIMEOUT_MS = 2_500L
-
 internal fun registerTelemetryCleanups(
     telemetry: TelemetryServices,
     monitor: PerformanceMonitor,
     sessionCounts: () -> Pair<Int, Int>,
     cleanups: MutableList<() -> Unit>,
     cleanExit: () -> Boolean,
-): () -> Unit {
+): (timeoutMs: Long) -> Unit {
     val ended = AtomicBoolean(false)
 
     fun end(
@@ -867,15 +863,13 @@ internal fun registerTelemetryCleanups(
         sampleHealth: Boolean,
     ) {
         if (!ended.compareAndSet(false, true)) return
-        if (sampleHealth) {
-            runCatching { sessionCounts().let { (w, t) -> runBlocking { monitor.recordSessionHealth(w, t) } } }
-        }
+        if (sampleHealth) runCatching { sessionCounts().let { (w, t) -> runBlocking { monitor.recordSessionHealth(w, t) } } }
         applyTelemetryPreferences(TelemetryPreferences(), telemetry.client, monitor)
         telemetry.client.recordSessionEnd(cleanExit = clean)
         telemetry.client.shutdown(timeoutMs)
     }
     cleanups += { end(cleanExit(), 5_000L, sampleHealth = true) }
-    return { end(clean = false, timeoutMs = CRASH_FLUSH_TIMEOUT_MS, sampleHealth = false) }
+    return { timeoutMs -> end(clean = false, timeoutMs = timeoutMs, sampleHealth = false) }
 }
 
 @Composable

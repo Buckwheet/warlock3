@@ -19,6 +19,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.io.files.SystemFileSystem
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -27,6 +28,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import warlockfe.warlock3.app.updater.reportUpdaterCheckOutcome
+import warlockfe.warlock3.compose.crash.CrashReporter
+import warlockfe.warlock3.compose.crash.CrashReporting
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import warlockfe.warlock3.compose.ui.window.StreamDiagnostics
 import warlockfe.warlock3.compose.ui.window.WindowFrameTelemetry
@@ -1697,6 +1700,49 @@ class PostHogTelemetryClientTest {
             }
             assertEquals(JsonPrimitive(false), cleanExit(true))
             assertEquals(JsonPrimitive(true), cleanExit(false))
+
+            fun crashed(optedIn: Boolean): Triple<List<Throwable>, String?, String?> {
+                val sub = File(dir, "crash-$optedIn").apply { mkdirs() }
+                val prefs = TelemetryPreferencesStore(sub).apply { if (optedIn) update { it.copy(systemProfile = true) } }
+                val batches = TelemetryBatchRingBuffer(File(sub, "batches"))
+                val uploaded = AtomicReference<String?>(null)
+                val c =
+                    PostHogTelemetryClient(batches, { prefs.preferences.value }, "1.2.3", transport = { _, body ->
+                        uploaded.set(String(GZIPInputStream(ByteArrayInputStream(body)).readAllBytes()))
+                        true
+                    })
+                val reported = mutableListOf<Throwable>()
+                val reporter =
+                    object : CrashReporter {
+                        override fun start(onReport: (String, String) -> Unit) = Unit
+
+                        override fun stop() = Unit
+
+                        override fun report(error: Throwable) = Unit.also { reported += error }
+                    }
+                val crashReporting = CrashReporting(sub.path, sub.path, SystemFileSystem, reporter, Dispatchers.Unconfined)
+                crashReporting.setConsent(optedIn)
+                val guard = DesktopCrashGuard().apply { reportCrash = crashReporting::reportCrash }
+                var firstCleanup: String? = null
+                runCatching {
+                    runWithDesktopCleanups(onUncaught = guard::handle) { cleanups, exit ->
+                        cleanups += { firstCleanup = uploaded.get() }
+                        val monitor = PerformanceMonitor(initialEnabled = false)
+                        val end = registerTelemetryCleanups(TelemetryServices(prefs, batches, c), monitor, { 0 to 0 }, cleanups, exit)
+                        guard.endSession = end
+                        guard.start()
+                        cleanups += guard::stop
+                        throw IllegalStateException("startup failed")
+                    }
+                }.also { assertTrue(it.isFailure) }
+                return Triple(reported.toList(), firstCleanup, uploaded.get())
+            }
+            val crashed = crashed(optedIn = true)
+            assertEquals("startup failed", crashed.first.single().message)
+            val ended = payload(checkNotNull(crashed.second)).events().single { it.pr("event").content == "app_session_end" }
+            assertEquals(JsonPrimitive(false), ended.getValue("properties").jsonObject["clean_exit"])
+            val optedOut = crashed(optedIn = false)
+            assertTrue(optedOut.first.isEmpty() && optedOut.second == null && optedOut.third == null)
         }
 }
 

@@ -1,28 +1,18 @@
 package warlockfe.warlock3.app
 
-/**
- * Handles uncaught exceptions escaping the app shell or a background thread: reports them through
- * the crash reporter (a no-op until consented) and ends the telemetry session once so opted-in
- * events are synchronously flushed before the process dies. Always chains to the previous handler.
- */
-internal class DesktopCrashGuard : Thread.UncaughtExceptionHandler {
-    @Volatile private var reportCrash: (Throwable) -> Unit = {}
+internal const val CRASH_FLUSH_TIMEOUT_MS = 3_000L
 
-    @Volatile private var endSession: () -> Unit = {}
+internal class DesktopCrashGuard : Thread.UncaughtExceptionHandler {
+    @Volatile var reportCrash: (Throwable, Long) -> Unit = { _, _ -> }
+
+    @Volatile var endSession: (Long) -> Unit = {}
     private var previous: Thread.UncaughtExceptionHandler? = null
     private var installed = false
 
-    fun attachCrashReporting(report: (Throwable) -> Unit) {
-        reportCrash = report
-    }
-
-    fun attachTelemetry(end: () -> Unit) {
-        endSession = end
-    }
-
     fun handle(error: Throwable) {
-        runCatching { reportCrash(error) }
-        runCatching { endSession() }
+        val deadlineNs = System.nanoTime() + CRASH_FLUSH_TIMEOUT_MS * 1_000_000L
+        runCatching { reportCrash(error, ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)) }
+        runCatching { endSession(((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)) }
     }
 
     @Synchronized

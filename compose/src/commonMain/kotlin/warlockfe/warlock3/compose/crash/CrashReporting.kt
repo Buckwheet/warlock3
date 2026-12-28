@@ -24,6 +24,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlin.concurrent.Volatile
 import kotlin.time.Clock
 import kotlin.time.Instant
 
@@ -40,8 +41,12 @@ interface CrashReporter {
 
     fun stop()
 
-    /** Reports an exception caught by the app itself, such as one escaping the main loop. */
     fun report(error: Throwable) {}
+
+    fun report(
+        error: Throwable,
+        timeoutMs: Long,
+    ) = report(error)
 }
 
 /** A crash report the app handed to the SDK for sending, as kept on disk for the user to look at. */
@@ -105,10 +110,12 @@ class CrashReporting(
         if (_consent.value == true) start()
     }
 
-    /** Reports an exception caught by the app after the user opted in; does nothing otherwise. */
-    fun reportCrash(error: Throwable) {
+    fun reportCrash(
+        error: Throwable,
+        timeoutMs: Long,
+    ) {
         if (!started || _consent.value != true) return
-        runCatching { reporter.report(error) }
+        runCatching { reporter.report(error, timeoutMs) }
     }
 
     /** Records the choice and starts or stops the reporter to match. Returns immediately. */
