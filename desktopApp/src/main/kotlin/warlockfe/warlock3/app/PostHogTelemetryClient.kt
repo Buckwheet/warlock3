@@ -309,8 +309,10 @@ class PostHogTelemetryClient(
         durationMs: Double,
         retryCount: Int,
         success: Boolean,
+        gateWaitMs: Double = 0.0,
     ) = enqueueEvent("proxy_handoff", { it.performanceMetrics }) {
         put("duration_ms", durationMs.toTelemetryJson())
+        put("gate_wait_ms", gateWaitMs.toTelemetryJson())
         put("retry_count", retryCount)
         put("success", success)
     }
