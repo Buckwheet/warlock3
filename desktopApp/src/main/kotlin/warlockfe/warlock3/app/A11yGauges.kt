@@ -16,7 +16,7 @@ internal class A11yGauges(
 internal fun guardedA11y(read: () -> Int): Int =
     try {
         read()
-    } catch (t: Throwable) {
+    } catch (ignored: Throwable) {
         -1
     }
 
@@ -40,6 +40,6 @@ internal fun readStaticBoolean(
         val method = Class.forName(className).getDeclaredMethod(methodName)
         method.isAccessible = true
         a11yFlag(method.invoke(null))
-    } catch (t: Throwable) {
+    } catch (ignored: Throwable) {
         -1
     }

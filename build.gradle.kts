@@ -1,3 +1,5 @@
+import dev.detekt.gradle.Detekt
+import dev.detekt.gradle.extensions.DetektExtension
 import org.jlleitschuh.gradle.ktlint.KtlintExtension
 
 plugins {
@@ -13,12 +15,14 @@ plugins {
     alias(libs.plugins.room.schema) apply false
     alias(libs.plugins.antlr.kotlin) apply false
     alias(libs.plugins.ktlint) apply false
+    alias(libs.plugins.detekt) apply false
 }
 
 subprojects {
     group = "warlockfe.warlock3"
 
     apply(plugin = "org.jlleitschuh.gradle.ktlint")
+    apply(plugin = "dev.detekt")
 
     extensions.configure<KtlintExtension> {
         version = "1.8.0"
@@ -27,6 +31,39 @@ subprojects {
                 entry.file.invariantSeparatorsPath.contains("/build/")
             }
         }
+    }
+
+    // Static analysis is a narrow, low-noise baseline: only the rules in config/detekt/detekt.yml
+    // are active, aimed at real bug patterns (swallowed exceptions, swallowed cancellation,
+    // unclosed Closeable/AutoCloseable resources) rather than formatting, which ktlint owns.
+    extensions.configure<DetektExtension> {
+        config.setFrom(rootProject.layout.projectDirectory.file("config/detekt/detekt.yml"))
+        baseline.set(rootProject.layout.projectDirectory.file("config/detekt/baseline.xml"))
+        basePath.set(rootProject.layout.projectDirectory)
+        buildUponDefaultConfig.set(false)
+        allRules.set(false)
+        parallel.set(true)
+    }
+
+    // Never analyze generated code (KSP/Room, ANTLR outputs) or test fixtures: these rules target
+    // production bug patterns, and tests intentionally keep fakes, sockets and long-lived
+    // resources open. The exclusions live in config/detekt/detekt.yml so every task shares them.
+
+    // In a Kotlin Multiplatform project the plain `detekt` task has no sources of its own; Detekt
+    // registers a task per JVM/Android compilation with that compilation's classpath, which the
+    // Analysis API rules need. Make `detekt` aggregate those instead of reporting NO-SOURCE.
+    plugins.withId("org.jetbrains.kotlin.multiplatform") {
+        tasks.named("detekt") {
+            dependsOn(
+                tasks.withType<Detekt>().matching { task ->
+                    task.name == "detektMainJvm" || task.name == "detektTestJvm"
+                },
+            )
+        }
+    }
+
+    tasks.withType<Detekt>().configureEach {
+        multiPlatformEnabled.set(true)
     }
 
     dependencies {

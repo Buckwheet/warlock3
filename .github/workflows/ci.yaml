@@ -83,6 +83,11 @@ jobs:
       - name: Performance contracts
         run: ./gradlew :desktopApp:perfTest -PiosSkip=true --stacktrace
 
+      # Static analysis: narrow baseline of real bug patterns (swallowed exceptions, swallowed
+      # coroutine cancellation, Closeable/AutoCloseable resources used without `use`).
+      - name: Detekt
+        run: ./gradlew detekt -PiosSkip=true --stacktrace
+
       # `check` covers the JVM tests, ktlint, the commonTest suites compiled against the Android
       # target (testAndroidHostTest, run on the host JVM so they exercise the androidMain actuals),
       # and Android Lint: lintAndroidMain and lintJvm in every KMP module plus the app's lint.
@@ -101,6 +106,7 @@ jobs:
           retention-days: 3
           path: |
             **/build/reports/lint-results*.html
+            **/build/reports/detekt/**
             **/build/reports/tests/**
             **/build/test-results/**
           if-no-files-found: ignore

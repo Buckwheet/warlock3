@@ -53,6 +53,59 @@ dependencies {
     testImplementation(libs.compose.docking.core) // the group's dock-host ownership regression
 }
 
+// Compose compiler reports feed verifyComposeSkippability (#259) for GroupHudWindow.
+composeCompiler {
+    reportsDestination.set(layout.buildDirectory.dir("compose_compiler/reports"))
+    metricsDestination.set(layout.buildDirectory.dir("compose_compiler/metrics"))
+}
+
+val desktopComposablesReport =
+    layout.buildDirectory.file("compose_compiler/reports/warlockfe_warlock3:desktopApp-composables.txt")
+
+tasks.named("compileKotlin") {
+    // Compose compiler reports are written by the compiler but not declared outputs, so a cached
+    // or up-to-date compile can leave them missing. Re-run whenever the report is absent.
+    val reportFile = desktopComposablesReport.get().asFile
+    outputs.upToDateWhen { reportFile.isFile }
+    outputs.cacheIf { false }
+}
+
+val verifyComposeSkippability =
+    tasks.register("verifyComposeSkippability") {
+        group = "verification"
+        description = "Verifies the hot composable GroupHudWindow remains skippable."
+        dependsOn("compileKotlin")
+        inputs.file(desktopComposablesReport)
+        doLast {
+            val report = inputs.files.singleFile
+            if (!report.isFile) {
+                throw GradleException("Missing Compose compiler report at ${report.path}; run :desktopApp:compileKotlin.")
+            }
+            val hotComposables = listOf("warlockfe.warlock3.app.GroupHudWindow")
+            val skippable =
+                report
+                    .readLines()
+                    .mapNotNull { line ->
+                        val funSeparator = line.indexOf(" fun ")
+                        if (funSeparator < 0) return@mapNotNull null
+                        val modifiers = line.substring(0, funSeparator).split(Regex("\\s+"))
+                        val fqName = line.substring(funSeparator + " fun ".length).substringBefore("(")
+                        if ("skippable" in modifiers) fqName else null
+                    }.toSet()
+            val notSkippable = hotComposables.filterNot { it in skippable }
+            if (notSkippable.isNotEmpty()) {
+                throw GradleException(
+                    "Hot composables must stay skippable, but the Compose compiler did not mark " +
+                        "${notSkippable.joinToString()} as skippable. Check their parameters' stability. Report: ${report.path}",
+                )
+            }
+        }
+    }
+
+tasks.named("check") {
+    dependsOn(verifyComposeSkippability)
+}
+
 kotlin {
     jvmToolchain {
         languageVersion =

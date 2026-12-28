@@ -1,0 +1,53 @@
+# Baseline Detekt configuration (#259).
+#
+# Deliberately narrow and low-noise: formatting and style are ktlint's job, and the full Detekt
+# rule set produces findings that say nothing about correctness in this codebase. Only rules that
+# catch real bug patterns — swallowed exceptions, swallowed coroutine cancellation, and
+# Closeable/AutoCloseable values used without `use` — are enabled. Every rule not named here is
+# inactive because buildUponDefaultConfig is false.
+#
+# Generated sources (KSP/Room, ANTLR) live under build/ and test fixtures deliberately retain
+# fakes, sockets and long-lived resources, so both are excluded from every rule.
+config:
+  validation: true
+  warningsAsErrors: false
+
+exceptions:
+  active: true
+  SwallowedException:
+    active: true
+    # Rethrowing or wrapping a caught exception is fine; silently ignoring it is not.
+    ignoredExceptionTypes:
+      - 'InterruptedException'
+      - 'MalformedURLException'
+      - 'NumberFormatException'
+      - 'ParseException'
+    allowedExceptionNameRegex: '_|(ignore|expected).*'
+    excludes:
+      - '**/build/**'
+      - '**/src/test/**'
+      - '**/src/*Test/**'
+      - '**/src/*Benchmark/**'
+
+coroutines:
+  active: true
+  SuspendFunSwallowedCancellation:
+    active: true
+    excludes:
+      - '**/build/**'
+      - '**/src/test/**'
+      - '**/src/*Test/**'
+      - '**/src/*Benchmark/**'
+
+standard-library:
+  active: true
+  MissingUseCall:
+    active: true
+    ignoreClass:
+      - 'java.io.ByteArrayInputStream'
+      - 'java.io.ByteArrayOutputStream'
+    excludes:
+      - '**/build/**'
+      - '**/src/test/**'
+      - '**/src/*Test/**'
+      - '**/src/*Benchmark/**'

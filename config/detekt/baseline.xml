@@ -1,0 +1,65 @@
+<?xml version="1.0" ?>
+<SmellBaseline>
+  <ManuallySuppressedIssues/>
+  <CurrentIssues>
+    <ID>MissingUseCall:AppContainer.kt:AppContainer$SelectorManager(selectorJob + ioDispatcher)</ID>
+    <ID>MissingUseCall:AppContainer.kt:AppContainer$newLichVmHttpClient(cioDispatcher)</ID>
+    <ID>MissingUseCall:AppContainer.kt:AppContainer$newMudScriptHttpClient()</ID>
+    <ID>MissingUseCall:BoundedSqliteDriver.kt:BoundedSqliteDriver$open(fileName)</ID>
+    <ID>MissingUseCall:ConnectToGameUseCase.kt:ConnectToGameUseCase$create(it)</ID>
+    <ID>MissingUseCall:DesktopAppContainer.kt:JavaProxy(it)</ID>
+    <ID>MissingUseCall:DiagnosticsCapture.kt:DiagnosticsCapture$newDiagnosticsExecutor()</ID>
+    <ID>MissingUseCall:FileLock.jvmAndroid.kt:RandomAccessFile(file, "rw")</ID>
+    <ID>MissingUseCall:LichVmSocket.kt:LichVmSocket.Companion$config { followRedirects = false installOrReplace(Logging) { level = LogLevel.NONE } }</ID>
+    <ID>MissingUseCall:LoadSystemFonts.jvm.kt:matchFamilyStyle(familyName, FontStyle.NORMAL)</ID>
+    <ID>MissingUseCall:LuaScriptInstance.kt:LuaScriptInstance$scriptThread()</ID>
+    <ID>MissingUseCall:Main.kt:WarlockCommand$inputStream()</ID>
+    <ID>MissingUseCall:MudScriptStore.kt:HttpMudScriptFetcher.Companion$Buffer()</ID>
+    <ID>MissingUseCall:MudScriptStore.kt:ValidatingAddressEngine$create { dnsResolver = { _ -&gt; listOf(address) } }</ID>
+    <ID>MissingUseCall:MudScriptStore.kt:ValidatingAddressEngine$engineFor(address)</ID>
+    <ID>MissingUseCall:NetworkSocket.kt:NetworkSocket$SelectorManager(dispatcher)</ID>
+    <ID>MissingUseCall:PlatformBufferedWriter.jvmAndroid.kt:PlatformBufferedWriter$FileOutputStream(file, true)</ID>
+    <ID>MissingUseCall:PlatformBufferedWriter.jvmAndroid.kt:PlatformBufferedWriter$bufferedWriter()</ID>
+    <ID>MissingUseCall:SgeClientImpl.kt:SgeClientImpl$SelectorManager(ioDispatcher)</ID>
+    <ID>MissingUseCall:TelnetSocket.kt:TelnetSocket$SelectorManager(ioDispatcher)</ID>
+    <ID>MissingUseCall:ZipReader.kt:Buffer()</ID>
+    <ID>MissingUseCall:ZipReader.kt:InflaterSource(Buffer().apply { write(data) }, inflater)</ID>
+    <ID>MissingUseCall:ZipReader.kt:buffer()</ID>
+    <ID>MissingUseCall:ZipReader.kt:write(data)</ID>
+    <ID>SuspendFunSwallowedCancellation:AppContainer.kt:AppContainer.Companion$catch (e: Throwable) { // Nobody will have this container: stop what its scope already runs, and let go // of the database. container.externalScope.cancel() bestEffort("close the database") { database.close() } throw e }</ID>
+    <ID>SuspendFunSwallowedCancellation:GameConnection.kt:catch (e: Exception) { currentCoroutineContext().ensureActive() return if (dialed) { logger.e(e) { "The game didn't start" } StartAttempt.StartFailed(e) } else { logger.d(e) { "Could not connect" } StartAttempt.DialFailed(e) } }</ID>
+    <ID>SuspendFunSwallowedCancellation:KtorLichWebUiTransport.kt:KtorLichWebUiTransport$catch (_: Exception) { // The connection may already be closed; closing is best effort. }</ID>
+    <ID>SuspendFunSwallowedCancellation:KtorLichWebUiTransport.kt:KtorLichWebUiTransport.Companion$catch (e: CancellationException) { requestContext?.cancel(CancellationException("WebSocket open was cancelled", e)) throw e }</ID>
+    <ID>SuspendFunSwallowedCancellation:KtorLichWebUiTransport.kt:KtorLichWebUiTransport.Companion$catch (e: CancellationException) { requestContext?.cancel(e) session.cancel(e) throw e }</ID>
+    <ID>SuspendFunSwallowedCancellation:LichVmConnectUseCase.kt:LichVmConnectionAttempt$catch (_: Exception) { // Cleanup must not replace the original failure. }</ID>
+    <ID>SuspendFunSwallowedCancellation:LichVmConnectUseCase.kt:LichVmSocketAgent$catch (e: CancellationException) { currentCoroutineContext().ensureActive() throw LichVmAgentException() }</ID>
+    <ID>SuspendFunSwallowedCancellation:LichVmConnectUseCase.kt:catch (_: Exception) { // Preserve initialization failure or cancellation. }</ID>
+    <ID>SuspendFunSwallowedCancellation:LichVmConnectUseCase.kt:catch (e: Throwable) { withContext(NonCancellable) { try { withTimeoutOrNull(5_000L) { close(client) } } catch (_: Exception) { // Preserve initialization failure or cancellation. } } throw e }</ID>
+    <ID>SuspendFunSwallowedCancellation:LichVmSocket.kt:LichVmSocket$catch (_: Exception) { // The agent may already have disconnected. false }</ID>
+    <ID>SuspendFunSwallowedCancellation:LichVmSocket.kt:LichVmSocket$catch (_: Exception) { // The connection may already be unavailable. }</ID>
+    <ID>SuspendFunSwallowedCancellation:LichVmSocket.kt:LichVmSocket$catch (_: Exception) { logger.d { "Lich MicroVM stop callback failed" } }</ID>
+    <ID>SuspendFunSwallowedCancellation:LichVmSocket.kt:LichVmSocket.Companion$catch (cause: CancellationException) { sessionDeferred.completeExceptionally(cause) throw cause }</ID>
+    <ID>SuspendFunSwallowedCancellation:LichVmSocket.kt:LichVmSocket.Companion$catch (exception: Throwable) { withContext(NonCancellable) { socket?.let { created -&gt; try { created.cleanup(cancelReader = true) } catch (_: Exception) { } } attemptJob?.cancel() ownedClient.close() } throw exception }</ID>
+    <ID>SuspendFunSwallowedCancellation:LichWebUiClient.kt:LichWebUiClient$catch (_: Exception) { // The transport is being discarded; its close failure does not affect the current connection. }</ID>
+    <ID>SuspendFunSwallowedCancellation:LuaBindings.kt:LuaBindings$catch (e: Exception) { logger.w(e) { "Could not report that \"$name\" did not play" } }</ID>
+    <ID>SuspendFunSwallowedCancellation:LuaBindings.kt:LuaBindings$catch (e: Throwable) { if (e.isFatal()) throw e e.message ?: e::class.simpleName ?: "unknown error" }</ID>
+    <ID>SuspendFunSwallowedCancellation:LuaScriptInstance.kt:LuaScriptInstance$catch (e: Exception) { // A stop() or exit() unwinds the script with a Lua error whose original exception // is lost at the interpreter boundary, so a stopped status means a clean shutdown. if (statusFlow.value != ScriptStatus.Stopped) { client.print(StyledString("Script error: ${e.message}", style = WarlockStyle.Error)) } }</ID>
+    <ID>SuspendFunSwallowedCancellation:MultiLaunchDial.kt:MultiLaunchDial$catch (e: Throwable) { // Cancelled or crashed: close the tab, unless the game got onto it. if (tab.screen !is GameScreen.ConnectedGameState) discard(tab) throw e }</ID>
+    <ID>SuspendFunSwallowedCancellation:NetworkSocket.kt:NetworkSocket$catch (e: Throwable) { close() throw e }</ID>
+    <ID>SuspendFunSwallowedCancellation:PostHogTelemetryClient.kt:PostHogTelemetryClient$runCatching</ID>
+    <ID>SuspendFunSwallowedCancellation:SgeClientImpl.kt:SgeClientImpl$catch (_: Exception) { logger.d { "SGE connection failed" } closeActiveConnection() false }</ID>
+    <ID>SuspendFunSwallowedCancellation:StreamWorkQueue.kt:StreamWorkQueue$catch (e: Throwable) { if (accounting.compareAndSet(0, 2)) pending.decrementAndFetch() throw e }</ID>
+    <ID>SuspendFunSwallowedCancellation:StreamWorkQueue.kt:StreamWorkQueue$catch (e: Throwable) { var nextWaiter: CompletableDeferred&lt;Unit&gt;? = null queueLock.withLock { if (!slotWaiters.remove(pendingWaiter) &amp;&amp; !stopped &amp;&amp; queue.size &lt; maxCapacity) { nextWaiter = slotWaiters.removeFirstOrNull() } } nextWaiter?.complete(Unit) throw e }</ID>
+    <ID>SuspendFunSwallowedCancellation:TabbedWindowState.kt:WindowGroupActions$runCatching</ID>
+    <ID>SuspendFunSwallowedCancellation:TelnetSocket.kt:TelnetSocket$catch (e: Throwable) { close() throw e }</ID>
+    <ID>SuspendFunSwallowedCancellation:UpdatePrompt.kt:catch (e: Exception) { ensureActive() onOutcome(false, updaterErrorCategory(e)) logger.e(e) { "Update download failed" } downloadProgress = null }</ID>
+    <ID>SuspendFunSwallowedCancellation:WarlockApp.kt:catch (e: Exception) { "$errorPrefix: ${e.message}" }</ID>
+    <ID>SuspendFunSwallowedCancellation:WarlockWebSocket.kt:WarlockWebSocket$catch (e: Exception) { logger.d(e) { "WebSocket read failed" } }</ID>
+    <ID>SuspendFunSwallowedCancellation:WarlockWebSocket.kt:WarlockWebSocket$catch (e: Throwable) { close() throw e }</ID>
+    <ID>SuspendFunSwallowedCancellation:WraythClient.kt:WraythClient$catch (_: Exception) { // Silently ignore exceptions }</ID>
+    <ID>SuspendFunSwallowedCancellation:WraythImporter.kt:WraythImporter$catch (e: Exception) { messages.add(e.stackTraceToString()) return messages }</ID>
+    <ID>SwallowedException:AppContainer.kt:e: Throwable</ID>
+    <ID>SwallowedException:CharacterConfigStore.kt:CharacterConfigStore$e: Exception</ID>
+    <ID>SwallowedException:LichVmConnectUseCase.kt:LichVmSocketAgent$e: CancellationException</ID>
+  </CurrentIssues>
+</SmellBaseline>
