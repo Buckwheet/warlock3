@@ -26,12 +26,12 @@ val derivedVersionCode: Int =
             try {
                 providers
                     .exec {
-                        // ignoreExitValue: with the configuration cache on, this exec is
+                        // isIgnoreExitValue: with the configuration cache on, this exec is
                         // re-run when Gradle stores the cache, outside this try/catch -- a
                         // git failure there (e.g. dubious ownership in a CI container) would
                         // fail the whole build over a best-effort versionCode. A failed run
                         // yields empty output -> null -> the baseline below.
-                        ignoreExitValue = true
+                        isIgnoreExitValue = true
                         commandLine("git", "rev-list", "--count", "HEAD")
                     }.standardOutput.asText
                     .get()
