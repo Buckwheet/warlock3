@@ -15,7 +15,7 @@ concurrency:
 jobs:
   preflight:
     name: Preflight (compile + release guards)
-    runs-on: [self-hosted, Linux, X64, warlock3]
+    runs-on: ci-linux
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -73,7 +73,7 @@ jobs:
             arch: amd64
             tasks: :desktopApp:packageGraalvmNsis
           - os: linux
-            runs_on: [self-hosted, Linux, X64, warlock3]
+            runs_on: ci-heavy
             container: ubuntu:22.04
             arch: amd64
             tasks: :desktopApp:packageGraalvmDeb :desktopApp:packageGraalvmAppImage
@@ -245,7 +245,7 @@ jobs:
     # Opt-in: set repository variable PUBLISH_ANDROID=true once the signing/Play
     # secrets are configured. Until then this job is skipped so it can't fail releases.
     if: ${{ vars.PUBLISH_ANDROID == 'true' }}
-    runs-on: [self-hosted, Linux, X64, warlock3]
+    runs-on: ci-heavy
     timeout-minutes: 30
 
     env:
@@ -310,7 +310,7 @@ jobs:
     name: Publish Release
     needs: [build]
     if: ${{ !cancelled() && needs.build.result == 'success' }}
-    runs-on: [self-hosted, Linux, X64, warlock3]
+    runs-on: ci-linux
     timeout-minutes: 30
 
     env:

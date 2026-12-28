@@ -4,31 +4,42 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
 class ProxyLaunchGateTest {
     @Test
-    fun proxiesWaitForHandoffButDirectConnectionsBypassTheQueue() =
+    fun sameListenerSerializesWhileLoopbackAliasesOtherPortsAndDirectBypass() =
         runTest {
             val gate = ProxyLaunchGate()
             val events = mutableListOf<String>()
             val first =
                 launch(start = CoroutineStart.UNDISPATCHED) {
-                    gate.run(true) {
+                    gate.run("localhost", 10024) {
                         events += "first"
                         awaitCancellation()
                     }
                 }
             val second =
                 launch(start = CoroutineStart.UNDISPATCHED) {
-                    gate.run(true) { events += "second" }
+                    gate.run("127.0.0.1", 10024) { events += "second" }
                 }
-            gate.run(false) { events += "direct" }
-            assertEquals(listOf("first", "direct"), events)
+            gate.run("localhost", 10025) { events += "other-port" }
+            gate.run(null, 0) { events += "direct" }
+            assertEquals(listOf("first", "other-port", "direct"), events)
             first.cancelAndJoin()
             second.join()
-            assertEquals(listOf("first", "direct", "second"), events)
+            assertEquals(listOf("first", "other-port", "direct", "second"), events)
+            val job = launch(start = CoroutineStart.UNDISPATCHED) { gate.run("127.0.0.1", 10024) { awaitCancellation() } }
+            gate.entriesLock.withLock {
+                job.cancel()
+                yield()
+                assertEquals(1, gate.entryCount)
+            }
+            job.join()
+            assertEquals(0, gate.entryCount)
         }
 }

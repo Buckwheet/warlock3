@@ -11,7 +11,7 @@ on:
 
 jobs:
   perf-test:
-    runs-on: [self-hosted, Linux, X64, warlock3]
+    runs-on: ci-heavy
     steps:
       - uses: actions/checkout@v4
       - name: Set up JDK 25
