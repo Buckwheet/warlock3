@@ -15,7 +15,9 @@ import warlockfe.warlock3.compose.crash.CrashReporter
 import java.io.ByteArrayOutputStream
 import java.io.FileNotFoundException
 import java.net.InetAddress
+import java.util.Collections
 import java.util.UUID
+import java.util.WeakHashMap
 import java.util.zip.GZIPOutputStream
 import kotlin.concurrent.thread
 
@@ -48,9 +50,14 @@ class SentryCrashReporter(
 
     @Volatile private var installed: Thread.UncaughtExceptionHandler? = null
 
+    @Volatile private var reportCallback: ((eventId: String, json: String) -> Unit)? = null
+
+    private val reported = Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<Throwable, Boolean>()))
+
     @Synchronized
     override fun start(onReport: (eventId: String, json: String) -> Unit) {
         if (!isRelease || installed != null) return
+        reportCallback = onReport
         val chain = Thread.getDefaultUncaughtExceptionHandler()
         lateinit var handler: Thread.UncaughtExceptionHandler
         handler =
@@ -70,12 +77,20 @@ class SentryCrashReporter(
         installed = null
         if (Thread.getDefaultUncaughtExceptionHandler() === handler) Thread.setDefaultUncaughtExceptionHandler(previous)
         previous = null
+        reportCallback = null
+    }
+
+    override fun report(error: Throwable) {
+        if (!isRelease) return
+        val callback = reportCallback ?: return
+        report(error, callback)
     }
 
     internal fun report(
         error: Throwable,
         onReport: (String, String) -> Unit,
     ) {
+        if (!reported.add(error)) return
         val json = buildPayload(error)
         runCatching { onReport(UUID.randomUUID().toString(), json) }.getOrNull()
         runCatching { upload(json) }.getOrNull()

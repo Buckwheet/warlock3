@@ -39,6 +39,9 @@ interface CrashReporter {
     fun start(onReport: (eventId: String, json: String) -> Unit)
 
     fun stop()
+
+    /** Reports an exception caught by the app itself, such as one escaping the main loop. */
+    fun report(error: Throwable) {}
 }
 
 /** A crash report the app handed to the SDK for sending, as kept on disk for the user to look at. */
@@ -95,11 +98,17 @@ class CrashReporting(
     /** The reports kept on disk, newest first. Call [refreshReports] to (re)load them. */
     val reports: StateFlow<List<CrashReport>> = _reports.asStateFlow()
 
-    private var started = false
+    @Volatile private var started = false
 
     /** Start the reporter if, and only if, the user has already agreed to it. */
     fun startIfConsented() {
         if (_consent.value == true) start()
+    }
+
+    /** Reports an exception caught by the app after the user opted in; does nothing otherwise. */
+    fun reportCrash(error: Throwable) {
+        if (!started || _consent.value != true) return
+        runCatching { reporter.report(error) }
     }
 
     /** Records the choice and starts or stops the reporter to match. Returns immediately. */

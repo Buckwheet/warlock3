@@ -226,12 +226,18 @@ private class WarlockCommand(
      * then a window for each game the command line or the last session asks for.
      */
     override fun run() {
-        runWithDesktopCleanups { cleanups, cleanExit -> runApplication(cleanups, cleanExit) }
+        val crashReporting = startCrashReporting()
+        val crashGuard = DesktopCrashGuard().apply { attachCrashReporting(crashReporting::reportCrash) }
+        runWithDesktopCleanups(onUncaught = crashGuard::handle) { cleanups, cleanExit ->
+            runApplication(crashReporting, crashGuard, cleanups, cleanExit)
+        }
         exitProcess(0)
     }
 
     @OptIn(FlowPreview::class, ExperimentalFoundationApi::class)
     private fun runApplication(
+        crashReporting: CrashReporting,
+        crashGuard: DesktopCrashGuard,
         cleanups: MutableList<() -> Unit>,
         cleanExit: () -> Boolean,
     ) {
@@ -242,7 +248,6 @@ private class WarlockCommand(
         validateLoginOptions()
 
         val logger = configureLogging()
-        val crashReporting = startCrashReporting()
 
         FileKit.init("warlock")
 
@@ -296,7 +301,11 @@ private class WarlockCommand(
             )
         // Filled once the window list exists; telemetry teardown runs on the way out and may see no composition.
         var sessionCounts: () -> Pair<Int, Int> = { 0 to 0 }
-        registerTelemetryCleanups(telemetry, performanceMonitor, { sessionCounts() }, cleanups, cleanExit)
+        val endTelemetryOnCrash =
+            registerTelemetryCleanups(telemetry, performanceMonitor, { sessionCounts() }, cleanups, cleanExit)
+        crashGuard.attachTelemetry(endTelemetryOnCrash)
+        crashGuard.start()
+        cleanups += crashGuard::stop
 
         // Bound the process-wide Coil cache before the first image is loaded.
         configureWarlockImageLoader()
@@ -824,16 +833,24 @@ internal fun shouldExitApplicationOnLastWindowClose(
     pendingSyncWarnings: List<String>,
 ): Boolean = scripted || pendingSyncWarnings.isEmpty()
 
-internal fun runWithDesktopCleanups(run: (cleanups: MutableList<() -> Unit>, cleanExit: () -> Boolean) -> Unit) {
+internal fun runWithDesktopCleanups(
+    onUncaught: (Throwable) -> Unit = {},
+    run: (cleanups: MutableList<() -> Unit>, cleanExit: () -> Boolean) -> Unit,
+) {
     val cleanExit = AtomicBoolean(false)
     val cleanups = mutableListOf<() -> Unit>()
     try {
         run(cleanups, cleanExit::get)
         cleanExit.set(true)
+    } catch (t: Throwable) {
+        runCatching { onUncaught(t) }
+        throw t
     } finally {
         cleanups.forEach { runCatching { it() } }
     }
 }
+
+internal const val CRASH_FLUSH_TIMEOUT_MS = 2_500L
 
 internal fun registerTelemetryCleanups(
     telemetry: TelemetryServices,
@@ -841,18 +858,24 @@ internal fun registerTelemetryCleanups(
     sessionCounts: () -> Pair<Int, Int>,
     cleanups: MutableList<() -> Unit>,
     cleanExit: () -> Boolean,
-) {
-    cleanups += {
-        sessionCounts().let { (windows, tabs) ->
-            // Suspends while the memory readers run; keep the final sample ahead of telemetry shutdown.
-            runBlocking { monitor.recordSessionHealth(windows, tabs) }
+): () -> Unit {
+    val ended = AtomicBoolean(false)
+
+    fun end(
+        clean: Boolean,
+        timeoutMs: Long,
+        sampleHealth: Boolean,
+    ) {
+        if (!ended.compareAndSet(false, true)) return
+        if (sampleHealth) {
+            runCatching { sessionCounts().let { (w, t) -> runBlocking { monitor.recordSessionHealth(w, t) } } }
         }
-    }
-    cleanups += {
         applyTelemetryPreferences(TelemetryPreferences(), telemetry.client, monitor)
-        telemetry.client.recordSessionEnd(cleanExit = cleanExit())
-        telemetry.client.shutdown()
+        telemetry.client.recordSessionEnd(cleanExit = clean)
+        telemetry.client.shutdown(timeoutMs)
     }
+    cleanups += { end(cleanExit(), 5_000L, sampleHealth = true) }
+    return { end(clean = false, timeoutMs = CRASH_FLUSH_TIMEOUT_MS, sampleHealth = false) }
 }
 
 @Composable
