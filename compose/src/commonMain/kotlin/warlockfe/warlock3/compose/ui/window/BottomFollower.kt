@@ -8,7 +8,11 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import warlockfe.warlock3.core.macro.ScrollEvent
 
 /**
@@ -45,8 +49,39 @@ internal suspend fun BottomFollower.scroll(
 
 /**
  * Keeps [scrollState] on the newest line while [follower] is following, and decides from the list's
- * scrolling when it should. [lastKey] changes whenever a line arrives; [paused] holds the view where
- * it is (find keeps its match in view) without changing whether the window is following.
+ * scrolling when it should. [lines] is read in a snapshot-flow collector, never during composition,
+ * so appending a line neither recomposes the caller nor restarts the follow effect. [lineKey]
+ * identifies the newest line; [paused] holds the view where it is (find keeps its match in view)
+ * without changing whether the window is following.
+ */
+@Composable
+internal fun <T> FollowTheBottom(
+    follower: BottomFollower,
+    scrollState: LazyListState,
+    lines: () -> List<T>,
+    paused: Boolean,
+    lineKey: (T) -> Any? = { it },
+) {
+    FollowLatest(
+        follower = follower,
+        scrollState = scrollState,
+        target = {
+            val current = lines()
+            current.lastOrNull()?.let { FollowTarget(key = lineKey(it), index = current.lastIndex) }
+        },
+        paused = paused,
+    )
+}
+
+/** The line a follow is aiming at; its key changes when a line arrives. */
+private data class FollowTarget(
+    val key: Any?,
+    val index: Int,
+)
+
+/**
+ * Compatibility overload for a caller that already knows the newest line. Production observes the
+ * line list through the overload above; both share the snapshot-flow follow effect.
  */
 @Composable
 internal fun FollowTheBottom(
@@ -56,19 +91,53 @@ internal fun FollowTheBottom(
     lastIndex: Int,
     paused: Boolean,
 ) {
-    LaunchedEffect(lastKey, follower.isFollowing) {
-        if (lastKey != null && lastIndex >= 0 && follower.isFollowing && !paused) {
-            scrollState.scrollToItem(lastIndex)
-        }
+    val latest = rememberUpdatedState(lastKey?.let { FollowTarget(key = it, index = lastIndex) })
+    FollowLatest(
+        follower = follower,
+        scrollState = scrollState,
+        target = { latest.value },
+        paused = paused,
+    )
+}
+
+@Composable
+private fun FollowLatest(
+    follower: BottomFollower,
+    scrollState: LazyListState,
+    target: () -> FollowTarget?,
+    paused: Boolean,
+) {
+    val currentTarget = rememberUpdatedState(target)
+    val currentPaused = rememberUpdatedState(paused)
+    LaunchedEffect(follower, scrollState) {
+        var followJob: Job? = null
+        snapshotFlow { currentTarget.value()?.key }
+            .collect { lastKey ->
+                // A newer line supersedes any follow still pending, even when this line is
+                // suppressed (drag/find) or the buffer is empty: otherwise the older scroll could
+                // later resume and move the viewport away from what the user selected.
+                followJob?.cancel()
+                followJob = null
+                val latest = currentTarget.value()
+                if (lastKey != null && latest?.key == lastKey && latest.index >= 0 && follower.isFollowing && !currentPaused.value) {
+                    // A child job so a user scroll (higher mutation priority) cancelling this
+                    // scroll cannot cancel the collector and stop following future lines.
+                    followJob = launch { scrollState.scrollToItem(latest.index) }
+                }
+            }
     }
-    LaunchedEffect(scrollState.lastScrolledBackward, scrollState.canScrollForward) {
-        if (scrollState.lastScrolledBackward && scrollState.canScrollForward) {
-            follower.isFollowing = false
-        } else if (!scrollState.canScrollForward) {
-            follower.isFollowing = true
-            // At the bottom, a scroll back is history. A jump here (a scrollbar drag, say) did not
-            // clear it, and left set it would stop following as soon as the next line arrives.
-            if (scrollState.lastScrolledBackward) scrollState.scrollBy(0f)
-        }
+    LaunchedEffect(follower, scrollState) {
+        snapshotFlow { scrollState.lastScrolledBackward to scrollState.canScrollForward }
+            .collect { (scrolledBackward, canScrollForward) ->
+                if (scrolledBackward && canScrollForward) {
+                    follower.isFollowing = false
+                } else if (!canScrollForward) {
+                    follower.isFollowing = true
+                    // At the bottom, a scroll back is history. A jump here (a scrollbar drag, say)
+                    // did not clear it, and left set it would stop following as soon as the next
+                    // line arrives.
+                    if (scrolledBackward) scrollState.scrollBy(0f)
+                }
+            }
     }
 }

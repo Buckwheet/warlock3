@@ -195,8 +195,7 @@ class BottomFollowerTest {
                     FollowTheBottom(
                         follower = follower,
                         scrollState = state,
-                        lastKey = lines.lastOrNull(),
-                        lastIndex = lines.lastIndex,
+                        lines = { lines },
                         paused = false,
                     )
                 }

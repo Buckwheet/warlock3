@@ -576,8 +576,8 @@ private fun WindowViewContent(
 }
 
 /**
- * Reads the stream's lines in its own scope so that a new line recomposes only this call, not the
- * whole window body, while still handing [FollowTheBottom] the latest line's key and index.
+ * Subscribes to the stream's lines from [FollowTheBottom]'s own coroutine, so appending a line
+ * neither recomposes the window body nor restarts the follow effect while it is paused.
  */
 @Composable
 private fun FollowLines(
@@ -588,12 +588,11 @@ private fun FollowLines(
     followsNewText: Boolean,
     rowPins: SelectionRowPins,
 ) {
-    val current = lines()
     FollowTheBottom(
         follower = follower,
         scrollState = scrollState,
-        lastKey = current.lastOrNull()?.serialNumber,
-        lastIndex = current.lastIndex,
+        lines = lines,
+        lineKey = { it.serialNumber },
         paused = !shouldFollowLatest(sticky = true, hasActiveFind = hasActiveFind, dragging = rowPins.dragging) || !followsNewText,
     )
 }

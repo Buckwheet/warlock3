@@ -8,7 +8,7 @@ import warlockfe.warlock3.core.client.PulseInfo
 import kotlin.time.Duration
 
 /** The name of the client's own Timers window, a panel that holds [pulseTimerObjects]. */
-internal const val TIMERS_WINDOW = "warlocktimers"
+const val TIMERS_WINDOW = "warlocktimers"
 
 /** One pulse row of the Timers window: what it says, and how full its bar is. */
 internal data class PulseTimer(
@@ -44,25 +44,30 @@ internal fun pulseTimer(
 }
 
 /** The Timers window's rows, laid out the way the game lays out its Buffs and Cooldowns panels. */
-internal fun pulseTimerObjects(
+fun pulseTimerObjects(
     pulse: PulseInfo?,
     sincePulse: Duration,
-): List<PanelObject> =
-    listOf("Mana Pulse" to true, "Vitals Pulse" to false).flatMapIndexed { index, (name, mana) ->
+): List<PanelObject> {
+    val ids = listOf("manaPulse", "vitalsPulse")
+    return ids.flatMapIndexed { index, id ->
+        val mana = index == 0
+        val name = if (mana) "Mana Pulse" else "Vitals Pulse"
         val timer = pulseTimer(pulse, mana, sincePulse)
-        val id = if (mana) "manaPulse" else "vitalsPulse"
-        val top = index * 16
+        // Each row starts under the previous row's label. That label's height is measured rather
+        // than assumed: a panel gives it a 21-pixel minimum and lets a larger font grow it, so
+        // fixed offsets let the rows overlap on a phone.
+        val topAnchor = ids.getOrNull(index - 1)?.let { "l$it" }
         listOf(
             PanelObject.ProgressBar(
                 id = id,
                 left = DataDistance.Percent(Percentage(22)),
                 // Level with the time beside it: a panel's label is 21 tall unless its text needs
                 // more, and the bar 15.
-                top = DataDistance.Pixels(top + 3),
+                top = DataDistance.Pixels(3),
                 width = DataDistance.Percent(Percentage(76)),
                 height = DataDistance.Pixels(15),
                 align = null,
-                topAnchor = null,
+                topAnchor = topAnchor,
                 leftAnchor = null,
                 tooltip = null,
                 value = Percentage(timer.percentLeft),
@@ -71,12 +76,12 @@ internal fun pulseTimerObjects(
             PanelObject.Label(
                 id = "l$id",
                 left = DataDistance.Pixels(0),
-                top = DataDistance.Pixels(top),
+                top = DataDistance.Pixels(0),
                 width = null,
                 // Left to fit the text, which a phone's font size setting can make taller
                 height = null,
                 align = null,
-                topAnchor = null,
+                topAnchor = topAnchor,
                 leftAnchor = null,
                 tooltip = null,
                 value = timer.text,
@@ -84,3 +89,4 @@ internal fun pulseTimerObjects(
             ),
         )
     }
+}
