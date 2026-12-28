@@ -97,6 +97,18 @@ jobs:
           tag="$(git describe --tags --exact-match)"
           echo "RELEASE_VERSION=$tag" >> "$GITHUB_ENV"
 
+      # ARC dind quirk: inside the job container the runner's work dir is mounted at /__w, but
+      # composite actions reference their own checkout via ${{ github.action_path }}, the
+      # runner-side path (/home/runner/_work/...). Symlink so those references resolve; the
+      # ubuntu:22.04 container (glibc compat) is the only matrix leg with one.
+      - name: Link runner work dir inside the job container
+        if: ${{ matrix.container != null }}
+        shell: bash
+        run: |
+          if [ ! -e /home/runner/_work ]; then
+            mkdir -p /home/runner && ln -s /__w /home/runner/_work
+          fi
+
       # JDK 25 to run Gradle, Linux packaging tools + Xvfb, Gradle, and the native toolchains
       # native-image links with (Xcode, MSVC). The Nucleus plugin downloads the GraalVM that builds
       # the image and the Node.js that electron-builder runs under.
