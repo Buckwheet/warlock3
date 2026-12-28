@@ -22,6 +22,7 @@
     <ID>MissingUseCall:PlatformBufferedWriter.jvmAndroid.kt:PlatformBufferedWriter$bufferedWriter()</ID>
     <ID>MissingUseCall:SgeClientImpl.kt:SgeClientImpl$SelectorManager(ioDispatcher)</ID>
     <ID>MissingUseCall:TelnetSocket.kt:TelnetSocket$SelectorManager(ioDispatcher)</ID>
+    <ID>MissingUseCall:WarlockApplication.kt:WarlockApplication$JavaProxy(it)</ID>
     <ID>MissingUseCall:ZipReader.kt:Buffer()</ID>
     <ID>MissingUseCall:ZipReader.kt:InflaterSource(Buffer().apply { write(data) }, inflater)</ID>
     <ID>MissingUseCall:ZipReader.kt:buffer()</ID>
@@ -46,11 +47,9 @@
     <ID>SuspendFunSwallowedCancellation:LuaScriptInstance.kt:LuaScriptInstance$catch (e: Exception) { // A stop() or exit() unwinds the script with a Lua error whose original exception // is lost at the interpreter boundary, so a stopped status means a clean shutdown. if (statusFlow.value != ScriptStatus.Stopped) { client.print(StyledString("Script error: ${e.message}", style = WarlockStyle.Error)) } }</ID>
     <ID>SuspendFunSwallowedCancellation:MultiLaunchDial.kt:MultiLaunchDial$catch (e: Throwable) { // Cancelled or crashed: close the tab, unless the game got onto it. if (tab.screen !is GameScreen.ConnectedGameState) discard(tab) throw e }</ID>
     <ID>SuspendFunSwallowedCancellation:NetworkSocket.kt:NetworkSocket$catch (e: Throwable) { close() throw e }</ID>
-    <ID>SuspendFunSwallowedCancellation:PostHogTelemetryClient.kt:PostHogTelemetryClient$runCatching</ID>
     <ID>SuspendFunSwallowedCancellation:SgeClientImpl.kt:SgeClientImpl$catch (_: Exception) { logger.d { "SGE connection failed" } closeActiveConnection() false }</ID>
     <ID>SuspendFunSwallowedCancellation:StreamWorkQueue.kt:StreamWorkQueue$catch (e: Throwable) { if (accounting.compareAndSet(0, 2)) pending.decrementAndFetch() throw e }</ID>
     <ID>SuspendFunSwallowedCancellation:StreamWorkQueue.kt:StreamWorkQueue$catch (e: Throwable) { var nextWaiter: CompletableDeferred&lt;Unit&gt;? = null queueLock.withLock { if (!slotWaiters.remove(pendingWaiter) &amp;&amp; !stopped &amp;&amp; queue.size &lt; maxCapacity) { nextWaiter = slotWaiters.removeFirstOrNull() } } nextWaiter?.complete(Unit) throw e }</ID>
-    <ID>SuspendFunSwallowedCancellation:TabbedWindowState.kt:WindowGroupActions$runCatching</ID>
     <ID>SuspendFunSwallowedCancellation:TelnetSocket.kt:TelnetSocket$catch (e: Throwable) { close() throw e }</ID>
     <ID>SuspendFunSwallowedCancellation:UpdatePrompt.kt:catch (e: Exception) { ensureActive() onOutcome(false, updaterErrorCategory(e)) logger.e(e) { "Update download failed" } downloadProgress = null }</ID>
     <ID>SuspendFunSwallowedCancellation:WarlockApp.kt:catch (e: Exception) { "$errorPrefix: ${e.message}" }</ID>

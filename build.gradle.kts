@@ -51,14 +51,18 @@ subprojects {
 
     // In a Kotlin Multiplatform project the plain `detekt` task has no sources of its own; Detekt
     // registers a task per JVM/Android compilation with that compilation's classpath, which the
-    // Analysis API rules need. Make `detekt` aggregate those instead of reporting NO-SOURCE.
-    // `:desktopApp` is a plain Kotlin/JVM project whose type-resolved analysis task is `detektMain`,
-    // so aggregate it too: `./gradlew detekt` must enforce the same rules CI does.
+    // Analysis API rules need. Make `detekt` aggregate those instead of reporting NO-SOURCE, for
+    // both targets: an Android-only violation lives in androidMain and is invisible to the JVM
+    // analysis. `:desktopApp` is a plain Kotlin/JVM project whose type-resolved analysis task is
+    // `detektMain`, and `:androidApp`'s Android production analysis is also `detektMain`, so
+    // aggregate those too: `./gradlew detekt` must enforce the same rules CI does.
     plugins.withId("org.jetbrains.kotlin.multiplatform") {
         tasks.named("detekt") {
             dependsOn(
                 tasks.withType<Detekt>().matching { task ->
-                    task.name == "detektMainJvm" || task.name == "detektTestJvm"
+                    task.name == "detektMainJvm" ||
+                        task.name == "detektTestJvm" ||
+                        task.name == "detektMainAndroid"
                 },
             )
         }
@@ -68,6 +72,18 @@ subprojects {
         tasks.named("detekt") {
             dependsOn(
                 tasks.withType<Detekt>().matching { task ->
+                    task.name == "detektMain"
+                },
+            )
+        }
+    }
+
+    // `:androidApp`'s type-resolved production analyses run per variant (detektDebug/Release);
+    // its detektMain is the lifecycle task that collects them, so depend on it by name.
+    plugins.withId("com.android.application") {
+        tasks.named("detekt") {
+            dependsOn(
+                tasks.matching { task ->
                     task.name == "detektMain"
                 },
             )

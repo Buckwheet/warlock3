@@ -22,6 +22,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
+import warlockfe.warlock3.core.util.runCatchingCancellable
 import java.io.ByteArrayOutputStream
 import java.net.URI
 import java.net.http.HttpClient
@@ -510,7 +511,7 @@ class PostHogTelemetryClient(
 
     private fun scheduleFlush(force: Boolean) =
         scope.launch(Dispatchers.IO) {
-            runCatching { flushOnce(force) }.onFailure { if (it is CancellationException) throw it }
+            runCatchingCancellable { flushOnce(force) }
         }
 
     private suspend fun flushOnce(force: Boolean) {
@@ -535,7 +536,7 @@ class PostHogTelemetryClient(
                 var admitted = true
                 val ok =
                     if (transport == null) {
-                        runCatching {
+                        runCatchingCancellable {
                             defaultPostHogTransport(endpoint, body) { send ->
                                 synchronized(preferenceLock) {
                                     if (applyPreferences(uploadEvents) != uploadEvents) {
@@ -546,11 +547,11 @@ class PostHogTelemetryClient(
                                     }
                                 }
                             }
-                        }.getOrElse { if (it is CancellationException) throw it else false }
+                        }.getOrDefault(false)
                     } else {
                         admitted = synchronized(preferenceLock) { applyPreferences(uploadEvents) == uploadEvents }
                         if (admitted) {
-                            runCatching { transport(endpoint, body) }.getOrElse { if (it is CancellationException) throw it else false }
+                            runCatchingCancellable { transport(endpoint, body) }.getOrDefault(false)
                         } else {
                             false
                         }
