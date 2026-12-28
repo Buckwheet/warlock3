@@ -34,6 +34,9 @@ object SharedDispatchers {
     /** Blocking process/file I/O (proxy readers, file logging, config watchers), off the pool Ktor's socket pumps use. */
     val blockingIo: CoroutineDispatcher = InstrumentedDispatcher(newFixedThreadPoolContext(IO_PARALLELISM, "warlock-blocking-io"))
 
+    /** Backwards-compatible alias for blocking I/O callers. */
+    val io: CoroutineDispatcher get() = blockingIo
+
     val compute: CoroutineDispatcher = Dispatchers.Default.limitedParallelism(COMPUTE_PARALLELISM)
     val feed: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(FEED_PARALLELISM)
 
