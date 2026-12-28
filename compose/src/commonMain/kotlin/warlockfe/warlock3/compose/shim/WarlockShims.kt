@@ -28,12 +28,29 @@ expect val warlockContentColor: Color
  */
 expect val disclosureArrowSize: Dp
 
+/**
+ * While [enabled], the system's back button or gesture calls [onBack], ahead of the back handling of
+ * any screen around this one. Desktop has no system back, so there it does nothing.
+ */
+@Composable
+expect fun WarlockBackHandler(
+    enabled: Boolean,
+    onBack: () -> Unit,
+)
+
 /** A line of text in the platform's body style. [color] defaults to the current content color. */
 @Composable
 expect fun WarlockText(
     text: String,
     modifier: Modifier = Modifier,
     color: Color = Color.Unspecified,
+)
+
+/** The heading of a section within a page. */
+@Composable
+expect fun WarlockHeading(
+    text: String,
+    modifier: Modifier = Modifier,
 )
 
 /** De-emphasized text: a hint or note beside a control, drawn dimmer than [WarlockText]. */
@@ -117,6 +134,44 @@ expect fun WarlockSecretField(
 expect fun WarlockErrorText(
     text: String,
     modifier: Modifier = Modifier,
+)
+
+/** A [WarlockTextField] for a form, with [label] naming it whether or not it is empty. */
+@Composable
+expect fun WarlockLabeledTextField(
+    state: TextFieldState,
+    label: String,
+    modifier: Modifier = Modifier,
+)
+
+/**
+ * A [WarlockLabeledTextField] that masks what is typed, with a Show/Hide button so the user can
+ * check it.
+ */
+@Composable
+expect fun WarlockLabeledPasswordField(
+    state: TextFieldState,
+    label: String,
+    modifier: Modifier = Modifier,
+)
+
+/** A full-width row of a list that picks one thing: clicking anywhere on it runs [onClick]. */
+@Composable
+expect fun WarlockChoiceItem(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+)
+
+/** A full-width line between two rows. */
+@Composable
+expect fun WarlockHorizontalDivider(modifier: Modifier = Modifier)
+
+/** The background of a whole screen, in the platform theme's color. */
+@Composable
+expect fun WarlockSurface(
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
 )
 
 /** A column that scrolls vertically, with the platform's scrollbar. */

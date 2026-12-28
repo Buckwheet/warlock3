@@ -12,13 +12,18 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.KeyboardActionHandler
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ListItem
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SecureTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -33,6 +38,9 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.navigationevent.NavigationEventInfo
+import androidx.navigationevent.compose.NavigationBackHandler
+import androidx.navigationevent.compose.rememberNavigationEventState
 import warlockfe.warlock3.compose.components.DropdownSelect
 import warlockfe.warlock3.compose.components.ScrollableColumn
 
@@ -42,12 +50,32 @@ actual val warlockContentColor: Color
 actual val disclosureArrowSize: Dp = 20.dp
 
 @Composable
+actual fun WarlockBackHandler(
+    enabled: Boolean,
+    onBack: () -> Unit,
+) {
+    NavigationBackHandler(
+        state = rememberNavigationEventState(NavigationEventInfo.None),
+        isBackEnabled = enabled,
+        onBackCompleted = onBack,
+    )
+}
+
+@Composable
 actual fun WarlockText(
     text: String,
     modifier: Modifier,
     color: Color,
 ) {
     Text(text, modifier = modifier, color = color)
+}
+
+@Composable
+actual fun WarlockHeading(
+    text: String,
+    modifier: Modifier,
+) {
+    Text(text, modifier = modifier, style = MaterialTheme.typography.titleMedium)
 }
 
 @Composable
@@ -189,12 +217,68 @@ actual fun WarlockSecretField(
     }
 }
 
+/** A line of text in the platform's error color, for validation failures. */
 @Composable
 actual fun WarlockErrorText(
     text: String,
     modifier: Modifier,
 ) {
     Text(text, modifier = modifier, color = MaterialTheme.colorScheme.error)
+}
+
+@Composable
+actual fun WarlockLabeledTextField(
+    state: TextFieldState,
+    label: String,
+    modifier: Modifier,
+) {
+    WarlockTextField(state = state, modifier = modifier, placeholder = label)
+}
+
+@Composable
+actual fun WarlockLabeledPasswordField(
+    state: TextFieldState,
+    label: String,
+    modifier: Modifier,
+) {
+    var revealed by remember { mutableStateOf(false) }
+    // One field for both states: it keeps focus across the toggle, and keeps the password keyboard,
+    // which neither autocorrects what is typed nor learns it.
+    SecureTextField(
+        state = state,
+        modifier = modifier,
+        label = { Text(label) },
+        trailingIcon = {
+            TextButton(onClick = { revealed = !revealed }) {
+                Text(if (revealed) "Hide" else "Show")
+            }
+        },
+        textObfuscationMode = if (revealed) TextObfuscationMode.Visible else TextObfuscationMode.System,
+    )
+}
+
+@Composable
+actual fun WarlockChoiceItem(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier,
+) {
+    ListItem(onClick = onClick, modifier = modifier) {
+        Text(text)
+    }
+}
+
+@Composable
+actual fun WarlockHorizontalDivider(modifier: Modifier) {
+    HorizontalDivider(modifier = modifier)
+}
+
+@Composable
+actual fun WarlockSurface(
+    modifier: Modifier,
+    content: @Composable () -> Unit,
+) {
+    Surface(modifier = modifier, content = content)
 }
 
 @Composable
