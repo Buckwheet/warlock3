@@ -288,7 +288,7 @@ private class WarlockCommand(
                     telemetryBatches,
                     { telemetryPreferences.preferences.value },
                     appRelease = appVersion,
-                    scope = CoroutineScope(SupervisorJob() + SharedDispatchers.io),
+                    scope = CoroutineScope(SupervisorJob() + SharedDispatchers.network),
                     preferenceLock = telemetryPreferences.lock,
                     renderer = { activeRenderer.get() },
                     preferenceRevision = telemetryPreferences::performanceConsentRevision,

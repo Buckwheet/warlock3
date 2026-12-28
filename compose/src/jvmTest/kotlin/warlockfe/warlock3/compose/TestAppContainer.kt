@@ -87,6 +87,7 @@ suspend fun testAppContainer(
                             background = Dispatchers.Unconfined,
                         ),
                     ioDispatcher = ioDispatcher,
+                    networkDispatcher = ioDispatcher,
                     lichVmUploadPreparer = lichVmUploadPreparer,
                     lichVmDb3SyncHandler = lichVmDb3SyncHandler,
                     lichVmLogFileHandler = lichVmLogFileHandler,

@@ -55,7 +55,7 @@ internal actual fun watchConfigChanges(rootDir: String): Flow<String> =
         // never happens once that dispatcher has stopped (a test's, say), and every service left
         // open holds one of the user's inotify instances until the process exits.
         val job =
-            launch(SharedDispatchers.io) {
+            launch(SharedDispatchers.blockingIo) {
                 try {
                     while (isActive) {
                         // Interruptible, so cancelling the job wakes a thread blocked waiting.
