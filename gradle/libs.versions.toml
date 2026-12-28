@@ -9,6 +9,7 @@ antlr-kotlin = { id = "com.strumenta.antlr-kotlin", version.ref = "antlr-kotlin"
 compose = { id = "org.jetbrains.compose", version.ref = "compose" }
 compose-compiler = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
 compose-hot-reload = { id = "org.jetbrains.compose.hot-reload", version.ref = "compose-hot-reload" }
+detekt = { id = "dev.detekt", version.ref = "detekt" }
 kotlin-allopen = { id = "org.jetbrains.kotlin.plugin.allopen", version.ref = "kotlin" }
 kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
 kotlin-multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
@@ -36,6 +37,7 @@ compose-hot-reload = "1.3.0"
 compose-material3 = "1.13.0"
 colorpicker = "1.3.0"
 compose-docking = "0.4.0"
+detekt = "2.0.0-alpha.8"
 fastscroller = "0.3.2"
 filekit = "0.17.1"
 intellij = "263.8311.190"

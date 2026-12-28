@@ -55,7 +55,7 @@ internal class DiagnosticsCapture(
         return try {
             executor.execute { capture(run, input) }
             true
-        } catch (e: RejectedExecutionException) {
+        } catch (ignored: RejectedExecutionException) {
             false
         }
     }

@@ -107,7 +107,9 @@ internal class LichVmCreateException(
     val statusCode: Int,
 ) : Exception()
 
-internal class LichVmAgentException : Exception()
+internal class LichVmAgentException(
+    cause: Throwable? = null,
+) : Exception(null, cause)
 
 internal class LichVmLoginException(
     message: String,
@@ -565,7 +567,7 @@ internal class LichVmSocketAgent(
                 )
         } catch (e: CancellationException) {
             currentCoroutineContext().ensureActive()
-            throw LichVmAgentException()
+            throw LichVmAgentException(e)
         } catch (_: LichVmException) {
             throw LichVmAgentException()
         }

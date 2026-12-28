@@ -3,6 +3,7 @@
 import com.android.build.api.withAndroid
 import org.gradle.api.tasks.testing.Test
 import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
@@ -264,6 +265,95 @@ val packageDefaultSkin =
         isPreserveFileTimestamps = false
         isReproducibleFileOrder = true
     }
+
+// Compose compiler reports feed verifyComposeSkippability (#259): the compiler records whether
+// each composable was proven skippable, and the check fails when a hot composable loses that.
+//
+// Reports are enabled by the verifier's own lazy configuration block, which Gradle runs only when
+// the verifier is scheduled — directly, by abbreviation, or through another task's dependency — so
+// every invocation of the verifier gets a fresh report and normal builds (including release
+// packaging) leave reports off. The compiler names reports after the Kotlin module, and the
+// default KMP module name contains a colon (`warlockfe.warlock3:compose`), which Windows cannot
+// create as a regular file; a verification build switches every compilation to a Windows-safe
+// module name and disables incremental compilation, because an incremental compile writes a
+// report covering only the recompiled sources and would drop hot composables after an unrelated
+// edit.
+val verifyingComposeSkippability = objects.property<Boolean>().convention(false)
+
+val composeComposablesReport =
+    layout.buildDirectory.file("compose_compiler/reports/warlock3_compose_compileKotlinJvm-composables.txt")
+
+tasks.withType<KotlinCompile>().configureEach {
+    val taskName = name
+    val defaultModuleName = compilerOptions.moduleName.get()
+    val verifying = verifyingComposeSkippability
+    compilerOptions.moduleName.set(
+        verifying.map { active ->
+            if (active) "warlock3_compose_$taskName" else defaultModuleName
+        },
+    )
+}
+
+tasks.named<KotlinCompile>("compileKotlinJvm") {
+    val verifying = verifyingComposeSkippability
+    val report = composeComposablesReport
+    val reportOutputs =
+        verifying.map { active ->
+            if (active) listOf(report.get().asFile) else emptyList()
+        }
+    outputs.files(reportOutputs)
+    outputs.cacheIf { !verifying.get() }
+    doFirst(
+        Action<Task> {
+            if (verifying.get()) {
+                // An incremental compile writes a report covering only the recompiled sources,
+                // which would drop hot composables after an unrelated edit.
+                (this as KotlinCompile).incremental = false
+            }
+        },
+    )
+}
+
+val verifyComposeSkippability =
+    tasks.register("verifyComposeSkippability") {
+        group = "verification"
+        description = "Verifies the hot composable WindowViewScaffold remains skippable."
+        dependsOn("compileKotlinJvm")
+        inputs.file(composeComposablesReport)
+        verifyingComposeSkippability.set(true)
+        composeCompiler {
+            reportsDestination.set(layout.buildDirectory.dir("compose_compiler/reports"))
+            metricsDestination.set(layout.buildDirectory.dir("compose_compiler/metrics"))
+        }
+        doLast {
+            val report = inputs.files.singleFile
+            if (!report.isFile) {
+                throw GradleException("Missing Compose compiler report at ${report.path}; run :compose:compileKotlinJvm.")
+            }
+            val hotComposables = listOf("warlockfe.warlock3.compose.ui.window.WindowViewScaffold")
+            val skippable =
+                report
+                    .readLines()
+                    .mapNotNull { line ->
+                        val funSeparator = line.indexOf(" fun ")
+                        if (funSeparator < 0) return@mapNotNull null
+                        val modifiers = line.substring(0, funSeparator).split(Regex("\\s+"))
+                        val fqName = line.substring(funSeparator + " fun ".length).substringBefore("(")
+                        if ("skippable" in modifiers) fqName else null
+                    }.toSet()
+            val notSkippable = hotComposables.filterNot { it in skippable }
+            if (notSkippable.isNotEmpty()) {
+                throw GradleException(
+                    "Hot composables must stay skippable, but the Compose compiler did not mark " +
+                        "${notSkippable.joinToString()} as skippable. Check their parameters' stability. Report: ${report.path}",
+                )
+            }
+        }
+    }
+
+tasks.named("check") {
+    dependsOn(verifyComposeSkippability)
+}
 
 compose {
     // coil 3.6.3 asks for Skiko 0.150.1; this build resolves 0.156.1 on purpose (upstream issue).

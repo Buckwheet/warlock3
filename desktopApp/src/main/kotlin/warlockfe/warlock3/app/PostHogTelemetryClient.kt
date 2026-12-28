@@ -529,7 +529,22 @@ class PostHogTelemetryClient(
 
     private fun scheduleFlush(force: Boolean) =
         scope.launch(Dispatchers.IO) {
-            runCatching { flushOnce(force) }.onFailure { if (it is CancellationException) throw it }
+            try {
+                flushOnce(force)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Best-effort background upload; upload failures are recorded in flushOnce.
+            }
+        }
+
+    private inline fun sendOrFalse(send: () -> Boolean): Boolean =
+        try {
+            send()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            false
         }
 
     private suspend fun flushOnce(force: Boolean) {
@@ -554,7 +569,7 @@ class PostHogTelemetryClient(
                 var admitted = true
                 val ok =
                     if (transport == null) {
-                        runCatching {
+                        sendOrFalse {
                             defaultPostHogTransport(endpoint, body) { send ->
                                 synchronized(preferenceLock) {
                                     if (applyPreferences(uploadEvents) != uploadEvents) {
@@ -565,11 +580,11 @@ class PostHogTelemetryClient(
                                     }
                                 }
                             }
-                        }.getOrElse { if (it is CancellationException) throw it else false }
+                        }
                     } else {
                         admitted = synchronized(preferenceLock) { applyPreferences(uploadEvents) == uploadEvents }
                         if (admitted) {
-                            runCatching { transport(endpoint, body) }.getOrElse { if (it is CancellationException) throw it else false }
+                            sendOrFalse { transport(endpoint, body) }
                         } else {
                             false
                         }

@@ -56,6 +56,7 @@ import warlockfe.warlock3.compose.ui.window.PanelWindowData
 import warlockfe.warlock3.compose.ui.window.WindowUiState
 import warlockfe.warlock3.core.prefs.repositories.MainWindowBounds
 import warlockfe.warlock3.core.util.SharedDispatchers
+import warlockfe.warlock3.core.util.runCatchingCancellable
 import java.util.concurrent.atomic.AtomicInteger
 
 /** One game window's view-model store, held outside the window, which has no host of its own. */
@@ -551,7 +552,7 @@ internal class WindowGroupActions(
         keepDockSession: Boolean = false,
     ) {
         loginJobs.remove(tab)?.cancelAndJoin()
-        (tab.screen as? GameScreen.ConnectedGameState)?.let { runCatching { it.viewModel.close(keepDockSession) } }
+        (tab.screen as? GameScreen.ConnectedGameState)?.let { runCatchingCancellable { it.viewModel.close(keepDockSession) } }
     }
 
     fun closeTab(tab: GameState) = scope.launch { closeMutex.withLock { closer.closeTab(tab, ::closeConnection) } }

@@ -7,6 +7,7 @@ import androidx.compose.ui.test.runComposeUiTest
 import dev.nucleusframework.updater.UpdateResult
 import dev.nucleusframework.updater.exception.NetworkException
 import dev.nucleusframework.window.tao.TaoRenderBackend
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +16,7 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -1217,6 +1219,43 @@ class PostHogTelemetryClientTest {
             assertEquals(1, sent.size)
             assertEquals(emptyList(), httpBuffer.list())
             assertEquals(1, payload(insecure.previewNextPayload()).events().size)
+        }
+
+    @Test
+    fun `transport cancellation while flush scope stays active does not trigger failure backoff`() =
+        withDir { dir ->
+            val sent = mutableListOf<String>()
+            var cancelTransport = true
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val c =
+                    client(
+                        dir,
+                        on,
+                        { _, body ->
+                            if (cancelTransport) throw CancellationException("transport cancelled")
+                            sent += String(GZIPInputStream(ByteArrayInputStream(body)).readAllBytes())
+                            true
+                        },
+                        scope = scope,
+                    )
+                c.recordInteraction("story_page_scroll", 1.0)
+                val firstFlush = c.flushAsync()
+                runBlocking { withTimeout(5_000) { firstFlush.join() } }
+                assertTrue(firstFlush.isCancelled)
+                assertTrue(scope.isActive)
+                assertEquals(emptyList(), sent)
+
+                cancelTransport = false
+                c.recordInteraction("story_page_scroll", 2.0)
+                val secondFlush = c.flushAsync()
+                runBlocking { withTimeout(5_000) { secondFlush.join() } }
+                assertFalse(secondFlush.isCancelled)
+                assertEquals(1, sent.size)
+                assertEquals(JsonPrimitive(2.0), payload(sent.single()).props()["duration_ms"])
+            } finally {
+                scope.cancel()
+            }
         }
 
     @Test

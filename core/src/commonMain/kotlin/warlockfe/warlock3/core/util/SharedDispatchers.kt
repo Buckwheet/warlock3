@@ -29,9 +29,11 @@ object SharedDispatchers {
     const val FEED_PARALLELISM = 4
 
     /** Non-blocking network/control work (Ktor NIO, SGE login, socket loops); own threads, never behind blocking I/O. */
+    @Suppress("MissingUseCall") // Process-lifetime dispatcher pool.
     val network: CoroutineDispatcher = InstrumentedDispatcher(newFixedThreadPoolContext(NETWORK_PARALLELISM, "warlock-network"))
 
     /** Blocking process/file I/O (proxy readers, file logging, config watchers), off the pool Ktor's socket pumps use. */
+    @Suppress("MissingUseCall") // Process-lifetime dispatcher pool.
     val blockingIo: CoroutineDispatcher = InstrumentedDispatcher(newFixedThreadPoolContext(IO_PARALLELISM, "warlock-blocking-io"))
 
     /** Backwards-compatible alias for blocking I/O callers. */

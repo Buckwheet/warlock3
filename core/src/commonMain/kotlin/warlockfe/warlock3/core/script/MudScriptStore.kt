@@ -413,6 +413,7 @@ private class ValidatingAddressEngine(
         throw failure ?: IOException("Could not connect to ${data.url.host}")
     }
 
+    @Suppress("MissingUseCall") // Engines are cached in `engines` and closed in `close()`.
     private suspend fun engineFor(address: String): HttpClientEngine =
         enginesLock.withLock {
             engines.getOrPut(address) {

@@ -119,6 +119,7 @@ internal class TomlFileStore<T>(
                         reason = it.describeForUser(),
                         settingsLocation = (path.parent ?: path).toString(),
                     ),
+                    cause = it,
                 )
             }
             Logger.e(it) { "Failed to read config file $path; ignoring it" }

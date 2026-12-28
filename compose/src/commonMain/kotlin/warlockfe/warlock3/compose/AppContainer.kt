@@ -180,6 +180,8 @@ class AppContainer private constructor(
 
     // One selector for every SGE and telnet connection; the job lets close() await its actor.
     private val selectorJob = SupervisorJob()
+
+    @Suppress("MissingUseCall") // Owned by AppContainer and closed in close().
     private val lazySelectorManager = lazy { SelectorManager(selectorJob + networkDispatcher) }
 
     val selectorManager: SelectorManager get() = lazySelectorManager.value
@@ -297,6 +299,7 @@ class AppContainer private constructor(
                         reason = e.describeForUser(),
                         settingsLocation = warlockDirs.configDir,
                     ),
+                    cause = e,
                 )
         }
         // The rest is best-effort: a migration or a macro seed that fails leaves the user's settings
@@ -910,6 +913,7 @@ suspend fun openPrefsDatabase(
                 reason = e.describeForUser(),
                 settingsLocation = directory.toString(),
             ),
+            cause = e,
         )
     }
 }

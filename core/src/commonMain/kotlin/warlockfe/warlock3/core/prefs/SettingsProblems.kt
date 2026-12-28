@@ -69,7 +69,8 @@ data class SettingsProblem(
  */
 class SettingsUnreadableException(
     val problem: SettingsProblem,
-) : Exception(problem.message)
+    cause: Throwable? = null,
+) : Exception(problem.message, cause)
 
 /**
  * Where a settings *write* failure goes so that the person using Warlock finds out about it.

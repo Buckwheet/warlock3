@@ -188,7 +188,30 @@ jobs:
             Windows) binary="$app/warlock/warlock.exe" ;;
             *) binary="$app/warlock/warlock" ;;
           esac
-          "$binary" --version
+          # Record the native-image binary size (and any OS package sizes) in the run summary before
+          # the smoke probe, so a run whose binary fails to start still reports the size it
+          # successfully packaged.
+          format_size() {
+            local bytes=$1
+            printf '%d.%02d MiB (%d bytes)' $((bytes / 1048576)) $(((bytes % 1048576) * 100 / 1048576)) "$bytes"
+          }
+          size=$(stat -c%s "$binary" 2>/dev/null || stat -f%z "$binary")
+          {
+            echo "### Native image size — $RUNNER_OS / ${{ matrix.arch }}"
+            echo ""
+            echo "| Artifact | Size |"
+            echo "|---|---|"
+            echo "| \`${binary#desktopApp/build/compose/binaries/main/}\` | $(format_size "$size") |"
+            while IFS= read -r artifact; do
+              [ -n "$artifact" ] || continue
+              artifact_size=$(stat -c%s "$artifact" 2>/dev/null || stat -f%z "$artifact")
+              echo "| \`${artifact#desktopApp/build/compose/binaries/main/}\` | $(format_size "$artifact_size") |"
+            done < <(find desktopApp/build/compose/binaries/main -maxdepth 2 -type f \( -name '*.exe' -o -name '*.deb' -o -name '*.AppImage' \) ! -path '*/graalvm-app/*' | sort)
+          } >> "$GITHUB_STEP_SUMMARY"
+          if ! "$binary" --version; then
+            echo "::error::Packaged binary failed its --version startup smoke check: $binary"
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v7
         with:
