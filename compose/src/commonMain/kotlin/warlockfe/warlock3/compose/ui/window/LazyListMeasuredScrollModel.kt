@@ -51,6 +51,7 @@ class LazyListMeasuredScrollModel(
     private val keyAt: (index: Int) -> Long?,
     private val isRendered: (index: Int) -> Boolean,
     private val measuredHeights: SnapshotStateMap<Long, Int>,
+    private val onUserScrollBackward: () -> Unit = {},
 ) {
     private class Layout(
         val keys: LongArray,
@@ -261,6 +262,10 @@ class LazyListMeasuredScrollModel(
         if (abs(distance) <= viewport) {
             state.scrollBy(distance.toFloat())
         } else {
+            // A snap is not a scroll to Compose, so leave the direction flag alone and tell the
+            // follower directly: otherwise a thumb drag back past a viewport leaves it following,
+            // and the next line yanks the view back to the bottom.
+            if (distance < 0) onUserScrollBackward()
             snapTo(scrollOffset)
         }
     }

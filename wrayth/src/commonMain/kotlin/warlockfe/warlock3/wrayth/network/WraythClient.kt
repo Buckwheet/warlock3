@@ -20,6 +20,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.consumeEach
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -29,6 +30,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.getAndUpdate
@@ -148,14 +151,18 @@ import warlockfe.warlock3.wrayth.protocol.WraythWorldEvent
 import warlockfe.warlock3.wrayth.util.CmdDefinition
 import warlockfe.warlock3.wrayth.util.CommandListStore
 import warlockfe.warlock3.wrayth.util.ObjectiveBuilder
+import warlockfe.warlock3.wrayth.util.TIMERS_WINDOW
 import warlockfe.warlock3.wrayth.util.WraythCmd
 import warlockfe.warlock3.wrayth.util.WraythStreamWindow
 import warlockfe.warlock3.wrayth.util.applyObjectives
+import warlockfe.warlock3.wrayth.util.pulseTimerObjects
 import warlockfe.warlock3.wrayth.util.resolve
 import kotlin.concurrent.Volatile
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.math.max
 import kotlin.time.Clock
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlin.time.TimeMark
@@ -188,6 +195,9 @@ class WraythClient(
     // Test seams: drive the feed's window clock and idle timer without waiting out real time.
     private val feedTimeSource: TimeSource = TimeSource.Monotonic,
     private val feedTimerDispatcher: CoroutineDispatcher = SharedDispatchers.compute,
+    // Test seams: drive the pulse timer clock and collector scheduling without wall-clock delays.
+    private val timerTimeSource: TimeSource = TimeSource.Monotonic,
+    private val timerDispatcher: CoroutineDispatcher? = null,
 ) : WarlockClient {
     private val writeContext = ioDispatcher.limitedParallelism(1)
     private val logger = Logger.withTag("WraythClient")
@@ -294,8 +304,20 @@ class WraythClient(
     private val _creatures = MutableStateFlow<Map<String, CreatureStatus>>(emptyMap())
     override val creatures = _creatures.asStateFlow()
 
+    private data class TimedPulse(
+        val info: PulseInfo,
+        val received: TimeMark,
+    )
+
     private val _lastPulse = MutableStateFlow<PulseInfo?>(null)
     override val lastPulse = _lastPulse.asStateFlow()
+
+    private val timerPulse = MutableStateFlow<TimedPulse?>(null)
+
+    private var timersWindowOpened = false
+
+    @Volatile
+    private var timersJob: Job? = null
 
     private val _objectives = MutableStateFlow<List<Objective>>(emptyList())
     override val objectives = _objectives.asStateFlow()
@@ -493,6 +515,8 @@ class WraythClient(
                 applyStyling = false,
             ),
         ).forEach { addWindow(it) }
+        announceTimersWindow()
+        timersJob = scope.launch(timerDispatcher ?: EmptyCoroutineContext) { keepTimersCurrent() }
         val protocolHandler = WraythProtocolHandler()
 
         class FeedStats {
@@ -988,6 +1012,11 @@ class WraythClient(
 
             is WraythSettingsInfoEvent -> {
                 gameCode = event.instance
+                // The game with a pulse to time. The window is there from the start, so it is in
+                // place before the first pulse comes, up to a minute or so in.
+                if (event.instance?.startsWith("GS") == true) {
+                    openTimersWindow()
+                }
 
                 // We don't actually handle server settings
 
@@ -1124,13 +1153,20 @@ class WraythClient(
             }
 
             is WraythPulseEvent -> {
-                _lastPulse.value =
+                // Timed from receipt rather than from the pulse's own time: that is on the game's
+                // clock, which getCurrentTime() corrects as prompts come in, and a correction would
+                // move the countdown. Capturing here also keeps collector delays from extending it.
+                val received = timerTimeSource.markNow()
+                val info =
                     PulseInfo(
                         time = getCurrentTime(),
                         manaNext = event.manaNext,
                         minSeconds = event.minSeconds,
                         maxSeconds = event.maxSeconds,
                     )
+                timerPulse.value = TimedPulse(info = info, received = received)
+                _lastPulse.value = info
+                openTimersWindow()
             }
 
             is WraythCreatureStatusEvent -> {
@@ -1729,6 +1765,7 @@ class WraythClient(
                     backgroundImage = existing?.backgroundImage,
                     nameFilterOption = window.nameFilterOption,
                     location = WindowLocation.fromProtocol(window.location),
+                    followsNewText = !window.scrollsManually,
                 )
             windowInfo.replaceOrAdd(info) { it.name == window.name }
         }
@@ -1737,13 +1774,82 @@ class WraythClient(
         )
     }
 
+    /**
+     * Describes the client's own Timers window without opening it, so that one the character's saved
+     * layout restores has its title and contents before any pulse.
+     */
+    private suspend fun announceTimersWindow() {
+        // Placed and sized as the game's own timer panels (Buffs, Cooldowns) are.
+        val info =
+            WindowInfo(
+                name = TIMERS_WINDOW,
+                title = "Timers",
+                subtitle = null,
+                windowType = WindowType.PANEL,
+                showTimestamps = false,
+                backgroundImage = null,
+                location = WindowLocation.RIGHT,
+                requestedHeight = 150,
+            )
+        _windowInfo.update { it + info }
+        notifyListeners(ClientWindowInfoEvent(info))
+    }
+
+    /** Opens the Timers window, the first time it is asked to. */
+    private suspend fun openTimersWindow() {
+        if (timersWindowOpened) return
+        timersWindowOpened = true
+        notifyListeners(ClientOpenWindowEvent(name = TIMERS_WINDOW))
+    }
+
+    /** Counts the Timers window's rows down, on the last pulse's own second boundaries. */
+    private suspend fun keepTimersCurrent() {
+        val panel = windowRegistry.getOrCreatePanel(TIMERS_WINDOW)
+        var waiting = false
+        try {
+            combine(timerPulse, _disconnected) { pulse, disconnected -> pulse.takeUnless { disconnected } }
+                .collectLatest { timed ->
+                    if (timed != null) waiting = false
+                    val pulse = timed?.info
+                    val received = timed?.received
+                    do {
+                        val sincePulse = received?.elapsedNow() ?: Duration.ZERO
+                        pulseTimerObjects(pulse, sincePulse).forEach { panel.setObject(it) }
+                        panel.updateState()
+                        if (pulse == null) {
+                            waiting = true
+                            break
+                        }
+                        delay((1000L - sincePulse.inWholeMilliseconds.mod(1000L)).milliseconds)
+                        // Past two pulses' time neither row changes any more.
+                    } while (sincePulse <= (pulse.minSeconds * 2).seconds)
+                }
+        } finally {
+            // A local close cancels this collector before the transport publishes _disconnected, so
+            // the combine never sees it. Stop here: once the countdown writes are done, leave the
+            // rows waiting instead of frozen on their last countdown.
+            if (!waiting) {
+                withContext(NonCancellable) {
+                    pulseTimerObjects(pulse = null, sincePulse = Duration.ZERO).forEach { panel.setObject(it) }
+                    panel.updateState()
+                }
+            }
+        }
+    }
+
     override fun getComponents(): Map<String, StyledString> = components
 
     override fun getComponent(name: String): StyledString? = components.getIgnoringCase(name)
 
     override suspend fun closeAndAwait() {
         // An awaited close is the explicit exit path: its transport handshake may sync remote state.
+        val timers = timersJob
         close(cleanShutdown = true)
+        // close() cancelled the timer collector; wait for it to leave the panel waiting before
+        // teardown returns, even when the caller itself is cancelled.
+        withContext(NonCancellable) {
+            timers?.join()
+        }
         try {
             socket.closeAndAwait()
         } catch (e: CancellationException) {
