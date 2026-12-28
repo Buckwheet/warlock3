@@ -222,7 +222,7 @@ class BottomFollowerTest {
                         follower = follower,
                         scrollState = state,
                         lines = { lines },
-                        paused = false,
+                        paused = { false },
                     )
                 }
             }

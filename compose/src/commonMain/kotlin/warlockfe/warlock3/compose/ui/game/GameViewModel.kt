@@ -508,17 +508,11 @@ class GameViewModel(
         when (event) {
             is ClientCompassEvent -> _compassState.value = event.directions.toSet()
             is ClientOpenUrlEvent -> openUrl(event.url)
-            is ClientOpenWindowEvent -> onWindowOpened(event.name)
+            is ClientOpenWindowEvent -> gameWindows.openFromGame(name = event.name)
             is ClientCloseWindowEvent -> gameWindows.closeFromGame(event.name)
             is ClientWindowInfoEvent -> gameWindows.onWindowInfo(event.info)
             else -> Unit
         }
-    }
-
-    /** A window the game asked to open: the dock learns of it, and the phone's strip opens a tab. */
-    private fun onWindowOpened(name: String) {
-        gameWindows.openFromGame(name = name)
-        phoneTabs.open(name = name)
     }
 
     private fun trackMaxTypeAhead() {

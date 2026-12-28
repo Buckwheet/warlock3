@@ -2,7 +2,6 @@ package warlockfe.warlock3.compose.ui.game
 
 import kotlinx.serialization.json.Json
 import warlockfe.warlock3.core.window.WindowInfo
-import warlockfe.warlock3.wrayth.util.TIMERS_WINDOW
 
 /**
  * The phone tab strip's window list, as it stands for the connected character.
@@ -32,21 +31,6 @@ sealed interface PhoneTabOrder {
 private val phoneTabJson = Json
 
 internal fun encodePhoneTabOrder(names: List<String>): String = phoneTabJson.encodeToString(names)
-
-/**
- * The windows the user took out of the phone's tab strip, so a game opening one again cannot put
- * the tab back. Unreadable storage means none were dismissed: showing a tab the user closed is
- * recoverable, while hiding one they want is not.
- */
-internal fun encodeDismissedPhoneTabs(names: Set<String>): String = phoneTabJson.encodeToString(names.sorted())
-
-internal fun decodeDismissedPhoneTabs(raw: String?): Set<String> =
-    if (raw == null) {
-        emptySet()
-    } else {
-        runCatching { phoneTabJson.decodeFromString<List<String>>(raw) }
-            .fold(onSuccess = { it.toSet() }, onFailure = { emptySet() })
-    }
 
 /**
  * A missing value means [PhoneTabOrder.Auto] - nobody has chosen yet. So does an unreadable one:
@@ -86,8 +70,6 @@ internal fun List<WindowInfo>.tabbable(): List<WindowInfo> = filter { it.residen
 internal fun reconcilePhoneTabs(
     order: PhoneTabOrder,
     tabbable: List<WindowInfo>,
-    opened: Set<String> = emptySet(),
-    dismissed: Set<String> = emptySet(),
 ): List<String> =
     when (order) {
         // Settings have not answered yet. Main is the truthful answer on a fresh connect - the game
@@ -100,27 +82,13 @@ internal fun reconcilePhoneTabs(
             listOf(MAIN_WINDOW_NAME) +
                 tabbable
                     .filter { it.name != MAIN_WINDOW_NAME }
-                    // Timers is described from the start in every game so a saved layout can restore
-                    // it; unlike the game's other windows, being described is not an invitation to
-                    // put it on the strip. It joins when the game opens it.
-                    .filter { it.name != TIMERS_WINDOW || it.name in opened }
-                    .filter { it.name !in dismissed }
                     .sortedBy { it.title }
                     .map { it.name }
         }
 
         is PhoneTabOrder.Explicit -> {
             val live = tabbable.mapTo(HashSet()) { it.name }
-            // A window the game opens joins an explicit strip too, unless the user took it out.
-            val newlyOpened =
-                tabbable
-                    .filter { it.name in opened && it.name !in dismissed && it.name !in order.names }
-                    .sortedBy { it.title }
-                    .map { it.name }
-            val kept =
-                (order.names + newlyOpened).filter {
-                    it == MAIN_WINDOW_NAME || (it in live && it !in dismissed)
-                }
+            val kept = order.names.filter { it == MAIN_WINDOW_NAME || it in live }
             // The main window is always a tab. It can be dragged, so it is only forced back when it
             // is missing entirely - never moved to the front of an order that already holds it.
             if (MAIN_WINDOW_NAME in kept) kept else listOf(MAIN_WINDOW_NAME) + kept

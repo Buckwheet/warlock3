@@ -8,7 +8,7 @@ import warlockfe.warlock3.core.client.PulseInfo
 import kotlin.time.Duration
 
 /** The name of the client's own Timers window, a panel that holds [pulseTimerObjects]. */
-const val TIMERS_WINDOW = "warlocktimers"
+internal const val TIMERS_WINDOW = "warlocktimers"
 
 /** One pulse row of the Timers window: what it says, and how full its bar is. */
 internal data class PulseTimer(

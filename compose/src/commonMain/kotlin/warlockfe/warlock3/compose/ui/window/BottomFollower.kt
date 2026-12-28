@@ -60,70 +60,29 @@ internal fun <T> FollowTheBottom(
     follower: BottomFollower,
     scrollState: LazyListState,
     lines: () -> List<T>,
-    paused: Boolean,
+    paused: () -> Boolean,
     lineKey: (T) -> Any? = { it },
 ) {
-    FollowLatest(
-        follower = follower,
-        scrollState = scrollState,
-        target = {
-            val current = lines()
-            current.lastOrNull()?.let { FollowTarget(key = lineKey(it), index = current.lastIndex) }
-        },
-        paused = paused,
-    )
-}
-
-/** The line a follow is aiming at; its key changes when a line arrives. */
-private data class FollowTarget(
-    val key: Any?,
-    val index: Int,
-)
-
-/**
- * Compatibility overload for a caller that already knows the newest line. Production observes the
- * line list through the overload above; both share the snapshot-flow follow effect.
- */
-@Composable
-internal fun FollowTheBottom(
-    follower: BottomFollower,
-    scrollState: LazyListState,
-    lastKey: Any?,
-    lastIndex: Int,
-    paused: Boolean,
-) {
-    val latest = rememberUpdatedState(lastKey?.let { FollowTarget(key = it, index = lastIndex) })
-    FollowLatest(
-        follower = follower,
-        scrollState = scrollState,
-        target = { latest.value },
-        paused = paused,
-    )
-}
-
-@Composable
-private fun FollowLatest(
-    follower: BottomFollower,
-    scrollState: LazyListState,
-    target: () -> FollowTarget?,
-    paused: Boolean,
-) {
-    val currentTarget = rememberUpdatedState(target)
+    val currentLines = rememberUpdatedState(lines)
     val currentPaused = rememberUpdatedState(paused)
+    val currentLineKey = rememberUpdatedState(lineKey)
     LaunchedEffect(follower, scrollState) {
         var followJob: Job? = null
-        snapshotFlow { currentTarget.value()?.key }
+        snapshotFlow { currentLines.value().lastOrNull()?.let { currentLineKey.value(it) } }
             .collect { lastKey ->
                 // A newer line supersedes any follow still pending, even when this line is
                 // suppressed (drag/find) or the buffer is empty: otherwise the older scroll could
                 // later resume and move the viewport away from what the user selected.
                 followJob?.cancel()
                 followJob = null
-                val latest = currentTarget.value()
-                if (lastKey != null && latest?.key == lastKey && latest.index >= 0 && follower.isFollowing && !currentPaused.value) {
+                val list = currentLines.value()
+                val last = list.lastOrNull()
+                if (lastKey != null && last != null && currentLineKey.value(last) == lastKey && follower.isFollowing &&
+                    !currentPaused.value()
+                ) {
                     // A child job so a user scroll (higher mutation priority) cancelling this
                     // scroll cannot cancel the collector and stop following future lines.
-                    followJob = launch { scrollState.scrollToItem(latest.index) }
+                    followJob = launch { scrollState.scrollToItem(list.lastIndex) }
                 }
             }
     }

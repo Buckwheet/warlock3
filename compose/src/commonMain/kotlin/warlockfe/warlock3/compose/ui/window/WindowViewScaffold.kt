@@ -573,35 +573,12 @@ private fun WindowViewContent(
         }
     }
 
-    FollowLines(
-        follower = follower,
-        scrollState = scrollState,
-        lines = { linesState.value },
-        hasActiveFind = activeFind != null,
-        followsNewText = followsNewText,
-        rowPins = rowPins,
-    )
-}
-
-/**
- * Subscribes to the stream's lines from [FollowTheBottom]'s own coroutine, so appending a line
- * neither recomposes the window body nor restarts the follow effect while it is paused.
- */
-@Composable
-private fun FollowLines(
-    follower: BottomFollower,
-    scrollState: LazyListState,
-    lines: () -> List<StreamLine>,
-    hasActiveFind: Boolean,
-    followsNewText: Boolean,
-    rowPins: SelectionRowPins,
-) {
     FollowTheBottom(
         follower = follower,
         scrollState = scrollState,
-        lines = lines,
+        lines = { linesState.value },
+        paused = { !shouldFollowLatest(sticky = true, hasActiveFind = activeFind != null, dragging = rowPins.dragging) || !followsNewText },
         lineKey = { it.serialNumber },
-        paused = !shouldFollowLatest(sticky = true, hasActiveFind = hasActiveFind, dragging = rowPins.dragging) || !followsNewText,
     )
 }
 
