@@ -6,6 +6,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.onNodeWithText
@@ -254,79 +255,101 @@ class PerformanceContractTest {
             val rebuildSamples = mutableListOf<InteractionSample>()
             Thread.setDefaultUncaughtExceptionHandler { _, error -> uncaught += error }
             try {
-                runBlocking {
-                    repeat(warmupLines) { appendStressLine(stream, it) }
-                    withTimeout(10_000) { stream.lines.first { it.size == warmupLines } }
-                }
-                setContent {
-                    WarlockDesktopTheme(isDark = false) {
-                        ProvideSafeClipboard {
-                            Box(Modifier.size(320.dp, 240.dp)) {
-                                WindowView(
-                                    uiState = uiState,
-                                    canHide = false,
-                                    defaultStyle = StyleDefinition(),
-                                    isSelected = true,
-                                    openWindows = listOf("main"),
-                                    menuData = null,
-                                    onActionClick = { null },
-                                    onCloseClick = {},
-                                    onOpenWindowSettings = {},
-                                    onSelect = {},
-                                    showHeader = false,
-                                    clearStream = {},
-                                )
+                try {
+                    runBlocking {
+                        repeat(warmupLines) { appendStressLine(stream, it) }
+                        withTimeout(10_000) { stream.lines.first { it.size == warmupLines } }
+                    }
+                    setContent {
+                        WarlockDesktopTheme(isDark = false) {
+                            ProvideSafeClipboard {
+                                Box(Modifier.size(320.dp, 240.dp)) {
+                                    WindowView(
+                                        uiState = uiState,
+                                        canHide = false,
+                                        defaultStyle = StyleDefinition(),
+                                        isSelected = true,
+                                        openWindows = listOf("main"),
+                                        menuData = null,
+                                        onActionClick = { null },
+                                        onCloseClick = {},
+                                        onOpenWindowSettings = {},
+                                        onSelect = {},
+                                        showHeader = false,
+                                        clearStream = {},
+                                    )
+                                }
                             }
                         }
                     }
-                }
-                waitForIdle()
-                repeat(3) {
-                    mainClock.advanceTimeByFrame()
                     waitForIdle()
-                }
-                InteractionProfiling.enabled = true
-                InteractionProfiling.onInteraction = { sample ->
-                    if (sample.name == "prefix_sum_rebuild") rebuildSamples += sample
-                }
-                repeat(stressLines / linesPerFrame) { frame ->
-                    val firstLine = warmupLines + frame * linesPerFrame
-                    runBlocking {
-                        repeat(linesPerFrame) { offset -> appendStressLine(stream, firstLine + offset) }
-                        withTimeout(10_000) { queue.awaitFlushed() }
+                    repeat(3) {
+                        mainClock.advanceTimeByFrame()
+                        waitForIdle()
                     }
-                    val frameStart = System.nanoTime()
-                    mainClock.advanceTimeByFrame()
-                    waitForIdle()
-                    frameLatencies += (System.nanoTime() - frameStart) / 1_000_000.0
+                    InteractionProfiling.enabled = true
+                    InteractionProfiling.onInteraction = { sample ->
+                        if (sample.name == "prefix_sum_rebuild") rebuildSamples += sample
+                    }
+                    repeat(stressLines / linesPerFrame) { frame ->
+                        val firstLine = warmupLines + frame * linesPerFrame
+                        runBlocking {
+                            repeat(linesPerFrame) { offset -> appendStressLine(stream, firstLine + offset) }
+                            withTimeout(10_000) { queue.awaitFlushed() }
+                        }
+                        val newestLine = stressLineText(firstLine + linesPerFrame - 1)
+                        val frameStart = System.nanoTime()
+                        advanceFramesUntilDisplayed(newestLine)
+                        frameLatencies += (System.nanoTime() - frameStart) / 1_000_000.0
+                    }
+                    assertEquals(warmupLines + stressLines, stream.lines.value.size, "stream did not retain every appended line")
+                    onNodeWithText(stressLineText(warmupLines + stressLines - 1)).assertIsDisplayed()
+                    val maxFrameMs = frameLatencies.max()
+                    assertTrue(maxFrameMs < budgetMs, "slowest stress frame took $maxFrameMs ms (budget $budgetMs ms)")
+                    assertTrue(rebuildSamples.isNotEmpty(), "no prefix_sum_rebuild samples recorded during the stress frames")
+                    val maxRebuildMs = rebuildSamples.maxOf { it.durationMs }
+                    assertTrue(maxRebuildMs < budgetMs, "slowest scroll-model rebuild took $maxRebuildMs ms (budget $budgetMs ms)")
+                } finally {
+                    runBlocking { scope.coroutineContext[Job]?.cancelAndJoin() }
                 }
-                repeat(3) {
-                    mainClock.advanceTimeByFrame()
-                    waitForIdle()
-                }
-                assertEquals(warmupLines + stressLines, stream.lines.value.size, "stream did not retain every appended line")
-                onNodeWithText("stress line ${warmupLines + stressLines - 1} " + "x".repeat((warmupLines + stressLines - 1) % 23))
-                    .assertIsDisplayed()
-                val maxFrameMs = frameLatencies.max()
-                assertTrue(maxFrameMs < budgetMs, "slowest stress frame took $maxFrameMs ms (budget $budgetMs ms)")
-                assertTrue(rebuildSamples.isNotEmpty(), "no prefix_sum_rebuild samples recorded during the stress frames")
-                val maxRebuildMs = rebuildSamples.maxOf { it.durationMs }
-                assertTrue(maxRebuildMs < budgetMs, "slowest scroll-model rebuild took $maxRebuildMs ms (budget $budgetMs ms)")
                 assertTrue(uncaught.isEmpty(), "uncaught exceptions during stream/layout stress: $uncaught")
             } finally {
                 InteractionProfiling.enabled = false
                 InteractionProfiling.onInteraction = null
                 Thread.setDefaultUncaughtExceptionHandler(previousHandler)
-                runBlocking { scope.coroutineContext[Job]?.cancelAndJoin() }
             }
         }
+
+    private fun stressLineText(index: Int): String = "stress line $index " + "x".repeat(index % 23)
+
+    // With auto-advance off, recomposition and layout can spill past one clock tick, so keep
+    // ticking until the newest line is actually displayed and let the caller time the whole wait.
+    @OptIn(ExperimentalTestApi::class)
+    private fun ComposeUiTest.advanceFramesUntilDisplayed(
+        text: String,
+        maxFrames: Int = 30,
+    ) {
+        repeat(maxFrames) {
+            mainClock.advanceTimeByFrame()
+            waitForIdle()
+            val displayed =
+                try {
+                    onNodeWithText(text).assertIsDisplayed()
+                    true
+                } catch (_: AssertionError) {
+                    false
+                }
+            if (displayed) return
+        }
+        onNodeWithText(text).assertIsDisplayed()
+    }
 
     private suspend fun appendStressLine(
         stream: ComposeTextStream,
         index: Int,
     ) {
         stream.appendLine(
-            StyledString("stress line $index " + "x".repeat(index % 23)),
+            StyledString(stressLineText(index)),
             ignoreWhenBlank = false,
             showWhenClosed = null,
         )
