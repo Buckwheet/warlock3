@@ -115,7 +115,17 @@ class ConnectToGameUseCase(
         var result: GameConnectResult? = null
         var proxy: WarlockProxy? = null
         try {
-            return connectAttempt(credentials, proxySettings, starter, targetPort, ephemeralPort, { proxy = it }) { retryAttempt = it }.also { result = it }
+            return connectAttempt(
+                credentials,
+                proxySettings,
+                starter,
+                targetPort,
+                ephemeralPort,
+                { proxy = it },
+            ) { retryAttempt = it }.also {
+                result =
+                    it
+            }
         } finally {
             proxy?.close()
             if (proxySettings.enabled) {
