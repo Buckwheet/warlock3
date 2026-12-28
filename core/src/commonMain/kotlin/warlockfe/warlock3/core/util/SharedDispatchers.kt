@@ -13,11 +13,11 @@ import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 @OptIn(ExperimentalCoroutinesApi::class, ExperimentalAtomicApi::class, DelicateCoroutinesApi::class)
 object SharedDispatchers {
-    const val IO_PARALLELISM = 24
+    const val IO_PARALLELISM = 64
     const val SCRIPT_PARALLELISM = 16
     const val COMPUTE_PARALLELISM = 8
     const val FEED_PARALLELISM = 4
-    val io: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(IO_PARALLELISM)
+    val io: CoroutineDispatcher = Dispatchers.IO
     val compute: CoroutineDispatcher = Dispatchers.Default.limitedParallelism(COMPUTE_PARALLELISM)
     val feed: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(FEED_PARALLELISM)
 
