@@ -1,10 +1,12 @@
 package warlockfe.warlock3.compose
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -20,15 +22,19 @@ import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import warlockfe.warlock3.compose.model.GameScreen
 import warlockfe.warlock3.compose.model.GameState
+import warlockfe.warlock3.core.client.ClientPromptEvent
 import warlockfe.warlock3.core.client.WarlockProxy
 import warlockfe.warlock3.core.sge.ConnectionProtocol
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
 import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.sge.SimuGameCredentials
 import warlockfe.warlock3.core.sge.StoredConnection
+import warlockfe.warlock3.core.util.SharedDispatchers
 import java.net.ServerSocket
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -210,6 +216,91 @@ class GameConnectionTest {
             connect.start()
             withTimeout(10.seconds) { connect.join() }
             assertTrue(proxy.closed, "the proxy outlived the cancelled launch")
+        }
+
+    @Test
+    fun aProxyStaysAliveWhenCancellationFollowsTheStarterAcceptingIt() =
+        runBlocking {
+            val proxy = FakeProxy()
+            val appContainer = testAppContainer(dir, Dispatchers.IO, WarlockProxy.Factory { proxy })
+            ServerSocket(0).use { server ->
+                var started: GameConnection? = null
+                lateinit var connect: Job
+                val starter =
+                    GameStarter { connection ->
+                        started = connection
+                        connect.cancel()
+                        true
+                    }
+                connect =
+                    launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                        appContainer.connectToGameUseCase(
+                            SimuGameCredentials(host = "game.example", port = 1, key = "KEY"),
+                            proxyTo(server.localPort),
+                            starter,
+                        )
+                    }
+                connect.start()
+                withTimeout(10.seconds) { connect.join() }
+
+                val connection = checkNotNull(started)
+                assertTrue(!proxy.closed, "the live game's proxy was closed by the cancelled connect")
+                connection.client.close()
+                connection.windowRegistry.close()
+                assertTrue(proxy.closed, "the game's client owns and closes the proxy")
+            }
+        }
+
+    @Test
+    fun aFullBlockingPoolDoesNotStopAProductionClientProcessingALine() =
+        runBlocking {
+            val container = testAppContainer(dir, Dispatchers.IO)
+            val registry = container.windowRegistryFactory.create()
+            val client =
+                container.warlockClientFactory.createClient(
+                    windowRegistry = registry,
+                    socket =
+                        ReplaySocket(
+                            listOf(
+                                "<mode id=\"GAME\"/>",
+                                "<app game='GS4' char='Tholan'/>",
+                                "Hello",
+                                "<prompt time=\"12345\">&gt;</prompt>",
+                            ),
+                        ),
+                )
+            val prompted = CompletableDeferred<Unit>()
+            val collector =
+                launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                    client.eventFlow.collect { if (it is ClientPromptEvent) prompted.complete(Unit) }
+                }
+            val started = AtomicInteger()
+            val release = CountDownLatch(1)
+            val blockers =
+                List(SharedDispatchers.IO_PARALLELISM + 4) {
+                    launch(SharedDispatchers.blockingIo) {
+                        started.incrementAndGet()
+                        release.await()
+                    }
+                }
+            try {
+                withTimeout(10.seconds) {
+                    var last = -1
+                    while (started.get() != last) {
+                        last = started.get()
+                        delay(200)
+                    }
+                }
+                assertTrue(started.get() >= SharedDispatchers.IO_PARALLELISM - 4, "blockingIo never saturated")
+                client.connect("KEY")
+                withTimeout(10.seconds) { prompted.await() }
+            } finally {
+                release.countDown()
+                blockers.forEach { it.cancelAndJoin() }
+                collector.cancel()
+                client.close()
+                registry.close()
+            }
         }
 
     @Test

@@ -1,11 +1,14 @@
 package warlockfe.warlock3.core.prefs.repositories
 
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import warlockfe.warlock3.core.client.GameCharacter
 import warlockfe.warlock3.core.prefs.config.ClientConfigStore
 import warlockfe.warlock3.core.prefs.config.toCharacterEntry
 import warlockfe.warlock3.core.prefs.config.toGameCharacter
+import warlockfe.warlock3.core.util.SharedDispatchers
 
 /**
  * The registry of known characters, stored in `connections.toml` via [ClientConfigStore]. Mostly
@@ -13,6 +16,7 @@ import warlockfe.warlock3.core.prefs.config.toGameCharacter
  */
 class CharacterRepository(
     private val store: ClientConfigStore,
+    private val ioDispatcher: CoroutineDispatcher = SharedDispatchers.blockingIo,
 ) {
     fun observeAllCharacters(): Flow<List<GameCharacter>> =
         store.observeConnections().map { registry ->
@@ -28,14 +32,18 @@ class CharacterRepository(
 
     suspend fun saveCharacter(character: GameCharacter) {
         val entry = character.toCharacterEntry()
-        store.mutateConnections { registry ->
-            registry.copy(characters = registry.characters.filterNot { it.id == entry.id } + entry)
+        withContext(ioDispatcher) {
+            store.mutateConnections { registry ->
+                registry.copy(characters = registry.characters.filterNot { it.id == entry.id } + entry)
+            }
         }
     }
 
     suspend fun deleteCharacter(id: String) {
-        store.mutateConnections { registry ->
-            registry.copy(characters = registry.characters.filterNot { it.id == id })
+        withContext(ioDispatcher) {
+            store.mutateConnections { registry ->
+                registry.copy(characters = registry.characters.filterNot { it.id == id })
+            }
         }
     }
 }

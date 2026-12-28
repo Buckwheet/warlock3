@@ -62,9 +62,10 @@ class LoggingRepository(
         type: LogType,
         name: String,
         message: () -> String,
-    ) = withContext(ioDispatcher) {
+    ) {
         val settings = loggingSettings.value
-        if (settings.type == type) {
+        if (settings.type != type) return
+        withContext(ioDispatcher) {
             val logger = getLogger(settings.basePath, name)
             logger?.write(message(), settings.logTimestamps, settings.type)
         }

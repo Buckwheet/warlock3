@@ -16,6 +16,7 @@ import warlockfe.warlock3.core.prefs.config.ClientConfigStore
 import warlockfe.warlock3.core.prefs.dao.ClientSettingDao
 import warlockfe.warlock3.core.prefs.models.ClientSettingEntity
 import warlockfe.warlock3.core.util.FileLogger
+import warlockfe.warlock3.core.util.LogType
 import warlockfe.warlock3.core.util.PlatformBufferedWriter
 import warlockfe.warlock3.core.util.WarlockDirs
 import java.io.File
@@ -132,6 +133,31 @@ class LoggingRepositoryTest {
             runBlocking { opened.forEach { runCatching { it.close() } } }
         }
     }
+
+    @Test
+    fun disabledLoggingDoesNotDispatchToTheBlockingPool() =
+        runBlocking {
+            val settings = newClientSettings()
+            settings.putLoggingType(LogType.NONE)
+            var dispatches = 0
+            val dispatcher =
+                object : CoroutineDispatcher() {
+                    override fun dispatch(
+                        context: CoroutineContext,
+                        block: Runnable,
+                    ) {
+                        dispatches++
+                    }
+                }
+            val scope = CoroutineScope(SupervisorJob() + NeverDispatched)
+            try {
+                val repository = LoggingRepository(settings, scope, dispatcher)
+                repository.logSimple("tholan") { error("a disabled log must not build its message") }
+                assertEquals(0, dispatches)
+            } finally {
+                scope.cancel()
+            }
+        }
 
     private fun assertWriterClosed(logger: FileLogger) {
         val field = FileLogger::class.java.getDeclaredField("writer")

@@ -62,8 +62,13 @@ class ConnectToGameUseCase(
         var result: GameConnectResult? = null
         var proxy: WarlockProxy? = null
         try {
-            return connectAttempt(credentials, proxySettings, starter, onProxy = { proxy = it }) { retryAttempt = it }
-                .also { result = it }
+            return connectAttempt(
+                credentials,
+                proxySettings,
+                starter,
+                onProxy = { proxy = it },
+                onResult = { result = it },
+            ) { retryAttempt = it }
         } finally {
             if (result == null) proxy?.close()
             if (proxySettings.enabled) {
@@ -81,6 +86,7 @@ class ConnectToGameUseCase(
         proxySettings: ConnectionProxySettings,
         starter: GameStarter,
         onProxy: (WarlockProxy) -> Unit,
+        onResult: (GameConnectResult) -> Unit,
         onRetry: (Int) -> Unit,
     ): GameConnectResult =
         withContext(networkDispatcher) {
@@ -168,7 +174,7 @@ class ConnectToGameUseCase(
                             }
                         }
                 }
-                result
+                result.also(onResult)
             } finally {
                 // A started game's client owns the proxy, and closes it with itself. Otherwise (a
                 // failure, or the user gave up waiting) nothing else ever will.
