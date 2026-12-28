@@ -57,7 +57,8 @@ class ConnectToGameUseCase(
                 credentials = credentials,
                 proxySettings = proxySettings,
                 starter = starter,
-                allocatedLocalPort = null,
+                resolvedLocalPort = null,
+                ephemeralPort = null,
                 gateWaitMs = 0.0,
             )
         }
@@ -67,22 +68,30 @@ class ConnectToGameUseCase(
         val usesLocalPortPlaceholder =
             launchCommand.contains(LOCAL_PORT_PLACEHOLDER) || launchCommand.contains(PROXY_PORT_PLACEHOLDER)
         val targetHost = proxySettings.host?.substitute(substitutions) ?: "localhost"
+        val fixedListenerPort = fixedDetachableClientPort(launchCommand, substitutions)
         val dynamicPort =
-            configuredPort == "0" ||
-                (configuredPort.isNullOrEmpty() && usesLocalPortPlaceholder) ||
+            fixedListenerPort == null &&
                 (
-                    proxySettings.port.isNullOrBlank() &&
-                        launchCommand.contains(PORT_PLACEHOLDER) &&
-                        isLoopbackHost(targetHost) &&
-                        isLichCommand(splitCommand(launchCommand))
+                    configuredPort == "0" ||
+                        (configuredPort.isNullOrEmpty() && usesLocalPortPlaceholder) ||
+                        (
+                            proxySettings.port.isNullOrBlank() &&
+                                launchCommand.contains(PORT_PLACEHOLDER) &&
+                                isLoopbackHost(targetHost) &&
+                                isLichCommand(splitCommand(launchCommand))
+                        )
                 )
         val allocatedLocalPort = if (dynamicPort) allocateLocalPort() else null
         try {
-            val targetPort = allocatedLocalPort ?: configuredPort?.toIntOrNull() ?: credentials.port
+            val listenerPort =
+                allocatedLocalPort
+                    ?: fixedListenerPort
+                    ?: configuredPort?.toIntOrNull()
+                    ?: credentials.port
             val gateStart = TimeSource.Monotonic.markNow()
-            return proxyLaunchGate.run("$targetHost:$targetPort") {
+            return proxyLaunchGate.run(targetHost, listenerPort) {
                 val gateWaitMs = gateStart.elapsedNow().inWholeMicroseconds / 1000.0
-                connect(credentials, proxySettings, starter, allocatedLocalPort, gateWaitMs)
+                connect(credentials, proxySettings, starter, listenerPort, allocatedLocalPort, gateWaitMs)
             }
         } finally {
             if (allocatedLocalPort != null) {
@@ -129,14 +138,17 @@ class ConnectToGameUseCase(
         credentials: SimuGameCredentials,
         proxySettings: ConnectionProxySettings,
         starter: GameStarter,
-        allocatedLocalPort: Int?,
+        resolvedLocalPort: Int?,
+        ephemeralPort: Int?,
         gateWaitMs: Double,
     ): GameConnectResult {
         val handoffStart = TimeSource.Monotonic.markNow()
         var retryAttempt = 0
         var result: GameConnectResult? = null
         try {
-            return connectAttempt(credentials, proxySettings, starter, allocatedLocalPort) { retryAttempt = it }.also { result = it }
+            val attempt = connectAttempt(credentials, proxySettings, starter, resolvedLocalPort, ephemeralPort) { retryAttempt = it }
+            result = attempt
+            return attempt
         } finally {
             if (proxySettings.enabled) {
                 onProxyHandoff?.invoke(
@@ -153,7 +165,8 @@ class ConnectToGameUseCase(
         credentials: SimuGameCredentials,
         proxySettings: ConnectionProxySettings,
         starter: GameStarter,
-        allocatedLocalPort: Int?,
+        resolvedLocalPort: Int?,
+        ephemeralPort: Int?,
         onRetry: (Int) -> Unit,
     ): GameConnectResult =
         withContext(ioDispatcher) {
@@ -163,7 +176,7 @@ class ConnectToGameUseCase(
                 val substitutions = proxySubstitutions(credentials)
                 val targetHost = proxySettings.host?.substitute(substitutions) ?: "localhost"
                 val targetPort =
-                    allocatedLocalPort
+                    resolvedLocalPort
                         ?: proxySettings.port
                             ?.substitute(substitutions)
                             ?.trim()
@@ -178,7 +191,7 @@ class ConnectToGameUseCase(
                             port = credentials.port,
                             disableGtk = proxySettings.disableGtk,
                             localPort = targetPort,
-                            ephemeralPort = allocatedLocalPort,
+                            ephemeralPort = ephemeralPort,
                         )
                     }
                 target = credentials.copy(host = targetHost, port = targetPort)
@@ -470,23 +483,47 @@ private fun isDetachableClientFlag(token: String): Boolean {
         arg.startsWith("--detachable-client=")
 }
 
+private fun fixedDetachableClientPort(
+    launchCommand: String,
+    substitutions: Map<String, String>,
+): Int? {
+    val tokens = splitCommand(launchCommand).map { it.substitute(substitutions) }
+    val value =
+        tokens.firstNotNullOfOrNull { token ->
+            if (token.startsWith("--detachable-client=", ignoreCase = true)) token.substringAfter('=') else null
+        } ?: tokens.zipWithNext().firstNotNullOfOrNull { (flag, argument) ->
+            if (flag.equals("--detachable-client", ignoreCase = true)) argument else null
+        }
+    if (value == null ||
+        value.contains(LOCAL_PORT_PLACEHOLDER) ||
+        value.contains(PROXY_PORT_PLACEHOLDER)
+    ) {
+        return null
+    }
+    return value.trim().toIntOrNull()?.takeIf { it in 1..65535 }
+}
+
 // Lich accepts one client on a local port. Keep process creation and the socket
-// handoff together for a given port so a sibling tab cannot claim this launch's
-// listener, while launches on distinct local ports proceed concurrently.
+// handoff together for a given local listener so a sibling tab cannot claim this
+// launch's listener, while launches on distinct listeners proceed concurrently.
 internal class ProxyLaunchGate {
     private class Entry {
         val mutex = Mutex()
         var users = 0
     }
 
-    private val entriesLock = Mutex()
+    internal val entriesLock = Mutex()
     private val entries = mutableMapOf<String, Entry>()
 
+    internal val entryCount: Int get() = entries.size
+
     suspend fun <T> run(
-        key: String?,
+        host: String?,
+        port: Int,
         action: suspend () -> T,
     ): T {
-        if (key == null) return action()
+        if (host == null) return action()
+        val key = listenerKey(host, port)
         val entry =
             entriesLock.withLock {
                 entries.getOrPut(key) { Entry() }.also { it.users += 1 }
@@ -494,10 +531,21 @@ internal class ProxyLaunchGate {
         try {
             return entry.mutex.withLock { action() }
         } finally {
-            entriesLock.withLock {
-                entry.users -= 1
-                if (entry.users == 0 && entries[key] === entry) entries.remove(key)
+            withContext(NonCancellable) {
+                entriesLock.withLock {
+                    entry.users -= 1
+                    if (entry.users == 0 && entries[key] === entry) entries.remove(key)
+                }
             }
         }
+    }
+
+    private fun listenerKey(
+        host: String,
+        port: Int,
+    ): String {
+        val normalized = host.lowercase().removeSuffix(".")
+        val canonicalHost = if (isLoopbackHost(normalized)) "loopback" else normalized
+        return "$canonicalHost:$port"
     }
 }

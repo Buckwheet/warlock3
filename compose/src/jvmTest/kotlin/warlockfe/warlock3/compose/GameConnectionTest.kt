@@ -429,6 +429,64 @@ class GameConnectionTest {
         }
 
     @Test
+    fun aLichLaunchWithAnExplicitDetachableClientFlagDialsThatListener() =
+        runBlocking {
+            val launched = CopyOnWriteArrayList<List<String>>()
+            val listeners = CopyOnWriteArrayList<ServerSocket>()
+            val proxyFactory =
+                WarlockProxy.Factory { argv ->
+                    launched += argv
+                    val port =
+                        argv
+                            .single { it.startsWith("--detachable-client=") }
+                            .substringAfter("=")
+                            .toInt()
+                    listeners += ServerSocket(port, 10, InetAddress.getByName("127.0.0.1"))
+                    FakeProxy()
+                }
+            val container = testAppContainer(dir, Dispatchers.IO, proxyFactory)
+            val started = CopyOnWriteArrayList<GameConnection>()
+            val gamePort = ServerSocket(0).use { it.localPort }
+            val creds = SimuGameCredentials(host = "game.example", port = gamePort, key = "KEY")
+            val settings =
+                ConnectionProxySettings(
+                    enabled = true,
+                    launchCommand = "ruby lich.rbw -g {host}:{port} --detachable-client={port}",
+                    host = "127.0.0.1",
+                    port = null,
+                )
+            try {
+                val result =
+                    withTimeout(10.seconds) {
+                        container.connectToGameUseCase(
+                            creds,
+                            settings,
+                            GameStarter {
+                                started += it
+                                true
+                            },
+                        )
+                    }
+                assertEquals(GameConnectResult.Started, result)
+                val argv = launched.single()
+                assertTrue("game.example:$gamePort" in argv, "the game server port must stay untouched: $argv")
+                val listenerPort = listeners.single().localPort
+                assertEquals(gamePort, listenerPort)
+                assertEquals(
+                    listOf("--detachable-client=$listenerPort"),
+                    argv.filter { it.startsWith("--detachable-client=") },
+                )
+            } finally {
+                started.forEach {
+                    it.client.close()
+                    it.windowRegistry.close()
+                }
+                listeners.forEach { it.close() }
+                container.close()
+            }
+        }
+
+    @Test
     fun aGameThatFailsToStartIsNotADialFailureAndIsNotRetried() =
         runBlocking {
             val proxyFactory = FakeProxyFactory()
