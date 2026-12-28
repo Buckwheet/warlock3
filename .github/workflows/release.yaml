@@ -116,7 +116,15 @@ jobs:
           set -euo pipefail
           opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
           sudo apt-get "${opts[@]}" update
-          sudo apt-get "${opts[@]}" install -y build-essential zlib1g-dev libgl1 libegl1 libfuse2
+          sudo apt-get "${opts[@]}" install -y build-essential zlib1g-dev libgl1 libegl1 libfuse2 git curl
+          # git: Gradle shells out to it (config cache / versioning); the bare container lacks it.
+          # node on PATH: the Nucleus plugin downloads its own Node into ~/.gradle at package time,
+          # but npm's launcher is `#!/usr/bin/env node`, so the exec fails with exit 127 unless a
+          # node is on PATH (the Windows npm shim resolves node relative to itself, so only this
+          # leg hits it — same failure the ci3-warlock3 host hit before it got a system nodejs).
+          # The plugin still uses its pinned copy; this only satisfies the shebang.
+          curl -fsSL https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-x64.tar.gz -o /tmp/node.tar.gz
+          sudo tar -xzf /tmp/node.tar.gz -C /usr/local --strip-components=1
 
       # JDK 25 to run Gradle, Linux packaging tools + Xvfb, Gradle, and the native toolchains
       # native-image links with (Xcode, MSVC). The Nucleus plugin downloads the GraalVM that builds
