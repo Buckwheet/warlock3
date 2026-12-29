@@ -16,6 +16,7 @@ object CrashReportingText {
                 "\u2022 Nothing intentionally identifies you: no account, character, password, or computer name.\n" +
                 "\u2022 Your information will never be sold.\n" +
                 "\u2022 Reports are sent to PostHog anonymously and used only to find and fix crashes.\n" +
+                "\u2022 Each kind of crash is sent once per launch, so a crashing app does not flood us.\n" +
                 "\u2022 You can change this, and read a copy of each report, under Settings > ${SettingsPage.CrashReports.title}."
 
     const val ACCEPT = "Send crash reports"
@@ -25,7 +26,9 @@ object CrashReportingText {
 
     const val SETTINGS_DESCRIPTION =
         "When Warlock crashes, it can send an anonymous report of the error so the problem can be " +
-            "diagnosed and fixed. Reports are used for nothing else. A copy of each report is saved here, " +
+            "diagnosed and fixed. Each kind of crash is sent once per launch and at most a few times " +
+            "a day; the rest are kept here, and the next report that goes out says how many were held " +
+            "back. Reports are used for nothing else. A copy of each report is saved here, " +
             "exactly as it was prepared for sending."
 
     const val NO_REPORTS = "No crash reports have been saved."

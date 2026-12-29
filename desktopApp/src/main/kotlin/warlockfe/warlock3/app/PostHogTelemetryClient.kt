@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -21,15 +22,22 @@ import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import warlockfe.warlock3.compose.crash.TELEMETRY_APP_NAME
+import warlockfe.warlock3.compose.crash.TELEMETRY_SCHEMA
+import warlockfe.warlock3.compose.crash.telemetryChannel
 import warlockfe.warlock3.compose.ui.window.InteractionProfiling
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.RandomAccessFile
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
+import java.time.LocalDate
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.GZIPOutputStream
 import kotlin.concurrent.thread
 import kotlin.coroutines.resume
@@ -56,6 +64,60 @@ internal fun scrollbackDepthBucket(totalLines: Int): String =
 private const val GC_PAUSE_SPIKE_THRESHOLD_MS = 100L
 private const val STREAM_PARSE_SPIKE_THRESHOLD_MS = 25.0
 private const val STREAM_QUEUE_BACKLOG_THRESHOLD = 100
+
+// #268: no mistake in this code can use up the shared PostHog allowance.
+internal const val TELEMETRY_LAUNCH_LIMIT = 50
+internal const val TELEMETRY_DAY_LIMIT = 200
+
+// Slots of the launch limit kept for events that say how the session went, so noise cannot push them out.
+internal const val TELEMETRY_RESERVED_SLOTS = 10
+
+// #270: one interaction_summary per hour instead of one event per measurement.
+internal const val INTERACTION_SUMMARY_INTERVAL_MS = 3_600_000L
+
+// #271: window frame metrics leave as one app-wide event per 15 minutes, not per window.
+internal const val WINDOW_METRICS_INTERVAL_MS = 15 * 60_000L
+
+// #271: at most this many ui_stall events in a launch, one per different top frame.
+internal const val MAX_UI_STALLS_PER_LAUNCH = 5
+
+internal val TELEMETRY_RESERVED_EVENTS =
+    setOf("app_session_start", "app_session_end", "connection_outcome", "updater_outcome", "app_startup")
+
+/**
+ * Counts what one computer sends in one day as a date and a number in a small file beside the
+ * telemetry preferences; nothing here identifies anyone. Two app processes share the file, each
+ * read-and-increment under an exclusive file lock. An unreadable or unwritable file is not an
+ * error: the launch limit alone then counts, per #268.
+ */
+internal class TelemetryDailyQuota(
+    private val file: File,
+    private val today: () -> String = { LocalDate.now().toString() },
+) {
+    // File locks are held per JVM, so two clients in one process serialise here first and the
+    // file lock only mediates between separate app processes.
+    private fun tryAcquireLocked(): Boolean =
+        runCatching {
+            file.parentFile?.mkdirs()
+            RandomAccessFile(file, "rw").use { raf ->
+                raf.channel.lock().use {
+                    val text = raf.length().let { len -> ByteArray(len.toInt()).also { raf.readFully(it) }.decodeToString() }
+                    val parts = text.trim().split(' ')
+                    val count = if (parts.size == 2 && parts[0] == today() && parts[1].toLongOrNull() != null) parts[1].toLong() else 0L
+                    if (count >= TELEMETRY_DAY_LIMIT) return false
+                    raf.setLength(0)
+                    raf.write("${today()} ${count + 1}".toByteArray(Charsets.UTF_8))
+                }
+            }
+            true
+        }.getOrDefault(true)
+
+    fun tryAcquire(): Boolean = synchronized(inProcessLock) { tryAcquireLocked() }
+
+    private companion object {
+        private val inProcessLock = Any()
+    }
+}
 
 // Every event is anonymous and sets $geoip_disable; PostHog still sees the connection IP on upload
 // unless the receiving project enables Settings -> Project -> "Discard client IP data".
@@ -158,6 +220,8 @@ class PostHogTelemetryClient(
     private val osName: () -> String? = { System.getProperty("os.name") },
     private val arch: () -> String? = { System.getProperty("os.arch") },
     private val preferenceRevision: () -> Long = { 0L },
+    private val quotaFile: File? = null,
+    private val now: () -> Long = System::currentTimeMillis,
 ) {
     private val distinctId: String = UUID.randomUUID().toString()
     private val lock = Any()
@@ -167,14 +231,175 @@ class PostHogTelemetryClient(
     private var nextAttemptAtMs = 0L
     private val prettyJson = Json { prettyPrint = true }
 
+    // #268 limits, all under [lock]. Counting happens when an event is admitted, so an upload
+    // tried again after an error is never counted twice.
+    private val dailyQuota: TelemetryDailyQuota? = quotaFile?.let(::TelemetryDailyQuota)
+    private var launchCount = 0
+    private var reservedCount = 0
+    private val droppedByName = mutableMapOf<String, Int>()
+
+    /** False when the event is over the launch or day limit; over-limit events are dropped, never queued. */
+    private fun admitWithinLimits(
+        eventName: String,
+        bypass: Boolean,
+    ): Boolean {
+        if (bypass) return true
+        val reserved = eventName in TELEMETRY_RESERVED_EVENTS
+        val admitted =
+            synchronized(lock) {
+                val ordinary = launchCount - reservedCount
+                val overLaunch =
+                    launchCount >= TELEMETRY_LAUNCH_LIMIT ||
+                        (!reserved && ordinary >= TELEMETRY_LAUNCH_LIMIT - TELEMETRY_RESERVED_SLOTS)
+                if (overLaunch || (dailyQuota != null && !dailyQuota.tryAcquire())) {
+                    false
+                } else {
+                    launchCount++
+                    if (reserved) reservedCount++
+                    true
+                }
+            }
+        if (!admitted) synchronized(lock) { droppedByName.merge(eventName, 1, Int::plus) }
+        return admitted
+    }
+
+    private fun droppedTotal(): Int = synchronized(lock) { droppedByName.values.sum() }
+
+    // #270: interaction measurements are summed, not sent one by one. The summary takes no lock
+    // the upload holds and does not allocate per call; the hourly event and the session end are
+    // the only things that leave.
+    private val interactionSummaries = TelemetrySummary()
+    private val lastInteractionSummaryMs = AtomicLong(now())
+
+    @Volatile private var interactionConsentSeen = preferences().interactionTiming
+
+    @Volatile private var performanceConsentSeen = preferences().performanceMetrics
+
+    init {
+        // The switch rules the summary as it ruled the old event: turning it off throws away what
+        // was collected, at once. Watched here so the shutdown preference wipe cannot do it.
+        scope.launch {
+            while (true) {
+                delay(2_000)
+                noteInteractionConsent()
+                notePerformanceConsent()
+            }
+        }
+    }
+
+    /** Clears collected interaction values when the switch has gone off since the last check. */
+    internal fun noteInteractionConsent() {
+        val on = preferences().interactionTiming
+        if (interactionConsentSeen && !on) interactionSummaries.clear()
+        interactionConsentSeen = on
+    }
+
+    /** Clears collected spike and window aggregates when the performance switch has gone off (#271). */
+    internal fun notePerformanceConsent() {
+        val on = preferences().performanceMetrics
+        if (performanceConsentSeen && !on) {
+            spikeSummaries.clear()
+            synchronized(windowLock) { windowAggregates.clear() }
+        }
+        performanceConsentSeen = on
+    }
+
+    // #271: the first spike of each kind in a launch goes out as today; all later ones are summed
+    // into one hourly spike_summary. ui_stall goes out at most five times in a launch, once per
+    // different top frame; the rest are only counted. Window frame metrics are summed app-wide
+    // and leave as one event per 15 minutes.
+    private val spikeLock = Any()
+    private val spikeFirstSent = mutableSetOf<String>()
+    private val spikeSummaries = TelemetrySummary()
+    private val lastSpikeSummaryMs = AtomicLong(now())
+    private var stallsSent = 0
+    private val stallTopFrames = mutableSetOf<String>()
+
+    private class WindowKindAggregate {
+        var windows = 0
+        var worstP95Ms = 0.0
+        var worstMaxMs = 0.0
+        var recomposes = 0L
+        var lines = 0L
+    }
+
+    private val windowLock = Any()
+    private val windowAggregates = LinkedHashMap<String, WindowKindAggregate>()
+    private val lastWindowMetricsMs = AtomicLong(now())
+
+    private fun admitFirstSpike(name: String): Boolean = synchronized(spikeLock) { spikeFirstSent.add(name) }
+
+    private fun sumSpike(
+        name: String,
+        value: Double,
+        itemCount: Int = 0,
+    ) {
+        spikeSummaries.record(name, value, itemCount)
+        val at = now()
+        val last = lastSpikeSummaryMs.get()
+        if (at - last >= INTERACTION_SUMMARY_INTERVAL_MS && lastSpikeSummaryMs.compareAndSet(last, at)) {
+            flushSpikeSummary()
+        }
+    }
+
+    /** One hourly `spike_summary`: name, count, largest value, and for slow lines the largest highlight rule count. */
+    internal fun flushSpikeSummary() {
+        val rows = spikeSummaries.snapshotAndClear()
+        if (rows.isEmpty()) return
+        enqueueEvent("spike_summary", { it.performanceMetrics }) {
+            put(
+                "spikes",
+                JsonArray(
+                    rows.map { row ->
+                        buildJsonObject {
+                            put("name", row.name)
+                            put("count", row.count)
+                            // The largest value summed: parse duration, queue depth, GC pause or stall gap, in ms or entries.
+                            put("max_value", row.maxMs)
+                            // For slow lines: the largest number of highlight rules seen in a summed spike.
+                            put("items_max", row.itemsMax)
+                        }
+                    },
+                ),
+            )
+        }
+    }
+
     fun recordInteraction(
         name: String,
         durationMs: Double,
         itemCount: Int = 0,
-    ) = enqueueEvent("interaction_timing", { it.interactionTiming }) {
-        put("name", name)
-        put("duration_ms", durationMs.toTelemetryJson())
-        put("item_count", itemCount)
+    ) {
+        if (!preferences().interactionTiming) return
+        interactionSummaries.record(name, durationMs, itemCount)
+        val at = now()
+        val last = lastInteractionSummaryMs.get()
+        if (at - last >= INTERACTION_SUMMARY_INTERVAL_MS && lastInteractionSummaryMs.compareAndSet(last, at)) {
+            flushInteractionSummary()
+        }
+    }
+
+    /** Sends the collected interaction values as one `interaction_summary`; nothing collected, nothing sent. */
+    internal fun flushInteractionSummary() {
+        val rows = interactionSummaries.snapshotAndClear()
+        if (rows.isEmpty()) return
+        enqueueEvent("interaction_summary", { it.interactionTiming }) {
+            put(
+                "interactions",
+                JsonArray(
+                    rows.map { row ->
+                        buildJsonObject {
+                            put("name", row.name)
+                            put("count", row.count)
+                            put("avg_ms", row.avgMs)
+                            put("p95_ms", row.p95Ms)
+                            put("max_ms", row.maxMs)
+                            put("items_max", row.itemsMax)
+                        }
+                    },
+                ),
+            )
+        }
     }
 
     fun recordTabSwitch(
@@ -194,11 +419,41 @@ class PostHogTelemetryClient(
         focusedBefore: Boolean?,
         focusedAfter: Boolean?,
         topFrames: List<String>,
-    ) = enqueueEvent("ui_stall", { it.performanceMetrics }) {
-        put("gap_ms", gapMs.toTelemetryJson())
-        put("focused_before", focusedBefore)
-        put("focused_after", focusedAfter)
-        put("top_frames", JsonArray(topFrames.take(3).map { JsonPrimitive(it) }))
+    ) {
+        if (!preferences().performanceMetrics) return
+        // #271: at most five in a launch, one per different top frame; the rest are only counted.
+        val send =
+            synchronized(spikeLock) {
+                when {
+                    stallsSent >= MAX_UI_STALLS_PER_LAUNCH -> {
+                        false
+                    }
+
+                    topFrames.isEmpty() -> {
+                        stallsSent++
+                        true
+                    }
+
+                    stallTopFrames.add(topFrames.first()) -> {
+                        stallsSent++
+                        true
+                    }
+
+                    else -> {
+                        false
+                    }
+                }
+            }
+        if (!send) {
+            sumSpike("ui_stall", gapMs)
+            return
+        }
+        enqueueEvent("ui_stall", { it.performanceMetrics }) {
+            put("gap_ms", gapMs.toTelemetryJson())
+            put("focused_before", focusedBefore)
+            put("focused_after", focusedAfter)
+            put("top_frames", JsonArray(topFrames.take(3).map { JsonPrimitive(it) }))
+        }
     }
 
     internal fun performanceConsentRevision(): Long? =
@@ -256,6 +511,12 @@ class PostHogTelemetryClient(
         totalScrollbackLines: Int,
     ) {
         if (gcDeltaTimeMs < GC_PAUSE_SPIKE_THRESHOLD_MS) return
+        if (!preferences().performanceMetrics) return
+        // #271: the first of the kind in a launch goes out as today; later ones are summed.
+        if (!admitFirstSpike("gc_pause_spike")) {
+            sumSpike("gc_pause_spike", gcDeltaTimeMs.toDouble())
+            return
+        }
         enqueueEvent(
             "gc_pause_spike",
             { it.performanceMetrics },
@@ -276,14 +537,61 @@ class PostHogTelemetryClient(
         recomposeCount: Int,
         lineCount: Int,
         measuredHeightsCount: Int,
-    ) = enqueueEvent("window_frame_metrics", { it.performanceMetrics }) {
-        put("window_kind", anonymizeWindowKind(windowName))
-        put("frame_p95_ms", frameP95Ms.toTelemetryJson())
-        put("frame_max_ms", frameMaxMs.toTelemetryJson())
-        put("recompose_count", recomposeCount)
-        put("line_count", lineCount)
-        put("measured_heights_count", measuredHeightsCount)
+    ) {
+        // #271: one app-wide event per 15 minutes. Flush-then-sum, so the first sample of a new
+        // interval sends the previous interval's aggregate. measuredHeightsCount is not part of
+        // the summed wire shape (#271 lists the fields) and is ignored.
+        if (!preferences().performanceMetrics) return
+        val at = now()
+        val last = lastWindowMetricsMs.get()
+        if (at - last >= WINDOW_METRICS_INTERVAL_MS && lastWindowMetricsMs.compareAndSet(last, at)) {
+            flushWindowFrameMetrics()
+        }
+        synchronized(windowLock) {
+            val aggregate = windowAggregates.getOrPut(anonymizeWindowKind(windowName)) { WindowKindAggregate() }
+            aggregate.windows++
+            if (frameP95Ms.isFinite() && frameP95Ms > aggregate.worstP95Ms) aggregate.worstP95Ms = frameP95Ms
+            if (frameMaxMs.isFinite() && frameMaxMs > aggregate.worstMaxMs) aggregate.worstMaxMs = frameMaxMs
+            aggregate.recomposes += recomposeCount
+            aggregate.lines += lineCount
+        }
     }
+
+    internal fun flushWindowFrameMetrics() {
+        val rows =
+            synchronized(windowLock) {
+                windowAggregates.entries
+                    .map { (kind, a) -> WindowKindAggregateRow(kind, a.windows, a.worstP95Ms, a.worstMaxMs, a.recomposes, a.lines) }
+                    .also { windowAggregates.clear() }
+            }
+        if (rows.isEmpty()) return
+        enqueueEvent("window_frame_metrics", { it.performanceMetrics }) {
+            put(
+                "windows",
+                JsonArray(
+                    rows.map { row ->
+                        buildJsonObject {
+                            put("window_kind", row.kind)
+                            put("window_count", row.windows)
+                            put("frame_p95_ms", row.worstP95Ms)
+                            put("frame_max_ms", row.worstMaxMs)
+                            put("recompose_count", row.recomposes)
+                            put("line_count", row.lines)
+                        }
+                    },
+                ),
+            )
+        }
+    }
+
+    private data class WindowKindAggregateRow(
+        val kind: String,
+        val windows: Int,
+        val worstP95Ms: Double,
+        val worstMaxMs: Double,
+        val recomposes: Long,
+        val lines: Long,
+    )
 
     fun recordStreamParseSpike(
         durationMs: Double,
@@ -291,6 +599,13 @@ class PostHogTelemetryClient(
         alterationRuleCount: Int,
     ) {
         if (!durationMs.isFinite() || durationMs < STREAM_PARSE_SPIKE_THRESHOLD_MS) return
+        if (!preferences().performanceMetrics) return
+        // #271: the first of the kind in a launch goes out as today; later ones are summed,
+        // carrying the largest number of highlight rules.
+        if (!admitFirstSpike("stream_parse_spike")) {
+            sumSpike("stream_parse_spike", durationMs, highlightRuleCount)
+            return
+        }
         enqueueEvent("stream_parse_spike", { it.performanceMetrics }) {
             put("duration_ms", durationMs.toTelemetryJson())
             put("highlight_rule_count", highlightRuleCount)
@@ -300,6 +615,11 @@ class PostHogTelemetryClient(
 
     fun recordStreamQueueBacklog(maxQueueDepth: Int) {
         if (maxQueueDepth <= STREAM_QUEUE_BACKLOG_THRESHOLD) return
+        if (!preferences().performanceMetrics) return
+        if (!admitFirstSpike("stream_queue_backlog")) {
+            sumSpike("stream_queue_backlog", maxQueueDepth.toDouble())
+            return
+        }
         enqueueEvent("stream_queue_backlog", { it.performanceMetrics }) {
             put("max_queue_depth", maxQueueDepth)
         }
@@ -369,10 +689,15 @@ class PostHogTelemetryClient(
         put("display_dpi", displayDpi)
     }
 
-    fun recordSessionEnd(cleanExit: Boolean) =
+    fun recordSessionEnd(cleanExit: Boolean) {
+        // The end of the session sends the rest of the collected values (#270, #271).
+        flushInteractionSummary()
+        flushSpikeSummary()
         enqueueEvent("app_session_end", { it.systemProfile }, includeSystemProfile = false) {
             put("clean_exit", cleanExit)
+            droppedTotal().takeIf { it > 0 }?.let { put("dropped_events", it) }
         }
+    }
 
     private fun enqueueEvent(
         eventName: String,
@@ -385,10 +710,14 @@ class PostHogTelemetryClient(
         fun consentOk(): TelemetryPreferences? =
             preferences().takeIf { enabled(it) && (expectedConsentRevision == null || preferenceRevision() == expectedConsentRevision) }
         val prefs = synchronized(preferenceLock) { consentOk() } ?: return
+        if (telemetryChannel(appRelease) == "dev") return
         val sanitized =
             buildJsonObject {
                 put("\$process_person_profile", false)
+                put("app", TELEMETRY_APP_NAME)
                 put("app_release", safeAppRelease(appRelease))
+                put("channel", telemetryChannel(appRelease))
+                put("schema", TELEMETRY_SCHEMA)
                 build()
                 if (includeSystemProfile && prefs.systemProfile) {
                     put("os_name", normalizeOsName(osName()))
@@ -410,14 +739,18 @@ class PostHogTelemetryClient(
         includeMetrics: Boolean = false,
         metricsJson: JsonElement? = null,
     ) {
+        if (telemetryChannel(appRelease) == "dev") return
         val properties =
             buildJsonObject {
                 put("\$process_person_profile", false)
+                put("app", TELEMETRY_APP_NAME)
                 put("app_release", safeAppRelease(appRelease))
+                put("channel", telemetryChannel(appRelease))
+                put("schema", TELEMETRY_SCHEMA)
                 put("summary", summary.trim().take(1000))
                 if (includeMetrics && metricsJson != null) put("metrics", metricsJson.withSafeStrings())
             }
-        enqueue(POSTHOG_BUG_REPORT_EVENT, properties)
+        enqueue(POSTHOG_BUG_REPORT_EVENT, properties, bypassLimits = true)
         scheduleFlush(force = true)
     }
 
@@ -461,7 +794,7 @@ class PostHogTelemetryClient(
         return events.mapNotNull { event ->
             val props = event["properties"] as? JsonObject
             when ((event["event"] as? JsonPrimitive)?.content) {
-                "interaction_timing" -> {
+                "interaction_summary" -> {
                     if (!prefs.interactionTiming) return@mapNotNull null
                 }
 
@@ -472,6 +805,7 @@ class PostHogTelemetryClient(
                 "gc_pause_spike",
                 "stream_parse_spike",
                 "stream_queue_backlog",
+                "spike_summary",
                 "proxy_handoff",
                 "app_startup",
                 "updater_outcome",
@@ -496,8 +830,10 @@ class PostHogTelemetryClient(
     private fun enqueue(
         eventName: String,
         properties: JsonObject,
+        bypassLimits: Boolean = false,
         admit: (() -> Boolean)? = null,
     ) {
+        if (!admitWithinLimits(eventName, bypassLimits)) return
         val event =
             JsonObject(
                 mapOf(

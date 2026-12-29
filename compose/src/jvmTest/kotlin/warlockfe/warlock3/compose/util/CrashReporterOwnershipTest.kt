@@ -180,6 +180,40 @@ class CrashReporterOwnershipTest {
     }
 
     @Test
+    fun theCrashCarriesTheAppIdentityAndItsOwnFingerprint() {
+        var body: ByteArray? = null
+        val reporter =
+            SentryCrashReporter("desktop", "3.2.0-beta.4", true) { _, b ->
+                body = b
+                true
+            }
+        val err =
+            IllegalStateException("boom").apply {
+                stackTrace =
+                    arrayOf(
+                        StackTraceElement("warlockfe.warlock3.app.Main", "main", "Main.kt", 1),
+                        StackTraceElement("warlockfe.warlock3.compose.ui.game.GameScreen", "render", "GameScreen.kt", 2),
+                        StackTraceElement("warlockfe.warlock3.compose.util.Helper", "run", "Helper.kt", 3),
+                        StackTraceElement("kotlinx.coroutines.EventLoop", "process", "EventLoop.kt", 4),
+                    )
+            }
+        reporter.report(err) { _, _ -> }
+        val payload = Json.parseToJsonElement(gunzip(checkNotNull(body))).jsonObject
+        val props = ((payload["batch"] as JsonArray).single().jsonObject.getValue("properties")).jsonObject
+        assertTrue(
+            props["app"]!!.jsonPrimitive.content == "warlock3" &&
+                props["app_release"]!!.jsonPrimitive.content == "desktop@3.2.0-beta.4" &&
+                props["channel"]!!.jsonPrimitive.content == "beta" &&
+                props["schema"]!!.jsonPrimitive.content == "2" &&
+                // The app's name, the exception type and the first three of our own frames, so
+                // equal crashes of both front ends do not land in one issue.
+                props["\$exception_fingerprint"]!!.jsonPrimitive.content ==
+                "warlock3|java.lang.IllegalStateException|warlockfe.warlock3.app.Main.main|" +
+                "warlockfe.warlock3.compose.ui.game.GameScreen.render|warlockfe.warlock3.compose.util.Helper.run",
+        )
+    }
+
+    @Test
     fun negativeControls() {
         val src = "src/commonJvmAndroidMain/kotlin/warlockfe/warlock3/compose/util/SentryCrashReporter.kt"
         val text = File(src).readText() + File("../iosApp/iosApp/iOSApp.swift").readText()

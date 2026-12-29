@@ -201,8 +201,10 @@ class TelemetryDialogTest {
         testDialog(seed = { listOf("a", "b").forEach { id -> it.save(id, "{}") } }) { _, _, buffer, client ->
             click("UI Interaction Timing")
             client.recordInteraction("story_page_scroll", 12.5, 3)
+            // #270: interactions leave as one summary, not one event each.
+            client.flushInteractionSummary()
             click("Preview Next Payload")
-            onNodeWithText("\"item_count\": 3", substring = true).assertIsDisplayed()
+            onNodeWithText("\"items_max\": 3", substring = true).assertIsDisplayed()
             onNodeWithText("story_page_scroll", substring = true).assertIsDisplayed()
             onNodeWithText("Local Reports: 2").performScrollTo().assertIsDisplayed()
             click("Delete Local Data")
@@ -272,6 +274,9 @@ class TelemetryDialogTest {
                 monitor.setEnabled(false)
                 assertTrue(InteractionProfiling.enabled)
                 rebuildPrefixes()
+                // #270: the collected value leaves as one summary at the hour or the session end;
+                // the preview shows the queue, so flush the summary first.
+                client.flushInteractionSummary()
                 click("Preview Next Payload")
                 onNodeWithText("prefix_sum_rebuild", substring = true).assertIsDisplayed()
             } finally {

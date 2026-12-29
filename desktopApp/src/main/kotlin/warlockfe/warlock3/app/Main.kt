@@ -299,6 +299,7 @@ private class WarlockCommand(
                     preferenceLock = telemetryPreferences.lock,
                     renderer = { activeRenderer.get() },
                     preferenceRevision = telemetryPreferences::performanceConsentRevision,
+                    quotaFile = File(appDirs.getUserConfigDir(), "telemetry-daily-count"),
                 ),
             )
         // Filled once the window list exists; telemetry teardown runs on the way out and may see no composition.
@@ -730,6 +731,7 @@ private class WarlockCommand(
                     version = appVersion,
                     isRelease = !isDev,
                     installHandler = false,
+                    crashCountFile = File(appDirs.getUserDataDir(), "crash-reports/crash-daily-count"),
                 ),
         ).also { it.startIfConsented() }
 

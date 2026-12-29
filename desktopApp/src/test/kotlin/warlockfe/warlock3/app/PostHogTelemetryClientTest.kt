@@ -288,6 +288,7 @@ class PostHogTelemetryClientTest {
             for ((index, variant) in listOf("SecretCharacterChat", "Room", " room ", "MAIN").withIndex()) {
                 val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "variant-$index")), { prefs.get() }, "1.2.3")
                 c.recordWindowFrameMetrics(variant, 12.5, 30.0, 4, 100, 3)
+                c.flushWindowFrameMetrics()
                 val payloadText = c.previewNextPayload()
                 val event = payload(payloadText).events().single()
                 assertEquals("window_frame_metrics", event.pr("event").content)
@@ -296,6 +297,8 @@ class PostHogTelemetryClientTest {
                     event
                         .getValue("properties")
                         .jsonObject
+                        .getValue("windows")
+                        .let { (it as JsonArray).single().jsonObject }
                         .pr("window_kind")
                         .content,
                 )
@@ -305,6 +308,7 @@ class PostHogTelemetryClientTest {
             val title = "SecretCharacterChat"
             val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "single")), { prefs.get() }, "1.2.3")
             c.recordWindowFrameMetrics(title, 12.5, 30.0, 4, 100, 3)
+            c.flushWindowFrameMetrics()
             val payloadText = c.previewNextPayload()
             val props = payload(payloadText).props()
             assertEquals(
@@ -315,7 +319,7 @@ class PostHogTelemetryClientTest {
                     .pr("event")
                     .content,
             )
-            assertEquals("other", props.pr("window_kind").content)
+            assertEquals("other", ((props.getValue("windows") as JsonArray).single().jsonObject).pr("window_kind").content)
             assertFalse(payloadText.contains(title), "payload leaked custom window title")
         }
 
@@ -334,6 +338,7 @@ class PostHogTelemetryClientTest {
             val livePrefs = AtomicReference(TelemetryPreferences(performanceMetrics = true, systemProfile = true))
             val live = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "live")), { livePrefs.get() }, "1.2.3")
             live.recordWindowFrameMetrics("thoughts", 8.0, 20.0, 2, 50, 1)
+            live.flushWindowFrameMetrics()
             val profiled =
                 payload(live.previewNextPayload())
                     .events()
@@ -354,25 +359,29 @@ class PostHogTelemetryClientTest {
         }
 
     @Test
-    fun `window frame metrics serialize every numeric field accurately`() =
+    fun `window frame metrics sum every numeric field into one app-wide event`() =
         withDir { dir ->
             val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
             val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
             c.recordWindowFrameMetrics("group_hud", 16.75, 42.5, 7, 1234, 9)
+            // #271: nothing per window; the app-wide aggregate leaves at the 15-minute mark.
+            assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+            c.flushWindowFrameMetrics()
             val event = payload(c.previewNextPayload()).events().single()
             assertAnonymousBatch(listOf(event))
             val props = event.getValue("properties").jsonObject
             assertEquals("window_frame_metrics" to "1.2.3", event.pr("event").content to props.pr("app_release").content)
-            assertEquals("group_hud", props.pr("window_kind").content)
-            assertEquals(JsonPrimitive(16.75) to JsonPrimitive(42.5), props["frame_p95_ms"] to props["frame_max_ms"])
-            assertEquals(JsonPrimitive(7), props["recompose_count"])
-            assertEquals(JsonPrimitive(1234), props["line_count"])
-            assertEquals(JsonPrimitive(9), props["measured_heights_count"])
+            val row = (props.getValue("windows") as JsonArray).single().jsonObject
+            assertEquals("group_hud", row.pr("window_kind").content)
+            assertEquals(JsonPrimitive(1), row["window_count"])
+            assertEquals(JsonPrimitive(16.75) to JsonPrimitive(42.5), row["frame_p95_ms"] to row["frame_max_ms"])
+            assertEquals(JsonPrimitive(7L), row["recompose_count"])
+            assertEquals(JsonPrimitive(1234L), row["line_count"])
             assertFalse(props.containsKey("os_name") || props.containsKey("renderer"))
         }
 
     @Test
-    fun `interaction probes emit canonical names and numeric counts`() =
+    fun `interaction probes feed one summary with canonical names and numeric counts`() =
         withDir { dir ->
             assertEquals(
                 listOf("tab_switch", "window_drag_gap", "find_in_window_ms"),
@@ -386,28 +395,38 @@ class PostHogTelemetryClientTest {
             c.recordTabSwitch(18.5, 4)
             c.recordWindowDragGap(42.25)
             c.recordFindInWindow(9.5, 240)
+            // #270: nothing is sent per measurement; the summary leaves at the hour or the session end.
+            assertEquals(emptyList(), payload(c.previewNextPayload()).events())
+            c.flushInteractionSummary()
             val events = payload(c.previewNextPayload()).events()
             assertAnonymousBatch(events)
-            assertEquals(listOf("interaction_timing", "interaction_timing", "interaction_timing"), events.map { it.pr("event").content })
-            val props = events.map { it.getValue("properties").jsonObject }
+            assertEquals(listOf("interaction_summary"), events.map { it.pr("event").content })
+            val props = events.single().getValue("properties").jsonObject
+            val rows = (props.getValue("interactions") as JsonArray).map { it.jsonObject }
+            // One row per name, sorted by name.
             assertEquals(
-                listOf("tab_switch", "window_drag_gap", "find_in_window_ms"),
-                props.map { it.pr("name").content },
+                listOf("find_in_window_ms", "tab_switch", "window_drag_gap"),
+                rows.map { it.pr("name").content },
             )
             assertEquals(
-                listOf(JsonPrimitive(18.5), JsonPrimitive(42.25), JsonPrimitive(9.5)),
-                props.map { it["duration_ms"] },
+                listOf(JsonPrimitive(9.5), JsonPrimitive(18.5), JsonPrimitive(42.25)),
+                rows.map { it["avg_ms"] },
             )
-            assertEquals(
-                listOf(JsonPrimitive(4), JsonPrimitive(0), JsonPrimitive(240)),
-                props.map { it["item_count"] },
-            )
-            props.forEach { p ->
+            assertEquals(listOf(JsonPrimitive(240L), JsonPrimitive(4L), JsonPrimitive(0L)), rows.map { it["items_max"] })
+            rows.forEach { row ->
                 assertEquals(
-                    setOf("\$process_person_profile", "app_release", "name", "duration_ms", "item_count", "\$geoip_disable"),
-                    p.keys,
+                    setOf("\$process_person_profile", "app", "app_release", "channel", "schema", "interactions", "\$geoip_disable"),
+                    props.keys,
                 )
+                assertEquals(JsonPrimitive(1L), row["count"])
+                assertEquals(row["avg_ms"], row["max_ms"])
             }
+            // p95 of one value is the upper end of the fixed range holding it: 9.5 in [8,16),
+            // 18.5 in [16,33), 42.25 in [33,50).
+            assertEquals(
+                listOf(JsonPrimitive(16.0), JsonPrimitive(33.0), JsonPrimitive(50.0)),
+                rows.map { it["p95_ms"] },
+            )
         }
 
     @Test
@@ -419,8 +438,9 @@ class PostHogTelemetryClientTest {
             c.recordWindowDragGap(42.25)
             c.recordFindInWindow(9.5, 240)
             assertEquals(emptyList(), payload(c.previewNextPayload()).events())
-            // Events recorded without consent must not resurface after a later opt-in.
+            // Values collected without consent are not kept: opting in later starts from nothing.
             prefs.set(TelemetryPreferences(interactionTiming = true))
+            c.flushInteractionSummary()
             assertEquals(emptyList(), payload(c.previewNextPayload()).events())
 
             val query = "secret search query probe"
@@ -437,10 +457,11 @@ class PostHogTelemetryClientTest {
             live.recordTabSwitch(18.5, 4)
             live.recordWindowDragGap(42.25)
             live.recordFindInWindow(9.5, 240)
+            live.flushInteractionSummary()
             livePrefs.set(TelemetryPreferences(interactionTiming = true))
             val payloadText = live.previewNextPayload()
             val events = payload(payloadText).events()
-            assertEquals(3, events.size)
+            assertEquals(1, events.size)
             assertAnonymousBatch(events)
             assertFalse(payloadText.contains(query), "payload leaked search query")
             assertFalse(payloadText.contains(title), "payload leaked custom window title")
@@ -465,7 +486,7 @@ class PostHogTelemetryClientTest {
     }
 
     @Test
-    fun `gc pause spike emits only at threshold and serializes every field`() =
+    fun `gc pause spike emits the first only at threshold and sums the rest`() =
         withDir { dir ->
             val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
             val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
@@ -476,18 +497,24 @@ class PostHogTelemetryClientTest {
             c.recordGcPauseSpike(100L, 128L, 512L, 3, 20000)
             c.recordGcPauseSpike(200L, 64L, 256L, 1, 999)
             val batch = payload(c.previewNextPayload())
-            assertEquals(
-                listOf("1k-5k", "20k+", "<1k"),
-                listOf(0, 1, 2).map { batch.eventProps(it).pr("scrollback_depth_bucket").content },
-            )
-            val event = batch.events().first()
+            // #271: the first of the kind goes out as today; later ones are summed hourly.
+            assertEquals(1, batch.events().size)
             assertAnonymousBatch(batch.events())
+            val event = batch.events().first()
             val props = event.getValue("properties").jsonObject
             assertEquals("gc_pause_spike" to "1.2.3", event.pr("event").content to props.pr("app_release").content)
+            assertEquals("1k-5k", props.pr("scrollback_depth_bucket").content)
             assertEquals(JsonPrimitive(100L) to JsonPrimitive(128L), props["gc_delta_time_ms"] to props["heap_used_mb"])
             assertEquals(JsonPrimitive(512L), props["heap_max_mb"])
             assertEquals(JsonPrimitive(3) to JsonPrimitive(1234), props["connected_tabs"] to props["total_scrollback_lines"])
             assertFalse(props.containsKey("os_name") || props.containsKey("renderer"))
+
+            c.flushSpikeSummary()
+            val summary = payload(c.previewNextPayload()).events().single { it.pr("event").content == "spike_summary" }
+            val row = (summary.getValue("properties").jsonObject.getValue("spikes") as JsonArray).single().jsonObject
+            assertEquals("gc_pause_spike", row.pr("name").content)
+            assertEquals(JsonPrimitive(2L), row["count"])
+            assertEquals(JsonPrimitive(200.0), row["max_value"])
         }
 
     @Test
@@ -513,7 +540,7 @@ class PostHogTelemetryClientTest {
         }
 
     @Test
-    fun `stream parse spike emits only at threshold and serializes every field`() =
+    fun `stream parse spike emits the first only at threshold and sums the rest`() =
         withDir { dir ->
             val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
             val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
@@ -525,7 +552,8 @@ class PostHogTelemetryClientTest {
             c.recordStreamParseSpike(25.0, 12, 4)
             c.recordStreamParseSpike(38.5, 0, 7)
             val batch = payload(c.previewNextPayload())
-            assertEquals(2, batch.events().size)
+            // #271: the first of the kind goes out as today; later ones are summed hourly.
+            assertEquals(1, batch.events().size)
             assertAnonymousBatch(batch.events())
             val event = batch.events().first()
             val props = event.getValue("properties").jsonObject
@@ -535,7 +563,10 @@ class PostHogTelemetryClientTest {
             assertEquals(
                 setOf(
                     "\$process_person_profile",
+                    "app",
                     "app_release",
+                    "channel",
+                    "schema",
                     "duration_ms",
                     "highlight_rule_count",
                     "alteration_rule_count",
@@ -543,13 +574,18 @@ class PostHogTelemetryClientTest {
                 ),
                 props.keys,
             )
-            val second = batch.eventProps(1)
-            assertEquals(JsonPrimitive(38.5) to JsonPrimitive(0), second["duration_ms"] to second["highlight_rule_count"])
-            assertEquals(JsonPrimitive(7), second["alteration_rule_count"])
+
+            c.flushSpikeSummary()
+            val summary = payload(c.previewNextPayload()).events().single { it.pr("event").content == "spike_summary" }
+            val row = (summary.getValue("properties").jsonObject.getValue("spikes") as JsonArray).single().jsonObject
+            assertEquals("stream_parse_spike", row.pr("name").content)
+            assertEquals(JsonPrimitive(1L), row["count"])
+            assertEquals(JsonPrimitive(38.5), row["max_value"])
+            assertEquals(JsonPrimitive(0L), row["items_max"])
         }
 
     @Test
-    fun `stream queue backlog emits only above threshold and serializes depth`() =
+    fun `stream queue backlog emits the first only above threshold and sums the rest`() =
         withDir { dir ->
             val prefs = AtomicReference(TelemetryPreferences(performanceMetrics = true))
             val c = PostHogTelemetryClient(TelemetryBatchRingBuffer(dir), { prefs.get() }, "1.2.3")
@@ -558,14 +594,22 @@ class PostHogTelemetryClientTest {
 
             c.recordStreamQueueBacklog(101)
             c.recordStreamQueueBacklog(250)
+            // #271: the first of the kind goes out as today; later ones are summed hourly.
             val batch = payload(c.previewNextPayload())
-            assertEquals(listOf("101", "250"), listOf(0, 1).map { batch.eventProps(it).pr("max_queue_depth").content })
+            assertEquals(1, batch.events().size)
             assertAnonymousBatch(batch.events())
             val event = batch.events().first()
             val props = event.getValue("properties").jsonObject
             assertEquals("stream_queue_backlog" to "1.2.3", event.pr("event").content to props.pr("app_release").content)
             assertEquals(JsonPrimitive(101), props["max_queue_depth"])
             assertFalse(props.containsKey("os_name") || props.containsKey("renderer"))
+
+            c.flushSpikeSummary()
+            val summary = payload(c.previewNextPayload()).events().single { it.pr("event").content == "spike_summary" }
+            val row = (summary.getValue("properties").jsonObject.getValue("spikes") as JsonArray).single().jsonObject
+            assertEquals("stream_queue_backlog", row.pr("name").content)
+            assertEquals(JsonPrimitive(1L), row["count"])
+            assertEquals(JsonPrimitive(250.0), row["max_value"])
         }
 
     @Test
@@ -664,7 +708,17 @@ class PostHogTelemetryClientTest {
             assertEquals(JsonPrimitive(true), proxy["success"])
             assertEquals(JsonPrimitive(12.5), proxy["gate_wait_ms"])
             assertEquals(
-                setOf("\$process_person_profile", "app_release", "duration_ms", "retry_count", "success", "\$geoip_disable"),
+                setOf(
+                    "\$process_person_profile",
+                    "app",
+                    "app_release",
+                    "channel",
+                    "schema",
+                    "duration_ms",
+                    "retry_count",
+                    "success",
+                    "\$geoip_disable",
+                ),
                 proxy.keys - "gate_wait_ms",
             )
             val failedProxy = batch.eventProps(1)
@@ -673,26 +727,48 @@ class PostHogTelemetryClientTest {
             assertEquals(JsonPrimitive(false), failedProxy["success"])
             assertEquals(JsonPrimitive(0.75), failedProxy["gate_wait_ms"])
             assertEquals(
-                setOf("\$process_person_profile", "app_release", "duration_ms", "retry_count", "success", "\$geoip_disable"),
+                setOf(
+                    "\$process_person_profile",
+                    "app",
+                    "app_release",
+                    "channel",
+                    "schema",
+                    "duration_ms",
+                    "retry_count",
+                    "success",
+                    "\$geoip_disable",
+                ),
                 failedProxy.keys - "gate_wait_ms",
             )
             val startup = batch.eventProps(2)
             assertEquals("1.2.3", startup.pr("app_release").content)
             assertEquals(JsonPrimitive(456.25) to JsonPrimitive(78.5), startup["total_ms"] to startup["db_open_ms"])
             assertEquals(
-                setOf("\$process_person_profile", "app_release", "total_ms", "db_open_ms", "\$geoip_disable"),
+                setOf("\$process_person_profile", "app", "app_release", "channel", "schema", "total_ms", "db_open_ms", "\$geoip_disable"),
                 startup.keys,
             )
             val okUpdater = batch.eventProps(3)
             assertEquals("1.2.3", okUpdater.pr("app_release").content)
             assertEquals(JsonPrimitive(true), okUpdater["success"])
-            assertEquals(setOf("\$process_person_profile", "app_release", "success", "\$geoip_disable"), okUpdater.keys)
+            assertEquals(
+                setOf("\$process_person_profile", "app", "app_release", "channel", "schema", "success", "\$geoip_disable"),
+                okUpdater.keys,
+            )
             val failedUpdater = batch.eventProps(4)
             assertEquals("1.2.3", failedUpdater.pr("app_release").content)
             assertEquals(JsonPrimitive(false), failedUpdater["success"])
             assertEquals("download_failed", failedUpdater.pr("error_category").content)
             assertEquals(
-                setOf("\$process_person_profile", "app_release", "success", "error_category", "\$geoip_disable"),
+                setOf(
+                    "\$process_person_profile",
+                    "app",
+                    "app_release",
+                    "channel",
+                    "schema",
+                    "success",
+                    "error_category",
+                    "\$geoip_disable",
+                ),
                 failedUpdater.keys,
             )
         }
@@ -830,6 +906,8 @@ class PostHogTelemetryClientTest {
             WindowFrameTelemetry.record(WindowFrameTiming("main").apply { lineCount = 100 }, 19.0)
             fail = true
             runBlocking { m.recordSessionHealth(1, 2) }
+            // #271: the drain now feeds the app-wide aggregate; it leaves at the flush.
+            c.flushWindowFrameMetrics()
             val b = payload(c.previewNextPayload())
             assertEquals(JsonPrimitive(42.5) to JsonPrimitive(100.25), b.eventProps(0)["post_gc_live_mb"] to b.eventProps(0)["off_heap_mb"])
             assertEquals(JsonPrimitive(3.75), b.eventProps(0)["direct_buffer_mb"])
@@ -838,7 +916,8 @@ class PostHogTelemetryClientTest {
             assertEquals(JsonPrimitive(42.5) to JsonPrimitive(100.25), b.eventProps(1)["post_gc_live_mb"] to b.eventProps(1)["off_heap_mb"])
             assertFalse(b.eventProps(1).containsKey("direct_buffer_mb"))
             assertFalse(b.eventProps(1).containsKey("private_bytes_mb"))
-            assertEquals("main" to "19.0", b.eventProps(2).pr("window_kind").content to b.eventProps(2).pr("frame_p95_ms").content)
+            val windowRow = ((b.eventProps(2).getValue("windows") as JsonArray).single().jsonObject)
+            assertEquals("main" to "19.0", windowRow.pr("window_kind").content to windowRow.pr("frame_p95_ms").content)
             m.setPerformanceTelemetry(null)
         }
 
@@ -1133,14 +1212,16 @@ class PostHogTelemetryClientTest {
             val c = client(dir, on)
             c.recordInteraction("story_page_scroll", 12.5, 3)
             c.recordInteraction("group_hud_recompose", 2.0)
+            c.flushInteractionSummary()
             val events = payload(c.previewNextPayload()).events()
-            assertEquals(2, events.size)
+            assertEquals(1, events.size)
             assertAnonymousBatch(events)
             val firstProps = events.first().getValue("properties").jsonObject
             assertFalse(firstProps.containsKey("os_name") || firstProps.containsKey("renderer"))
             assertTrue(c.previewNextPayload().contains("\n"))
             val profiled = client(dir, on.copy(systemProfile = true))
             profiled.recordInteraction("story_page_scroll", 2.0)
+            profiled.flushInteractionSummary()
             val profileEvent = payload(profiled.previewNextPayload()).events().single()
             assertAnonymousBatch(listOf(profileEvent))
             val profileProps = profileEvent.getValue("properties").jsonObject
@@ -1155,8 +1236,9 @@ class PostHogTelemetryClientTest {
             }
             val scrub = client(dir, on, capture, appRelease = "C:\\Users\\alice\\release")
             scrub.recordInteraction(path, 5.0)
+            scrub.flushInteractionSummary()
             val interaction = payload(scrub.previewNextPayload()).props()
-            assertEquals(FILTERED_TEXT, interaction.pr("name").content)
+            assertEquals(FILTERED_TEXT, ((interaction.getValue("interactions") as JsonArray).single().jsonObject).pr("name").content)
             assertEquals(FILTERED_TEXT, interaction.pr("app_release").content)
             val summary = "  $path " + "x".repeat(1200) + "  "
             val metricsJson = Json.parseToJsonElement("""{"path":"C:\\Users\\alice\\metrics.txt","count":7}""")
@@ -1190,6 +1272,7 @@ class PostHogTelemetryClientTest {
             val buffer = TelemetryBatchRingBuffer(dir)
             val c = client(dir, on, transport, host = "https://example.test/", buffer = buffer)
             c.recordInteraction("story_page_scroll", 4.0)
+            c.flushInteractionSummary()
             runBlocking { c.flushAsync().join() }
             assertEquals("https://example.test/batch/", sent.single().first)
             val uploaded = payload(String(GZIPInputStream(ByteArrayInputStream(sent.single().second)).readAllBytes()))
@@ -1198,23 +1281,27 @@ class PostHogTelemetryClientTest {
             assertEquals(emptyList(), payload(c.previewNextPayload()).events())
             fail = true
             c.recordInteraction("story_page_scroll", 5.0)
+            c.flushInteractionSummary()
             runBlocking { c.flushAsync().join() }
             assertEquals(1, sent.size)
             assertEquals(2, buffer.list().size)
             assertEquals(emptyList(), payload(c.previewNextPayload()).events())
             fail = false
             c.recordInteraction("story_page_scroll", 6.0)
+            c.flushInteractionSummary()
             runBlocking { c.flushAsync().join() }
             assertEquals(1, sent.size)
             assertEquals(3, buffer.list().size)
             val falseClient = client(File(dir, "false"), on, { _, _ -> false })
             falseClient.recordInteraction("story_page_scroll", 1.0)
+            falseClient.flushInteractionSummary()
             runBlocking { falseClient.flushAsync().join() }
             assertEquals(emptyList(), payload(falseClient.previewNextPayload()).events())
             assertEquals(1, TelemetryBatchRingBuffer(File(dir, "false")).list().size)
             val httpBuffer = TelemetryBatchRingBuffer(File(dir, "http"))
             val insecure = client(dir, on, transport, host = "http://insecure.example.test", buffer = httpBuffer)
             insecure.recordInteraction("story_page_scroll", 4.0)
+            insecure.flushInteractionSummary()
             runBlocking { insecure.flushAsync().join() }
             assertEquals(1, sent.size)
             assertEquals(emptyList(), httpBuffer.list())
@@ -1240,6 +1327,7 @@ class PostHogTelemetryClientTest {
                         scope = scope,
                     )
                 c.recordInteraction("story_page_scroll", 1.0)
+                c.flushInteractionSummary()
                 val firstFlush = c.flushAsync()
                 runBlocking { withTimeout(5_000) { firstFlush.join() } }
                 assertTrue(firstFlush.isCancelled)
@@ -1248,11 +1336,13 @@ class PostHogTelemetryClientTest {
 
                 cancelTransport = false
                 c.recordInteraction("story_page_scroll", 2.0)
+                c.flushInteractionSummary()
                 val secondFlush = c.flushAsync()
                 runBlocking { withTimeout(5_000) { secondFlush.join() } }
                 assertFalse(secondFlush.isCancelled)
                 assertEquals(1, sent.size)
-                assertEquals(JsonPrimitive(2.0), payload(sent.single()).props()["duration_ms"])
+                val row = (payload(sent.single()).props().getValue("interactions") as JsonArray).single().jsonObject
+                assertEquals(JsonPrimitive(2.0), row["avg_ms"])
             } finally {
                 scope.cancel()
             }
@@ -1302,6 +1392,7 @@ class PostHogTelemetryClientTest {
                         true
                     }, scope = uiScope)
                 ioClient.recordInteraction("story_page_scroll", 1.0)
+                ioClient.flushInteractionSummary()
                 runBlocking { withTimeout(5_000) { ioClient.flushAsync().join() } }
                 assertFalse(transportThread.get().contains("fake-ui"))
                 releaseUi.countDown()
@@ -1312,6 +1403,7 @@ class PostHogTelemetryClientTest {
                         awaitCancellation()
                     }, scope = uiScope)
                 cancelledClient.recordInteraction("story_page_scroll", 2.0)
+                cancelledClient.flushInteractionSummary()
                 val job = cancelledClient.flushAsync()
                 assertTrue(started.await(5, TimeUnit.SECONDS))
                 uiScope.cancel()
@@ -1335,6 +1427,7 @@ class PostHogTelemetryClientTest {
             }
             val c = PostHogTelemetryClient(buffer, { prefs }, "test", transport = capture)
             c.recordInteraction("story_page_scroll", 5.0)
+            c.flushInteractionSummary()
             prefs = prefs.copy(systemProfile = false)
             val stripped = payload(c.previewNextPayload()).props()
             assertFalse(stripped.containsKey("os_name") || stripped.containsKey("renderer"))
@@ -1375,6 +1468,7 @@ class PostHogTelemetryClientTest {
                 releaseSave.set(CountDownLatch(1))
                 pauseNext.set(true)
                 gatedClient.recordInteraction("story_page_scroll", 5.0)
+                gatedClient.flushInteractionSummary()
                 val job = gatedClient.flushAsync()
                 assertTrue(savingStarted.get().await(5, TimeUnit.SECONDS))
                 prefs.set(nextPrefs)
@@ -1444,6 +1538,7 @@ class PostHogTelemetryClientTest {
             release.set(CountDownLatch(1))
             pauseNext.set(true)
             c.recordInteraction("story_page_scroll", 5.0)
+            c.flushInteractionSummary()
             val job1 = c.flushAsync()
             assertTrue(prepared.get().await(5, TimeUnit.SECONDS))
             store.update { it.copy(systemProfile = false) }
@@ -1456,6 +1551,7 @@ class PostHogTelemetryClientTest {
             release.set(CountDownLatch(1))
             pauseNext.set(true)
             c.recordInteraction("story_page_scroll", 6.0)
+            c.flushInteractionSummary()
             val job2 = c.flushAsync()
             assertTrue(prepared.get().await(5, TimeUnit.SECONDS))
             val updateEntered = CountDownLatch(1)
@@ -1525,7 +1621,7 @@ class PostHogTelemetryClientTest {
             val outcomes = events.filter { it.pr("event").content == "connection_outcome" }
             val first = outcomes.first().getValue("properties").jsonObject
             val firstKeys =
-                setOf("\$process_person_profile", "app_release", "mode", "sge_secure", "success") +
+                setOf("\$process_person_profile", "app", "app_release", "channel", "schema", "mode", "sge_secure", "success") +
                     setOf("error_category", "connect_ms", "\$geoip_disable")
             assertEquals(firstKeys, first.keys)
             assertEquals("direct" to "unknown", first.pr("mode").content to first.pr("error_category").content)
@@ -1541,13 +1637,28 @@ class PostHogTelemetryClientTest {
             }
             val start = events.single { it.pr("event").content == "app_session_start" }.getValue("properties").jsonObject
             val startKeys =
-                setOf("\$process_person_profile", "app_release", "os_name", "arch", "renderer", "runtime", "display_dpi", "\$geoip_disable")
+                setOf(
+                    "\$process_person_profile",
+                    "app",
+                    "app_release",
+                    "channel",
+                    "schema",
+                    "os_name",
+                    "arch",
+                    "renderer",
+                    "runtime",
+                    "display_dpi",
+                    "\$geoip_disable",
+                )
             assertEquals(startKeys, start.keys)
             assertEquals("unknown", start.pr("runtime").content)
             assertEquals(JsonPrimitive(192), start["display_dpi"])
             assertEquals(listOf("unknown", "unknown", "unknown"), listOf("os_name", "arch", "renderer").map { start.pr(it).content })
             val end = events.single { it.pr("event").content == "app_session_end" }.getValue("properties").jsonObject
-            assertEquals(setOf("\$process_person_profile", "app_release", "clean_exit", "\$geoip_disable"), end.keys)
+            assertEquals(
+                setOf("\$process_person_profile", "app", "app_release", "channel", "schema", "clean_exit", "\$geoip_disable"),
+                end.keys,
+            )
             assertEquals(FILTERED_TEXT, end.pr("app_release").content)
             assertEquals(JsonPrimitive(false), end["clean_exit"])
             listOf(hostname, character, "alice", "session.log").forEach { assertFalse(payloadText.contains(it), "payload leaked $it") }
@@ -1691,7 +1802,6 @@ class PostHogTelemetryClientTest {
                 Triple("2026-session.log", "2026-session.log", "7-home.example") to Triple(FILTERED_TEXT, "unknown", "unknown"),
                 Triple("3.1.0-beta.21", "Windows 11", "amd64") to Triple("3.1.0-beta.21", "windows", "x64"),
                 Triple("3.1.0", "Linux", "x86_64") to Triple("3.1.0", "linux", "x64"),
-                Triple("0.0.0-dev", "Mac OS X", "aarch64") to Triple("0.0.0-dev", "macos", "arm64"),
             ).forEach { (input, expected) ->
                 val (release, os, arch) = input
                 val c = PostHogTelemetryClient(buffer, { prefs.get() }, release, osName = { os }, arch = { arch })
@@ -1703,6 +1813,11 @@ class PostHogTelemetryClientTest {
                     listOf(release, os, arch).forEach { assertFalse(text.contains(it), "payload leaked $it") }
                 }
             }
+            // #269: a dev version sends nothing at all, whatever the settings say.
+            val dev = PostHogTelemetryClient(TelemetryBatchRingBuffer(File(dir, "dev")), { prefs.get() }, "0.0.0-dev")
+            dev.recordSessionStart("jvm", 96)
+            dev.recordSessionEnd(cleanExit = true)
+            assertEquals(emptyList(), payload(dev.previewNextPayload()).events())
         }
 
     @Test
