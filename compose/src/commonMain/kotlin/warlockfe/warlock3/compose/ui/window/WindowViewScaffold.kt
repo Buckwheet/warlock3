@@ -360,20 +360,21 @@ private fun WindowViewContent(
             // container reads heightModel's layout-derived state in composition, and heightModel
             // is written from row layout, so recomposing it invalidates a subcomposition while the
             // lazy list is being measured. Only the background image needs the constraints.
-            BoxWithConstraints(
+            Box(
                 Modifier
                     .fillMaxSize()
                     .clipToBounds()
                     .background(backgroundColor),
             ) {
-                println("BOX_WITH_CONSTRAINTS_CONTENT")
                 backgroundImage?.takeIf { it.image.isNotBlank() }?.let { image ->
-                    WindowBackgroundImage(
-                        backgroundImage = image,
-                        width = maxWidth,
-                        height = maxHeight,
-                        modifier = Modifier.align(image.backgroundAlignment()),
-                    )
+                    BoxWithConstraints(Modifier.fillMaxSize()) {
+                        WindowBackgroundImage(
+                            backgroundImage = image,
+                            width = maxWidth,
+                            height = maxHeight,
+                            modifier = Modifier.align(image.backgroundAlignment()),
+                        )
+                    }
                 }
                 val currentOpenWindows = rememberUpdatedState(openWindows)
                 val heightModel =
