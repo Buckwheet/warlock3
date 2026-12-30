@@ -11,6 +11,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import warlockfe.warlock3.core.macro.ScrollEvent
@@ -82,7 +83,17 @@ internal fun <T> FollowTheBottom(
                 ) {
                     // A child job so a user scroll (higher mutation priority) cancelling this
                     // scroll cannot cancel the collector and stop following future lines.
-                    followJob = launch { scrollState.scrollToItem(list.lastIndex) }
+                    // Wait for the next frame before calling scrollToItem so we don't trigger
+                    // LayoutNode.forceRemeasure() re-entrantly inside FlushCoroutineDispatcher.flush(),
+                    // which can crash with "Place was called on a node which was placed already".
+                    followJob =
+                        launch {
+                            withFrameNanos { }
+                            val targetIndex = currentLines.value().lastIndex
+                            if (targetIndex >= 0 && follower.isFollowing && !currentPaused.value()) {
+                                scrollState.scrollToItem(targetIndex)
+                            }
+                        }
                 }
             }
     }
