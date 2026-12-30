@@ -46,12 +46,20 @@ internal fun TelemetryControlsContent(
     val summary = rememberTextFieldState()
     Column(modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp)) {
         Text(
-            "Automatic telemetry is anonymous (\$process_person_profile: false, ephemeral per-launch session ID). Event payloads never include your IP address, hostname, character or account names, game text, or file paths, and each event sets \$geoip_disable: true to skip location enrichment (PostHog still receives your connection's IP during HTTPS upload). Categories below are off until you opt in.",
+            "Automatic telemetry is anonymous (\$process_person_profile: false, ephemeral per-launch session ID), and every event says which app it comes from. Event payloads never include your IP address, hostname, character or account names, game text, or file paths, and each event sets \$geoip_disable: true to skip location enrichment (PostHog still receives your connection's IP during HTTPS upload). Whichever categories you enable, this computer sends at most 50 events per launch and 200 per day; a bug report you send by hand always goes out. Categories below are off until you opt in.",
         )
         WarlockCheckboxRow(prefs.performanceMetrics, { on -> update { it.copy(performanceMetrics = on) } }, "Performance & Lag Metrics")
+        Text(
+            "Sends session health every 15 minutes, the first of each spike kind, at most five stalls, window metrics aggregated for the whole app, and hourly summaries instead of one event per measurement.",
+        )
         WarlockCheckboxRow(prefs.interactionTiming, { on -> update { it.copy(interactionTiming = on) } }, "UI Interaction Timing")
+        Text("Collects interaction times and sends one hourly summary, never one event per redraw.")
         WarlockCheckboxRow(prefs.systemProfile, { on -> update { it.copy(systemProfile = on) } }, "System & Hardware Profile")
+        Text("Adds your OS and renderer to events, and sends one event when the session starts and one when it ends.")
         WarlockCheckboxRow(prefs.attachDiagnostics, attachDiagnostics, "Auto-Attach Diagnostic Bundles")
+        Text(
+            "Diagnostic bundles are captured on this computer when telemetry alerts fire. This switch is stored but currently changes nothing.",
+        )
         WarlockButton({ preview = telemetry.client.previewNextPayload() }, "Preview Next Payload")
         Text(preview ?: "Preview to see the JSON that would be sent.", Modifier.height(110.dp).verticalScroll(rememberScrollState()))
         Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp)) {

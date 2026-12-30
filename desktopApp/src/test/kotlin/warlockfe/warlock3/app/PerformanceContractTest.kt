@@ -440,6 +440,7 @@ class PerformanceContractTest {
                             arch = { "amd64" },
                         )
                     client.recordInteraction(secretPath, 5.0, itemCount = 3)
+                    client.flushInteractionSummary()
                     client.recordSessionStart("jvm", 96)
                     runBlocking { withTimeout(5_000) { client.flushAsync().join() } }
                     val request = runBlocking { withTimeout(5_000) { captured.await() } }
@@ -480,12 +481,13 @@ class PerformanceContractTest {
                         assertEquals(JsonPrimitive(true), props["\$geoip_disable"])
                     }
                     val interaction =
-                        events.single { it.getValue("event").jsonPrimitive.content == "interaction_timing" }
+                        events.single { it.getValue("event").jsonPrimitive.content == "interaction_summary" }
                     val props = interaction.getValue("properties").jsonObject
-                    assertEquals("[filtered]", props.getValue("name").jsonPrimitive.content)
+                    val row = (props.getValue("interactions") as JsonArray).single().jsonObject
+                    assertEquals("[filtered]", row.getValue("name").jsonPrimitive.content)
                     assertEquals("windows", props.getValue("os_name").jsonPrimitive.content)
                     assertEquals("metal", props.getValue("renderer").jsonPrimitive.content)
-                    assertEquals(JsonPrimitive(3), props["item_count"])
+                    assertEquals(JsonPrimitive(3), row["items_max"])
                     val decodedStrings = payload.collectStrings()
                     listOf(secretPath, "alice", "secret.txt", "C:\\Users").forEach { probe ->
                         assertTrue(
