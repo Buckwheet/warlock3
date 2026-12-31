@@ -24,7 +24,6 @@ import java.io.IOException
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -50,7 +49,7 @@ class WraythLogBufferTests {
                 // The cleanup holds logMutex across the writer close, so this waits it out.
                 awaitClosed(client)
                 assertEquals(0, logState(client).second)
-                assertWriterClosed(writer)
+                awaitWriterClosed(writer)
                 // A session closed before <app> names a character drops only the pending lines.
                 val pending = newClient(dir, scope, listOf("<nav rm='1'/>"))
                 pending.awaitDisconnect()
@@ -85,9 +84,24 @@ class WraythLogBufferTests {
             .apply { isAccessible = true }
             .get(client)
 
-    private fun assertWriterClosed(logger: FileLogger) {
+    // The close task is queued on logWorker after logClosed flips, so wait for the writer itself to
+    // close instead of sampling it at the moment logClosed becomes visible.
+    private suspend fun awaitWriterClosed(logger: FileLogger) {
         val field = FileLogger::class.java.getDeclaredField("writer").apply { isAccessible = true }
-        assertFailsWith<IOException> { (field.get(logger) as PlatformBufferedWriter).writer!!.write("closed") }
+        val writer = (field.get(logger) as PlatformBufferedWriter).writer!!
+        withTimeout(10.seconds) {
+            while (true) {
+                val closed =
+                    try {
+                        writer.write("closed")
+                        false
+                    } catch (_: IOException) {
+                        true
+                    }
+                if (closed) break
+                delay(1)
+            }
+        }
     }
 
     private suspend fun newClient(
