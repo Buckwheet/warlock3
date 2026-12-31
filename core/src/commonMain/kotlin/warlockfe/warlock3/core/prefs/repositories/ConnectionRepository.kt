@@ -7,10 +7,13 @@ import warlockfe.warlock3.core.mudmobile.MudMobileCharacter
 import warlockfe.warlock3.core.prefs.config.ClientConfigStore
 import warlockfe.warlock3.core.prefs.config.ConnectionConfig
 import warlockfe.warlock3.core.prefs.config.ConnectionRegistryConfig
+import warlockfe.warlock3.core.prefs.config.MicroVmGroupConfig
 import warlockfe.warlock3.core.prefs.config.toStoredConnection
 import warlockfe.warlock3.core.prefs.dao.AccountDao
 import warlockfe.warlock3.core.sge.ConnectionProtocol
+import warlockfe.warlock3.core.sge.MicroVmGroup
 import warlockfe.warlock3.core.sge.StoredConnection
+import kotlin.uuid.Uuid
 
 /**
  * Saved connection profiles, stored in `connections.toml` via [ClientConfigStore]. The account
@@ -35,7 +38,18 @@ class ConnectionRepository(
     suspend fun deleteConnection(name: String) {
         // Matches the old DAO behavior: delete by id (the argument is the connection id).
         store.mutateConnections { registry ->
-            registry.copy(connections = registry.connections.filterNot { it.id == name })
+            val pruned =
+                registry.microVmGroups.map { group ->
+                    if (name in group.connectionIds) {
+                        group.copy(connectionIds = group.connectionIds.filterNot { it == name })
+                    } else {
+                        group
+                    }
+                }
+            registry.copy(
+                connections = registry.connections.filterNot { it.id == name },
+                microVmGroups = pruned.filter { it.connectionIds.isNotEmpty() },
+            )
         }
     }
 
@@ -226,6 +240,52 @@ class ConnectionRepository(
         }
     }
 
+    // --- Saved Lich MicroVM groups ---
+
+    fun observeMicroVmGroups(): Flow<List<MicroVmGroup>> =
+        store.observeConnections().map { registry ->
+            registry.microVmGroups.map { it.toDomain() }
+        }
+
+    /**
+     * Saves a MicroVM group: updates the one with [id] when it exists, otherwise appends a new group
+     * with a generated id. Returns the saved group's id, or null when the name is blank or no known
+     * connections were selected. Member order follows [connectionIds]; unknown ids are dropped.
+     */
+    suspend fun saveMicroVmGroup(
+        id: String?,
+        name: String,
+        connectionIds: List<String>,
+    ): String? {
+        val trimmedName = name.trim()
+        if (trimmedName.isEmpty()) return null
+        var savedId: String? = null
+        store.mutateConnections { registry ->
+            val known = registry.connections.mapTo(mutableSetOf()) { it.id }
+            val members = connectionIds.filter { it in known }.distinct()
+            if (members.isEmpty()) return@mutateConnections registry
+            val groupId =
+                id?.takeIf { existingId -> registry.microVmGroups.any { it.id == existingId } }
+                    ?: Uuid.random().toString()
+            val updated = MicroVmGroupConfig(id = groupId, name = trimmedName, connectionIds = members)
+            val groups =
+                if (registry.microVmGroups.any { it.id == groupId }) {
+                    registry.microVmGroups.map { if (it.id == groupId) updated else it }
+                } else {
+                    registry.microVmGroups + updated
+                }
+            savedId = groupId
+            registry.copy(microVmGroups = groups)
+        }
+        return savedId
+    }
+
+    suspend fun deleteMicroVmGroup(id: String) {
+        store.mutateConnections { registry ->
+            registry.copy(microVmGroups = registry.microVmGroups.filterNot { it.id == id })
+        }
+    }
+
     suspend fun getByName(name: String): StoredConnection? {
         val connection = store.currentConnections().connections.firstOrNull { it.name == name } ?: return null
         return connection.toStoredConnection(accountDao.getByUsername(connection.username)?.password)
@@ -236,6 +296,13 @@ class ConnectionRepository(
         return connection.toStoredConnection(accountDao.getByUsername(connection.username)?.password)
     }
 }
+
+private fun MicroVmGroupConfig.toDomain(): MicroVmGroup =
+    MicroVmGroup(
+        id = id,
+        name = name,
+        connectionIds = connectionIds,
+    )
 
 /** [wanted] if no connection has it, else the first of `wanted-2`, `wanted-3`, ... that none has. */
 private fun ConnectionRegistryConfig.unusedId(wanted: String): String {

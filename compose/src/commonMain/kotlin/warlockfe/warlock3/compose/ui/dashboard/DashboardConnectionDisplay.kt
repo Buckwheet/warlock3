@@ -72,6 +72,15 @@ internal val StoredConnection.isTelnet: Boolean
 internal fun showsMultiLaunchCheckbox(connection: StoredConnection): Boolean =
     !connection.mudMobile && !connection.lichVm && !connection.isTelnet
 
+/** Largest group a single Lich MicroVM session accepts (agent protocol maxChars). */
+internal const val MAX_MICROVM_GROUP_SIZE: Int = 12
+
+/**
+ * Whether [connection] can be assigned to a saved MicroVM group: a play.net (SGE) connection.
+ * Telnet MUDs and MUD Mobile characters cannot run through a Lich MicroVM.
+ */
+internal fun canJoinMicroVmGroup(connection: StoredConnection): Boolean = !connection.mudMobile && !connection.isTelnet
+
 /** What the telnet connection dialog collects, on desktop and mobile alike. */
 data class TelnetConnectionForm(
     val name: String,

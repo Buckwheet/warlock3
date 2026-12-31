@@ -75,6 +75,26 @@ class DashboardViewModel(
 ) : ViewModel() {
     val connections = connectionRepository.observeAllConnections()
 
+    /** Saved Lich MicroVM character groups, in creation order. */
+    val microVmGroups = connectionRepository.observeMicroVmGroups()
+
+    /** Saves a saved MicroVM group (a new one when [id] is null). */
+    fun saveMicroVmGroup(
+        id: String?,
+        name: String,
+        connectionIds: List<String>,
+    ) {
+        viewModelScope.launch {
+            connectionRepository.saveMicroVmGroup(id, name, connectionIds)
+        }
+    }
+
+    fun deleteMicroVmGroup(id: String) {
+        viewModelScope.launch {
+            connectionRepository.deleteMicroVmGroup(id)
+        }
+    }
+
     /** Settings-sync status + any conflicts awaiting the user's decision. */
     val syncState = warlockSettingsSync.state
 

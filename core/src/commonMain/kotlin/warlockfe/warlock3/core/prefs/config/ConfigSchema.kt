@@ -426,6 +426,16 @@ private fun String?.redacted(): String = if (this == null) "null" else "<redacte
 data class ConnectionRegistryConfig(
     val characters: List<CharacterEntry> = emptyList(),
     val connections: List<ConnectionConfig> = emptyList(),
+    @TomlComment("Saved Lich MicroVM character groups.")
+    val microVmGroups: List<MicroVmGroupConfig> = emptyList(),
+)
+
+@Serializable
+data class MicroVmGroupConfig(
+    val id: String = "",
+    val name: String = "",
+    @TomlComment("Saved connection ids in this MicroVM group, in launch order.")
+    val connectionIds: List<String> = emptyList(),
 )
 
 @Serializable
