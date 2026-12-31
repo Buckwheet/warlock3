@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
@@ -36,6 +37,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -44,6 +46,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import org.jetbrains.jewel.foundation.theme.JewelTheme
 import org.jetbrains.jewel.ui.component.Checkbox
+import org.jetbrains.jewel.ui.component.CheckboxRow
 import org.jetbrains.jewel.ui.component.Icon
 import org.jetbrains.jewel.ui.component.Text
 import org.jetbrains.jewel.ui.icons.AllIconsKeys
@@ -60,15 +63,18 @@ import warlockfe.warlock3.compose.shim.WarlockPasswordField
 import warlockfe.warlock3.compose.shim.WarlockScrollableColumn
 import warlockfe.warlock3.compose.shim.WarlockTextField
 import warlockfe.warlock3.compose.ui.dashboard.DashboardViewModel
+import warlockfe.warlock3.compose.ui.dashboard.MAX_MICROVM_GROUP_SIZE
 import warlockfe.warlock3.compose.ui.dashboard.MUD_MOBILE_GAME_CODES
 import warlockfe.warlock3.compose.ui.dashboard.MudMobileAccent
 import warlockfe.warlock3.compose.ui.dashboard.MultiLaunchTabs
+import warlockfe.warlock3.compose.ui.dashboard.canJoinMicroVmGroup
 import warlockfe.warlock3.compose.ui.dashboard.connectionSubline
 import warlockfe.warlock3.compose.ui.dashboard.isTelnet
 import warlockfe.warlock3.compose.ui.dashboard.needsPasswordPrompt
 import warlockfe.warlock3.compose.ui.dashboard.showsMultiLaunchCheckbox
 import warlockfe.warlock3.core.mudmobile.SyncStatus
 import warlockfe.warlock3.core.prefs.models.AccountEntity
+import warlockfe.warlock3.core.sge.MicroVmGroup
 import warlockfe.warlock3.core.sge.StoredConnection
 
 /** The launch button's text: how many connections are ticked. */
@@ -101,6 +107,10 @@ private class DashboardUiState {
     var passwordPrompt: StoredConnection? by mutableStateOf(null)
     var editConnection: StoredConnection? by mutableStateOf(null)
     var deleteConnection: StoredConnection? by mutableStateOf(null)
+    var selectedTab by mutableStateOf(DashboardTab.CONNECTIONS)
+    var showNewMicroVmGroup by mutableStateOf(false)
+    var editMicroVmGroup: MicroVmGroup? by mutableStateOf(null)
+    var deleteMicroVmGroup: MicroVmGroup? by mutableStateOf(null)
 }
 
 @Suppress("ktlint:compose:vm-forwarding-check")
@@ -142,7 +152,7 @@ fun DesktopDashboardView(
             }
         }
 
-        DashboardDialogs(viewModel, ui)
+        DashboardDialogs(viewModel, connections, ui)
     }
 }
 
@@ -343,6 +353,39 @@ internal fun MultiLaunchRow(
     }
 }
 
+internal enum class DashboardTab(
+    val label: String,
+) {
+    CONNECTIONS("Saved Connections"),
+    MICROVM_GROUPS("Saved MicroVM Groups"),
+}
+
+@Composable
+private fun DashboardTabRow(
+    selected: DashboardTab,
+    onSelect: (DashboardTab) -> Unit,
+) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        DashboardTab.entries.forEach { tab ->
+            val isSelected = tab == selected
+            val shape = RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp)
+            val tabBackground =
+                if (isSelected) JewelTheme.globalColors.borders.normal else JewelTheme.globalColors.panelBackground
+            Box(
+                modifier =
+                    Modifier
+                        .clip(shape)
+                        .background(tabBackground)
+                        .border(1.dp, JewelTheme.globalColors.borders.normal, shape)
+                        .selectable(selected = isSelected, role = Role.Tab) { onSelect(tab) }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Text(tab.label, fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal)
+            }
+        }
+    }
+}
+
 @Suppress("ktlint:compose:vm-forwarding-check")
 @Composable
 private fun ConnectionListPane(
@@ -351,20 +394,133 @@ private fun ConnectionListPane(
     mudMobileConnected: Boolean,
     ui: DashboardUiState,
 ) {
+    val microVmGroups by viewModel.microVmGroups.collectAsState(emptyList())
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Saved connections", fontWeight = FontWeight.SemiBold)
-        MultiLaunchRow(
-            ticked = viewModel.multiLaunch.tickedCount(connections),
-            busy = viewModel.busy || viewModel.mudMobileConnecting,
-            hasTabs = hasTabGroup(viewModel.multiLaunchTabs),
-            onLaunch = { viewModel.launchSelected(connections) },
-            onClear = { viewModel.multiLaunch.clear() },
+        DashboardTabRow(selected = ui.selectedTab, onSelect = { ui.selectedTab = it })
+        when (ui.selectedTab) {
+            DashboardTab.CONNECTIONS -> {
+                MultiLaunchRow(
+                    ticked = viewModel.multiLaunch.tickedCount(connections),
+                    busy = viewModel.busy || viewModel.mudMobileConnecting,
+                    hasTabs = hasTabGroup(viewModel.multiLaunchTabs),
+                    onLaunch = { viewModel.launchSelected(connections) },
+                    onClear = { viewModel.multiLaunch.clear() },
+                )
+                if (connections.isEmpty()) {
+                    // Not first-run (handled earlier), so MUD Mobile is connected but has no characters yet.
+                    NoCharactersPointer()
+                } else {
+                    ReorderableConnectionList(viewModel, connections, ui)
+                }
+            }
+
+            DashboardTab.MICROVM_GROUPS -> {
+                MicroVmGroupsPane(
+                    groups = microVmGroups,
+                    connections = connections,
+                    onNew = { ui.showNewMicroVmGroup = true },
+                    onEdit = { ui.editMicroVmGroup = it },
+                    onDelete = { ui.deleteMicroVmGroup = it },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MicroVmGroupsPane(
+    groups: List<MicroVmGroup>,
+    connections: List<StoredConnection>,
+    onNew: () -> Unit,
+    onEdit: (MicroVmGroup) -> Unit,
+    onDelete: (MicroVmGroup) -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        WarlockButton(
+            onClick = onNew,
+            text = "New",
+            modifier = Modifier.semantics { contentDescription = "New MicroVM group" },
         )
-        if (connections.isEmpty()) {
-            // Not first-run (handled earlier), so MUD Mobile is connected but has no characters yet.
-            NoCharactersPointer()
+        if (groups.isEmpty()) {
+            Text(
+                "No MicroVM groups yet. Select New to group saved characters for a Lich MicroVM launch.",
+                color = JewelTheme.globalColors.text.info,
+            )
         } else {
-            ReorderableConnectionList(viewModel, connections, ui)
+            WarlockScrollableColumn(
+                modifier =
+                    Modifier.fillMaxSize().semantics {
+                        contentDescription = "List of MicroVM groups"
+                    },
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    groups.forEach { group ->
+                        key(group.id) {
+                            MicroVmGroupRow(
+                                group = group,
+                                connections = connections,
+                                onEdit = onEdit,
+                                onDelete = onDelete,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MicroVmGroupRow(
+    group: MicroVmGroup,
+    connections: List<StoredConnection>,
+    onEdit: (MicroVmGroup) -> Unit,
+    onDelete: (MicroVmGroup) -> Unit,
+) {
+    val memberNames = group.connectionIds.mapNotNull { id -> connections.firstOrNull { it.id == id }?.name }
+    val shape = RoundedCornerShape(8.dp)
+    Box(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(JewelTheme.globalColors.panelBackground)
+                .border(1.dp, JewelTheme.globalColors.borders.normal, shape)
+                .semantics { contentDescription = "MicroVM group" },
+    ) {
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 8.dp)) {
+                Text(group.name, fontSize = 16.sp)
+                Text(
+                    if (memberNames.isEmpty()) {
+                        "No members"
+                    } else {
+                        "${memberNames.size} characters \u00b7 ${memberNames.joinToString(", ")}"
+                    },
+                    fontSize = 11.sp,
+                    color = JewelTheme.globalColors.text.info,
+                )
+            }
+            WarlockMenuButton(
+                anchor = { toggle ->
+                    Text(
+                        "⋯",
+                        modifier =
+                            Modifier
+                                .clickable { toggle() }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                },
+            ) { dismiss ->
+                selectableItem(selected = false, onClick = {
+                    dismiss()
+                    onEdit(group)
+                }) { Text("Edit") }
+                selectableItem(selected = false, onClick = {
+                    dismiss()
+                    onDelete(group)
+                }) { Text("Delete") }
+            }
         }
     }
 }
@@ -615,6 +771,7 @@ private fun FirstRunPanel(
 @Composable
 private fun DashboardDialogs(
     viewModel: DashboardViewModel,
+    connections: List<StoredConnection>,
     ui: DashboardUiState,
 ) {
     val syncState by viewModel.syncState.collectAsState()
@@ -727,6 +884,42 @@ private fun DashboardDialogs(
                     viewModel.deleteConnection(connection.id)
                 }
                 ui.deleteConnection = null
+            },
+        )
+    }
+
+    if (ui.showNewMicroVmGroup) {
+        DesktopMicroVmGroupDialog(
+            existing = null,
+            connections = connections,
+            onSave = { name, connectionIds ->
+                viewModel.saveMicroVmGroup(null, name, connectionIds)
+                ui.showNewMicroVmGroup = false
+            },
+            onDismiss = { ui.showNewMicroVmGroup = false },
+        )
+    }
+
+    ui.editMicroVmGroup?.let { group ->
+        DesktopMicroVmGroupDialog(
+            existing = group,
+            connections = connections,
+            onSave = { name, connectionIds ->
+                viewModel.saveMicroVmGroup(group.id, name, connectionIds)
+                ui.editMicroVmGroup = null
+            },
+            onDismiss = { ui.editMicroVmGroup = null },
+        )
+    }
+
+    ui.deleteMicroVmGroup?.let { group ->
+        DesktopConfirmationDialog(
+            title = "Delete MicroVM group",
+            text = "Are you sure that you want to delete: ${group.name}",
+            onDismiss = { ui.deleteMicroVmGroup = null },
+            onConfirm = {
+                viewModel.deleteMicroVmGroup(group.id)
+                ui.deleteMicroVmGroup = null
             },
         )
     }
@@ -880,6 +1073,118 @@ private fun MudMobileAddCharacterDialog(
                     text = "Discover",
                 )
             }
+        }
+    }
+}
+
+@Composable
+internal fun DesktopMicroVmGroupDialog(
+    existing: MicroVmGroup?,
+    connections: List<StoredConnection>,
+    onSave: (name: String, connectionIds: List<String>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    WarlockDialog(
+        title = if (existing == null) "New MicroVM group" else "Edit MicroVM group",
+        onCloseRequest = onDismiss,
+        width = 520.dp,
+        height = 540.dp,
+    ) {
+        MicroVmGroupEditor(
+            existing = existing,
+            connections = connections,
+            onSave = onSave,
+            onDismiss = onDismiss,
+        )
+    }
+}
+
+@Composable
+internal fun MicroVmGroupEditor(
+    existing: MicroVmGroup?,
+    connections: List<StoredConnection>,
+    onSave: (name: String, connectionIds: List<String>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val nameState = rememberTextFieldState(existing?.name ?: "")
+    val eligible = remember(connections) { connections.filter(::canJoinMicroVmGroup) }
+    var selectedIds by remember(existing?.id) {
+        mutableStateOf(
+            existing?.connectionIds?.filterTo(mutableSetOf()) { id -> eligible.any { it.id == id } } ?: emptySet(),
+        )
+    }
+    val activeSelection = eligible.map { it.id }.filter { it in selectedIds }
+
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text("Name")
+        WarlockTextField(
+            state = nameState,
+            modifier =
+                Modifier.fillMaxWidth().semantics {
+                    contentDescription = "MicroVM group name"
+                },
+            placeholder = "Group name",
+        )
+        Text("Characters")
+        Text(
+            "Choose the saved characters that launch together in one Lich MicroVM.",
+            color = JewelTheme.globalColors.text.info,
+        )
+        if (eligible.isEmpty()) {
+            Text(
+                "No saved play.net connections are available. Add a connection first.",
+                color = JewelTheme.globalColors.text.warning,
+            )
+        } else {
+            WarlockScrollableColumn(
+                modifier =
+                    Modifier.weight(1f).fillMaxWidth().semantics {
+                        contentDescription = "MicroVM group members"
+                    },
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    eligible.forEach { connection ->
+                        val checked = connection.id in activeSelection
+                        CheckboxRow(
+                            checked = checked,
+                            onCheckedChange = { nowChecked ->
+                                selectedIds =
+                                    if (nowChecked) {
+                                        activeSelection.toSet() + connection.id
+                                    } else {
+                                        activeSelection.toSet() - connection.id
+                                    }
+                            },
+                            modifier =
+                                Modifier.semantics {
+                                    contentDescription = "Assign ${connection.name}"
+                                },
+                            text = connection.name + (connectionSubline(connection)?.let { " \u00b7 $it" } ?: ""),
+                            enabled = checked || activeSelection.size < MAX_MICROVM_GROUP_SIZE,
+                        )
+                    }
+                }
+            }
+            if (activeSelection.size >= MAX_MICROVM_GROUP_SIZE) {
+                Text(
+                    "A MicroVM group can hold up to $MAX_MICROVM_GROUP_SIZE characters.",
+                    color = JewelTheme.globalColors.text.info,
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            WarlockOutlinedButton(onClick = onDismiss, text = "Cancel")
+            WarlockButton(
+                onClick = { onSave(nameState.text.toString().trim(), activeSelection) },
+                text = "Save",
+                enabled = nameState.text.isNotBlank() && activeSelection.isNotEmpty(),
+            )
         }
     }
 }
