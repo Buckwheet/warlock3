@@ -530,6 +530,26 @@ class AppContainer private constructor(
         )
     }
 
+    val lichVmGroupConnectUseCase by lazy {
+        LichVmGroupConnectUseCase(
+            api = lichVmSessionApi,
+            settingsProvider = clientSettings::getLichVmSettings,
+            uploadPreparer = lichVmUploadPreparer,
+            db3SyncHandler = lichVmDb3SyncHandler,
+            logFileHandler = lichVmLogFileHandler,
+            authenticate = ::authenticateLichVmConnection,
+            createAgent = ::createLichVmSocketAgent,
+            createGames = { agent, starters ->
+                createLichVmGroupGameHandles(
+                    agent = agent,
+                    starters = starters,
+                    warlockClientFactory = warlockClientFactory,
+                    windowRegistryFactory = windowRegistryFactory,
+                )
+            },
+        )
+    }
+
     private suspend fun authenticateLichVmConnection(
         sgeSettings: SgeSettings,
         connection: StoredConnection,

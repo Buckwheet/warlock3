@@ -9,7 +9,6 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 
 @Serializable
@@ -28,8 +27,8 @@ class LichVmStartRequest(
         require(requestId.isNotBlank()) {
             "A request ID is required"
         }
-        require(characters.size == 1) {
-            "Exactly one character is supported"
+        require(characters.size in 1..LichVmChannel.MAX_CHARACTERS) {
+            "Between 1 and ${LichVmChannel.MAX_CHARACTERS} characters are supported"
         }
     }
 }
@@ -44,14 +43,23 @@ class LichVmCharacter(
 )
 
 @Serializable
+data class LichVmStartedCharacter(
+    val index: Int = 0,
+    val name: String? = null,
+    @SerialName("game_code")
+    val gameCode: String? = null,
+)
+
+@Serializable
 internal class LichVmControlMessage(
     val type: String,
     @SerialName("request_id")
     val requestId: String? = null,
     val message: String? = null,
-    // `exit` carries a character name while `log_file` carries a numeric character index.
+    // `exit` and `log_file` both carry the 0-based character index.
     val character: JsonElement? = null,
     val code: Int? = null,
+    val characters: List<LichVmStartedCharacter>? = null,
     @SerialName("lich_db3_b64")
     val lichDb3Base64: String? = null,
     val path: String? = null,
@@ -62,6 +70,7 @@ internal class LichVmControlMessage(
 sealed interface LichVmControl {
     data class Started(
         val requestId: String?,
+        val characters: List<LichVmStartedCharacter> = emptyList(),
     ) : LichVmControl
 
     class Error(
@@ -69,7 +78,7 @@ sealed interface LichVmControl {
     ) : LichVmControl
 
     data class Exit(
-        val character: String?,
+        val character: Int?,
         val code: Int?,
     ) : LichVmControl
 
@@ -93,11 +102,38 @@ sealed interface LichVmControl {
     data object Unknown : LichVmControl
 }
 
-enum class LichVmChannel(
-    val id: Int,
+enum class LichVmChannelKind(
+    val offset: Int,
 ) {
     GAME(0),
     LOG(1),
+}
+
+/** One binary channel: character [character] (0-based) and whether it carries game or log bytes. */
+data class LichVmChannel(
+    val character: Int,
+    val kind: LichVmChannelKind,
+) {
+    init {
+        require(character in 0 until MAX_CHARACTERS) { "Character index out of range" }
+    }
+
+    val id: Int get() = character * CHANNELS_PER_CHARACTER + kind.offset
+
+    companion object {
+        const val MAX_CHARACTERS = 12
+        const val CHANNELS_PER_CHARACTER = 2
+
+        // Character 0 aliases for single-character callers.
+        val GAME = LichVmChannel(0, LichVmChannelKind.GAME)
+        val LOG = LichVmChannel(0, LichVmChannelKind.LOG)
+
+        fun fromId(id: Int): LichVmChannel? {
+            if (id < 0 || id >= MAX_CHARACTERS * CHANNELS_PER_CHARACTER) return null
+            val kind = LichVmChannelKind.entries.getOrNull(id % CHANNELS_PER_CHARACTER) ?: return null
+            return LichVmChannel(id / CHANNELS_PER_CHARACTER, kind)
+        }
+    }
 }
 
 class LichVmBinaryMessage(
@@ -179,7 +215,10 @@ object LichVmProtocol {
 
         return when (message.type) {
             "started" -> {
-                LichVmControl.Started(message.requestId)
+                LichVmControl.Started(
+                    requestId = message.requestId,
+                    characters = message.characters.orEmpty(),
+                )
             }
 
             "error" -> {
@@ -190,7 +229,7 @@ object LichVmProtocol {
 
             "exit" -> {
                 LichVmControl.Exit(
-                    character = (message.character as? JsonPrimitive)?.contentOrNull,
+                    character = (message.character as? JsonPrimitive)?.intOrNull,
                     code = message.code,
                 )
             }
@@ -221,12 +260,7 @@ object LichVmProtocol {
             return null
         }
 
-        val channel =
-            when (bytes[0].toInt() and 0xff) {
-                LichVmChannel.GAME.id -> LichVmChannel.GAME
-                LichVmChannel.LOG.id -> LichVmChannel.LOG
-                else -> return null
-            }
+        val channel = LichVmChannel.fromId(bytes[0].toInt() and 0xff) ?: return null
 
         return LichVmBinaryMessage(
             channel = channel,
@@ -234,9 +268,21 @@ object LichVmProtocol {
         )
     }
 
-    fun encodeGame(payload: ByteArray): ByteArray =
-        ByteArray(payload.size + 1).also { frame ->
-            frame[0] = LichVmChannel.GAME.id.toByte()
+    fun encodeGame(payload: ByteArray): ByteArray = encodeGame(0, payload)
+
+    fun encodeGame(
+        character: Int,
+        payload: ByteArray,
+    ): ByteArray = encodeGame(LichVmChannel(character, LichVmChannelKind.GAME), payload)
+
+    fun encodeGame(
+        channel: LichVmChannel,
+        payload: ByteArray,
+    ): ByteArray {
+        require(channel.kind == LichVmChannelKind.GAME) { "Only game channels accept client input" }
+        return ByteArray(payload.size + 1).also { frame ->
+            frame[0] = channel.id.toByte()
             payload.copyInto(frame, destinationOffset = 1)
         }
+    }
 }

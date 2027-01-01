@@ -1,7 +1,9 @@
 package warlockfe.warlock3.core.lichvm
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -117,16 +119,30 @@ class LichVmProtocolTest {
     }
 
     @Test
-    fun exitDecodesCharacterAndCode() {
+    fun exitDecodesCharacterIndexAndCode() {
         val result =
             LichVmProtocol.decodeControl(
-                """{"type":"exit","character":"Aether","code":1}""",
+                """{"type":"exit","character":1,"code":1}""",
             )
 
         val exit = assertIs<LichVmControl.Exit>(result)
 
-        assertEquals("Aether", exit.character)
+        assertEquals(1, exit.character)
         assertEquals(1, exit.code)
+    }
+
+    @Test
+    fun startedDecodesCharacterList() {
+        val result =
+            LichVmProtocol.decodeControl(
+                """{"type":"started","request_id":"request-1","characters":[{"index":0,"name":"Aether","game_code":"GS3"},{"index":1,"name":"Beryl","game_code":"GS3"}]}""",
+            )
+
+        val started = assertIs<LichVmControl.Started>(result)
+
+        assertEquals("request-1", started.requestId)
+        assertEquals(listOf(0, 1), started.characters.map { it.index })
+        assertEquals(listOf("Aether", "Beryl"), started.characters.map { it.name })
     }
 
     @Test
@@ -169,22 +185,21 @@ class LichVmProtocolTest {
     }
 
     @Test
-    fun unsupportedChannelsAreNotGameData() {
-        assertNull(
-            LichVmProtocol.decodeBinary(
-                byteArrayOf(2, 65, 66),
-            ),
-        )
+    fun secondCharacterChannelsDecodeByIndexAndKind() {
+        val game = assertNotNull(LichVmProtocol.decodeBinary(byteArrayOf(2, 65, 66)))
+        assertEquals(LichVmChannel(1, LichVmChannelKind.GAME), game.channel)
+        assertContentEquals(byteArrayOf(65, 66), game.payload)
 
-        assertNull(
-            LichVmProtocol.decodeBinary(
-                byteArrayOf(3, 65, 66),
-            ),
-        )
+        val log = assertNotNull(LichVmProtocol.decodeBinary(byteArrayOf(3, 65, 66)))
+        assertEquals(LichVmChannel(1, LichVmChannelKind.LOG), log.channel)
+    }
 
-        assertNull(
-            LichVmProtocol.decodeBinary(byteArrayOf()),
-        )
+    @Test
+    fun outOfRangeChannelsAreNotGameData() {
+        assertNull(LichVmProtocol.decodeBinary(byteArrayOf(24, 65, 66)))
+        assertNull(LichVmProtocol.decodeBinary(byteArrayOf(25, 65, 66)))
+        assertNull(LichVmProtocol.decodeBinary(byteArrayOf(255.toByte(), 65, 66)))
+        assertNull(LichVmProtocol.decodeBinary(byteArrayOf()))
     }
 
     @Test
@@ -269,26 +284,38 @@ class LichVmProtocolTest {
     }
 
     @Test
-    fun exitStillDecodesStringCharacterName() {
-        val result =
-            LichVmProtocol.decodeControl(
-                """{"type":"exit","character":"Aether","code":0}""",
+    fun multipleCharactersEncodeInOrder() {
+        val character = startRequest().characters.single()
+        val second = LichVmCharacter(name = "Beryl", gameCode = character.gameCode, sal = character.sal)
+        val request =
+            LichVmStartRequest(
+                requestId = "request-1",
+                characters = listOf(character, second),
             )
 
-        val exit = assertIs<LichVmControl.Exit>(result)
-
-        assertEquals("Aether", exit.character)
-        assertEquals(0, exit.code)
+        val json = Json.parseToJsonElement(LichVmProtocol.encodeStart(request)).jsonObject
+        val encodedCharacters = json.getValue("characters").jsonArray
+        val names =
+            encodedCharacters.map {
+                it.jsonObject
+                    .getValue("name")
+                    .jsonPrimitive
+                    .content
+            }
+        assertEquals(listOf("Aether", "Beryl"), names)
     }
 
     @Test
-    fun multipleCharactersAreRejectedForMvp() {
+    fun moreThanTwelveCharactersAreRejected() {
         val character = startRequest().characters.single()
 
         assertFailsWith<IllegalArgumentException> {
             LichVmStartRequest(
                 requestId = "request-1",
-                characters = listOf(character, character),
+                characters =
+                    List(13) {
+                        LichVmCharacter(name = "Char$it", gameCode = character.gameCode, sal = character.sal)
+                    },
             )
         }
     }

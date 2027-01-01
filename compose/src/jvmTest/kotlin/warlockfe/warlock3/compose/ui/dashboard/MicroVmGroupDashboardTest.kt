@@ -170,6 +170,7 @@ class MicroVmGroupDashboardTest {
             onNodeWithText("Hunt team").assertIsDisplayed()
             onNodeWithText("2 characters", substring = true).assertIsDisplayed()
             onNodeWithText("Tholan, Aelith", substring = true).assertIsDisplayed()
+            onNodeWithContentDescription("Launch Hunt team").assertIsDisplayed()
         }
 
     @Test

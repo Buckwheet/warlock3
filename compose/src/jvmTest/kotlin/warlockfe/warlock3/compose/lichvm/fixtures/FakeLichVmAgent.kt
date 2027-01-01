@@ -235,8 +235,7 @@ internal class FakeLichVmAgent(
                                         )
                                     }
 
-                                    message.channel != FakeAgentWire.GAME_CHANNEL &&
-                                        message.channel != FakeAgentWire.LOG_CHANNEL -> {
+                                    message.channel !in 0..23 -> {
                                         sendText(
                                             sendMutex,
                                             FakeAgentWire.error("Unknown channel"),
