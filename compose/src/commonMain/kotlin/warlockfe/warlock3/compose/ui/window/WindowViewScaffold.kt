@@ -548,6 +548,7 @@ private fun WindowViewContent(
             visible = followsNewText,
             onJump = {
                 scrollScope.launch {
+                    withFrameNanos { }
                     follower.scroll(
                         scrollState,
                         ScrollEvent.BUFFER_BOTTOM,
@@ -582,6 +583,7 @@ private fun WindowViewContent(
         if (serial != null) {
             val index = linesState.value.indexOfFirst { it.serialNumber == serial }
             if (index >= 0) {
+                withFrameNanos { }
                 scrollState.scrollToItem(index)
             }
         }
