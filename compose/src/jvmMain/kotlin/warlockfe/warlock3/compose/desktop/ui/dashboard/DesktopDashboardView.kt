@@ -418,7 +418,9 @@ private fun ConnectionListPane(
                 MicroVmGroupsPane(
                     groups = microVmGroups,
                     connections = connections,
+                    launchEnabled = !viewModel.busy && !viewModel.mudMobileConnecting && hasTabGroup(viewModel.multiLaunchTabs),
                     onNew = { ui.showNewMicroVmGroup = true },
+                    onLaunch = { group -> viewModel.launchMicroVmGroup(group, connections) },
                     onEdit = { ui.editMicroVmGroup = it },
                     onDelete = { ui.deleteMicroVmGroup = it },
                 )
@@ -431,7 +433,9 @@ private fun ConnectionListPane(
 private fun MicroVmGroupsPane(
     groups: List<MicroVmGroup>,
     connections: List<StoredConnection>,
+    launchEnabled: Boolean,
     onNew: () -> Unit,
+    onLaunch: (MicroVmGroup) -> Unit,
     onEdit: (MicroVmGroup) -> Unit,
     onDelete: (MicroVmGroup) -> Unit,
 ) {
@@ -459,6 +463,8 @@ private fun MicroVmGroupsPane(
                             MicroVmGroupRow(
                                 group = group,
                                 connections = connections,
+                                launchEnabled = launchEnabled,
+                                onLaunch = onLaunch,
                                 onEdit = onEdit,
                                 onDelete = onDelete,
                             )
@@ -474,6 +480,8 @@ private fun MicroVmGroupsPane(
 private fun MicroVmGroupRow(
     group: MicroVmGroup,
     connections: List<StoredConnection>,
+    launchEnabled: Boolean,
+    onLaunch: (MicroVmGroup) -> Unit,
     onEdit: (MicroVmGroup) -> Unit,
     onDelete: (MicroVmGroup) -> Unit,
 ) {
@@ -489,6 +497,15 @@ private fun MicroVmGroupRow(
                 .semantics { contentDescription = "MicroVM group" },
     ) {
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            WarlockButton(
+                onClick = { onLaunch(group) },
+                text = "Launch",
+                enabled = launchEnabled && memberNames.isNotEmpty(),
+                modifier =
+                    Modifier.padding(start = 8.dp).semantics {
+                        contentDescription = "Launch ${group.name}"
+                    },
+            )
             Column(modifier = Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 8.dp)) {
                 Text(group.name, fontSize = 16.sp)
                 Text(

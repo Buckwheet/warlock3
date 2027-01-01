@@ -37,6 +37,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.IOException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import warlockfe.warlock3.core.lichvm.LichVmCharacter
@@ -1527,6 +1528,103 @@ class LichVmSocketTest {
             payload,
             stripCommandPrefix(command),
         )
+    }
+
+    @Test
+    fun twoCharactersRouteChannelsOverOneSessionAndStopOnceOnLastClose() {
+        val logs = CopyOnWriteArrayList<Pair<Int, String>>()
+        withAgent(
+            handler = {
+                val start = assertIs<Frame.Text>(incoming.receive())
+                val json = Json.parseToJsonElement(start.readText()).jsonObject
+                assertEquals(2, json.getValue("characters").jsonArray.size)
+                send(
+                    Frame.Text(
+                        """{"type":"started","request_id":"request-1","characters":[{"index":0,"name":"Aether","game_code":"GS3"},{"index":1,"name":"Beryl","game_code":"GS3"}]}""",
+                    ),
+                )
+
+                val firstInput = assertIs<Frame.Binary>(incoming.receive())
+                assertEquals(0, firstInput.data[0].toInt())
+                assertContentEquals("one".encodeToByteArray(), firstInput.data.copyOfRange(1, firstInput.data.size))
+                val secondInput = assertIs<Frame.Binary>(incoming.receive())
+                assertEquals(2, secondInput.data[0].toInt())
+                assertContentEquals("two".encodeToByteArray(), secondInput.data.copyOfRange(1, secondInput.data.size))
+
+                send(Frame.Binary(true, byteArrayOf(0) + "hello0\n".encodeToByteArray()))
+                send(Frame.Binary(true, byteArrayOf(2) + "hello1\n".encodeToByteArray()))
+                send(Frame.Binary(true, byteArrayOf(1) + "log-zero".encodeToByteArray()))
+                send(Frame.Binary(true, byteArrayOf(3) + "log-one".encodeToByteArray()))
+                send(Frame.Text("""{"type":"exit","character":0,"code":0}"""))
+                send(Frame.Binary(true, byteArrayOf(2) + "after-exit\n".encodeToByteArray()))
+
+                val stop = assertIs<Frame.Text>(incoming.receive())
+                val requestId =
+                    Json
+                        .parseToJsonElement(stop.readText())
+                        .jsonObject
+                        .getValue("request_id")
+                        .jsonPrimitive
+                        .content
+                send(Frame.Text("""{"type":"stopped","request_id":"$requestId"}"""))
+                for (frame in incoming) {
+                    // Drain until the peer closes after the stop.
+                }
+            },
+        ) { client, scope, wsUrl ->
+            withTimeout(AWAIT_TIMEOUT_MILLIS) {
+                val request =
+                    LichVmStartRequest(
+                        requestId = "request-1",
+                        characters =
+                            listOf(
+                                LichVmCharacter(
+                                    name = "Aether",
+                                    gameCode = "GS3",
+                                    sal = listOf("GAME=STORM", "GAMECODE=GS3", "KEY=test-key"),
+                                ),
+                                LichVmCharacter(
+                                    name = "Beryl",
+                                    gameCode = "GS3",
+                                    sal = listOf("GAME=STORM", "GAMECODE=GS3", "KEY=other-key"),
+                                ),
+                            ),
+                    )
+                val sockets =
+                    LichVmSocket.connectCharacters(
+                        client = client,
+                        scope = scope,
+                        wsUrl = wsUrl,
+                        sessionToken = "test-session-token",
+                        request = request,
+                        onLog = { index, line -> logs += index to line },
+                    )
+                assertEquals(listOf(0, 1), sockets.map { it.characterIndex })
+                val (first, second) = sockets
+
+                first.write("one")
+                second.write("two")
+                assertEquals("hello0", first.readLine())
+                assertEquals("hello1", second.readLine())
+                assertEquals("after-exit", second.readLine())
+                // The peer exit ended only character 0's stream.
+                assertNull(first.readLine())
+                assertTrue(logs.contains(0 to "log-zero"))
+                assertTrue(logs.contains(1 to "log-one"))
+
+                first.closeAndAwait()
+                assertTrue(first.isClosed)
+                assertFalse(second.isClosed)
+                assertFailsWith<IOException> { first.write("closed") }
+
+                // Closing the last character sends the single session stop.
+                second.closeAndAwait()
+                assertTrue(second.isClosed)
+                val summary = assertIs<LichVmStopResult.Stopped>(second.awaitStopped())
+                assertEquals("request-1", summary.requestId)
+                assertTrue(summary.cleanShutdown)
+            }
+        }
     }
 
     private suspend fun connect(

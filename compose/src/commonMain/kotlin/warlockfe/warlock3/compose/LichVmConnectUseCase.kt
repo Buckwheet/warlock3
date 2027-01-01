@@ -19,6 +19,7 @@ import warlockfe.warlock3.core.client.WarlockClient
 import warlockfe.warlock3.core.client.WarlockClientFactory
 import warlockfe.warlock3.core.client.WarlockSocket
 import warlockfe.warlock3.core.lichvm.LichVmApi
+import warlockfe.warlock3.core.lichvm.LichVmChannel
 import warlockfe.warlock3.core.lichvm.LichVmControl
 import warlockfe.warlock3.core.lichvm.LichVmDb3SyncHandler
 import warlockfe.warlock3.core.lichvm.LichVmDb3SyncResult
@@ -37,6 +38,7 @@ import warlockfe.warlock3.core.lichvm.toLichVmLogFileSettings
 import warlockfe.warlock3.core.lichvm.toLichVmUploadSettings
 import warlockfe.warlock3.core.prefs.LichVmSettings
 import warlockfe.warlock3.core.prefs.validateLichVmSettings
+import warlockfe.warlock3.core.sge.ConnectionProtocol
 import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.sge.StoredConnection
 import warlockfe.warlock3.core.window.WindowRegistry
@@ -77,6 +79,18 @@ internal interface LichVmAgent {
         character: LichVmCharacter,
         uploads: LichVmUploads,
     )
+
+    /**
+     * Starts one session for every character in [characters]. Agents that only run one character
+     * keep the single-character behavior and reject longer lists.
+     */
+    suspend fun start(
+        characters: List<LichVmCharacter>,
+        uploads: LichVmUploads,
+    ) {
+        require(characters.size == 1) { "This agent supports a single character" }
+        start(characters.single(), uploads)
+    }
 
     suspend fun awaitStarted()
 
@@ -240,7 +254,7 @@ internal class LichVmConnectionAttempt<T>(
         } catch (e: LichVmConfigurationException) {
             failureMessage = e.message ?: "Lich MicroVM is not configured."
         } catch (e: LichVmCreateException) {
-            failureMessage = createFailureMessage(e.statusCode)
+            failureMessage = lichVmCreateFailureMessage(e.statusCode)
         } catch (_: LichVmAgentException) {
             failureMessage = "The Lich agent could not start the game."
         } catch (_: Exception) {
@@ -296,14 +310,7 @@ internal class LichVmConnectionAttempt<T>(
         }
     }
 
-    private fun createFailureMessage(statusCode: Int): String =
-        when (statusCode) {
-            401 -> "Cloud authentication failed. Check your MicroVM control token."
-            502 -> "The Lich MicroVM failed to start. Please try again."
-            503 -> "The Lich MicroVM service is unavailable. Please try again later."
-            504 -> "The Lich MicroVM timed out while starting."
-            else -> "Could not start the Lich MicroVM session."
-        }
+    private fun createFailureMessage(statusCode: Int): String = lichVmCreateFailureMessage(statusCode)
 
     private enum class Stage(
         val failureMessage: String,
@@ -392,6 +399,230 @@ class LichVmConnectUseCase internal constructor(
     }
 }
 
+internal fun lichVmCreateFailureMessage(statusCode: Int): String =
+    when (statusCode) {
+        401 -> "Cloud authentication failed. Check your MicroVM control token."
+        502 -> "The Lich MicroVM failed to start. Please try again."
+        503 -> "The Lich MicroVM service is unavailable. Please try again later."
+        504 -> "The Lich MicroVM timed out while starting."
+        else -> "Could not start the Lich MicroVM session."
+    }
+
+/**
+ * Runs one multi-character Lich VM connection attempt: local SGE login for every character, one
+ * cloud session, one agent start for all characters, and client construction per character.
+ */
+internal class LichVmGroupConnectionAttempt(
+    private val api: LichVmSessionApi,
+    private val settings: LichVmSettings,
+    private val logins: List<suspend () -> List<String>>,
+    private val createAgent: () -> LichVmAgent,
+    private val createClients: suspend (LichVmAgent) -> List<LichVmClientHandle<Unit>>,
+    private val uploadPreparer: LichVmUploadPreparer = LichVmUploadPreparer.NONE,
+    private val uploadSettings: LichVmUploadSettings = LichVmUploadSettings(),
+    private val cleanupTimeoutMillis: Long = 5_000L,
+    private val db3SyncHandler: LichVmDb3SyncHandler = LichVmDb3SyncHandler.NONE,
+    private val db3SyncSettings: LichVmDb3SyncSettings = LichVmDb3SyncSettings(),
+    private val logFileHandler: LichVmLogFileHandler = LichVmLogFileHandler.NONE,
+    private val logFileSettings: LichVmLogFileSettings = LichVmLogFileSettings(),
+) {
+    suspend fun connect(
+        characters: List<Pair<String, String>>,
+        onStatus: (String) -> Unit,
+    ): LichVmAttemptResult<Unit> {
+        var session: LichVmSession? = null
+        var agent: LichVmAgent? = null
+        var clients: List<LichVmClientHandle<Unit>> = emptyList()
+        var handedOff = false
+        var uploads = LichVmUploads()
+        var stage = GroupStage.UPLOAD
+        var failureMessage: String? = null
+
+        try {
+            require(characters.size == logins.size) { "Character and login counts must match" }
+            currentCoroutineContext().ensureActive()
+
+            stage = GroupStage.UPLOAD
+            uploads = uploadPreparer.prepare(uploadSettings)
+            currentCoroutineContext().ensureActive()
+
+            stage = GroupStage.LOGIN
+            onStatus("Logging in to SGE...")
+            val prepared = ArrayList<LichVmCharacter>(characters.size)
+            characters.forEachIndexed { index, (name, gameCode) ->
+                val sal = logins[index]()
+                if (sal.isEmpty()) {
+                    throw LichVmLoginException("SGE did not return game credentials.")
+                }
+                currentCoroutineContext().ensureActive()
+                prepared +=
+                    LichVmCharacter(
+                        name = name,
+                        gameCode = gameCode,
+                        frontend = "stormfront",
+                        sal = sal,
+                    )
+            }
+
+            stage = GroupStage.CREATE
+            onStatus("Starting cloud session... (can take 10–30 s)")
+            session = api.createSession(settings)
+            currentCoroutineContext().ensureActive()
+
+            stage = GroupStage.CONNECT
+            onStatus("Connecting to the game...")
+            agent = createAgent()
+            agent.configureSyncBack(db3SyncSettings, db3SyncHandler)
+            agent.configureLogFiles(logFileSettings, logFileHandler)
+            agent.connect(session)
+            currentCoroutineContext().ensureActive()
+
+            stage = GroupStage.START
+            agent.start(prepared, uploads)
+            uploads = LichVmUploads()
+            agent.awaitStarted()
+            currentCoroutineContext().ensureActive()
+
+            stage = GroupStage.CLIENT
+            clients = createClients(agent)
+            // The handles belong to the caller once every character is on screen; before that
+            // cleanup must close any game already published and abort the session.
+            handedOff = true
+            return LichVmAttemptResult.Success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: LichVmLoginException) {
+            failureMessage = e.message ?: "Could not log in to SGE."
+        } catch (e: LichVmUploadException) {
+            failureMessage = e.message ?: "Unable to prepare local Lich files."
+        } catch (e: LichVmConfigurationException) {
+            failureMessage = e.message ?: "Lich MicroVM is not configured."
+        } catch (e: LichVmCreateException) {
+            failureMessage = lichVmCreateFailureMessage(e.statusCode)
+        } catch (_: LichVmAgentException) {
+            failureMessage = "The Lich agent could not start the game."
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            failureMessage = stage.failureMessage
+        } finally {
+            if (!handedOff) {
+                cleanupGroupAttempt(session, agent, clients, cleanupTimeoutMillis)
+            }
+        }
+        currentCoroutineContext().ensureActive()
+        return LichVmAttemptResult.Failure(failureMessage ?: stage.failureMessage)
+    }
+
+    private enum class GroupStage(
+        val failureMessage: String,
+    ) {
+        UPLOAD("Unable to prepare local Lich files."),
+        LOGIN("Could not log in to SGE."),
+        CREATE("Could not create the cloud session."),
+        CONNECT("Could not connect to the cloud session."),
+        START("The cloud connection closed before the game started."),
+        CLIENT("Could not initialize the game client."),
+    }
+}
+
+private suspend fun cleanupGroupAttempt(
+    session: LichVmSession?,
+    agent: LichVmAgent?,
+    clients: List<LichVmClientHandle<Unit>>,
+    cleanupTimeoutMillis: Long,
+) {
+    suspend fun bestEffort(action: suspend () -> Unit) {
+        try {
+            withTimeoutOrNull(cleanupTimeoutMillis) {
+                action()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Cleanup must not replace the original failure.
+        }
+    }
+    withContext(NonCancellable) {
+        clients.forEach { client -> bestEffort { client.close() } }
+        if (agent != null) bestEffort { agent.abort() }
+        if (session != null) bestEffort { session.delete() }
+    }
+}
+
+/**
+ * Connects several saved Simutronics connections as characters of one Lich MicroVM session. One
+ * session is provisioned, uploads are sent once, and each character's game is handed to its own
+ * [GameStarter].
+ */
+class LichVmGroupConnectUseCase internal constructor(
+    private val api: LichVmSessionApi,
+    private val settingsProvider: () -> LichVmSettings,
+    private val uploadPreparer: LichVmUploadPreparer,
+    private val authenticate: suspend (SgeSettings, StoredConnection, String) -> List<String>,
+    private val createAgent: () -> LichVmAgent,
+    private val createGames: suspend (
+        agent: LichVmAgent,
+        starters: List<GameStarter>,
+    ) -> List<LichVmClientHandle<Unit>>,
+    private val cleanupTimeoutMillis: Long = 5_000L,
+    private val db3SyncHandler: LichVmDb3SyncHandler = LichVmDb3SyncHandler.NONE,
+    private val logFileHandler: LichVmLogFileHandler = LichVmLogFileHandler.NONE,
+) {
+    suspend operator fun invoke(
+        sgeSettings: SgeSettings,
+        connections: List<StoredConnection>,
+        starters: List<GameStarter>,
+        onStatus: (String) -> Unit = {},
+    ): GameConnectResult {
+        if (connections.isEmpty()) {
+            return GameConnectResult.Failure("No characters to launch.")
+        }
+        if (connections.size != starters.size) {
+            return GameConnectResult.Failure("Could not start the MicroVM group.")
+        }
+        if (connections.size > LichVmChannel.MAX_CHARACTERS) {
+            return GameConnectResult.Failure("A MicroVM group can hold up to ${LichVmChannel.MAX_CHARACTERS} characters.")
+        }
+        val invalid = connections.firstOrNull { it.mudMobile || it.protocol == ConnectionProtocol.TELNET }
+        if (invalid != null) {
+            return GameConnectResult.Failure("${invalid.name} cannot run in a Lich MicroVM.")
+        }
+        val noPassword = connections.firstOrNull { it.password.isNullOrBlank() }
+        if (noPassword != null) {
+            return GameConnectResult.Failure("No password is saved for ${noPassword.name}.")
+        }
+        val settings =
+            validateLichVmSettings(settingsProvider()).getOrElse {
+                return GameConnectResult.Failure(it.message ?: "Could not use the Lich MicroVM settings.")
+            }
+        if (!settings.isConfigured) {
+            return GameConnectResult.Failure("Configure the Lich MicroVM control-plane URL and API token in Settings.")
+        }
+        val attempt =
+            LichVmGroupConnectionAttempt(
+                api = api,
+                settings = settings,
+                logins =
+                    connections.map { connection ->
+                        suspend { authenticate(sgeSettings, connection, connection.password ?: "") }
+                    },
+                createAgent = createAgent,
+                createClients = { agent -> createGames(agent, starters) },
+                uploadPreparer = uploadPreparer,
+                uploadSettings = settings.toLichVmUploadSettings(),
+                db3SyncHandler = db3SyncHandler,
+                db3SyncSettings = settings.toLichVmDb3SyncSettings(),
+                logFileHandler = logFileHandler,
+                logFileSettings = settings.toLichVmLogFileSettings(),
+                cleanupTimeoutMillis = cleanupTimeoutMillis,
+            )
+        return when (val result = attempt.connect(connections.map { it.character to it.code }, onStatus)) {
+            is LichVmAttemptResult.Success -> GameConnectResult.Started
+            is LichVmAttemptResult.Failure -> GameConnectResult.Failure(result.message)
+        }
+    }
+}
+
 /**
  * Adapter from the #153 control-plane client to the orchestration seam. The validated settings
  * snapshot supplied for one connection attempt is used to build the API and to delete the session
@@ -454,8 +685,17 @@ internal class LichVmSessionApiAdapter(
 internal interface LichVmAgentTransport {
     val socket: WarlockSocket
 
+    /** The socket for character [characterIndex], 0 when the agent only runs one character. */
+    fun socket(characterIndex: Int): WarlockSocket = if (characterIndex == 0) socket else throw LichVmAgentException()
+
     /** Appends the agent's sanitized log lines, including any buffered before startup, to [client]'s debug stream. */
     fun attachDebugOutput(client: WarlockClient)
+
+    /** Character-indexed debug sink; single-character agents route every index to index 0. */
+    fun attachDebugOutput(
+        characterIndex: Int,
+        client: WarlockClient,
+    ) = attachDebugOutput(client)
 }
 
 /**
@@ -472,14 +712,14 @@ internal class LichVmSocketAgent(
     private val stopAckTimeoutMillis: Long = DEFAULT_STOP_ACK_TIMEOUT_MS,
 ) : LichVmAgent,
     LichVmAgentTransport {
-    private val bufferedLogs = Channel<String>(Channel.UNLIMITED)
-    private var debugJob: Job? = null
+    private var bufferedLogs: List<Channel<String>> = emptyList()
+    private val debugJobs = mutableMapOf<Int, Job>()
     private var session: LichVmSession? = null
-    private var connectedSocket: LichVmSocket? = null
+    private var connectedSockets: List<LichVmSocket> = emptyList()
     private var syncSettings = LichVmDb3SyncSettings()
-    private var syncHandler: LichVmDb3SyncHandler = LichVmDb3SyncHandler.NONE
+    private var syncHandler = LichVmDb3SyncHandler.NONE
     private var logFileSettings = LichVmLogFileSettings()
-    private var logFileHandler: LichVmLogFileHandler = LichVmLogFileHandler.NONE
+    private var logFileHandler = LichVmLogFileHandler.NONE
 
     override suspend fun configureSyncBack(
         settings: LichVmDb3SyncSettings,
@@ -498,20 +738,28 @@ internal class LichVmSocketAgent(
     }
 
     override val socket: WarlockSocket
-        get() = connectedSocket ?: throw LichVmAgentException()
+        get() = socket(0)
 
-    override fun attachDebugOutput(client: WarlockClient) {
-        if (debugJob != null) return
-        debugJob =
+    override fun socket(characterIndex: Int): WarlockSocket = connectedSockets.getOrNull(characterIndex) ?: throw LichVmAgentException()
+
+    override fun attachDebugOutput(client: WarlockClient) = attachDebugOutput(0, client)
+
+    override fun attachDebugOutput(
+        characterIndex: Int,
+        client: WarlockClient,
+    ) {
+        if (debugJobs[characterIndex] != null) return
+        val logs = bufferedLogs.getOrNull(characterIndex) ?: return
+        debugJobs[characterIndex] =
             scope.launch {
                 val closed =
                     launch {
                         client.disconnected.first { it }
                         // Close for sending so already-queued startup logs still drain to Debug history.
-                        bufferedLogs.close()
+                        logs.close()
                     }
                 try {
-                    bufferedLogs.consumeEach { line ->
+                    logs.consumeEach { line ->
                         try {
                             client.appendDebug(line)
                         } catch (e: CancellationException) {
@@ -533,48 +781,60 @@ internal class LichVmSocketAgent(
         character: LichVmCharacter,
         uploads: LichVmUploads,
     ) {
+        start(listOf(character), uploads)
+    }
+
+    override suspend fun start(
+        characters: List<LichVmCharacter>,
+        uploads: LichVmUploads,
+    ) {
         val activeSession = session ?: throw LichVmAgentException()
+        val logs = List(characters.size) { Channel<String>(Channel.UNLIMITED) }
         val request =
             LichVmStartRequest(
                 requestId = requestId(),
                 characters =
-                    listOf(
+                    characters.map { character ->
                         CoreLichVmCharacter(
                             name = character.name,
                             gameCode = character.gameCode,
                             frontend = character.frontend,
                             sal = character.sal,
-                        ),
-                    ),
+                        )
+                    },
                 scriptsTarGzBase64 = uploads.scriptsTarGzB64,
                 lichDb3Base64 = uploads.lichDb3B64,
             )
+        var connected = false
         try {
-            connectedSocket =
-                LichVmSocket.connect(
+            connectedSockets =
+                LichVmSocket.connectCharacters(
                     client = httpClient(),
                     scope = scope,
                     wsUrl = activeSession.websocketUrl,
                     sessionToken = activeSession.token,
                     request = request,
-                    onLog = { line ->
+                    onLog = { index, line ->
                         onLog(line)
-                        bufferedLogs.trySend(line)
+                        logs.getOrNull(index)?.trySend(line)
                     },
                     onLogFile = { logFile -> handleLogFile(logFile) },
                     onStopped = { outcome -> handleStopOutcome(outcome) },
                     stopAckTimeoutMillis = stopAckTimeoutMillis,
                 )
-        } catch (e: CancellationException) {
-            currentCoroutineContext().ensureActive()
-            throw LichVmAgentException(e)
+            bufferedLogs = logs
+            connected = true
         } catch (_: LichVmException) {
             throw LichVmAgentException()
+        } finally {
+            if (!connected) {
+                logs.forEach { it.close() }
+            }
         }
     }
 
     override suspend fun awaitStarted() {
-        if (connectedSocket == null) throw LichVmAgentException()
+        if (connectedSockets.isEmpty()) throw LichVmAgentException()
     }
 
     override suspend fun close() {
@@ -586,12 +846,13 @@ internal class LichVmSocketAgent(
     }
 
     private suspend fun teardown(closeSocket: suspend (LichVmSocket) -> Unit) {
-        debugJob?.cancel()
-        debugJob = null
-        bufferedLogs.close()
-        val socket = connectedSocket
-        connectedSocket = null
-        socket?.let { closeSocket(it) }
+        debugJobs.values.forEach { it.cancel() }
+        debugJobs.clear()
+        bufferedLogs.forEach { it.close() }
+        bufferedLogs = emptyList()
+        val sockets = connectedSockets
+        connectedSockets = emptyList()
+        sockets.forEach { closeSocket(it) }
     }
 
     private suspend fun handleStopOutcome(outcome: LichVmStopResult) {
@@ -722,13 +983,14 @@ private class CreatedLichVmGame(
 
 internal suspend fun createLichVmGameHandle(
     agent: LichVmAgent,
-    reconnect: suspend () -> GameConnectResult,
+    reconnect: (suspend () -> GameConnectResult)?,
     starter: GameStarter,
     warlockClientFactory: WarlockClientFactory,
     windowRegistryFactory: WindowRegistryFactory,
+    characterIndex: Int = 0,
 ): LichVmClientHandle<Unit> {
     val transport = agent as? LichVmAgentTransport ?: throw LichVmAgentException()
-    val socket = transport.socket
+    val socket = transport.socket(characterIndex)
     return createOwnedClient(
         create = {
             val windowRegistry = windowRegistryFactory.create()
@@ -767,7 +1029,49 @@ internal suspend fun createLichVmGameHandle(
             // The starter publishes the game itself; its refusal means we still own everything and
             // must let the attempt clean up the agent and session.
             if (!started) throw LichVmAgentException()
-            transport.attachDebugOutput(game.client)
+            transport.attachDebugOutput(characterIndex, game.client)
         },
     )
+}
+
+/**
+ * Creates and publishes one game handle per character of a group session. Any failure closes the
+ * handles already published before rethrowing, leaving the attempt to abort the session.
+ */
+internal suspend fun createLichVmGroupGameHandles(
+    agent: LichVmAgent,
+    starters: List<GameStarter>,
+    warlockClientFactory: WarlockClientFactory,
+    windowRegistryFactory: WindowRegistryFactory,
+): List<LichVmClientHandle<Unit>> {
+    val handles = mutableListOf<LichVmClientHandle<Unit>>()
+    var handedOff = false
+    try {
+        starters.forEachIndexed { index, starter ->
+            handles +=
+                createLichVmGameHandle(
+                    agent = agent,
+                    reconnect = null,
+                    starter = starter,
+                    warlockClientFactory = warlockClientFactory,
+                    windowRegistryFactory = windowRegistryFactory,
+                    characterIndex = index,
+                )
+        }
+        handedOff = true
+        return handles
+    } finally {
+        if (!handedOff) {
+            withContext(NonCancellable) {
+                handles.forEach { handle ->
+                    try {
+                        withTimeoutOrNull(5_000L) { handle.close() }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+    }
 }

@@ -11,6 +11,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import warlockfe.warlock3.compose.LichVmAgentException
 import warlockfe.warlock3.compose.LichVmCharacter
 import warlockfe.warlock3.compose.LichVmSession
@@ -279,6 +281,60 @@ class LichVmAgentTransportTest {
                     }
 
                 assertEquals("Game data received before agent startup", failure.message)
+            }
+        }
+
+    @Test
+    fun `multi character start opens a socket per character channel and routes logs by index`() =
+        transportTest { httpClient, scope ->
+            val logs = CopyOnWriteArrayList<String>()
+            val script =
+                AgentScript(
+                    runningEvents =
+                        listOf(
+                            AgentEvent.Binary(channel = 2, payload = "second\r\n".encodeToByteArray()),
+                            AgentEvent.Binary(channel = 3, payload = "second-log".encodeToByteArray()),
+                        ),
+                )
+            withFakeLichVmAgent(script) { agent ->
+                val clientAgent =
+                    LichVmSocketAgent(
+                        httpClient = { httpClient },
+                        scope = scope,
+                        onLog = { line -> logs += line },
+                        requestId = { "request-1" },
+                    )
+                clientAgent.connect(
+                    LichVmSession(
+                        id = "session-1",
+                        websocketUrl = agent.url,
+                        token = FakeLichVmAgent.DEFAULT_TOKEN,
+                    ),
+                )
+                val second =
+                    agentCharacter().let {
+                        LichVmCharacter(
+                            name = "Second",
+                            gameCode = it.gameCode,
+                            frontend = it.frontend,
+                            sal = it.sal,
+                        )
+                    }
+                clientAgent.start(listOf(agentCharacter(), second), LichVmUploads())
+                clientAgent.awaitStarted()
+                try {
+                    val start = agent.observedStartRequests.single()
+                    assertEquals(2, start.getValue("characters").jsonArray.size)
+                    assertEquals("second", clientAgent.socket(1).readLine())
+                    clientAgent.socket(1).write("look\r\n")
+                    val received = agent.awaitBinary()
+                    assertEquals(2, received.channel)
+                    assertEquals("look\r\n", received.payload.decodeToString())
+                    assertTrue(logs.contains("second-log"))
+                    assertFalse(clientAgent.socket(0).isClosed)
+                } finally {
+                    clientAgent.close()
+                }
             }
         }
 

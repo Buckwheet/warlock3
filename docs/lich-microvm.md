@@ -162,8 +162,12 @@ it during cleanup.
    WebSocket's game channel; redacted agent log lines go to Warlock's
    Debug output.
 
-Each session starts one character. Multi-launch does not offer Lich
-MicroVM connections; launch them one at a time.
+A single connection starts one character in its own session. To run several
+characters together in one microVM, create a **Saved MicroVM Group** on the
+dashboard's **Saved MicroVM Groups** tab (assign saved play.net characters, up
+to 12) and use its **Launch** button: one session starts with every group
+member, one tab per character. Multi-launch checkboxes remain for direct
+connections.
 
 ### Disconnecting and reconnecting
 
@@ -266,8 +270,11 @@ a desktop install.
 
 ## Known limitations
 
-- One character per session; multi-launch does not include Lich MicroVM
-  connections.
+- A single connection uses one character per session; characters launched
+  together from a Saved MicroVM Group share one session (up to 12).
+- MicroVM group characters have no per-character reconnect: relaunch the group.
+  Closing one character's tab ends its stream, while the shared session stops
+  and syncs `lich.db3` once when the last character tab closes.
 - Each connection or reconnect provisions a fresh session with a new cold
   start; previous workspaces are not resumed.
 - Remote changes to scripts or `lich.db3` are not synchronized back and do

@@ -22,6 +22,7 @@ import warlockfe.warlock3.compose.ConnectToTelnetUseCase
 import warlockfe.warlock3.compose.GameConnectResult
 import warlockfe.warlock3.compose.GameStarter
 import warlockfe.warlock3.compose.LichVmConnectUseCase
+import warlockfe.warlock3.compose.LichVmGroupConnectUseCase
 import warlockfe.warlock3.compose.MudMobileConnectUseCase
 import warlockfe.warlock3.compose.MudMobileDiscoverResult
 import warlockfe.warlock3.compose.MudMobileDiscoverUseCase
@@ -41,6 +42,7 @@ import warlockfe.warlock3.core.prefs.validateLichVmSettings
 import warlockfe.warlock3.core.sge.AutoConnectResult
 import warlockfe.warlock3.core.sge.ConnectionProtocol
 import warlockfe.warlock3.core.sge.ConnectionProxySettings
+import warlockfe.warlock3.core.sge.MicroVmGroup
 import warlockfe.warlock3.core.sge.SgeClientFactory
 import warlockfe.warlock3.core.sge.SgeSettings
 import warlockfe.warlock3.core.sge.StoredConnection
@@ -72,6 +74,7 @@ class DashboardViewModel(
     private val warlockSettingsSync: WarlockSettingsSync,
     private val connectToTelnet: ConnectToTelnetUseCase,
     private val lichVmConnectUseCase: LichVmConnectUseCase,
+    private val lichVmGroupConnectUseCase: LichVmGroupConnectUseCase? = null,
 ) : ViewModel() {
     val connections = connectionRepository.observeAllConnections()
 
@@ -92,6 +95,79 @@ class DashboardViewModel(
     fun deleteMicroVmGroup(id: String) {
         viewModelScope.launch {
             connectionRepository.deleteMicroVmGroup(id)
+        }
+    }
+
+    /** Launches [group]'s saved connections together in one Lich MicroVM session, one tab each. */
+    fun launchMicroVmGroup(
+        group: MicroVmGroup,
+        connections: List<StoredConnection>,
+    ) {
+        if (busy || mudMobileConnecting) return
+        val useCase = lichVmGroupConnectUseCase
+        if (useCase == null) {
+            connectError = "Lich MicroVM groups are not available."
+            return
+        }
+        val tabs = gameState.multiLaunchTabs
+        if (tabs == null) {
+            connectError = "MicroVM groups need a tabbed window to open each character."
+            return
+        }
+        val members = group.connectionIds.mapNotNull { id -> connections.firstOrNull { it.id == id } }
+        if (members.isEmpty()) {
+            connectError = "This MicroVM group has no saved characters."
+            return
+        }
+        if (members.size > MAX_MICROVM_GROUP_SIZE) {
+            connectError = "A MicroVM group can hold up to $MAX_MICROVM_GROUP_SIZE characters."
+            return
+        }
+        val ineligible = members.firstOrNull { !canJoinMicroVmGroup(it) }
+        if (ineligible != null) {
+            connectError = "${ineligible.name} cannot run in a Lich MicroVM."
+            return
+        }
+        val noPassword = members.firstOrNull { it.needsPasswordPrompt() }
+        if (noPassword != null) {
+            connectError =
+                "No password is saved for account \"${noPassword.username}\". " +
+                "Enter it before launching ${noPassword.name} in a MicroVM group."
+            return
+        }
+        launchConnect("Starting Lich MicroVM group...") {
+            val openedTabs = mutableListOf<GameState>()
+            val starters = mutableListOf<GameStarter>()
+            var handedOff = false
+            try {
+                members.forEach { connection ->
+                    val tab = tabs.openTab()
+                    tab.launchedConnectionId = connection.id
+                    openedTabs += tab
+                    starters += tabStarter(tab)
+                }
+                val attemptJob = currentCoroutineContext().job
+                val result =
+                    useCase(
+                        sgeSettings = sgeSettings,
+                        connections = members,
+                        starters = starters,
+                        onStatus = { status ->
+                            if (attemptJob.isActive) message = status
+                        },
+                    )
+                currentCoroutineContext().ensureActive()
+                if (result is GameConnectResult.Failure) {
+                    connectError = result.message
+                } else {
+                    handedOff = true
+                    openedTabs.firstOrNull()?.let { tabs.select(it) }
+                }
+            } finally {
+                if (!handedOff) {
+                    openedTabs.forEach { tabs.discardTab(it) }
+                }
+            }
         }
     }
 
