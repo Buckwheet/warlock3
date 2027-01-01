@@ -107,7 +107,10 @@ internal fun <T> FollowTheBottom(
                     // At the bottom, a scroll back is history. A jump here (a scrollbar drag, say)
                     // did not clear it, and left set it would stop following as soon as the next
                     // line arrives.
-                    if (scrolledBackward) scrollState.scrollBy(0f)
+                    if (scrolledBackward) {
+                        withFrameNanos { }
+                        scrollState.scrollBy(0f)
+                    }
                 }
             }
     }

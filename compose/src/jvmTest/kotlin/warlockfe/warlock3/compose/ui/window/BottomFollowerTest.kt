@@ -93,6 +93,27 @@ class BottomFollowerTest {
             assertShowsTheNewestLine()
         }
 
+    @Test
+    fun rapidBurstWithBufferTrimDoesNotCrash() =
+        withWindow(lineCount = 200) {
+            repeat(40) { round ->
+                writeUnmeasuredBurst(25)
+                if (round % 3 == 0) {
+                    scrollBackWithTheWheel()
+                    macro(ScrollEvent.BUFFER_BOTTOM, framesAfter = 0)
+                }
+                frames(1)
+                if (lines.size > 300) {
+                    call {
+                        lines.subList(0, lines.size - 200).clear()
+                    }
+                }
+                frames(1)
+            }
+
+            assertShowsTheNewestLine()
+        }
+
     // Nothing is written here: in a quiet window no later line comes along to make up for the jump.
     @Test
     fun bufferBottomInterruptsAWheelScroll() =
@@ -135,7 +156,7 @@ class BottomFollowerTest {
         val lines: MutableList<Int>,
         private val scope: () -> CoroutineScope,
         private val scene: ImageComposeScene,
-        private val call: (() -> Unit) -> Unit,
+        val call: (() -> Unit) -> Unit,
     ) {
         private var frameTime = 0L
 

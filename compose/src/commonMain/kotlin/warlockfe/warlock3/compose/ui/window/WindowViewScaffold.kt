@@ -36,6 +36,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -347,7 +348,14 @@ private fun WindowViewContent(
         val scrollScope = rememberCoroutineScope()
         DisposableEffect(scrollController, windowName, scrollState, follower) {
             val handler: (ScrollEvent) -> Unit = { event ->
-                scrollScope.launch { follower.scroll(scrollState, event, windowName) { linesState.value.size } }
+                // Wait for the next frame before calling scroll so we don't trigger
+                // LayoutNode.forceRemeasure() re-entrantly inside FlushCoroutineDispatcher.flush()
+                // during sendKeyEvent(), which can crash with
+                // "Place was called on a node which was placed already".
+                scrollScope.launch {
+                    withFrameNanos { }
+                    follower.scroll(scrollState, event, windowName) { linesState.value.size }
+                }
             }
             scrollController.register(windowName, handler)
             onDispose { scrollController.unregister(windowName, handler) }
@@ -540,6 +548,7 @@ private fun WindowViewContent(
             visible = followsNewText,
             onJump = {
                 scrollScope.launch {
+                    withFrameNanos { }
                     follower.scroll(
                         scrollState,
                         ScrollEvent.BUFFER_BOTTOM,
@@ -574,6 +583,7 @@ private fun WindowViewContent(
         if (serial != null) {
             val index = linesState.value.indexOfFirst { it.serialNumber == serial }
             if (index >= 0) {
+                withFrameNanos { }
                 scrollState.scrollToItem(index)
             }
         }
