@@ -536,6 +536,8 @@ private suspend fun cleanupGroupAttempt(
             withTimeoutOrNull(cleanupTimeoutMillis) {
                 action()
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             // Cleanup must not replace the original failure.
         }
@@ -803,6 +805,7 @@ internal class LichVmSocketAgent(
                 scriptsTarGzBase64 = uploads.scriptsTarGzB64,
                 lichDb3Base64 = uploads.lichDb3B64,
             )
+        var connected = false
         try {
             connectedSockets =
                 LichVmSocket.connectCharacters(
@@ -820,16 +823,13 @@ internal class LichVmSocketAgent(
                     stopAckTimeoutMillis = stopAckTimeoutMillis,
                 )
             bufferedLogs = logs
-        } catch (e: CancellationException) {
-            logs.forEach { it.close() }
-            currentCoroutineContext().ensureActive()
-            throw LichVmAgentException(e)
+            connected = true
         } catch (_: LichVmException) {
-            logs.forEach { it.close() }
             throw LichVmAgentException()
-        } catch (t: Throwable) {
-            logs.forEach { it.close() }
-            throw t
+        } finally {
+            if (!connected) {
+                logs.forEach { it.close() }
+            }
         }
     }
 
@@ -1045,6 +1045,7 @@ internal suspend fun createLichVmGroupGameHandles(
     windowRegistryFactory: WindowRegistryFactory,
 ): List<LichVmClientHandle<Unit>> {
     val handles = mutableListOf<LichVmClientHandle<Unit>>()
+    var handedOff = false
     try {
         starters.forEachIndexed { index, starter ->
             handles +=
@@ -1057,16 +1058,20 @@ internal suspend fun createLichVmGroupGameHandles(
                     characterIndex = index,
                 )
         }
+        handedOff = true
         return handles
-    } catch (e: Throwable) {
-        withContext(NonCancellable) {
-            handles.forEach { handle ->
-                try {
-                    withTimeoutOrNull(5_000L) { handle.close() }
-                } catch (_: Exception) {
+    } finally {
+        if (!handedOff) {
+            withContext(NonCancellable) {
+                handles.forEach { handle ->
+                    try {
+                        withTimeoutOrNull(5_000L) { handle.close() }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                    }
                 }
             }
         }
-        throw e
     }
 }

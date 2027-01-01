@@ -196,6 +196,7 @@ class LichVmSocket internal constructor(
                 }
             var attemptJob: Job? = null
             var created: LichVmSessionSocket? = null
+            var handedOff = false
             try {
                 val result =
                     withTimeout(START_TIMEOUT_MS) {
@@ -287,19 +288,23 @@ class LichVmSocket internal constructor(
                 // Ownership has transferred; cleanup below must not touch a live socket.
                 created = null
                 attemptJob = null
+                handedOff = true
                 return result
-            } catch (exception: Throwable) {
-                withContext(NonCancellable) {
-                    created?.let { socketSession ->
-                        try {
-                            socketSession.cleanup(cancelReader = true)
-                        } catch (_: Exception) {
+            } finally {
+                if (!handedOff) {
+                    withContext(NonCancellable) {
+                        created?.let { socketSession ->
+                            try {
+                                socketSession.cleanup(cancelReader = true)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                            }
                         }
+                        attemptJob?.cancel()
+                        ownedClient.close()
                     }
-                    attemptJob?.cancel()
-                    ownedClient.close()
                 }
-                throw exception
             }
         }
     }
@@ -473,6 +478,8 @@ internal class LichVmSessionSocket(
                                             }
                                         }
                                     } != null
+                                } catch (e: CancellationException) {
+                                    throw e
                                 } catch (_: Exception) {
                                     // The agent may already have disconnected.
                                     false
@@ -536,6 +543,8 @@ internal class LichVmSessionSocket(
                 }
             try {
                 onStopped(delivered)
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 logger.d { "Lich MicroVM stop callback failed" }
             }
@@ -609,6 +618,8 @@ internal class LichVmSessionSocket(
                     withTimeoutOrNull(CLOSE_TIMEOUT_MS) {
                         session.close()
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Exception) {
                     // The connection may already be unavailable.
                 }
