@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -168,7 +169,15 @@ internal fun DesktopDockWindowActions(
                     Modifier
                         .size(18.dp)
                         .clip(RoundedCornerShape(4.dp))
-                        .clickable { scope.launch { state.close(id) } }
+                        .clickable {
+                            // Defer pane close to the next frame so removing the node from
+                            // DockArea.RenderSplit cannot detach a sibling LazyColumn node
+                            // mid-measure inside TaoComposeSceneHostWindows.drawFrame().
+                            scope.launch {
+                                withFrameNanos { }
+                                state.close(id)
+                            }
+                        }
                         .padding(2.dp),
                 painter = painterResource(Res.drawable.close),
                 colorFilter = ColorFilter.tint(gameChrome.textMuted),
