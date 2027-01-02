@@ -177,8 +177,7 @@ internal fun DesktopDockWindowActions(
                                 withFrameNanos { }
                                 state.close(id)
                             }
-                        }
-                        .padding(2.dp),
+                        }.padding(2.dp),
                 painter = painterResource(Res.drawable.close),
                 colorFilter = ColorFilter.tint(gameChrome.textMuted),
                 contentDescription = "Close window",
