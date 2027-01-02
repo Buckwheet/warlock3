@@ -1,7 +1,7 @@
 package warlockfe.warlock3.compose.ui.game
 
 import androidx.compose.ui.test.ExperimentalTestApi
-import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.test.v2.runComposeUiTest
 import com.seanproctor.docking.model.DockableId
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
